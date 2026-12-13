@@ -12,6 +12,7 @@ LIVE_BIN="$BIN_DIR/madoka"
 LOCK_DIR="$STATE_DIR/reincarnate.lock"
 JOB_FILE="$STATE_DIR/reincarnate-job.json"
 WORKER_SCRIPT="$SCRIPT_DIR/reincarnate-worker.sh"
+SECRET_GUARD="$SCRIPT_DIR/secret-guard.py"
 
 _detect_service_label() {
   if [ -n "${MADOKA_SERVICE_LABEL:-}" ]; then
@@ -46,23 +47,33 @@ Commands:
   status
       Show running madoka PID, live binary target, OneBot connection, and recent releases.
 
-  build [--skip-tests]
-      Snapshot current known-good binary, run cargo test & cargo build --release,
-      stage into releases/<id>/madoka, and run --check. Zero impact on live service.
-      Prints RELEASE_ID=<id> on success.
+  guard [--mode worktree|staged|all]
+      Run open-source leak / secret guard scan against the repository.
 
-  launch [--release <id>] [--reason <text>] [--notify-qq <qq>] [--notify-group <gid>] [--drain-secs <n>]
-      Hand off atomic switch + graceful drain + restart + healthcheck + auto-rollback + QQ notify
-      to an independent launchd job (<service_label>.reincarnate). Returns immediately.
+  build [--skip-tests] [--skip-guard]
+      Run secret-guard precheck, snapshot current known-good binary, run cargo test &
+      cargo build --release, stage into releases/<id>/madoka, and run --check.
+      Zero impact on live service. Prints RELEASE_ID=<id> on success.
 
-  rollback [--to <release_id>] [--reason <text>] [--notify-qq <qq>] [--notify-group <gid>]
+  launch [--release <id>] [--reason <text>] [--commit-msg|-m <msg>] [--no-git]
+         [--notify-qq <qq> | --notify-group <gid> | --notify-tg <chat_id|auto>]
+         [--resume <prompt>] [--drain-secs <n>]
+      Hand off atomic switch + graceful drain + restart + healthcheck + auto-rollback +
+      post-success secret-checked git commit & push + QQ/Telegram notify to an independent
+      launchd job (<service_label>.reincarnate). Returns immediately.
+      Note: when the git working tree has uncommitted changes, --commit-msg / -m is required
+      unless --no-git is explicitly passed.
+
+  rollback [--to <release_id>] [--reason <text>]
+           [--notify-qq <qq> | --notify-group <gid> | --notify-tg <chat_id|auto>]
+           [--drain-secs <n>]
       Roll back live binary to last_good (or specified release_id) via detached launchd worker.
 
   stop-children [--grace <secs>]
       Gracefully stop child processes (e.g. hung agy workers) of current madoka without restarting madoka.
 
-  notify --message <text> [--notify-qq <qq>] [--notify-group <gid>]
-      Send a plain-text QQ notification via OneBot HTTP API.
+  notify --message <text> [--notify-qq <qq> | --notify-group <gid> | --notify-tg <chat_id|auto>]
+      Send a plain-text notification via OneBot HTTP API (QQ) or Telegram Bot API.
 EOF
 }
 
@@ -86,28 +97,115 @@ find_ancestor_agy_pid() {
 
 read_kovi_conf() {
   python3 - "$PROJECT_DIR/kovi.conf.toml" <<'PY'
-import re, sys
+import os, re, sys
+path = sys.argv[1]
 section = ""
 vals = {"config.main_admin": "", "server.host": "127.0.0.1", "server.port": "3011", "server.access_token": ""}
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    for raw in f:
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        m_sec = re.match(r'^\[([^\]]+)\]$', line)
-        if m_sec:
-            section = m_sec.group(1).strip()
-            continue
-        if "=" in line:
-            k, v = line.split("=", 1)
-            key = f"{section}.{k.strip()}"
-            val = v.strip().strip('"').strip("'")
-            if key in vals:
-                vals[key] = val
+if os.path.isfile(path):
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            m_sec = re.match(r'^\[([^\]]+)\]$', line)
+            if m_sec:
+                section = m_sec.group(1).strip()
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                key = f"{section}.{k.strip()}"
+                val = v.strip().strip('"').strip("'")
+                if key in vals:
+                    vals[key] = val
 print(vals["config.main_admin"])
 print(vals["server.host"])
 print(vals["server.port"])
 print(vals["server.access_token"])
+PY
+}
+
+read_tg_default_owner() {
+  python3 - "$PROJECT_DIR/madoka.toml" <<'PY'
+import os, pathlib, sys
+try:
+    import tomllib
+except ImportError:
+    sys.exit(0)
+candidates = []
+if os.environ.get("MADOKA_CONFIG"):
+    candidates.append(pathlib.Path(os.environ["MADOKA_CONFIG"]).expanduser())
+candidates.append(pathlib.Path(sys.argv[1]))
+candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
+for cand in candidates:
+    if not cand.is_file():
+        continue
+    try:
+        data = tomllib.loads(cand.read_text(encoding="utf-8"))
+        owners = (data.get("telegram") or {}).get("owner_ids") or []
+        if owners:
+            print(int(owners[0]))
+            break
+    except Exception:
+        continue
+PY
+}
+
+send_tg_notify() {
+  local msg="$1"
+  local chat_id="${2:-}"
+  python3 - "$PROJECT_DIR/madoka.toml" "$chat_id" "$msg" <<'PY'
+import json, os, pathlib, sys, urllib.request
+try:
+    import tomllib
+except ImportError:
+    sys.stderr.write("ERROR: Python 3.11+ tomllib required for Telegram notify\n")
+    sys.exit(1)
+
+cfg_path, raw_chat_id, msg = sys.argv[1], sys.argv[2].strip(), sys.argv[3]
+token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+api_base = os.environ.get("TELEGRAM_API_BASE", "").strip() or "https://api.telegram.org"
+proxy = os.environ.get("HTTPS_PROXY", "").strip() or os.environ.get("https_proxy", "").strip()
+default_owner = ""
+
+candidates = []
+if os.environ.get("MADOKA_CONFIG"):
+    candidates.append(pathlib.Path(os.environ["MADOKA_CONFIG"]).expanduser())
+candidates.append(pathlib.Path(cfg_path))
+candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
+for cand in candidates:
+    if not cand.is_file():
+        continue
+    try:
+        data = tomllib.loads(cand.read_text(encoding="utf-8"))
+        tg = data.get("telegram") or {}
+        if not token and tg.get("bot_token"):
+            token = str(tg["bot_token"]).strip()
+        if tg.get("api_base"):
+            api_base = str(tg["api_base"]).strip()
+        if not proxy and data.get("proxy_url"):
+            proxy = str(data["proxy_url"]).strip()
+        owners = tg.get("owner_ids") or []
+        if owners:
+            default_owner = str(int(owners[0]))
+        break
+    except Exception:
+        continue
+
+target = default_owner if (not raw_chat_id or raw_chat_id == "auto") else raw_chat_id
+if not token or not target:
+    sys.stderr.write("ERROR: Missing Telegram bot_token or target chat_id\n")
+    sys.exit(1)
+
+url = f"{api_base.rstrip('/')}/bot{token}/sendMessage"
+payload = json.dumps({"chat_id": int(target), "text": msg}).encode("utf-8")
+req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})] if proxy else []
+opener = urllib.request.build_opener(*handlers)
+with opener.open(req, timeout=15) as resp:
+    body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    if not body.get("ok"):
+        sys.stderr.write(f"ERROR: Telegram sendMessage failed: {body}\n")
+        sys.exit(1)
 PY
 }
 
@@ -146,6 +244,23 @@ send_qq_notify() {
     "$endpoint" >/dev/null
 }
 
+run_secret_guard() {
+  local mode="${1:-worktree}"
+  if [ ! -f "$SECRET_GUARD" ]; then
+    echo "WARNING: secret-guard.py not found at $SECRET_GUARD, skipping." >&2
+    return 0
+  fi
+  echo "[guard] Running open-source leak check (mode=$mode)..."
+  python3 "$SECRET_GUARD" --repo "$PROJECT_DIR" --mode "$mode"
+}
+
+git_has_changes() {
+  if ! git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    return 1
+  fi
+  [ -n "$(git -C "$PROJECT_DIR" status --porcelain 2>/dev/null || true)" ]
+}
+
 check_lock_not_active() {
   if [ -d "$LOCK_DIR" ]; then
     local lock_pid=""
@@ -159,6 +274,17 @@ check_lock_not_active() {
       rm -rf "$LOCK_DIR"
     fi
   fi
+}
+
+cmd_guard() {
+  local mode="worktree"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --mode) mode="$2"; shift 2 ;;
+      *) echo "Unknown guard option: $1" >&2; exit 2 ;;
+    esac
+  done
+  run_secret_guard "$mode"
 }
 
 cmd_status() {
@@ -182,10 +308,10 @@ cmd_status() {
   if [ -n "$pid" ]; then
     local ws_port
     ws_port="$(read_kovi_conf | sed -n '3p')"
-    if lsof -nP -a -p "$pid" -iTCP:"$ws_port" -sTCP:ESTABLISHED >/dev/null 2>&1; then
+    if [ -n "$ws_port" ] && lsof -nP -a -p "$pid" -iTCP:"$ws_port" -sTCP:ESTABLISHED >/dev/null 2>&1; then
       echo "onebot_ws=CONNECTED (port $ws_port)"
     else
-      echo "onebot_ws=DISCONNECTED (port $ws_port)"
+      echo "onebot_ws=DISCONNECTED (port ${ws_port:-unset})"
     fi
     local children
     children="$(pgrep -P "$pid" 2>/dev/null | tr '\n' ' ' || true)"
@@ -202,14 +328,20 @@ cmd_status() {
 
 cmd_build() {
   local skip_tests=0
+  local skip_guard=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --skip-tests) skip_tests=1; shift ;;
+      --skip-guard) skip_guard=1; shift ;;
       *) echo "Unknown build option: $1" >&2; exit 2 ;;
     esac
   done
 
   check_lock_not_active
+
+  if [ "$skip_guard" -eq 0 ]; then
+    run_secret_guard worktree
+  fi
 
   # Ensure current live binary is backed up BEFORE cargo build touches target/release/madoka
   local current_prog
@@ -295,6 +427,8 @@ launch_worker_job() {
   local notify_target="$7"
   local drain_secs="$8"
   local resume_prompt="${9:-}"
+  local commit_msg="${10:-}"
+  local auto_git_push="${11:-false}"
 
   check_lock_not_active
 
@@ -303,7 +437,15 @@ launch_worker_job() {
   trigger_agy_pid="$(find_ancestor_agy_pid)"
   started_at="$(date +%s)"
 
-  if [ -z "$notify_target" ]; then
+  if [ "$notify_type" = "telegram" ]; then
+    if [ -z "$notify_target" ] || [ "$notify_target" = "auto" ]; then
+      notify_target="$(read_tg_default_owner)"
+    fi
+    if [ -z "$notify_target" ]; then
+      echo "ERROR: Telegram notify target not specified and [telegram].owner_ids is empty." >&2
+      exit 1
+    fi
+  elif [ -z "$notify_target" ]; then
     notify_target="$(read_kovi_conf | sed -n '1p')"
   fi
 
@@ -318,6 +460,8 @@ launch_worker_job() {
     --arg notify_type "$notify_type" \
     --arg notify_target "$notify_target" \
     --arg resume_prompt "$resume_prompt" \
+    --arg commit_msg "$commit_msg" \
+    --argjson auto_git_push "$auto_git_push" \
     --argjson drain_secs "$drain_secs" \
     --argjson started_at "$started_at" \
     '{
@@ -331,6 +475,8 @@ launch_worker_job() {
       notify_type: $notify_type,
       notify_target: $notify_target,
       resume_prompt: $resume_prompt,
+      commit_msg: $commit_msg,
+      auto_git_push: $auto_git_push,
       drain_secs: $drain_secs,
       started_at: $started_at
     }' > "$JOB_FILE"
@@ -344,6 +490,8 @@ launch_worker_job() {
   echo "REINCARNATE_LAUNCHED=true"
   echo "ACTION=$action"
   echo "RELEASE_ID=$release_id"
+  echo "NOTIFY=${notify_type}:${notify_target}"
+  echo "AUTO_GIT_PUSH=$auto_git_push"
   echo "OLD_PID=${old_pid:-none}"
   echo "TRIGGER_AGY_PID=${trigger_agy_pid:-none}"
   echo "WORKER_LOG=$STATE_DIR/reincarnate-worker.log"
@@ -356,13 +504,18 @@ cmd_launch() {
   local notify_target=""
   local drain_secs=0
   local resume_prompt=""
+  local commit_msg=""
+  local no_git=0
 
   while [ $# -gt 0 ]; do
     case "$1" in
       --release) release_id="$2"; shift 2 ;;
       --reason) reason="$2"; shift 2 ;;
+      --commit-msg|-m) commit_msg="$2"; shift 2 ;;
+      --no-git) no_git=1; shift ;;
       --notify-qq) notify_type="private"; notify_target="$2"; shift 2 ;;
       --notify-group) notify_type="group"; notify_target="$2"; shift 2 ;;
+      --notify-tg|--notify-telegram) notify_type="telegram"; notify_target="$2"; shift 2 ;;
       --drain-secs) drain_secs="$2"; shift 2 ;;
       --resume) resume_prompt="$2"; shift 2 ;;
       *) echo "Unknown launch option: $1" >&2; exit 2 ;;
@@ -377,6 +530,21 @@ cmd_launch() {
     exit 1
   fi
 
+  local auto_git_push="false"
+  if [ "$no_git" -eq 0 ]; then
+    if git_has_changes; then
+      if [ -z "${commit_msg// /}" ]; then
+        echo "ERROR: Uncommitted repository changes detected. Provide --commit-msg \"<msg>\" (or -m \"<msg>\") for post-reincarnation commit+push, or pass --no-git to skip git automation." >&2
+        exit 2
+      fi
+      run_secret_guard worktree
+      auto_git_push="true"
+    elif [ -n "${commit_msg// /}" ]; then
+      # Clean tree with explicit commit_msg: still allow worker to push unpushed commits if any
+      auto_git_push="true"
+    fi
+  fi
+
   local staged_bin="$RELEASES_DIR/$release_id/madoka"
   local backup_bin=""
   if [ -L "$RELEASES_DIR/last_good" ] && [ -x "$RELEASES_DIR/last_good/madoka" ]; then
@@ -387,7 +555,7 @@ cmd_launch() {
     backup_bin="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$SERVICE_PLIST" 2>/dev/null || echo "$PROJECT_DIR/target/release/madoka")"
   fi
 
-  launch_worker_job "upgrade" "$release_id" "$staged_bin" "$backup_bin" "$reason" "$notify_type" "$notify_target" "$drain_secs" "$resume_prompt"
+  launch_worker_job "upgrade" "$release_id" "$staged_bin" "$backup_bin" "$reason" "$notify_type" "$notify_target" "$drain_secs" "$resume_prompt" "$commit_msg" "$auto_git_push"
 }
 
 cmd_rollback() {
@@ -403,6 +571,7 @@ cmd_rollback() {
       --reason) reason="$2"; shift 2 ;;
       --notify-qq) notify_type="private"; notify_target="$2"; shift 2 ;;
       --notify-group) notify_type="group"; notify_target="$2"; shift 2 ;;
+      --notify-tg|--notify-telegram) notify_type="telegram"; notify_target="$2"; shift 2 ;;
       --drain-secs) drain_secs="$2"; shift 2 ;;
       *) echo "Unknown rollback option: $1" >&2; exit 2 ;;
     esac
@@ -421,7 +590,7 @@ cmd_rollback() {
     exit 1
   fi
 
-  launch_worker_job "rollback" "$target_rel" "$target_bin" "$target_bin" "$reason" "$notify_type" "$notify_target" "$drain_secs"
+  launch_worker_job "rollback" "$target_rel" "$target_bin" "$target_bin" "$reason" "$notify_type" "$notify_target" "$drain_secs" "" "" "false"
 }
 
 cmd_stop_children() {
@@ -474,6 +643,7 @@ cmd_notify() {
       --message) msg="$2"; shift 2 ;;
       --notify-qq) notify_type="private"; notify_target="$2"; shift 2 ;;
       --notify-group) notify_type="group"; notify_target="$2"; shift 2 ;;
+      --notify-tg|--notify-telegram) notify_type="telegram"; notify_target="$2"; shift 2 ;;
       *) echo "Unknown notify option: $1" >&2; exit 2 ;;
     esac
   done
@@ -481,7 +651,11 @@ cmd_notify() {
     echo "ERROR: --message is required." >&2
     exit 2
   fi
-  send_qq_notify "$msg" "$notify_type" "$notify_target"
+  if [ "$notify_type" = "telegram" ]; then
+    send_tg_notify "$msg" "$notify_target"
+  else
+    send_qq_notify "$msg" "$notify_type" "$notify_target"
+  fi
   echo "Notification sent."
 }
 
@@ -490,6 +664,7 @@ main() {
   shift || true
   case "$sub" in
     status) cmd_status "$@" ;;
+    guard) cmd_guard "$@" ;;
     build) cmd_build "$@" ;;
     launch) cmd_launch "$@" ;;
     rollback) cmd_rollback "$@" ;;

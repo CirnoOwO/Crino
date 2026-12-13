@@ -274,6 +274,39 @@ impl TgClient {
         }
     }
 
+    async fn set_my_commands(
+        &self,
+        commands: &[(&str, &str)],
+        scope: Option<Value>,
+    ) -> Result<(), String> {
+        let cmds: Vec<Value> = commands
+            .iter()
+            .map(|(cmd, desc)| json!({ "command": cmd, "description": desc }))
+            .collect();
+        let mut payload = json!({ "commands": cmds });
+        if let Some(sc) = scope {
+            payload["scope"] = sc;
+        }
+        let resp = self
+            .http
+            .post(self.method_url("setMyCommands"))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("setMyCommands request failed: {e}"))?;
+        let parsed: TgApiResp<bool> = resp
+            .json()
+            .await
+            .map_err(|e| format!("setMyCommands JSON parse failed: {e}"))?;
+        if parsed.ok {
+            Ok(())
+        } else {
+            Err(parsed
+                .description
+                .unwrap_or_else(|| "setMyCommands returned ok=false".to_string()))
+        }
+    }
+
     async fn get_updates(&self, offset: i64, timeout_secs: u64) -> Result<Vec<TgUpdate>, String> {
         let payload = json!({
             "offset": offset,
@@ -456,17 +489,115 @@ pub fn normalize_telegram_incoming_text(raw: &str, bot_username: Option<&str>) -
     (cleaned.trim().to_string(), true)
 }
 
+fn default_bot_commands() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("help", "查看帮助与指令说明"),
+        ("new", "开启新会话（可附带首条消息）"),
+        ("ls", "查看历史会话列表"),
+        ("switch", "切换历史会话（/switch 编号）"),
+        ("status", "查看当前会话与运行状态"),
+        ("model", "查看或切换模型（/model switch 名称）"),
+        ("stop", "中断当前正在生成的回复"),
+        ("jobs", "查看后台任务状态"),
+    ]
+}
+
+fn owner_bot_commands() -> Vec<(&'static str, &'static str)> {
+    let mut cmds = default_bot_commands().to_vec();
+    cmds.extend_from_slice(&[
+        ("pending", "查看待审核的白名单申请"),
+        ("whitelist", "查看当前白名单与拒绝名单"),
+        ("allow", "批准白名单（/allow ID）"),
+        ("deny", "拒绝并屏蔽（/deny ID）"),
+        ("revoke", "撤销白名单或拒绝记录（/revoke ID）"),
+    ]);
+    cmds
+}
+
+async fn register_bot_commands(tg: &TgClient, owner_ids: &std::collections::HashSet<i64>) {
+    let default_cmds = default_bot_commands();
+    match tg.set_my_commands(default_cmds, None).await {
+        Ok(()) => eprintln!(
+            "[telegram] registered {} default slash commands",
+            default_cmds.len()
+        ),
+        Err(e) => eprintln!("[telegram] warning: failed to register default commands: {e}"),
+    }
+
+    if !owner_ids.is_empty() {
+        let owner_cmds = owner_bot_commands();
+        for &owner_id in owner_ids {
+            let scope = json!({ "type": "chat", "chat_id": owner_id });
+            match tg.set_my_commands(&owner_cmds, Some(scope)).await {
+                Ok(()) => eprintln!(
+                    "[telegram] registered {} owner slash commands for chat {}",
+                    owner_cmds.len(),
+                    owner_id
+                ),
+                Err(e) => eprintln!(
+                    "[telegram] warning: failed to register owner commands for chat {owner_id}: {e}"
+                ),
+            }
+        }
+    }
+}
+
+/// Rewrite Telegram top-level slash shortcuts (e.g. `/ls`, `/new hi`, `/switch 2`) into
+/// unified `/a ...` commands so Telegram's `/` command menu works natively while keeping
+/// full compatibility with `/a ...` syntax.
+pub fn rewrite_telegram_slash_shortcut(cleaned_text: &str) -> (String, bool) {
+    let trimmed = cleaned_text.trim();
+    if !trimmed.starts_with('/') {
+        return (trimmed.to_string(), false);
+    }
+    let split_idx = trimmed
+        .find(char::is_whitespace)
+        .unwrap_or(trimmed.len());
+    let cmd = &trimmed[..split_idx];
+    let rest = trimmed[split_idx..].trim();
+    let lower = cmd.to_ascii_lowercase();
+
+    let rewritten = match lower.as_str() {
+        "/ls" if rest.is_empty() => Some("/a ls".to_string()),
+        "/status" if rest.is_empty() => Some("/a status".to_string()),
+        "/jobs" | "/bg" if rest.is_empty() => Some("/a jobs".to_string()),
+        "/new" => Some(if rest.is_empty() {
+            "/a new".to_string()
+        } else {
+            format!("/a new {rest}")
+        }),
+        "/stop" | "/cancel" => Some(if rest.is_empty() {
+            "/a stop".to_string()
+        } else {
+            format!("/a stop {rest}")
+        }),
+        "/model" => Some(if rest.is_empty() {
+            "/a model".to_string()
+        } else {
+            format!("/a model {rest}")
+        }),
+        "/switch" if !rest.is_empty() => Some(format!("/a {rest}")),
+        _ => None,
+    };
+
+    match rewritten {
+        Some(mapped) => (mapped, true),
+        None => (trimmed.to_string(), false),
+    }
+}
+
 fn help_text(cfg: &AppConfig, is_owner: bool) -> String {
     let mut text = format!(
-        "Madoka Telegram 指令（后端：{}）：\n\
-        /a help - 查看帮助\n\
-        /a ls - 查看当前会话列表\n\
-        /a new [内容] - 开启新会话\n\
-        /a <编号> - 切换到历史会话\n\
-        /a status - 查看当前会话与运行状态\n\
-        /a stop - 中断正在进行的回复\n\
-        /a model - 查看可用模型\n\
-        /a model switch <模型名> - 切换当前会话模型",
+        "Madoka Telegram 指令（后端：{}，同样兼容 /a 前缀）：\n\
+        /help - 查看帮助\n\
+        /ls - 查看当前会话列表\n\
+        /new [内容] - 开启新会话\n\
+        /switch <编号> - 切换到历史会话\n\
+        /status - 查看当前会话与运行状态\n\
+        /stop - 中断正在进行的回复\n\
+        /model - 查看可用模型\n\
+        /model switch <模型名> - 切换当前会话模型\n\
+        /jobs - 查看后台任务状态",
         cfg.model_backend.as_str()
     );
     if is_owner {
@@ -637,6 +768,8 @@ pub async fn run_telegram_bot(cfg: AppConfig) -> Result<(), String> {
         cfg.telegram.allow_all
     );
 
+    register_bot_commands(&tg, &cfg.telegram.owner_ids).await;
+
     let ctx = Arc::new(TgCtx {
         cfg,
         tg,
@@ -648,6 +781,8 @@ pub async fn run_telegram_bot(cfg: AppConfig) -> Result<(), String> {
         bot_id: me.id,
         bot_username: me.username,
     });
+
+    tokio::spawn(tg_wakeup_inbox_loop(Arc::clone(&ctx)));
 
     let mut offset: i64 = 0;
     let mut backoff_secs: u64 = 2;
@@ -952,7 +1087,7 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
         }
     }
 
-    // Handle native Telegram `/start` and `/help` convenience commands.
+    // Handle native Telegram `/start`, `/help`, and bare `/switch` convenience commands.
     if cleaned_text.eq_ignore_ascii_case("/start") || cleaned_text.eq_ignore_ascii_case("/help") {
         let reply_to = is_group.then_some(msg.message_id);
         let _ = ctx
@@ -961,16 +1096,30 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
             .await;
         return;
     }
+    if cleaned_text.eq_ignore_ascii_case("/switch") {
+        let reply_to = is_group.then_some(msg.message_id);
+        let _ = ctx
+            .tg
+            .send_text(
+                msg.chat.id,
+                "用法：/switch <会话编号>（先发 /ls 查看可用编号）",
+                reply_to,
+            )
+            .await;
+        return;
+    }
 
+    let (rewritten_text, is_slash_shortcut) = rewrite_telegram_slash_shortcut(&cleaned_text);
     let is_at_bot = mentioned_bot
         || (!is_group)
-        || cleaned_text.starts_with("/a")
-        || cleaned_text.starts_with("/A");
+        || is_slash_shortcut
+        || rewritten_text.starts_with("/a")
+        || rewritten_text.starts_with("/A");
 
-    let effective_text = if cleaned_text.is_empty() && has_photo {
+    let effective_text = if rewritten_text.is_empty() && has_photo {
         "[图片]".to_string()
     } else {
-        cleaned_text
+        rewritten_text
     };
 
     let Some(cmd) = parse_incoming(is_group, is_at_bot, is_reply_to_bot, &effective_text) else {
@@ -1046,10 +1195,12 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
             let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
         }
         Command::Jobs => {
-            let _ = ctx
-                .tg
-                .send_text(msg.chat.id, "当前 Telegram 渠道未挂载独立后台作业队列", reply_to)
-                .await;
+            let text = if full_access {
+                format_tg_bg_jobs_summary(&ctx.cfg.state_dir.join("bg_jobs"))
+            } else {
+                "当前权限不支持查看宿主机后台任务队列".to_string()
+            };
+            let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
         }
         Command::Stop(maybe_prompt) => {
             ctx.pending_bursts.lock().await.remove(&chat_key);
@@ -1398,15 +1549,272 @@ async fn send_telegram_bubble(ctx: &TgCtx, chat_id: i64, bubble: &str, reply_to:
     }
     let trimmed_text = text_acc.trim();
     if !trimmed_text.is_empty() {
-        if let Err(e) = ctx.tg.send_text(chat_id, trimmed_text, reply_to).await {
-            eprintln!("[telegram] send_text failed: {e}");
+        match ctx.tg.send_text(chat_id, trimmed_text, reply_to).await {
+            Ok(()) => eprintln!("[telegram] [reply] chat={chat_id}"),
+            Err(e) => eprintln!("[telegram] send_text failed: {e}"),
         }
     }
     for sid in sticker_ids {
         let candidate = ctx.cfg.stickers_dir.join(format!("{sid}.png"));
         if candidate.is_file() {
-            if let Err(e) = ctx.tg.send_photo_file(chat_id, &candidate, reply_to).await {
-                eprintln!("[telegram] send_photo_file failed for {sid}: {e}");
+            match ctx.tg.send_photo_file(chat_id, &candidate, reply_to).await {
+                Ok(()) => eprintln!("[telegram] [reply] chat={chat_id} sticker={sid}"),
+                Err(e) => eprintln!("[telegram] send_photo_file failed for {sid}: {e}"),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TgBgTaskSummary {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TgBgJobSummary {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    tasks: Vec<TgBgTaskSummary>,
+}
+
+fn format_tg_bg_jobs_summary(dir: &Path) -> String {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return "目前还没有独立后台任务组记录".to_string();
+    };
+    let mut jobs = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let p = entry.path().join("job.json");
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(job) = serde_json::from_str::<TgBgJobSummary>(&raw) {
+                jobs.push(job);
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return "目前还没有独立后台任务组记录".to_string();
+    }
+    jobs.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    let running: Vec<&TgBgJobSummary> = jobs
+        .iter()
+        .filter(|j| j.status == "running" || j.status == "queued")
+        .collect();
+    let finished: Vec<&TgBgJobSummary> = jobs
+        .iter()
+        .filter(|j| j.status != "running" && j.status != "queued")
+        .take(3)
+        .collect();
+    let mut lines = Vec::new();
+    if !running.is_empty() {
+        lines.push(format!("正在运行的后台任务组（{}）：", running.len()));
+        for j in running {
+            let total = j.tasks.len();
+            let done = j
+                .tasks
+                .iter()
+                .filter(|t| matches!(t.status.as_str(), "done" | "failed" | "cancelled"))
+                .count();
+            let active = j.tasks.iter().filter(|t| t.status == "running").count();
+            lines.push(format!(
+                "{} | {} | 完成 {}/{}（进行中 {}）",
+                j.id, j.title, done, total, active
+            ));
+            for t in &j.tasks {
+                lines.push(format!("  - {} [{}]", t.name, t.status));
+            }
+        }
+    } else {
+        lines.push("当前没有正在运行的独立后台任务组".to_string());
+    }
+    if !finished.is_empty() {
+        lines.push("最近结束的任务组：".to_string());
+        for j in finished {
+            let total = j.tasks.len();
+            let ok = j.tasks.iter().filter(|t| t.status == "done").count();
+            lines.push(format!(
+                "{} | {} | 状态 {}（成功 {}/{}）",
+                j.id, j.title, j.status, ok, total
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+#[derive(Debug, Deserialize)]
+struct TgWakeupEvent {
+    id: String,
+    chat_key: String,
+    chat_id: i64,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    title: String,
+    prompt: String,
+}
+
+async fn handle_tg_wakeup_event(
+    ctx: Arc<TgCtx>,
+    ev: TgWakeupEvent,
+    proc_path: PathBuf,
+    wakeups_dir: PathBuf,
+) {
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    {
+        let mut map = ctx.active_cancels.lock().await;
+        if let Some(prev) = map.insert(ev.chat_key.clone(), cancel_tx) {
+            let _ = prev.send(true);
+        }
+    }
+
+    let (active_uuid, model, last_soul_hash, turns_since_soul, last_compaction_step) = {
+        let state = ctx.state.lock().await;
+        let uuid = state.active_uuid(&ev.chat_key);
+        let model = state
+            .model(&ev.chat_key)
+            .or_else(|| ctx.cfg.default_model.clone());
+        let (sh, turns, cp) = state.soul_state(&ev.chat_key, uuid.as_deref());
+        (uuid, model, sh, turns, cp)
+    };
+
+    let ask_res = ctx
+        .runner
+        .ask(
+            AgentRequest {
+                is_owner: true,
+                prompt: &ev.prompt,
+                conversation_id: active_uuid.as_deref(),
+                model: model.as_deref(),
+                last_soul_hash: last_soul_hash.as_deref(),
+                turns_since_soul,
+                last_compaction_step,
+                media_dir: None,
+                guest_scope: None,
+                repo_ids: &[],
+                progress_file: None,
+            },
+            cancel_rx.clone(),
+        )
+        .await;
+
+    {
+        let mut map = ctx.active_cancels.lock().await;
+        map.remove(&ev.chat_key);
+    }
+
+    let done_dir = wakeups_dir.join("done");
+    let _ = std::fs::create_dir_all(&done_dir);
+
+    match ask_res {
+        Ok(reply) => {
+            let model_label = model.as_deref().unwrap_or(ctx.cfg.model_backend.as_str());
+            if !reply.conversation_id.is_empty() {
+                let mut state = ctx.state.lock().await;
+                let preview = if ev.title.trim().is_empty() {
+                    ev.source.as_str()
+                } else {
+                    ev.title.as_str()
+                };
+                let _ = state.record_turn(
+                    &ev.chat_key,
+                    true,
+                    &reply.conversation_id,
+                    model_label,
+                    preview,
+                    reply.injected_soul_hash.as_deref(),
+                    reply.injected_compaction_step,
+                );
+            }
+            if !is_noreply_response(&reply.response) {
+                let bubbles = split_bubbles_capped(&reply.response, TG_MAX_REPLY_BUBBLES);
+                for (idx, bubble) in bubbles.iter().enumerate() {
+                    send_telegram_bubble(&ctx, ev.chat_id, bubble, None).await;
+                    if idx + 1 < bubbles.len() {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                }
+            }
+            let archived = done_dir.join(format!("{}.done.json", ev.id));
+            let _ = std::fs::rename(&proc_path, archived);
+        }
+        Err(AgentError::Cancelled) => {
+            let archived = done_dir.join(format!("{}.cancelled.json", ev.id));
+            let _ = std::fs::rename(&proc_path, archived);
+        }
+        Err(AgentError::Failed(err)) => {
+            eprintln!("[telegram] wakeup {} failed: {err}", ev.id);
+            let fallback = format!(
+                "后台唤醒「{}」执行时出了点小状况：{err}",
+                if ev.title.is_empty() { &ev.id } else { &ev.title }
+            );
+            let _ = ctx.tg.send_text(ev.chat_id, &fallback, None).await;
+            let failed = done_dir.join(format!("{}.failed.json", ev.id));
+            let _ = std::fs::rename(&proc_path, failed);
+        }
+    }
+}
+
+async fn tg_wakeup_inbox_loop(ctx: Arc<TgCtx>) {
+    let wakeups_dir = ctx.cfg.wakeups_dir().join("telegram");
+    let _ = std::fs::create_dir_all(&wakeups_dir);
+    let mut ticker = tokio::time::interval(Duration::from_secs(3));
+    loop {
+        ticker.tick().await;
+        let Ok(entries) = std::fs::read_dir(&wakeups_dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            })
+            .collect();
+        files.sort();
+        for path in files {
+            let proc_path = path.with_extension("processing");
+            if std::fs::rename(&path, &proc_path).is_err() {
+                continue;
+            }
+            let raw = match std::fs::read_to_string(&proc_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[telegram] wakeup read failed {}: {e}", proc_path.display());
+                    continue;
+                }
+            };
+            match serde_json::from_str::<TgWakeupEvent>(&raw) {
+                Ok(ev) => {
+                    eprintln!(
+                        "[telegram] dispatching wakeup {} ({}) to chat {}",
+                        ev.id, ev.source, ev.chat_id
+                    );
+                    tokio::spawn(handle_tg_wakeup_event(
+                        Arc::clone(&ctx),
+                        ev,
+                        proc_path,
+                        wakeups_dir.clone(),
+                    ));
+                }
+                Err(e) => {
+                    eprintln!("[telegram] invalid wakeup JSON {}: {e}", proc_path.display());
+                    let bad_dir = wakeups_dir.join("done");
+                    let _ = std::fs::create_dir_all(&bad_dir);
+                    if let Some(name) = proc_path.file_name() {
+                        let _ = std::fs::rename(&proc_path, bad_dir.join(name));
+                    }
+                }
             }
         }
     }
@@ -1451,5 +1859,48 @@ mod tests {
         assert_eq!(parse_tg_admin_command("/tg pending"), Some(TgAdminCmd::Pending));
         assert!(matches!(parse_tg_admin_command("/allow"), Some(TgAdminCmd::Usage(_))));
         assert_eq!(parse_tg_admin_command("hello"), None);
+    }
+
+    #[test]
+    fn rewrites_telegram_top_level_slash_shortcuts() {
+        assert_eq!(rewrite_telegram_slash_shortcut("/ls"), ("/a ls".into(), true));
+        assert_eq!(rewrite_telegram_slash_shortcut("/status"), ("/a status".into(), true));
+        assert_eq!(rewrite_telegram_slash_shortcut("/jobs"), ("/a jobs".into(), true));
+        assert_eq!(rewrite_telegram_slash_shortcut("/new"), ("/a new".into(), true));
+        assert_eq!(
+            rewrite_telegram_slash_shortcut("/new 你好世界"),
+            ("/a new 你好世界".into(), true)
+        );
+        assert_eq!(
+            rewrite_telegram_slash_shortcut("/switch 3"),
+            ("/a 3".into(), true)
+        );
+        assert_eq!(
+            rewrite_telegram_slash_shortcut("/model switch flash"),
+            ("/a model switch flash".into(), true)
+        );
+        assert_eq!(rewrite_telegram_slash_shortcut("/stop"), ("/a stop".into(), true));
+        assert_eq!(
+            rewrite_telegram_slash_shortcut("/unknown arg"),
+            ("/unknown arg".into(), false)
+        );
+        assert_eq!(
+            rewrite_telegram_slash_shortcut("普通消息"),
+            ("普通消息".into(), false)
+        );
+    }
+
+    #[test]
+    fn bot_command_menus_conform_to_telegram_spec() {
+        let default_cmds = default_bot_commands();
+        let owner_cmds = owner_bot_commands();
+        assert!(owner_cmds.len() > default_cmds.len());
+        for (cmd, desc) in owner_cmds {
+            assert!(!cmd.is_empty() && cmd.len() <= 32);
+            assert!(cmd
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
+            assert!(!desc.is_empty() && desc.chars().count() <= 256);
+        }
     }
 }

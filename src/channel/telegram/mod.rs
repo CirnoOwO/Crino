@@ -25,12 +25,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, watch};
 
 const TG_MAX_MESSAGE_CHARS: usize = 4000;
 const TG_MAX_REPLY_BUBBLES: usize = 6;
 static TG_MEDIA_SEQ: AtomicU64 = AtomicU64::new(1);
+static TG_PROGRESS_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct TelegramChannel;
 
@@ -212,6 +213,64 @@ impl Drop for TgMediaDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+struct TgProgressFile {
+    path: PathBuf,
+}
+
+impl TgProgressFile {
+    fn new() -> std::io::Result<Self> {
+        let dir = PathBuf::from("/tmp/madoka-progress");
+        std::fs::create_dir_all(&dir)?;
+        let seq = TG_PROGRESS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("tg-{}-{seq}.jsonl", std::process::id()));
+        std::fs::File::create(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TgProgressFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn read_tg_progress_messages(path: &Path, offset: &mut usize) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    if *offset >= bytes.len() {
+        return Vec::new();
+    }
+    let slice = &bytes[*offset..];
+    let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    let complete = &slice[..=last_nl];
+    *offset += complete.len();
+
+    let text = String::from_utf8_lossy(complete);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg = serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+            .unwrap_or_else(|| trimmed.to_string());
+        let cleaned = msg.trim();
+        if !cleaned.is_empty() {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
 }
 
 // ===========================================================================
@@ -491,25 +550,25 @@ pub fn normalize_telegram_incoming_text(raw: &str, bot_username: Option<&str>) -
 
 fn default_bot_commands() -> &'static [(&'static str, &'static str)] {
     &[
-        ("help", "查看帮助与指令说明"),
-        ("new", "开启新会话（可附带首条消息）"),
-        ("ls", "查看历史会话列表"),
-        ("switch", "切换历史会话（/switch 编号）"),
-        ("status", "查看当前会话与运行状态"),
-        ("model", "查看或切换模型（/model switch 名称）"),
-        ("stop", "中断当前正在生成的回复"),
-        ("jobs", "查看后台任务状态"),
+        ("help", "查看帮助"),
+        ("new", "开启新会话"),
+        ("ls", "历史会话"),
+        ("switch", "切换会话"),
+        ("status", "运行状态"),
+        ("model", "查看或切换模型"),
+        ("stop", "中断当前回复"),
+        ("jobs", "后台任务"),
     ]
 }
 
 fn owner_bot_commands() -> Vec<(&'static str, &'static str)> {
     let mut cmds = default_bot_commands().to_vec();
     cmds.extend_from_slice(&[
-        ("pending", "查看待审核的白名单申请"),
-        ("whitelist", "查看当前白名单与拒绝名单"),
-        ("allow", "批准白名单（/allow ID）"),
-        ("deny", "拒绝并屏蔽（/deny ID）"),
-        ("revoke", "撤销白名单或拒绝记录（/revoke ID）"),
+        ("pending", "待审核申请"),
+        ("whitelist", "查看白名单"),
+        ("allow", "批准白名单"),
+        ("deny", "拒绝并屏蔽"),
+        ("revoke", "撤销白名单"),
     ]);
     cmds
 }
@@ -1425,8 +1484,22 @@ async fn run_agent_turn(
             .unwrap_or("[非文本消息]");
         prompt_buf.push_str(&format!("[引用消息 | {q_sender}]: {q_text}\n"));
     }
+    let progress_guard = if full_access {
+        TgProgressFile::new().ok()
+    } else {
+        None
+    };
+    let progress_path_for_hb = progress_guard.as_ref().map(|g| g.path().to_path_buf());
+
     if !media_note.is_empty() {
         prompt_buf.push_str(&media_note);
+    }
+    if full_access && progress_guard.is_some() {
+        let progress_disp = ctx.cfg.progress_bin();
+        prompt_buf.push_str(&format!(
+            "[阶段进度汇报：若本轮任务步骤较多或耗时较长，做到某个清晰节点时可运行 {} \"<自然口语纯文本，禁止Markdown，末尾务必说明你仍在继续处理>\" 主动同步进展；发送后会自动重置 5 分钟报时。简单快速问题不需要调用]\n",
+            progress_disp.display()
+        ));
     }
     prompt_buf.push_str(user_prompt);
 
@@ -1442,19 +1515,72 @@ async fn run_agent_turn(
         (uuid, model, sh, turns, cp)
     };
 
-    // Keep Telegram "typing..." indicator alive while the runtime is working.
-    let tg_typing = ctx.tg.clone();
-    let typing_chat_id = msg.chat.id;
-    let mut typing_cancel = cancel_rx.clone();
-    let typing_task = tokio::spawn(async move {
+    // Keep Telegram "typing..." alive, flush agent progress updates, and emit periodic
+    // heartbeat updates (default every 5 minutes) on long-running tasks.
+    let tg_hb = ctx.tg.clone();
+    let hb_chat_id = msg.chat.id;
+    let hb_reply_to = reply_to;
+    let heartbeat_secs = ctx.cfg.heartbeat_secs;
+    let mut hb_cancel = cancel_rx.clone();
+    let started_at = Instant::now();
+    let hb_task = tokio::spawn(async move {
+        tg_hb.send_chat_action(hb_chat_id, "typing").await;
+        let mut poll = tokio::time::interval(Duration::from_millis(300));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_typing = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut next_hb = (heartbeat_secs > 0)
+            .then(|| tokio::time::Instant::now() + Duration::from_secs(heartbeat_secs));
+        let mut read_offset: usize = 0;
+        let mut tick_count: u64 = 0;
+
         loop {
-            if *typing_cancel.borrow() {
-                break;
-            }
-            tg_typing.send_chat_action(typing_chat_id, "typing").await;
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(4)) => {}
-                _ = typing_cancel.changed() => break,
+                biased;
+                _ = hb_cancel.changed() => {
+                    if *hb_cancel.borrow() {
+                        break;
+                    }
+                }
+                _ = poll.tick() => {
+                    if *hb_cancel.borrow() {
+                        break;
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= next_typing {
+                        tg_hb.send_chat_action(hb_chat_id, "typing").await;
+                        next_typing = now + Duration::from_secs(4);
+                    }
+                    if let Some(ref ppath) = progress_path_for_hb {
+                        let updates = read_tg_progress_messages(ppath, &mut read_offset);
+                        for update_msg in updates {
+                            if *hb_cancel.borrow() {
+                                break;
+                            }
+                            let _ = tg_hb.send_text(hb_chat_id, &update_msg, hb_reply_to).await;
+                            if heartbeat_secs > 0 {
+                                next_hb = Some(
+                                    tokio::time::Instant::now() + Duration::from_secs(heartbeat_secs),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(deadline) = next_hb {
+                        if tokio::time::Instant::now() >= deadline && !*hb_cancel.borrow() {
+                            tick_count += 1;
+                            let mins = (started_at.elapsed().as_secs() + 30) / 60;
+                            let hb_msg = match tick_count {
+                                1 => format!("我还在看刚才那件事呢，已经过去大概 {mins} 分钟了，再稍微等我一下呀"),
+                                2 => format!("还没弄完，这边已经花掉快 {mins} 分钟了……不过还在好好推进中，别担心"),
+                                3 => format!("稍微有点久呢，已经 {mins} 分钟了，我还在接着处理，一有结果就喊你"),
+                                _ => format!("已经过去 {mins} 分钟了，我还在盯着这边呢，没丢下不管哦"),
+                            };
+                            let _ = tg_hb.send_text(hb_chat_id, &hb_msg, hb_reply_to).await;
+                            next_hb = Some(
+                                tokio::time::Instant::now() + Duration::from_secs(heartbeat_secs),
+                            );
+                        }
+                    }
+                }
             }
         }
     });
@@ -1481,13 +1607,14 @@ async fn run_agent_turn(
                 media_dir: media_guard.as_ref().map(TgMediaDir::path),
                 guest_scope,
                 repo_ids: &[],
-                progress_file: None,
+                progress_file: progress_guard.as_ref().map(TgProgressFile::path),
             },
             cancel_rx.clone(),
         )
         .await;
 
-    typing_task.abort();
+    hb_task.abort();
+    drop(progress_guard);
     drop(media_guard);
     {
         let mut map = ctx.active_cancels.lock().await;
@@ -1900,7 +2027,31 @@ mod tests {
             assert!(cmd
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
-            assert!(!desc.is_empty() && desc.chars().count() <= 256);
+            assert!(!desc.is_empty() && desc.chars().count() <= 10);
         }
+    }
+
+    #[test]
+    fn reads_incremental_tg_progress_jsonl() {
+        let guard = TgProgressFile::new().expect("create progress file");
+        let mut offset = 0usize;
+        assert!(read_tg_progress_messages(guard.path(), &mut offset).is_empty());
+
+        std::fs::write(
+            guard.path(),
+            "{\"text\":\"先查完日志啦，继续修代码\"}\n{\"text\":\"incomplete",
+        )
+        .expect("write partial progress");
+        let first = read_tg_progress_messages(guard.path(), &mut offset);
+        assert_eq!(first, vec!["先查完日志啦，继续修代码"]);
+
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(guard.path())
+            .expect("reopen progress file");
+        writeln!(f, " line\"}}").expect("append remainder");
+        let second = read_tg_progress_messages(guard.path(), &mut offset);
+        assert_eq!(second, vec!["incomplete line"]);
     }
 }

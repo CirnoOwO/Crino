@@ -119,20 +119,26 @@ impl GroupRepoConfig {
         if self.groups.contains(&group_id) {
             return true;
         }
-        let keywords: Vec<String> = self
+        let mut kw_iter = self
             .group_name_keywords
             .iter()
-            .map(|k| k.trim().to_lowercase())
+            .map(|k| k.trim())
             .filter(|k| !k.is_empty())
-            .collect();
-        if keywords.is_empty() {
+            .peekable();
+        if kw_iter.peek().is_none() {
             return false;
         }
         let Some(name) = group_name.map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
         let lower_name = name.to_lowercase();
-        keywords.iter().all(|kw| lower_name.contains(kw))
+        kw_iter.all(|kw| {
+            if kw.is_ascii() {
+                lower_name.contains(&kw.to_ascii_lowercase())
+            } else {
+                lower_name.contains(&kw.to_lowercase())
+            }
+        })
     }
 }
 
@@ -232,26 +238,28 @@ impl GroupJoinRuleConfig {
         if !self.enabled {
             return false;
         }
-        let keywords: Vec<String> = self
+        let has_keywords = self
             .group_name_keywords
             .iter()
-            .map(|k| k.trim().to_lowercase())
-            .filter(|k| !k.is_empty())
-            .collect();
-        if self.groups.is_empty() && keywords.is_empty() {
+            .any(|k| !k.trim().is_empty());
+        if self.groups.is_empty() && !has_keywords {
             return true;
         }
         if self.groups.contains(&group_id) {
             return true;
         }
-        if keywords.is_empty() {
+        if !has_keywords {
             return false;
         }
         let Some(name) = group_name.map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
         let lower_name = name.to_lowercase();
-        keywords.iter().all(|kw| lower_name.contains(kw))
+        self.group_name_keywords
+            .iter()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+            .all(|kw| lower_name.contains(&kw.to_lowercase()))
     }
 
     pub fn matches_text(&self, comment: &str) -> bool {
@@ -264,52 +272,218 @@ impl GroupJoinRuleConfig {
         } else {
             raw.to_lowercase()
         };
-        let norm = |s: &str| -> String {
+        let matches_pat = |pat: &str| -> bool {
+            let trimmed = pat.trim();
             if self.case_sensitive {
-                s.trim().to_string()
+                haystack.contains(trimmed)
             } else {
-                s.trim().to_lowercase()
+                haystack.contains(&trimmed.to_lowercase())
             }
         };
 
         if let Some(ref eq) = self.equals {
-            if haystack.trim() != norm(eq) {
+            let eq_trimmed = eq.trim();
+            let equal = if self.case_sensitive {
+                haystack.trim() == eq_trimmed
+            } else {
+                haystack.trim() == eq_trimmed.to_lowercase()
+            };
+            if !equal {
                 return false;
             }
         }
 
-        let all_pats: Vec<String> = self
+        if self
             .contains_all
             .iter()
-            .map(|p| norm(p))
-            .filter(|p| !p.is_empty())
-            .collect();
-        if !all_pats.is_empty() && !all_pats.iter().all(|p| haystack.contains(p)) {
+            .filter(|p| !p.trim().is_empty())
+            .any(|p| !matches_pat(p))
+        {
             return false;
         }
 
-        let any_pats: Vec<String> = self
+        let mut any_iter = self
             .contains_any
             .iter()
-            .map(|p| norm(p))
-            .filter(|p| !p.is_empty())
-            .collect();
-        if !any_pats.is_empty() && !any_pats.iter().any(|p| haystack.contains(p)) {
+            .filter(|p| !p.trim().is_empty())
+            .peekable();
+        if any_iter.peek().is_some() && !any_iter.any(|p| matches_pat(p)) {
             return false;
         }
 
-        let not_pats: Vec<String> = self
+        if self
             .not_contains
             .iter()
-            .map(|p| norm(p))
-            .filter(|p| !p.is_empty())
-            .collect();
-        if not_pats.iter().any(|p| haystack.contains(p)) {
+            .filter(|p| !p.trim().is_empty())
+            .any(|p| matches_pat(p))
+        {
             return false;
         }
 
         true
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenAiApiConfig {
+    #[serde(default = "default_openai_api_base")]
+    pub api_base: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_openai_model")]
+    pub model: String,
+    #[serde(default = "default_llm_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default = "default_llm_max_history_messages")]
+    pub max_history_messages: usize,
+    #[serde(default = "default_llm_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_openai_api_base() -> String {
+    "https://api.openai.com/v1".to_string()
+}
+
+fn default_openai_model() -> String {
+    "gpt-4o-mini".to_string()
+}
+
+fn default_llm_max_tokens() -> u32 {
+    4096
+}
+
+fn default_llm_max_history_messages() -> usize {
+    40
+}
+
+fn default_llm_timeout_secs() -> u64 {
+    120
+}
+
+impl Default for OpenAiApiConfig {
+    fn default() -> Self {
+        Self {
+            api_base: default_openai_api_base(),
+            api_key: String::new(),
+            model: default_openai_model(),
+            max_tokens: default_llm_max_tokens(),
+            temperature: None,
+            max_history_messages: default_llm_max_history_messages(),
+            timeout_secs: default_llm_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaudeApiConfig {
+    #[serde(default = "default_claude_api_base")]
+    pub api_base: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_claude_model")]
+    pub model: String,
+    #[serde(default = "default_claude_api_version")]
+    pub api_version: String,
+    #[serde(default = "default_llm_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default = "default_llm_max_history_messages")]
+    pub max_history_messages: usize,
+    #[serde(default = "default_llm_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_claude_api_base() -> String {
+    "https://api.anthropic.com".to_string()
+}
+
+fn default_claude_model() -> String {
+    "claude-sonnet-4-20250514".to_string()
+}
+
+fn default_claude_api_version() -> String {
+    "2023-06-01".to_string()
+}
+
+impl Default for ClaudeApiConfig {
+    fn default() -> Self {
+        Self {
+            api_base: default_claude_api_base(),
+            api_key: String::new(),
+            model: default_claude_model(),
+            api_version: default_claude_api_version(),
+            max_tokens: default_llm_max_tokens(),
+            temperature: None,
+            max_history_messages: default_llm_max_history_messages(),
+            timeout_secs: default_llm_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelegramFileConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default = "default_telegram_api_base")]
+    pub api_base: String,
+    #[serde(default)]
+    pub owner_ids: Vec<i64>,
+    #[serde(default)]
+    pub full_access_ids: Vec<i64>,
+    #[serde(default)]
+    pub allowed_chats: Vec<i64>,
+    #[serde(default)]
+    pub ignored_users: Vec<i64>,
+    #[serde(default = "default_telegram_poll_timeout_secs")]
+    pub poll_timeout_secs: u64,
+    #[serde(default = "default_telegram_debounce_ms")]
+    pub debounce_ms: u64,
+}
+
+fn default_telegram_api_base() -> String {
+    "https://api.telegram.org".to_string()
+}
+
+fn default_telegram_poll_timeout_secs() -> u64 {
+    30
+}
+
+fn default_telegram_debounce_ms() -> u64 {
+    1500
+}
+
+impl Default for TelegramFileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token: String::new(),
+            api_base: default_telegram_api_base(),
+            owner_ids: Vec::new(),
+            full_access_ids: Vec::new(),
+            allowed_chats: Vec::new(),
+            ignored_users: Vec::new(),
+            poll_timeout_secs: default_telegram_poll_timeout_secs(),
+            debounce_ms: default_telegram_debounce_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramConfig {
+    pub enabled: bool,
+    pub bot_token: String,
+    pub api_base: String,
+    pub owner_ids: HashSet<i64>,
+    pub full_access_ids: HashSet<i64>,
+    pub allowed_chats: HashSet<i64>,
+    pub ignored_users: HashSet<i64>,
+    pub poll_timeout_secs: u64,
+    pub debounce_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -412,6 +586,12 @@ pub struct FileConfig {
     pub group_join_schedule_path: String,
     #[serde(default)]
     pub group_join_rules: Vec<GroupJoinRuleConfig>,
+    #[serde(default)]
+    pub openai: OpenAiApiConfig,
+    #[serde(default)]
+    pub claude: ClaudeApiConfig,
+    #[serde(default)]
+    pub telegram: TelegramFileConfig,
 }
 
 fn default_channel_backend() -> String {
@@ -605,6 +785,9 @@ impl Default for FileConfig {
             group_repos: Vec::new(),
             group_join_schedule_path: default_group_join_schedule_path(),
             group_join_rules: Vec::new(),
+            openai: OpenAiApiConfig::default(),
+            claude: ClaudeApiConfig::default(),
+            telegram: TelegramFileConfig::default(),
         }
     }
 }
@@ -661,6 +844,9 @@ pub struct AppConfig {
     pub group_repos: Vec<GroupRepoConfig>,
     pub group_join_schedule_path: PathBuf,
     pub group_join_rules: Vec<GroupJoinRuleConfig>,
+    pub openai: OpenAiApiConfig,
+    pub claude: ClaudeApiConfig,
+    pub telegram: TelegramConfig,
 }
 
 fn parse_i64_csv(raw: &str) -> HashSet<i64> {
@@ -965,6 +1151,107 @@ impl AppConfig {
 
         let group_join_schedule_path = expand_tilde(&file_cfg.group_join_schedule_path);
 
+        let mut openai = file_cfg.openai;
+        if let Ok(v) = env::var("OPENAI_API_BASE").or_else(|_| env::var("OPENAI_BASE_URL")) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                openai.api_base = trimmed.to_string();
+            }
+        }
+        if let Ok(v) = env::var("OPENAI_API_KEY") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                openai.api_key = trimmed.to_string();
+            }
+        }
+        if let Ok(v) = env::var("OPENAI_MODEL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                openai.model = trimmed.to_string();
+            }
+        }
+
+        let mut claude = file_cfg.claude;
+        if let Ok(v) = env::var("ANTHROPIC_API_BASE").or_else(|_| env::var("ANTHROPIC_BASE_URL")) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                claude.api_base = trimmed.to_string();
+            }
+        }
+        if let Ok(v) = env::var("ANTHROPIC_API_KEY").or_else(|_| env::var("CLAUDE_API_KEY")) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                claude.api_key = trimmed.to_string();
+            }
+        }
+        if let Ok(v) = env::var("CLAUDE_MODEL").or_else(|_| env::var("ANTHROPIC_MODEL")) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                claude.model = trimmed.to_string();
+            }
+        }
+
+        let tg_file = file_cfg.telegram;
+        let tg_enabled = env::var("MADOKA_TELEGRAM_ENABLED")
+            .ok()
+            .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            })
+            .unwrap_or(tg_file.enabled);
+        let tg_bot_token = env::var("TELEGRAM_BOT_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(tg_file.bot_token)
+            .trim()
+            .to_string();
+        let tg_api_base = env::var("TELEGRAM_API_BASE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(tg_file.api_base)
+            .trim()
+            .to_string();
+        let mut tg_owner_ids: HashSet<i64> = tg_file.owner_ids.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_TG_OWNER_IDS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                tg_owner_ids = parsed;
+            }
+        }
+        let mut tg_full_access_ids: HashSet<i64> = tg_file.full_access_ids.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_TG_FULL_ACCESS_IDS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                tg_full_access_ids = parsed;
+            }
+        }
+        let mut tg_allowed_chats: HashSet<i64> = tg_file.allowed_chats.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_TG_ALLOWED_CHATS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                tg_allowed_chats = parsed;
+            }
+        }
+        let mut tg_ignored_users: HashSet<i64> = tg_file.ignored_users.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_TG_IGNORED_USERS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                tg_ignored_users = parsed;
+            }
+        }
+        let telegram = TelegramConfig {
+            enabled: tg_enabled,
+            bot_token: tg_bot_token,
+            api_base: tg_api_base,
+            owner_ids: tg_owner_ids,
+            full_access_ids: tg_full_access_ids,
+            allowed_chats: tg_allowed_chats,
+            ignored_users: tg_ignored_users,
+            poll_timeout_secs: tg_file.poll_timeout_secs.clamp(5, 60),
+            debounce_ms: tg_file.debounce_ms,
+        };
+
         Ok(Self {
             channel_backend,
             model_backend,
@@ -1015,7 +1302,35 @@ impl AppConfig {
             group_repos,
             group_join_schedule_path,
             group_join_rules: file_cfg.group_join_rules,
+            openai,
+            claude,
+            telegram,
         })
+    }
+
+    pub fn qq_enabled(&self) -> bool {
+        matches!(self.channel_backend, ChannelKind::QqOneBot | ChannelKind::Both)
+    }
+
+    pub fn telegram_enabled(&self) -> bool {
+        matches!(self.channel_backend, ChannelKind::Telegram | ChannelKind::Both)
+            || self.telegram.enabled
+    }
+
+    pub fn is_tg_owner(&self, user_id: i64) -> bool {
+        self.telegram.owner_ids.contains(&user_id)
+    }
+
+    pub fn has_tg_full_access(&self, user_id: i64) -> bool {
+        self.is_tg_owner(user_id) || self.telegram.full_access_ids.contains(&user_id)
+    }
+
+    pub fn is_tg_chat_allowed(&self, chat_id: i64) -> bool {
+        self.telegram.allowed_chats.is_empty() || self.telegram.allowed_chats.contains(&chat_id)
+    }
+
+    pub fn is_tg_ignored_user(&self, user_id: i64) -> bool {
+        !self.has_tg_full_access(user_id) && self.telegram.ignored_users.contains(&user_id)
     }
 
     pub fn qqscope_bin(&self) -> PathBuf {
@@ -1250,6 +1565,19 @@ mod tests {
             group_repos: Vec::new(),
             group_join_schedule_path: state_dir.join("scheduled_group_requests.json"),
             group_join_rules: Vec::new(),
+            openai: OpenAiApiConfig::default(),
+            claude: ClaudeApiConfig::default(),
+            telegram: TelegramConfig {
+                enabled: false,
+                bot_token: String::new(),
+                api_base: default_telegram_api_base(),
+                owner_ids: HashSet::new(),
+                full_access_ids: HashSet::new(),
+                allowed_chats: HashSet::new(),
+                ignored_users: HashSet::new(),
+                poll_timeout_secs: default_telegram_poll_timeout_secs(),
+                debounce_ms: default_telegram_debounce_ms(),
+            },
         }
     }
 

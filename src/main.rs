@@ -3,28 +3,49 @@ mod core;
 mod runtime;
 
 use crate::channel::qq::QqOneBotChannel;
-use crate::channel::{ChannelAdapter, ChannelKind};
+use crate::channel::telegram::TelegramChannel;
+use crate::channel::ChannelAdapter;
 use crate::core::config::AppConfig;
 use crate::runtime::RuntimeBackend;
-
-fn resolve_channel(cfg: &AppConfig) -> Result<Box<dyn ChannelAdapter>, String> {
-    match cfg.channel_backend {
-        ChannelKind::QqOneBot => Ok(Box::new(QqOneBotChannel)),
-        ChannelKind::Telegram => Err(
-            "channel_backend = \"telegram\" is reserved as a pluggable adapter slot; implement src/channel/telegram/ to enable it"
-                .to_string(),
-        ),
-    }
-}
 
 fn validate_runtime(cfg: &AppConfig) -> Result<(), String> {
     match cfg.model_backend {
         RuntimeBackend::AgyAcp => Ok(()),
-        other => Err(format!(
-            "model_backend = {:?} is reserved as a pluggable runtime slot; currently built-in runtime is \"agy_acp\"",
-            other.as_str()
-        )),
+        RuntimeBackend::OpenAiApi => {
+            if cfg.openai.api_key.trim().is_empty() {
+                return Err(
+                    "model_backend = \"openai_api\" requires [openai].api_key or OPENAI_API_KEY"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+        RuntimeBackend::ClaudeApi => {
+            if cfg.claude.api_key.trim().is_empty() {
+                return Err(
+                    "model_backend = \"claude_api\" requires [claude].api_key or ANTHROPIC_API_KEY"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
     }
+}
+
+fn check_enabled_channels(cfg: &AppConfig) -> Result<Vec<&'static str>, String> {
+    let mut active = Vec::new();
+    if cfg.qq_enabled() {
+        QqOneBotChannel.check_config(cfg)?;
+        active.push(QqOneBotChannel.kind().as_str());
+    }
+    if cfg.telegram_enabled() {
+        TelegramChannel.check_config(cfg)?;
+        active.push(TelegramChannel.kind().as_str());
+    }
+    if active.is_empty() {
+        return Err("no IM channel is enabled".to_string());
+    }
+    Ok(active)
 }
 
 #[tokio::main]
@@ -32,19 +53,44 @@ async fn main() {
     let check_only = std::env::args().any(|a| a == "--check");
     let cfg = AppConfig::load().expect("Failed to load madoka config");
     validate_runtime(&cfg).expect("Invalid runtime backend configuration");
-    let adapter = resolve_channel(&cfg).expect("Invalid channel backend configuration");
 
     if check_only {
-        adapter
-            .check_config(&cfg)
-            .expect("Channel configuration check failed");
+        let channels = check_enabled_channels(&cfg).expect("Channel configuration check failed");
         println!(
-            "madoka config check OK (channel={}, runtime={})",
-            adapter.kind().as_str(),
+            "madoka config check OK (channels={}, runtime={})",
+            channels.join("+"),
             cfg.model_backend.as_str()
         );
         return;
     }
 
-    adapter.run(cfg).await;
+    let qq_on = cfg.qq_enabled();
+    let tg_on = cfg.telegram_enabled();
+
+    match (qq_on, tg_on) {
+        (true, true) => {
+            TelegramChannel
+                .check_config(&cfg)
+                .expect("Invalid Telegram configuration");
+            let tg_cfg = cfg.clone();
+            tokio::spawn(async move {
+                if let Err(e) = crate::channel::telegram::run_telegram_bot(tg_cfg).await {
+                    eprintln!("[telegram] background channel exited with error: {e}");
+                }
+            });
+            QqOneBotChannel.run(cfg).await;
+        }
+        (true, false) => {
+            QqOneBotChannel.run(cfg).await;
+        }
+        (false, true) => {
+            TelegramChannel
+                .check_config(&cfg)
+                .expect("Invalid Telegram configuration");
+            TelegramChannel.run(cfg).await;
+        }
+        (false, false) => {
+            panic!("No IM channel is enabled in madoka configuration");
+        }
+    }
 }

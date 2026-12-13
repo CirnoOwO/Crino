@@ -1,11 +1,95 @@
 use serde_json::Value;
-use std::io::{BufRead as _, BufReader};
+use std::collections::HashMap;
+use std::io::{BufRead as _, BufReader, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// Fallback light persona reminder used only when a persona exists (SOUL.md or memory)
 /// and no custom `SOUL_LIGHT.md` file is present.
 pub const DEFAULT_SOUL_LIGHT_FALLBACK: &str =
     "请保持自然真诚的口语交流，像平等的朋友一样聊天；多层意思可用 [[split]] 拆成短气泡，需要保持安静时只输出 [[noreply]]。";
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV1A_PRIME: u64 = 0x100000001b3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedText {
+    stamp: FileStamp,
+    content: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMemoryBlock {
+    stamps: Vec<(PathBuf, FileStamp)>,
+    content: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTranscriptCursor {
+    file_len: u64,
+    modified: Option<SystemTime>,
+    offset: u64,
+    latest_step: Option<u64>,
+}
+
+fn text_file_cache() -> &'static Mutex<HashMap<PathBuf, CachedText>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedText>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn memory_block_cache() -> &'static Mutex<HashMap<(PathBuf, bool), CachedMemoryBlock>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, bool), CachedMemoryBlock>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn transcript_cursor_cache() -> &'static Mutex<HashMap<PathBuf, CachedTranscriptCursor>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTranscriptCursor>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Read a UTF-8 text file (such as `SOUL.md` or `SOUL_LIGHT.md`) with `(size, mtime)` caching.
+/// Automatically hot-reloads whenever the file changes on disk.
+pub fn load_text_file_cached(path: &Path) -> Option<String> {
+    let stamp = FileStamp::from_path(path)?;
+    {
+        let cache = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(path) {
+            if entry.stamp == stamp {
+                return Some(entry.content.clone());
+            }
+        }
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut cache = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() > 64 {
+        cache.clear();
+    }
+    cache.insert(
+        path.to_path_buf(),
+        CachedText {
+            stamp,
+            content: content.clone(),
+        },
+    );
+    Some(content)
+}
 
 pub fn collect_md_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -25,7 +109,7 @@ pub fn collect_md_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Load Markdown memory files from `memory_dir`.
+/// Load Markdown memory files from `memory_dir` with metadata-validated caching.
 /// Top-level `*.md` files are shared across sessions; `memory_dir/owner/*.md` is loaded
 /// strictly when `include_owner_private` is true (never exposed to guest sessions).
 pub fn load_memory_block(memory_dir: Option<&Path>, include_owner_private: bool) -> Option<String> {
@@ -34,8 +118,7 @@ pub fn load_memory_block(memory_dir: Option<&Path>, include_owner_private: bool)
         return None;
     }
     if dir.is_file() {
-        return std::fs::read_to_string(dir)
-            .ok()
+        return load_text_file_cached(dir)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
     }
@@ -47,28 +130,71 @@ pub fn load_memory_block(memory_dir: Option<&Path>, include_owner_private: bool)
         }
     }
 
-    let mut parts = Vec::new();
-    for path in files {
-        if let Ok(content) = std::fs::read_to_string(&path) {
+    let stamps: Vec<(PathBuf, FileStamp)> = files
+        .iter()
+        .filter_map(|p| FileStamp::from_path(p).map(|st| (p.clone(), st)))
+        .collect();
+    let cache_key = (dir.to_path_buf(), include_owner_private);
+    {
+        let cache = memory_block_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&cache_key) {
+            if entry.stamps == stamps {
+                return entry.content.clone();
+            }
+        }
+    }
+
+    let mut parts = Vec::with_capacity(stamps.len());
+    for (path, _) in &stamps {
+        if let Ok(content) = std::fs::read_to_string(path) {
             let trimmed = content.trim();
             if !trimmed.is_empty() {
                 parts.push(trimmed.to_string());
             }
         }
     }
-    if parts.is_empty() {
+    let merged = if parts.is_empty() {
         None
     } else {
         Some(parts.join("\n\n"))
+    };
+
+    let mut cache = memory_block_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() > 32 {
+        cache.clear();
     }
+    cache.insert(
+        cache_key,
+        CachedMemoryBlock {
+            stamps,
+            content: merged.clone(),
+        },
+    );
+    merged
 }
 
-pub fn soul_hash(content: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in content.as_bytes() {
+#[inline]
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
         hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
     }
+    hash
+}
+
+#[allow(dead_code)]
+pub fn soul_hash(content: &str) -> String {
+    let hash = fnv1a_update(FNV1A_OFFSET_BASIS, content.as_bytes());
+    format!("{hash:016x}")
+}
+
+/// Compute the combined FNV-1a hash of `soul` and `memory` without allocating
+/// an intermediate concatenated string.
+pub fn soul_and_memory_hash(soul: &str, memory: &str) -> String {
+    let mut hash = FNV1A_OFFSET_BASIS;
+    hash = fnv1a_update(hash, soul.as_bytes());
+    hash = fnv1a_update(hash, b"\n---MEMORY---\n");
+    hash = fnv1a_update(hash, memory.as_bytes());
     format!("{hash:016x}")
 }
 
@@ -98,15 +224,80 @@ pub fn extract_latest_compaction_step_from_transcript_text(raw: &str) -> Option<
     latest
 }
 
+/// Find the latest compaction `CHECKPOINT` step in an append-only `transcript.jsonl`.
+/// Uses an incremental byte-offset cursor cache so steady-state checks only read newly
+/// appended bytes instead of rescanning multi-megabyte transcripts from byte 0.
 pub fn latest_compaction_step_in_file(path: &Path) -> Option<u64> {
-    let file = std::fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
-    let mut latest: Option<u64> = None;
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some(step) = parse_checkpoint_step_from_line(&line) {
-            latest = Some(latest.map_or(step, |cur| cur.max(step)));
+    let meta = std::fs::metadata(path).ok()?;
+    let file_len = meta.len();
+    let modified = meta.modified().ok();
+
+    let (start_offset, mut latest) = {
+        let cache = transcript_cursor_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(path) {
+            if entry.file_len == file_len && entry.modified == modified {
+                return entry.latest_step;
+            }
+            if file_len >= entry.offset {
+                (entry.offset, entry.latest_step)
+            } else {
+                // File was truncated or replaced; rescan from byte 0.
+                (0, None)
+            }
+        } else {
+            (0, None)
+        }
+    };
+
+    let mut file = std::fs::File::open(path).ok()?;
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        let _ = file.seek(SeekFrom::Start(0));
+        latest = None;
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut consumed = start_offset;
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        // Only advance cursor past newline-terminated lines so a partially flushed tail
+        // line gets re-read once complete.
+        if line.ends_with('\n') {
+            consumed = consumed.saturating_add(n as u64);
+            if let Some(step) = parse_checkpoint_step_from_line(&line) {
+                latest = Some(latest.map_or(step, |cur| cur.max(step)));
+            }
+        } else {
+            if let Some(step) = parse_checkpoint_step_from_line(&line) {
+                latest = Some(latest.map_or(step, |cur| cur.max(step)));
+            }
+            break;
         }
     }
+
+    let mut cache = transcript_cursor_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() > 128 {
+        cache.clear();
+    }
+    cache.insert(
+        path.to_path_buf(),
+        CachedTranscriptCursor {
+            file_len,
+            modified,
+            offset: consumed,
+            latest_step: latest,
+        },
+    );
     latest
 }
 
@@ -132,43 +323,58 @@ pub fn compose_prompt(
         return (prompt.to_string(), None);
     }
 
-    let combined_for_hash = format!(
-        "{}\n---MEMORY---\n{}",
-        soul_text.unwrap_or(""),
-        memory_text.unwrap_or("")
-    );
-    let current_hash = soul_hash(&combined_for_hash);
+    let current_hash = soul_and_memory_hash(soul_text.unwrap_or(""), memory_text.unwrap_or(""));
     let hash_changed = last_soul_hash != Some(current_hash.as_str());
     let due_refresh = refresh_turns > 0 && turns_since_soul.saturating_add(1) >= refresh_turns;
 
     if (is_new_session || compacted || hash_changed || due_refresh)
         && (soul_text.is_some() || memory_text.is_some())
     {
-        let mut header = String::new();
+        let est_cap = soul_text.map_or(0, str::len)
+            + memory_text.map_or(0, str::len)
+            + prompt.len()
+            + 160;
+        let mut composed = String::with_capacity(est_cap);
         if let Some(s) = soul_text {
-            header.push_str("<soul>\n");
-            header.push_str(s);
-            header.push_str("\n</soul>\n\n");
+            composed.push_str("<soul>\n");
+            composed.push_str(s);
+            composed.push_str("\n</soul>\n\n");
         }
         if let Some(m) = memory_text {
-            header.push_str("<memory>\n");
-            header.push_str(m);
-            header.push_str("\n</memory>\n\n");
+            composed.push_str("<memory>\n");
+            composed.push_str(m);
+            composed.push_str("\n</memory>\n\n");
         }
-        let composed = format!(
-            "{header}以上是你的人设、说话规范与长期记忆，请直接遵守，不要提及设定标签本身。\n\n用户消息：\n{prompt}"
+        composed.push_str(
+            "以上是你的人设、说话规范与长期记忆，请直接遵守，不要提及设定标签本身。\n\n用户消息：\n",
         );
+        composed.push_str(prompt);
         return (composed, Some(current_hash));
     }
 
     let light_body = soul_light_text.unwrap_or(DEFAULT_SOUL_LIGHT_FALLBACK);
-    let reminder = format!("<soul_light>\n{light_body}\n</soul_light>\n\n用户消息：\n{prompt}");
+    let mut reminder = String::with_capacity(light_body.len() + prompt.len() + 48);
+    reminder.push_str("<soul_light>\n");
+    reminder.push_str(light_body);
+    reminder.push_str("\n</soul_light>\n\n用户消息：\n");
+    reminder.push_str(prompt);
     (reminder, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn streaming_soul_hash_matches_concatenated_hash() {
+        let s = "hello soul";
+        let m = "hello memory";
+        assert_eq!(
+            soul_and_memory_hash(s, m),
+            soul_hash(&format!("{s}\n---MEMORY---\n{m}"))
+        );
+    }
 
     #[test]
     fn compose_prompt_handles_new_compaction_hot_reload_and_light() {
@@ -293,6 +499,50 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn incremental_transcript_compaction_scan_tracks_appends_and_truncations() {
+        let path = std::env::temp_dir().join(format!(
+            "madoka-transcript-inc-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"step_index":1,"type":"USER_INPUT","content":"hi"}"#,
+                "\n",
+                r#"{"step_index":100,"type":"CHECKPOINT","content":"c1"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(latest_compaction_step_in_file(&path), Some(100));
+        // Second call hits cache with same result.
+        assert_eq!(latest_compaction_step_in_file(&path), Some(100));
+
+        // Append a new checkpoint line -> incremental scan sees 250.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            f,
+            r#"{{"step_index":250,"type":"CHECKPOINT","content":"c2"}}"#
+        )
+        .unwrap();
+        drop(f);
+        assert_eq!(latest_compaction_step_in_file(&path), Some(250));
+
+        // Truncated/replaced file -> rescans cleanly from 0.
+        std::fs::write(
+            &path,
+            r#"{"step_index":5,"type":"USER_INPUT","content":"fresh"}"#,
+        )
+        .unwrap();
+        assert_eq!(latest_compaction_step_in_file(&path), None);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

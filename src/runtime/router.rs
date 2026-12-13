@@ -1,5 +1,10 @@
 use crate::core::config::AppConfig;
 use crate::runtime::agy::{is_cancelled, run_command_cancellable, sanitize_cli_arg, wait_cancelled};
+use crate::runtime::http_client::build_http_client;
+use crate::runtime::llm_http::{
+    claude_messages_url, openai_chat_completions_url, parse_claude_response_text,
+    parse_openai_response_text,
+};
 use crate::runtime::AgyError;
 use serde::Deserialize;
 use serde_json::Value;
@@ -7,7 +12,6 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -356,21 +360,6 @@ struct AgyRouterEnvelope {
     structured_output: Option<Value>,
 }
 
-#[derive(Debug, Deserialize)]
-struct OpenAiChoiceMsg {
-    content: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiChoice {
-    message: Option<OpenAiChoiceMsg>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiChatResp {
-    choices: Option<Vec<OpenAiChoice>>,
-}
-
 pub async fn decide_route(
     cfg: &AppConfig,
     input: &RouterInput,
@@ -382,8 +371,11 @@ pub async fn decide_route(
     let prompt = build_router_prompt(input);
     let backend = cfg.router_backend.trim().to_ascii_lowercase();
     match backend.as_str() {
-        "openai_http" | "openai" | "http" => {
+        "openai_http" | "openai_api" | "openai" | "http" => {
             decide_via_openai_http(cfg, &prompt, &mut cancel_rx).await
+        }
+        "claude" | "claude_api" | "anthropic" | "anthropic_api" => {
+            decide_via_claude_http(cfg, &prompt, &mut cancel_rx).await
         }
         _ => decide_via_agy(cfg, &prompt, &mut cancel_rx).await,
     }
@@ -467,7 +459,16 @@ async fn decide_via_openai_http(
         .router_api_url
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| AgyError::Failed("未配置 router_api_url".to_string()))?;
+        .map(ToString::to_string)
+        .unwrap_or_else(|| openai_chat_completions_url(&cfg.openai.api_base));
+    let key = cfg
+        .router_api_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let k = cfg.openai.api_key.trim();
+            (!k.is_empty()).then_some(k)
+        });
 
     let body = serde_json::json!({
         "model": cfg.router_model,
@@ -478,91 +479,116 @@ async fn decide_via_openai_http(
             { "role": "user", "content": prompt }
         ]
     });
-    let payload = serde_json::to_vec(&body)
-        .map_err(|e| AgyError::Failed(format!("序列化路由请求失败: {e}")))?;
 
     let timeout = cfg.router_timeout_secs.max(3);
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.arg("-sS")
-        .arg("--max-time")
-        .arg(timeout.to_string())
-        .arg("-X")
-        .arg("POST")
-        .arg(url)
-        .arg("-H")
-        .arg("Content-Type: application/json")
-        .arg("--data-binary")
-        .arg("@-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    if let Some(key) = cfg
-        .router_api_key
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {key}"));
-    }
-    if !cfg.proxy_url.is_empty() {
-        cmd.env("HTTP_PROXY", &cfg.proxy_url);
-        cmd.env("HTTPS_PROXY", &cfg.proxy_url);
-    }
+    let client = build_http_client(&cfg.proxy_url, timeout).map_err(AgyError::Failed)?;
 
     if is_cancelled(cancel_rx) {
         return Err(AgyError::Cancelled);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AgyError::Failed(format!("启动路由 curl 失败: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&payload).await;
-        let _ = stdin.shutdown().await;
+    let mut req = client.post(&url).json(&body);
+    if let Some(k) = key {
+        req = req.bearer_auth(k);
     }
 
-    let wait_fut = async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(timeout + 2),
-            child.wait_with_output(),
-        )
-        .await
-    };
-
-    let output = tokio::select! {
+    let resp = tokio::select! {
         biased;
-        _ = wait_cancelled(cancel_rx) => {
-            return Err(AgyError::Cancelled);
-        }
-        res = wait_fut => {
-            match res {
-                Ok(Ok(out)) => out,
-                Ok(Err(e)) => return Err(AgyError::Failed(format!("路由 curl 执行失败: {e}"))),
-                Err(_) => return Err(AgyError::Failed(format!("路由 HTTP 超时（>{timeout}s）"))),
-            }
-        }
+        _ = wait_cancelled(cancel_rx) => return Err(AgyError::Cancelled),
+        res = req.send() => res.map_err(|e| AgyError::Failed(format!("路由 HTTP 请求失败: {e}")))?,
     };
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
+    let status = resp.status();
+    let text = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => return Err(AgyError::Cancelled),
+        res = resp.text() => res.unwrap_or_default(),
+    };
+    if !status.is_success() {
         return Err(AgyError::Failed(format!(
-            "路由 HTTP 失败: {}",
-            truncate_chars(&err, 120)
+            "路由 OpenAI HTTP {}: {}",
+            status.as_u16(),
+            truncate_chars(&text, 120)
         )));
     }
 
-    let parsed: OpenAiChatResp = serde_json::from_slice(&output.stdout)
+    let content = parse_openai_response_text(&text)
         .map_err(|e| AgyError::Failed(format!("解析路由 HTTP JSON 失败: {e}")))?;
-    let content = parsed
-        .choices
-        .and_then(|mut c| c.pop())
-        .and_then(|c| c.message)
-        .and_then(|m| m.content)
-        .unwrap_or_default();
 
     parse_route_decision(&content)
         .ok_or_else(|| AgyError::Failed(format!("无法解析路由 HTTP 输出: {}", truncate_chars(&content, 120))))
+}
+
+async fn decide_via_claude_http(
+    cfg: &AppConfig,
+    prompt: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<RouteDecision, AgyError> {
+    let url = cfg
+        .router_api_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| claude_messages_url(&cfg.claude.api_base));
+    let key = cfg
+        .router_api_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let k = cfg.claude.api_key.trim();
+            (!k.is_empty()).then_some(k)
+        })
+        .ok_or_else(|| AgyError::Failed("未配置 router_api_key 或 [claude].api_key".to_string()))?;
+
+    let body = serde_json::json!({
+        "model": cfg.router_model,
+        "max_tokens": 120,
+        "temperature": 0.0,
+        "messages": [
+            { "role": "user", "content": prompt }
+        ]
+    });
+
+    let timeout = cfg.router_timeout_secs.max(3);
+    let client = build_http_client(&cfg.proxy_url, timeout).map_err(AgyError::Failed)?;
+
+    if is_cancelled(cancel_rx) {
+        return Err(AgyError::Cancelled);
+    }
+
+    let req = client
+        .post(&url)
+        .header("x-api-key", key)
+        .header("anthropic-version", &cfg.claude.api_version)
+        .json(&body);
+
+    let resp = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => return Err(AgyError::Cancelled),
+        res = req.send() => res.map_err(|e| AgyError::Failed(format!("路由 Claude HTTP 请求失败: {e}")))?,
+    };
+    let status = resp.status();
+    let text = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => return Err(AgyError::Cancelled),
+        res = resp.text() => res.unwrap_or_default(),
+    };
+    if !status.is_success() {
+        return Err(AgyError::Failed(format!(
+            "路由 Claude HTTP {}: {}",
+            status.as_u16(),
+            truncate_chars(&text, 120)
+        )));
+    }
+
+    let content = parse_claude_response_text(&text)
+        .map_err(|e| AgyError::Failed(format!("解析路由 Claude JSON 失败: {e}")))?;
+
+    parse_route_decision(&content).ok_or_else(|| {
+        AgyError::Failed(format!(
+            "无法解析路由 Claude 输出: {}",
+            truncate_chars(&content, 120)
+        ))
+    })
 }
 
 #[cfg(test)]

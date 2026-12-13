@@ -35,7 +35,9 @@ pub fn now_unix_secs() -> u64 {
 pub struct GroupJoinQueue {
     path: PathBuf,
     items: Vec<ScheduledGroupJoin>,
+    scheduled_flags: HashSet<String>,
     seen_flags: HashSet<String>,
+    dir_ensured: bool,
 }
 
 impl GroupJoinQueue {
@@ -44,11 +46,14 @@ impl GroupJoinQueue {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let seen_flags: HashSet<String> = items.iter().map(|i| i.flag.clone()).collect();
+        let scheduled_flags: HashSet<String> = items.iter().map(|i| i.flag.clone()).collect();
+        let seen_flags = scheduled_flags.clone();
         Self {
             path,
             items,
+            scheduled_flags,
             seen_flags,
+            dir_ensured: false,
         }
     }
 
@@ -57,8 +62,7 @@ impl GroupJoinQueue {
             return false;
         }
         if self.seen_flags.len() > 2000 {
-            let scheduled: HashSet<String> = self.items.iter().map(|i| i.flag.clone()).collect();
-            self.seen_flags = scheduled;
+            self.seen_flags = self.scheduled_flags.clone();
         }
         self.seen_flags.insert(flag.to_string())
     }
@@ -68,10 +72,7 @@ impl GroupJoinQueue {
     }
 
     pub fn enqueue(&mut self, item: ScheduledGroupJoin) -> Result<bool, String> {
-        if item.flag.is_empty() {
-            return Ok(false);
-        }
-        if self.items.iter().any(|existing| existing.flag == item.flag) {
+        if item.flag.is_empty() || !self.scheduled_flags.insert(item.flag.clone()) {
             return Ok(false);
         }
         self.seen_flags.insert(item.flag.clone());
@@ -89,19 +90,23 @@ impl GroupJoinQueue {
     }
 
     pub fn remove_flag(&mut self, flag: &str) -> Result<bool, String> {
-        let before = self.items.len();
-        self.items.retain(|i| i.flag != flag);
-        if self.items.len() != before {
-            self.save()?;
-            return Ok(true);
+        if !self.scheduled_flags.remove(flag) {
+            return Ok(false);
         }
-        Ok(false)
+        self.items.retain(|i| i.flag != flag);
+        self.save()?;
+        Ok(true)
     }
 
     pub fn prune_expired(&mut self, now: u64) -> Result<usize, String> {
         let before = self.items.len();
-        self.items
-            .retain(|i| now.saturating_sub(i.created_at) <= MAX_SCHEDULED_AGE_SECS);
+        self.items.retain(|i| {
+            let keep = now.saturating_sub(i.created_at) <= MAX_SCHEDULED_AGE_SECS;
+            if !keep {
+                self.scheduled_flags.remove(&i.flag);
+            }
+            keep
+        });
         let removed = before - self.items.len();
         if removed > 0 {
             self.save()?;
@@ -109,7 +114,16 @@ impl GroupJoinQueue {
         Ok(removed)
     }
 
-    fn save(&self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), String> {
+        if !self.dir_ensured {
+            if let Some(parent) = self.path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
+                }
+            }
+            self.dir_ensured = true;
+        }
         write_json_atomic(&self.path, &self.items)
     }
 }

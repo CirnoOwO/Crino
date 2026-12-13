@@ -1,5 +1,7 @@
 use crate::core::config::AppConfig;
-use crate::core::persona::{compose_prompt, latest_compaction_step_in_file, load_memory_block};
+use crate::core::persona::{
+    compose_prompt, latest_compaction_step_in_file, load_memory_block, load_text_file_cached,
+};
 use crate::runtime::router::transcript_path_for_conversation;
 use crate::runtime::{
     AgentError, AgentReply, AgentRequest, AgentRuntime, AgyError, AgyReply, GuestScope,
@@ -524,13 +526,13 @@ impl AgyRunner {
         let soul_text = self
             .cfg
             .soul_path
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok());
+            .as_deref()
+            .and_then(load_text_file_cached);
         let soul_light_text = self
             .cfg
             .soul_light_path
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok());
+            .as_deref()
+            .and_then(load_text_file_cached);
         let memory_text = load_memory_block(self.cfg.memory_dir.as_deref(), is_owner);
         let (effective_prompt, injected_soul_hash) = compose_prompt(
             prompt,

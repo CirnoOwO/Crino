@@ -2,14 +2,14 @@
 
 A privacy-first, three-layer AI chat agent orchestration framework written in Rust and Python.
 
-Madoka bridges IM channels (starting with QQ via OneBot v11 / Kovi) with agentic runtimes (starting with Antigravity CLI / ACP), featuring strict owner-vs-guest sandboxing, typing-aware message debouncing, concurrent turn routing, containerized document extraction, and clean separation between open-source code and personal persona/memory data.
+Madoka bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API**, standalone or concurrently in one process) with pluggable agent/LLM runtimes (**Antigravity CLI / ACP**, native **Claude API**, and native **OpenAI / OpenAI-compatible HTTP API**), featuring strict owner-vs-guest sandboxing, typing-aware message debouncing, concurrent turn routing, containerized document extraction, and clean separation between open-source code and personal persona/memory data.
 
 ## Highlights
 
 - **Clean Three-Layer Architecture** ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
-  - **Consumer / Channel Layer** (`src/channel/`, `scripts/channels/`): Pluggable IM adapters via `ChannelAdapter` (`qq_onebot` included; structured to add Telegram, Discord, etc.).
-  - **Core Orchestration Layer** (`src/core/`, `scripts/core/`): Portable config loading, session registry, persona/memory injection, `/a` command system, loop guard, group-join moderation, and guest sandboxing.
-  - **Model / Agent Runtime Layer** (`src/runtime/`, `scripts/runtime/`): Pluggable agent runtimes via `AgentRuntime` (`agy_acp` included; structured to add Claude Code ACP, OpenAI ACP, or direct HTTP APIs) plus a concurrent intent router.
+  - **Consumer / Channel Layer** (`src/channel/`, `scripts/channels/`): Pluggable IM adapters via `ChannelAdapter` — supports `qq_onebot`, `telegram`, or `both` concurrently in a single process.
+  - **Core Orchestration Layer** (`src/core/`, `scripts/core/`): Portable config loading, O(1)-indexed session registry, stat-cached persona/memory injection, incremental transcript compaction scanner, shared reply/sticker formatter, `/a` command system, group-partitioned loop guard, group-join moderation, and guest sandboxing.
+  - **Model / Agent Runtime Layer** (`src/runtime/`, `scripts/runtime/`): Pluggable runtimes via `AgentRuntime` — supports `agy_acp` (Antigravity CLI / ACP), `claude_api` (Anthropic Messages API), and `openai_api` (OpenAI / OpenAI-compatible Chat Completions API), plus a pooled-HTTP concurrent intent router.
 - **Strict Privacy Separation**:
   - Personal persona (`SOUL.md`, `SOUL_LIGHT.md`), memories, stickers, and autonomous life data live in **`~/.madoka`** — never inside this git repository.
   - Personal skills live in **`~/.agents/skills`** — never inside this git repository.
@@ -30,19 +30,23 @@ madoka/
 ├── src/
 │   ├── main.rs                 # Entry point & channel dispatch
 │   ├── channel/                # Layer 1: Consumer / IM adapters
-│   │   ├── mod.rs              # ChannelKind, ChannelAdapter trait
-│   │   └── qq/                 # QQ OneBot v11 adapter & forward parser
+│   │   ├── mod.rs              # ChannelKind (qq_onebot / telegram / both), ChannelAdapter trait
+│   │   ├── qq/                 # QQ OneBot v11 adapter & forward parser
+│   │   └── telegram/           # Telegram Bot API long-polling adapter (text, photos, stickers, debounce)
 │   ├── core/                   # Layer 2: Core orchestration
 │   │   ├── config.rs           # Portable config & ~/.madoka discovery
-│   │   ├── persona.rs          # SOUL / SOUL_LIGHT / people memory / stickers
-│   │   ├── state.rs            # Persistent session state
+│   │   ├── persona.rs          # Stat-cached SOUL / SOUL_LIGHT / people memory / incremental compaction scan
+│   │   ├── state.rs            # O(1)-indexed persistent session state
+│   │   ├── reply.rs            # Platform-neutral [[noreply]] / [[split]] / [sticker:ID] / UTF-8 chunker
 │   │   ├── commands.rs         # /a command parser
 │   │   ├── group_join.rs       # Delayed rule-based group moderation
-│   │   └── loop_guard.rs       # Anti-loop protection
+│   │   └── loop_guard.rs       # Group-partitioned anti-loop protection
 │   └── runtime/                # Layer 3: Model / agent runtimes
-│       ├── mod.rs              # RuntimeBackend, AgentRuntime trait
+│       ├── mod.rs              # RuntimeBackend, AgentRuntime trait, build_runtime() factory
+│       ├── http_client.rs      # Shared pooled rustls reqwest client (proxy & keep-alive aware)
 │       ├── agy.rs              # Antigravity CLI (ACP) runtime runner
-│       └── router.rs           # Concurrent turn intent router
+│       ├── llm_http.rs         # Native OpenAI API & Claude (Anthropic Messages) API runtimes
+│       └── router.rs           # Concurrent turn intent router (agy_cli / openai_api / claude_api)
 ├── scripts/
 │   ├── channels/qq/            # qq.py (qqcli), qqscope, stickers.py, test_qq.py
 │   ├── core/                   # guest-pretool-guard.py, reposcope, webscope,
@@ -61,9 +65,14 @@ madoka/
 ### Prerequisites
 
 - **Rust** (edition 2024, `cargo` & `rustc`)
-- **Python 3.10+**
-- **OneBot v11 Server** (e.g. NapCat / LLOneBot / Lagrange) for the `qq_onebot` channel
-- **Antigravity CLI** (`agy`) installed at `~/.local/bin/agy` (or configured via `agy_bin`)
+- **Python 3.10+** (for optional QQ / sandbox helper scripts)
+- **At least one IM channel**:
+  - **QQ (`qq_onebot`)**: OneBot v11 server (e.g. NapCat / LLOneBot / Lagrange)
+  - **Telegram (`telegram`)**: A Bot token created via `@BotFather` (can also run alongside QQ via `channel_backend = "both"` or `[telegram] enabled = true`)
+- **At least one Model / Agent Runtime**:
+  - **Antigravity CLI (`agy_acp`)**: `agy` installed at `~/.local/bin/agy` (or configured via `agy_bin`)
+  - **Claude API (`claude_api`)**: Anthropic API key (`[claude].api_key` or `ANTHROPIC_API_KEY`)
+  - **OpenAI / Compatible API (`openai_api`)**: API key (`[openai].api_key` or `OPENAI_API_KEY`) and optional custom `api_base`
 - **Docker** (optional, recommended for safe extraction of untrusted PDF/Office/archive attachments)
 
 ### 1. Initialize Private Persona Directory (`~/.madoka`)
@@ -139,6 +148,41 @@ cargo build --release
 ./target/release/madoka
 ```
 
+### 5. Optional: Connect Telegram Bot and/or Direct Claude / OpenAI APIs
+
+To connect a **Telegram Bot** (standalone or concurrently alongside QQ):
+
+1. Message `@BotFather` on Telegram, run `/newbot`, and copy the bot token (`<digits>:<secret>`).
+2. Find your numeric Telegram user ID (e.g. via `@userinfobot`).
+3. Configure `[telegram]` in `madoka.toml` (or via environment variables):
+
+```toml
+# Standalone Telegram: channel_backend = "telegram"
+# Concurrent QQ + Telegram: channel_backend = "both" (or keep qq_onebot and set enabled = true)
+[telegram]
+enabled = true
+bot_token = "123456789:AAH..." # Or export TELEGRAM_BOT_TOKEN
+owner_ids = [123456789]        # Your Telegram numeric user ID
+debounce_ms = 1500
+```
+
+To switch Layer 3 to **Claude API** or **OpenAI / Compatible API**:
+
+```toml
+model_backend = "claude_api"   # or "openai_api" / "agy_acp"
+
+[claude]
+api_key = ""                   # Or export ANTHROPIC_API_KEY
+model = "claude-sonnet-4-20250514"
+
+[openai]
+api_base = "https://api.openai.com/v1" # Or any OpenAI-compatible gateway
+api_key = ""                           # Or export OPENAI_API_KEY
+model = "gpt-4o-mini"
+```
+
+Verify any combination before launching with `./target/release/madoka --check`.
+
 ## Chat Commands (`/a`)
 
 In private chats, send commands directly; in group chats, `@mention` the bot along with the command:
@@ -166,6 +210,11 @@ In private chats, send commands directly; in group chats, `@mention` the bot alo
 | `MADOKA_SCRIPTS_DIR` | Override scripts directory | `<MADOKA_ROOT>/scripts` |
 | `MADOKA_STATE_DIR` | Runtime state & scheduled tasks directory | `~/.local/state/madoka` |
 | `MADOKA_CONFIG` | Explicit path to `madoka.toml` | `./madoka.toml` then `~/.madoka/madoka.toml` |
+| `MADOKA_CHANNEL_BACKEND` | Override `channel_backend` (`qq_onebot` / `telegram` / `both`) | From `madoka.toml` |
+| `MADOKA_MODEL_BACKEND` | Override `model_backend` (`agy_acp` / `openai_api` / `claude_api`) | From `madoka.toml` |
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot token from `@BotFather` | `[telegram].bot_token` |
+| `OPENAI_API_KEY` / `OPENAI_API_BASE` | OpenAI / compatible runtime credentials & endpoint | `[openai]` |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_API_BASE` | Claude Messages API credentials & endpoint | `[claude]` |
 
 ## License
 

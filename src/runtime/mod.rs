@@ -1,16 +1,20 @@
 //! Layer 3: Model / Agent Runtime Layer.
 //!
-//! Decouples agent execution backends from the core orchestration layer and IM channels.
-//! The built-in default implementation is `agy::AgyRunner` (Antigravity CLI ACP / stream-json).
-//! Additional backends (such as Claude Code ACP, OpenAI Codex ACP, or direct OpenAI-compatible
-//! HTTP APIs) can implement `AgentRuntime` without modifying `src/core/` or `src/channel/`.
+//! Decouples agent execution backends from the core orchestration layer and IM channels:
+//! - `agy::AgyRunner` (`agy_acp`): Antigravity CLI over stream-json / ACP
+//! - `llm_http::OpenAiApiRunner` (`openai_api`): OpenAI Chat Completions API & compatible endpoints
+//! - `llm_http::ClaudeApiRunner` (`claude_api`): Anthropic Claude Messages API (`/v1/messages`)
 
 pub mod agy;
+pub mod http_client;
+pub mod llm_http;
 pub mod router;
 
+use crate::core::config::AppConfig;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 /// Supported model/agent runtime backends selectable via `model_backend` in `madoka.toml`.
@@ -18,23 +22,22 @@ use tokio::sync::watch;
 pub enum RuntimeBackend {
     /// Antigravity CLI (`agy`) over stream-json / ACP.
     AgyAcp,
-    /// Reserved extension point for Claude Code ACP / CLI backend.
-    ClaudeCodeAcp,
-    /// Reserved extension point for OpenAI / Codex ACP backend.
-    OpenAiAcp,
-    /// Reserved extension point for direct OpenAI-compatible HTTP chat completions.
-    OpenAiHttp,
+    /// OpenAI Chat Completions API (and any OpenAI-compatible HTTP endpoint).
+    OpenAiApi,
+    /// Anthropic Claude Messages API (`/v1/messages`).
+    ClaudeApi,
 }
 
 impl RuntimeBackend {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "agy" | "agy_acp" | "antigravity" => Ok(Self::AgyAcp),
-            "claude" | "claude_acp" | "claude_code_acp" => Ok(Self::ClaudeCodeAcp),
-            "openai_acp" | "codex_acp" => Ok(Self::OpenAiAcp),
-            "openai_http" | "http" => Ok(Self::OpenAiHttp),
+            "openai" | "openai_api" | "openai_http" | "openai_compat" | "http" => {
+                Ok(Self::OpenAiApi)
+            }
+            "claude" | "claude_api" | "anthropic" | "anthropic_api" => Ok(Self::ClaudeApi),
             other => Err(format!(
-                "unsupported model_backend {other:?}; expected one of: agy_acp, claude_code_acp, openai_acp, openai_http"
+                "unsupported model_backend {other:?}; expected one of: agy_acp, openai_api, claude_api"
             )),
         }
     }
@@ -42,10 +45,18 @@ impl RuntimeBackend {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AgyAcp => "agy_acp",
-            Self::ClaudeCodeAcp => "claude_code_acp",
-            Self::OpenAiAcp => "openai_acp",
-            Self::OpenAiHttp => "openai_http",
+            Self::OpenAiApi => "openai_api",
+            Self::ClaudeApi => "claude_api",
         }
+    }
+}
+
+/// Build the configured `AgentRuntime` backend from `AppConfig`.
+pub fn build_runtime(cfg: AppConfig) -> Result<Arc<dyn AgentRuntime>, String> {
+    match cfg.model_backend {
+        RuntimeBackend::AgyAcp => Ok(Arc::new(agy::AgyRunner::new(cfg))),
+        RuntimeBackend::OpenAiApi => Ok(Arc::new(llm_http::OpenAiApiRunner::new(cfg)?)),
+        RuntimeBackend::ClaudeApi => Ok(Arc::new(llm_http::ClaudeApiRunner::new(cfg)?)),
     }
 }
 
@@ -96,7 +107,6 @@ pub enum AgentError {
 }
 
 /// Request envelope passed from the orchestration/channel layer to an `AgentRuntime`.
-#[allow(dead_code)]
 pub struct AgentRequest<'a> {
     pub is_owner: bool,
     pub prompt: &'a str,
@@ -112,8 +122,8 @@ pub struct AgentRequest<'a> {
 }
 
 /// Backend-agnostic contract for plugging different LLM/Agent runtimes into Madoka.
-#[allow(dead_code)]
 pub trait AgentRuntime: Send + Sync {
+    #[allow(dead_code)]
     fn backend_kind(&self) -> RuntimeBackend;
 
     fn list_models<'a>(

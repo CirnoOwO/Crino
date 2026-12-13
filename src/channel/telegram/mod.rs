@@ -1,0 +1,1067 @@
+//! Telegram Bot API Channel Adapter (`channel_backend = "telegram"` or `"both"`).
+//!
+//! Uses Telegram Bot API long-polling (`getUpdates`) over a pooled `reqwest::Client`,
+//! sharing `src/core/` (config, persona, state, commands, reply splitting) and
+//! `src/runtime/` (`agy_acp`, `openai_api`, `claude_api`) seamlessly with the QQ channel.
+
+use crate::channel::{ChannelAdapter, ChannelKind};
+use crate::core::commands::{Command, parse_incoming};
+use crate::core::config::AppConfig;
+use crate::core::reply::{
+    TextOrSticker, is_noreply_response, parse_sticker_parts, split_bubbles_capped, split_utf8_chunks,
+};
+use crate::core::state::{StateStore, prefixed_chat_scope_key};
+use crate::runtime::http_client::build_http_client;
+use crate::runtime::{AgentError, AgentRequest, AgentRuntime, GuestScope, build_runtime};
+use reqwest::{Client, multipart};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, watch};
+
+const TG_MAX_MESSAGE_CHARS: usize = 4000;
+const TG_MAX_REPLY_BUBBLES: usize = 6;
+static TG_MEDIA_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub struct TelegramChannel;
+
+impl ChannelAdapter for TelegramChannel {
+    fn kind(&self) -> ChannelKind {
+        ChannelKind::Telegram
+    }
+
+    fn check_config(&self, cfg: &AppConfig) -> Result<(), String> {
+        validate_telegram_token(&cfg.telegram.bot_token)?;
+        let base = cfg.telegram.api_base.trim();
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err(format!(
+                "invalid [telegram].api_base {base:?}: must start with http:// or https://"
+            ));
+        }
+        Ok(())
+    }
+
+    fn run<'a>(&'a self, cfg: AppConfig) -> Pin<Box<dyn Future<Output = ()> + 'a>> {
+        Box::pin(async move {
+            if let Err(e) = run_telegram_bot(cfg).await {
+                eprintln!("[telegram] fatal error: {e}");
+            }
+        })
+    }
+}
+
+pub fn validate_telegram_token(token: &str) -> Result<(), String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "missing Telegram bot token: set [telegram].bot_token in madoka.toml or TELEGRAM_BOT_TOKEN"
+                .to_string(),
+        );
+    }
+    let Some((bot_id, secret)) = trimmed.split_once(':') else {
+        return Err(
+            "invalid Telegram bot token format: expected <bot_id>:<secret> from @BotFather"
+                .to_string(),
+        );
+    };
+    if bot_id.is_empty()
+        || !bot_id.bytes().all(|b| b.is_ascii_digit())
+        || secret.trim().len() < 10
+    {
+        return Err(
+            "invalid Telegram bot token format: expected <numeric_id>:<secret> from @BotFather"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// Telegram Bot API Types
+// ===========================================================================
+
+#[derive(Debug, Deserialize)]
+struct TgApiResp<T> {
+    ok: bool,
+    result: Option<T>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TgUser {
+    id: i64,
+    #[serde(default)]
+    is_bot: bool,
+    #[serde(default)]
+    first_name: String,
+    #[serde(default)]
+    last_name: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+impl TgUser {
+    fn display_name(&self) -> String {
+        let mut full = self.first_name.trim().to_string();
+        if let Some(last) = self.last_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !full.is_empty() {
+                full.push(' ');
+            }
+            full.push_str(last);
+        }
+        if !full.is_empty() {
+            return full;
+        }
+        if let Some(un) = self.username.as_deref().filter(|s| !s.is_empty()) {
+            return format!("@{un}");
+        }
+        format!("TG {}", self.id)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TgChat {
+    id: i64,
+    #[serde(rename = "type")]
+    chat_type: String,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+impl TgChat {
+    fn is_group(&self) -> bool {
+        matches!(self.chat_type.as_str(), "group" | "supergroup")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TgPhotoSize {
+    file_id: String,
+    #[serde(default)]
+    file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TgMessage {
+    message_id: i64,
+    #[serde(default)]
+    from: Option<TgUser>,
+    chat: TgChat,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    caption: Option<String>,
+    #[serde(default)]
+    photo: Option<Vec<TgPhotoSize>>,
+    #[serde(default)]
+    reply_to_message: Option<Box<TgMessage>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TgUpdate {
+    update_id: i64,
+    #[serde(default)]
+    message: Option<TgMessage>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TgFileInfo {
+    file_path: Option<String>,
+}
+
+// ===========================================================================
+// Ephemeral Media Guard (RAII cleanup)
+// ===========================================================================
+
+struct TgMediaDir {
+    path: PathBuf,
+}
+
+impl TgMediaDir {
+    fn new() -> Option<Self> {
+        let seq = TG_MEDIA_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = PathBuf::from(format!(
+            "/tmp/madoka-media/tg-{}-{}-{}",
+            std::process::id(),
+            seq,
+            nanos
+        ));
+        std::fs::create_dir_all(&path).ok()?;
+        Some(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TgMediaDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+// ===========================================================================
+// Telegram Bot API HTTP Client
+// ===========================================================================
+
+#[derive(Clone)]
+struct TgClient {
+    http: Client,
+    poll_http: Client,
+    api_base: String,
+    token: String,
+}
+
+impl TgClient {
+    fn new(cfg: &AppConfig) -> Result<Self, String> {
+        let http = build_http_client(&cfg.proxy_url, 30)?;
+        let poll_http =
+            build_http_client(&cfg.proxy_url, cfg.telegram.poll_timeout_secs.saturating_add(15))?;
+        Ok(Self {
+            http,
+            poll_http,
+            api_base: cfg.telegram.api_base.trim().trim_end_matches('/').to_string(),
+            token: cfg.telegram.bot_token.trim().to_string(),
+        })
+    }
+
+    fn method_url(&self, method: &str) -> String {
+        format!("{}/bot{}/{}", self.api_base, self.token, method)
+    }
+
+    fn file_url(&self, file_path: &str) -> String {
+        format!(
+            "{}/file/bot{}/{}",
+            self.api_base,
+            self.token,
+            file_path.trim_start_matches('/')
+        )
+    }
+
+    async fn get_me(&self) -> Result<TgUser, String> {
+        let resp = self
+            .http
+            .get(self.method_url("getMe"))
+            .send()
+            .await
+            .map_err(|e| format!("getMe request failed: {e}"))?;
+        let parsed: TgApiResp<TgUser> = resp
+            .json()
+            .await
+            .map_err(|e| format!("getMe JSON parse failed: {e}"))?;
+        if parsed.ok {
+            parsed
+                .result
+                .ok_or_else(|| "getMe returned empty result".to_string())
+        } else {
+            Err(parsed
+                .description
+                .unwrap_or_else(|| "getMe returned ok=false".to_string()))
+        }
+    }
+
+    async fn get_updates(&self, offset: i64, timeout_secs: u64) -> Result<Vec<TgUpdate>, String> {
+        let payload = json!({
+            "offset": offset,
+            "timeout": timeout_secs,
+            "allowed_updates": ["message"]
+        });
+        let resp = self
+            .poll_http
+            .post(self.method_url("getUpdates"))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("getUpdates request failed: {e}"))?;
+        let parsed: TgApiResp<Vec<TgUpdate>> = resp
+            .json()
+            .await
+            .map_err(|e| format!("getUpdates JSON parse failed: {e}"))?;
+        if parsed.ok {
+            Ok(parsed.result.unwrap_or_default())
+        } else {
+            Err(parsed
+                .description
+                .unwrap_or_else(|| "getUpdates returned ok=false".to_string()))
+        }
+    }
+
+    async fn send_chat_action(&self, chat_id: i64, action: &str) {
+        let payload = json!({ "chat_id": chat_id, "action": action });
+        let _ = self
+            .http
+            .post(self.method_url("sendChatAction"))
+            .json(&payload)
+            .send()
+            .await;
+    }
+
+    async fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<(), String> {
+        for (idx, chunk) in split_utf8_chunks(text, TG_MAX_MESSAGE_CHARS)
+            .into_iter()
+            .enumerate()
+        {
+            let mut payload = json!({
+                "chat_id": chat_id,
+                "text": chunk,
+            });
+            if idx == 0 {
+                if let Some(mid) = reply_to {
+                    payload["reply_to_message_id"] = json!(mid);
+                    payload["allow_sending_without_reply"] = json!(true);
+                }
+            }
+            let resp = self
+                .http
+                .post(self.method_url("sendMessage"))
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("sendMessage failed: {e}"))?;
+            let parsed: TgApiResp<Value> = resp
+                .json()
+                .await
+                .map_err(|e| format!("sendMessage JSON parse failed: {e}"))?;
+            if !parsed.ok {
+                return Err(parsed
+                    .description
+                    .unwrap_or_else(|| "sendMessage returned ok=false".to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_photo_file(
+        &self,
+        chat_id: i64,
+        file_path: &Path,
+        reply_to: Option<i64>,
+    ) -> Result<(), String> {
+        let bytes = tokio::fs::read(file_path)
+            .await
+            .map_err(|e| format!("read sticker file failed: {e}"))?;
+        let filename = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sticker.png")
+            .to_string();
+        let part = multipart::Part::bytes(bytes).file_name(filename);
+        let mut form = multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part("photo", part);
+        if let Some(mid) = reply_to {
+            form = form
+                .text("reply_to_message_id", mid.to_string())
+                .text("allow_sending_without_reply", "true");
+        }
+        let resp = self
+            .http
+            .post(self.method_url("sendPhoto"))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("sendPhoto failed: {e}"))?;
+        let parsed: TgApiResp<Value> = resp
+            .json()
+            .await
+            .map_err(|e| format!("sendPhoto JSON parse failed: {e}"))?;
+        if !parsed.ok {
+            return Err(parsed
+                .description
+                .unwrap_or_else(|| "sendPhoto returned ok=false".to_string()));
+        }
+        Ok(())
+    }
+
+    async fn download_photo(&self, file_id: &str, dest_dir: &Path) -> Option<PathBuf> {
+        let resp = self
+            .http
+            .post(self.method_url("getFile"))
+            .json(&json!({ "file_id": file_id }))
+            .send()
+            .await
+            .ok()?;
+        let parsed: TgApiResp<TgFileInfo> = resp.json().await.ok()?;
+        let file_path = parsed.result?.file_path?;
+        let bytes = self
+            .http
+            .get(self.file_url(&file_path))
+            .send()
+            .await
+            .ok()?
+            .bytes()
+            .await
+            .ok()?;
+        if bytes.is_empty() || bytes.len() > 12 * 1024 * 1024 {
+            return None;
+        }
+        let ext = Path::new(&file_path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif"))
+            .unwrap_or("jpg");
+        let out = dest_dir.join(format!("tg_photo.{ext}"));
+        tokio::fs::write(&out, &bytes).await.ok()?;
+        Some(out)
+    }
+}
+
+// ===========================================================================
+// Text Normalization & Mention Parsing
+// ===========================================================================
+
+/// Normalize Telegram command prefixes like `/a@MyBot ls` -> `/a ls` and strip `@bot_username`
+/// mentions from group messages. Returns `(normalized_text, was_explicitly_mentioned)`.
+pub fn normalize_telegram_incoming_text(raw: &str, bot_username: Option<&str>) -> (String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), false);
+    }
+    let Some(username) = bot_username.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (trimmed.to_string(), false);
+    };
+
+    let mention_tag = format!("@{username}");
+    let lower_text = trimmed.to_ascii_lowercase();
+    let lower_tag = mention_tag.to_ascii_lowercase();
+    let mentioned = lower_text.contains(&lower_tag);
+
+    if !mentioned {
+        return (trimmed.to_string(), false);
+    }
+
+    // Strip all case-insensitive occurrences of `@bot_username` cleanly.
+    let mut cleaned = String::with_capacity(trimmed.len());
+    let mut cursor = 0usize;
+    while let Some(pos) = lower_text[cursor..].find(&lower_tag) {
+        let abs = cursor + pos;
+        cleaned.push_str(&trimmed[cursor..abs]);
+        cursor = abs + mention_tag.len();
+    }
+    cleaned.push_str(&trimmed[cursor..]);
+    (cleaned.trim().to_string(), true)
+}
+
+fn help_text(cfg: &AppConfig) -> String {
+    format!(
+        "Madoka Telegram 指令（后端：{}）：\n\
+        /a help - 查看帮助\n\
+        /a ls - 查看当前会话列表\n\
+        /a new [内容] - 开启新会话\n\
+        /a <编号> - 切换到历史会话\n\
+        /a status - 查看当前会话与运行状态\n\
+        /a stop - 中断正在进行的回复\n\
+        /a model - 查看可用模型\n\
+        /a model switch <模型名> - 切换当前会话模型",
+        cfg.model_backend.as_str()
+    )
+}
+
+// ===========================================================================
+// Shared State & Event Loop
+// ===========================================================================
+
+struct PendingTgBurst {
+    seq: u64,
+    first_msg: TgMessage,
+    sender: TgUser,
+    full_access: bool,
+    prompts: Vec<String>,
+    extra_photo_ids: Vec<String>,
+}
+
+struct TgCtx {
+    cfg: AppConfig,
+    tg: TgClient,
+    runner: Arc<dyn AgentRuntime>,
+    state: Mutex<StateStore>,
+    active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    pending_bursts: Mutex<HashMap<String, PendingTgBurst>>,
+    bot_id: i64,
+    bot_username: Option<String>,
+}
+
+pub async fn run_telegram_bot(cfg: AppConfig) -> Result<(), String> {
+    validate_telegram_token(&cfg.telegram.bot_token)?;
+    let tg = TgClient::new(&cfg)?;
+    let me = tg.get_me().await?;
+    let runner = build_runtime(cfg.clone())?;
+    let state = StateStore::load(cfg.state_path.clone());
+
+    eprintln!(
+        "[telegram] connected as @{} (id={}, runtime={})",
+        me.username.as_deref().unwrap_or("unknown"),
+        me.id,
+        cfg.model_backend.as_str()
+    );
+
+    let ctx = Arc::new(TgCtx {
+        cfg,
+        tg,
+        runner,
+        state: Mutex::new(state),
+        active_cancels: Mutex::new(HashMap::new()),
+        pending_bursts: Mutex::new(HashMap::new()),
+        bot_id: me.id,
+        bot_username: me.username,
+    });
+
+    let mut offset: i64 = 0;
+    let mut backoff_secs: u64 = 2;
+
+    loop {
+        match ctx
+            .tg
+            .get_updates(offset, ctx.cfg.telegram.poll_timeout_secs)
+            .await
+        {
+            Ok(updates) => {
+                backoff_secs = 2;
+                for upd in updates {
+                    if upd.update_id >= offset {
+                        offset = upd.update_id + 1;
+                    }
+                    if let Some(msg) = upd.message {
+                        let ctx_clone = Arc::clone(&ctx);
+                        tokio::spawn(async move {
+                            handle_telegram_message(ctx_clone, msg).await;
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[telegram] getUpdates error: {e}; retrying in {backoff_secs}s");
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(30);
+            }
+        }
+    }
+}
+
+async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
+    let Some(sender) = msg.from.as_ref() else {
+        return;
+    };
+    if sender.is_bot || sender.id == ctx.bot_id {
+        return;
+    }
+    if !ctx.cfg.is_tg_chat_allowed(msg.chat.id) {
+        return;
+    }
+    if ctx.cfg.is_tg_ignored_user(sender.id) {
+        return;
+    }
+
+    let is_group = msg.chat.is_group();
+    let raw_text = msg
+        .text
+        .as_deref()
+        .or(msg.caption.as_deref())
+        .unwrap_or("")
+        .trim();
+    let has_photo = msg.photo.as_ref().is_some_and(|p| !p.is_empty());
+    if raw_text.is_empty() && !has_photo {
+        return;
+    }
+
+    let (cleaned_text, mentioned_bot) =
+        normalize_telegram_incoming_text(raw_text, ctx.bot_username.as_deref());
+    let is_reply_to_bot = msg
+        .reply_to_message
+        .as_ref()
+        .and_then(|r| r.from.as_ref())
+        .is_some_and(|u| u.id == ctx.bot_id);
+
+    // Handle native Telegram `/start` and `/help` convenience commands.
+    if cleaned_text.eq_ignore_ascii_case("/start") || cleaned_text.eq_ignore_ascii_case("/help") {
+        let reply_to = is_group.then_some(msg.message_id);
+        let _ = ctx.tg.send_text(msg.chat.id, &help_text(&ctx.cfg), reply_to).await;
+        return;
+    }
+
+    let is_at_bot = mentioned_bot
+        || (!is_group)
+        || cleaned_text.starts_with("/a")
+        || cleaned_text.starts_with("/A");
+
+    let effective_text = if cleaned_text.is_empty() && has_photo {
+        "[图片]".to_string()
+    } else {
+        cleaned_text
+    };
+
+    let Some(cmd) = parse_incoming(is_group, is_at_bot, is_reply_to_bot, &effective_text) else {
+        return;
+    };
+
+    let full_access = ctx.cfg.has_tg_full_access(sender.id);
+    let chat_key = prefixed_chat_scope_key(
+        "tg",
+        full_access,
+        is_group,
+        is_group.then_some(msg.chat.id),
+        sender.id,
+    );
+    let reply_to = is_group.then_some(msg.message_id);
+
+    match cmd {
+        Command::Help => {
+            let _ = ctx.tg.send_text(msg.chat.id, &help_text(&ctx.cfg), reply_to).await;
+        }
+        Command::List => {
+            let state = ctx.state.lock().await;
+            let active = state.active_uuid(&chat_key);
+            let items = state.list_for_chat(&chat_key, full_access, 10);
+            drop(state);
+            if items.is_empty() {
+                let _ = ctx
+                    .tg
+                    .send_text(msg.chat.id, "当前还没有历史会话呢，直接发消息就会开启新会话", reply_to)
+                    .await;
+                return;
+            }
+            let lines: Vec<String> = items
+                .into_iter()
+                .map(|s| {
+                    let mark = if active.as_deref() == Some(s.uuid.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    format!("{mark} #{} [{}] {}", s.short_id, s.model, s.preview)
+                })
+                .collect();
+            let _ = ctx
+                .tg
+                .send_text(
+                    msg.chat.id,
+                    &format!("最近会话（发送 /a <编号> 切换）：\n{}", lines.join("\n")),
+                    reply_to,
+                )
+                .await;
+        }
+        Command::Status => {
+            let state = ctx.state.lock().await;
+            let active = state.active_uuid(&chat_key);
+            let model = state
+                .model(&chat_key)
+                .or_else(|| ctx.cfg.default_model.clone())
+                .unwrap_or_else(|| "default".to_string());
+            drop(state);
+            let running = ctx.active_cancels.lock().await.contains_key(&chat_key);
+            let text = format!(
+                "Telegram 渠道状态：\n- 后端：{}\n- 模型：{}\n- 活跃会话：{}\n- 运行中：{}\n- 权限：{}",
+                ctx.cfg.model_backend.as_str(),
+                model,
+                active.as_deref().unwrap_or("无（下条消息新建）"),
+                if running { "是" } else { "空闲" },
+                if full_access { "Owner / FullAccess" } else { "Guest (只读)" }
+            );
+            let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
+        }
+        Command::Jobs => {
+            let _ = ctx
+                .tg
+                .send_text(msg.chat.id, "当前 Telegram 渠道未挂载独立后台作业队列", reply_to)
+                .await;
+        }
+        Command::Stop(maybe_prompt) => {
+            ctx.pending_bursts.lock().await.remove(&chat_key);
+            let stopped = {
+                let mut map = ctx.active_cancels.lock().await;
+                if let Some(tx) = map.remove(&chat_key) {
+                    let _ = tx.send(true);
+                    true
+                } else {
+                    false
+                }
+            };
+            if let Some(prompt) = maybe_prompt {
+                run_agent_turn(ctx, &msg, sender, &chat_key, full_access, &prompt, &[], false).await;
+            } else {
+                let notice = if stopped {
+                    "已经帮你停掉刚才那轮生成啦"
+                } else {
+                    "当前没有正在运行中的回复哦"
+                };
+                let _ = ctx.tg.send_text(msg.chat.id, notice, reply_to).await;
+            }
+        }
+        Command::ModelInfo => {
+            let (_tx, rx) = watch::channel(false);
+            let res = ctx.runner.list_models(rx).await;
+            let text = match res {
+                Ok(list) => list,
+                Err(AgentError::Cancelled) => "已取消查询模型列表".to_string(),
+                Err(AgentError::Failed(e)) => format!("查询模型列表失败：{e}"),
+            };
+            let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
+        }
+        Command::ModelSwitch(target) => {
+            let mut state = ctx.state.lock().await;
+            let res = state.set_model(&chat_key, target.clone());
+            drop(state);
+            let text = match res {
+                Ok(()) => format!("当前会话模型已切换为：{target}"),
+                Err(e) => format!("切换模型失败：{e}"),
+            };
+            let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
+        }
+        Command::Switch(target) => {
+            let mut state = ctx.state.lock().await;
+            let res = state.switch_for_chat(&chat_key, full_access, &target);
+            drop(state);
+            let text = match res {
+                Ok(Some(entry)) => format!("已切换到会话 #{}：{}", entry.short_id, entry.preview),
+                Ok(None) => format!("没找到会话 {target:?}，可以用 /a ls 看一下列表"),
+                Err(e) => format!("切换会话失败：{e}"),
+            };
+            let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
+        }
+        Command::New(maybe_prompt) => {
+            ctx.pending_bursts.lock().await.remove(&chat_key);
+            let mut state = ctx.state.lock().await;
+            let _ = state.clear_active(&chat_key);
+            drop(state);
+            if let Some(prompt) = maybe_prompt {
+                run_agent_turn(ctx, &msg, sender, &chat_key, full_access, &prompt, &[], true).await;
+            } else {
+                let _ = ctx
+                    .tg
+                    .send_text(msg.chat.id, "已经开好新会话啦，直接发消息就行", reply_to)
+                    .await;
+            }
+        }
+        Command::Ask(prompt) => {
+            let debounce_ms = ctx.cfg.telegram.debounce_ms;
+            if debounce_ms == 0 {
+                run_agent_turn(ctx, &msg, sender, &chat_key, full_access, &prompt, &[], false).await;
+                return;
+            }
+            let extra_photo = msg
+                .photo
+                .as_deref()
+                .and_then(|ps| ps.iter().max_by_key(|p| p.file_size.unwrap_or(0)))
+                .map(|p| p.file_id.clone());
+            let my_seq = {
+                let mut pending = ctx.pending_bursts.lock().await;
+                if let Some(entry) = pending.get_mut(&chat_key) {
+                    entry.seq = entry.seq.saturating_add(1);
+                    if !prompt.trim().is_empty() {
+                        entry.prompts.push(prompt);
+                    }
+                    if let Some(fid) = extra_photo {
+                        entry.extra_photo_ids.push(fid);
+                    }
+                    entry.seq
+                } else {
+                    pending.insert(
+                        chat_key.clone(),
+                        PendingTgBurst {
+                            seq: 1,
+                            first_msg: msg.clone(),
+                            sender: sender.clone(),
+                            full_access,
+                            prompts: vec![prompt],
+                            extra_photo_ids: Vec::new(),
+                        },
+                    );
+                    1
+                }
+            };
+            tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
+            let ready = {
+                let mut pending = ctx.pending_bursts.lock().await;
+                if pending.get(&chat_key).is_some_and(|e| e.seq == my_seq) {
+                    pending.remove(&chat_key)
+                } else {
+                    None
+                }
+            };
+            if let Some(burst) = ready {
+                let merged_prompt = burst.prompts.join("\n");
+                run_agent_turn(
+                    ctx,
+                    &burst.first_msg,
+                    &burst.sender,
+                    &chat_key,
+                    burst.full_access,
+                    &merged_prompt,
+                    &burst.extra_photo_ids,
+                    false,
+                )
+                .await;
+            }
+        }
+        Command::ForkSide(prompt)
+        | Command::ForkTakeover(prompt)
+        | Command::QueueAsk(prompt) => {
+            run_agent_turn(ctx, &msg, sender, &chat_key, full_access, &prompt, &[], false).await;
+        }
+    }
+}
+
+async fn run_agent_turn(
+    ctx: Arc<TgCtx>,
+    msg: &TgMessage,
+    sender: &TgUser,
+    chat_key: &str,
+    full_access: bool,
+    user_prompt: &str,
+    extra_photo_ids: &[String],
+    force_new: bool,
+) {
+    let is_group = msg.chat.is_group();
+    let reply_to = is_group.then_some(msg.message_id);
+
+    // Cancel any previous in-flight turn in the same chat so rapid messages stay tidy.
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    {
+        let mut map = ctx.active_cancels.lock().await;
+        if let Some(prev) = map.insert(chat_key.to_string(), cancel_tx) {
+            let _ = prev.send(true);
+        }
+    }
+
+    // Download photo attachment(s) if present into an ephemeral RAII directory.
+    let mut media_guard: Option<TgMediaDir> = None;
+    let mut media_note = String::new();
+    let mut photo_ids: Vec<String> = Vec::new();
+    if let Some(photos) = msg.photo.as_deref() {
+        if let Some(best) = photos.iter().max_by_key(|p| p.file_size.unwrap_or(0)) {
+            photo_ids.push(best.file_id.clone());
+        }
+    }
+    for fid in extra_photo_ids {
+        if !photo_ids.contains(fid) {
+            photo_ids.push(fid.clone());
+        }
+    }
+    if !photo_ids.is_empty() {
+        if let Some(dir) = TgMediaDir::new() {
+            let mut saved_paths = Vec::new();
+            for fid in photo_ids.iter().take(4) {
+                if let Some(saved) = ctx.tg.download_photo(fid, dir.path()).await {
+                    saved_paths.push(saved);
+                }
+            }
+            if !saved_paths.is_empty() {
+                for p in &saved_paths {
+                    media_note.push_str(&format!("[已附带用户发送的图片：{}]\n", p.display()));
+                }
+                media_guard = Some(dir);
+            }
+        }
+    }
+
+    let mut prompt_buf = String::new();
+    if is_group {
+        let group_title = msg
+            .chat
+            .title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Telegram 群聊");
+        prompt_buf.push_str(&format!(
+            "[Telegram 群聊「{group_title}」({chat_id}) | 发言人: {} ({uid})]\n",
+            sender.display_name(),
+            chat_id = msg.chat.id,
+            uid = sender.id
+        ));
+    } else {
+        prompt_buf.push_str(&format!(
+            "[Telegram 私聊 | 发言人: {} ({})]\n",
+            sender.display_name(),
+            sender.id
+        ));
+    }
+    if let Some(quoted) = msg.reply_to_message.as_deref() {
+        let q_sender = quoted
+            .from
+            .as_ref()
+            .map(TgUser::display_name)
+            .unwrap_or_else(|| "未知用户".to_string());
+        let q_text = quoted
+            .text
+            .as_deref()
+            .or(quoted.caption.as_deref())
+            .unwrap_or("[非文本消息]");
+        prompt_buf.push_str(&format!("[引用消息 | {q_sender}]: {q_text}\n"));
+    }
+    if !media_note.is_empty() {
+        prompt_buf.push_str(&media_note);
+    }
+    prompt_buf.push_str(user_prompt);
+
+    let (active_uuid, model, last_soul_hash, turns_since_soul, last_compaction_step) = {
+        let state = ctx.state.lock().await;
+        let uuid = if force_new {
+            None
+        } else {
+            state.active_uuid(chat_key)
+        };
+        let model = state.model(chat_key).or_else(|| ctx.cfg.default_model.clone());
+        let (sh, turns, cp) = state.soul_state(chat_key, uuid.as_deref());
+        (uuid, model, sh, turns, cp)
+    };
+
+    // Keep Telegram "typing..." indicator alive while the runtime is working.
+    let tg_typing = ctx.tg.clone();
+    let typing_chat_id = msg.chat.id;
+    let mut typing_cancel = cancel_rx.clone();
+    let typing_task = tokio::spawn(async move {
+        loop {
+            if *typing_cancel.borrow() {
+                break;
+            }
+            tg_typing.send_chat_action(typing_chat_id, "typing").await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                _ = typing_cancel.changed() => break,
+            }
+        }
+    });
+
+    let guest_scope = (!full_access).then(|| {
+        if is_group {
+            GuestScope::Group(msg.chat.id)
+        } else {
+            GuestScope::Private(sender.id)
+        }
+    });
+
+    let ask_res = ctx
+        .runner
+        .ask(
+            AgentRequest {
+                is_owner: full_access,
+                prompt: &prompt_buf,
+                conversation_id: active_uuid.as_deref(),
+                model: model.as_deref(),
+                last_soul_hash: last_soul_hash.as_deref(),
+                turns_since_soul,
+                last_compaction_step,
+                media_dir: media_guard.as_ref().map(TgMediaDir::path),
+                guest_scope,
+                repo_ids: &[],
+                progress_file: None,
+            },
+            cancel_rx.clone(),
+        )
+        .await;
+
+    typing_task.abort();
+    drop(media_guard);
+    {
+        let mut map = ctx.active_cancels.lock().await;
+        map.remove(chat_key);
+    }
+
+    match ask_res {
+        Ok(reply) => {
+            if *cancel_rx.borrow() {
+                return;
+            }
+            let model_label = model.as_deref().unwrap_or(ctx.cfg.model_backend.as_str());
+            if !reply.conversation_id.is_empty() {
+                let mut state = ctx.state.lock().await;
+                let _ = state.record_turn(
+                    chat_key,
+                    full_access,
+                    &reply.conversation_id,
+                    model_label,
+                    user_prompt,
+                    reply.injected_soul_hash.as_deref(),
+                    reply.injected_compaction_step,
+                );
+            }
+
+            if is_noreply_response(&reply.response) {
+                return;
+            }
+
+            let bubbles = split_bubbles_capped(&reply.response, TG_MAX_REPLY_BUBBLES);
+            for (idx, bubble) in bubbles.iter().enumerate() {
+                let quote_id = if idx == 0 { reply_to } else { None };
+                send_telegram_bubble(&ctx, msg.chat.id, bubble, quote_id).await;
+                if idx + 1 < bubbles.len() {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+            }
+        }
+        Err(AgentError::Cancelled) => {}
+        Err(AgentError::Failed(err)) => {
+            eprintln!("[telegram] runtime error in {chat_key}: {err}");
+            let _ = ctx
+                .tg
+                .send_text(msg.chat.id, &format!("刚才出了一点小状况：{err}"), reply_to)
+                .await;
+        }
+    }
+}
+
+async fn send_telegram_bubble(ctx: &TgCtx, chat_id: i64, bubble: &str, reply_to: Option<i64>) {
+    let parts = parse_sticker_parts(bubble);
+    let mut text_acc = String::new();
+    let mut sticker_ids = Vec::new();
+    for part in parts {
+        match part {
+            TextOrSticker::Text(t) => text_acc.push_str(t),
+            TextOrSticker::Sticker(id) => sticker_ids.push(id),
+        }
+    }
+    let trimmed_text = text_acc.trim();
+    if !trimmed_text.is_empty() {
+        if let Err(e) = ctx.tg.send_text(chat_id, trimmed_text, reply_to).await {
+            eprintln!("[telegram] send_text failed: {e}");
+        }
+    }
+    for sid in sticker_ids {
+        let candidate = ctx.cfg.stickers_dir.join(format!("{sid}.png"));
+        if candidate.is_file() {
+            if let Err(e) = ctx.tg.send_photo_file(chat_id, &candidate, reply_to).await {
+                eprintln!("[telegram] send_photo_file failed for {sid}: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_telegram_bot_token_format() {
+        assert!(validate_telegram_token("123456789:AAH_abcdefghijklmnopqrstuvwxyz123").is_ok());
+        assert!(validate_telegram_token("").is_err());
+        assert!(validate_telegram_token("not-a-token").is_err());
+        assert!(validate_telegram_token("abc:AAH_abcdefghijklmnopqrstuvwxyz").is_err());
+        assert!(validate_telegram_token("123456:short").is_err());
+    }
+
+    #[test]
+    fn normalizes_bot_mentions_and_slash_commands() {
+        let (t1, m1) = normalize_telegram_incoming_text("@MadokaBot 你好呀", Some("madokabot"));
+        assert_eq!(t1, "你好呀");
+        assert!(m1);
+
+        let (t2, m2) = normalize_telegram_incoming_text("/a@MadokaBot ls", Some("MadokaBot"));
+        assert_eq!(t2, "/a ls");
+        assert!(m2);
+
+        let (t3, m3) = normalize_telegram_incoming_text("普通群消息", Some("MadokaBot"));
+        assert_eq!(t3, "普通群消息");
+        assert!(!m3);
+    }
+}

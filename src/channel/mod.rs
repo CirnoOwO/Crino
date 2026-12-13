@@ -1,10 +1,11 @@
 //! Layer 1: Consumer / Channel Layer.
 //!
-//! Isolates IM-platform-specific protocols (currently QQ via OneBot v11 / Kovi / SnowLuma)
-//! behind a clear boundary so additional channels (e.g. Telegram, Discord, Matrix) can be
-//! added under `src/channel/<platform>/` without coupling to core orchestration or model runtimes.
+//! Isolates IM-platform-specific protocols behind a clear boundary so multiple
+//! channels (QQ OneBot v11, Telegram Bot API, etc.) can run independently or
+//! concurrently in the same process without coupling to core orchestration or runtimes.
 
 pub mod qq;
+pub mod telegram;
 
 use crate::core::config::AppConfig;
 use std::future::Future;
@@ -15,8 +16,10 @@ use std::pin::Pin;
 pub enum ChannelKind {
     /// QQ over OneBot v11 WebSocket (Kovi + SnowLuma / NapCat / Lagrange).
     QqOneBot,
-    /// Reserved extension point for Telegram Bot API adapter (`src/channel/telegram/`).
+    /// Telegram Bot API over long-polling (`getUpdates`).
     Telegram,
+    /// Run both QQ OneBot v11 and Telegram Bot concurrently in one process.
+    Both,
 }
 
 impl ChannelKind {
@@ -24,8 +27,9 @@ impl ChannelKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "qq" | "qq_onebot" | "onebot" => Ok(Self::QqOneBot),
             "telegram" | "tg" => Ok(Self::Telegram),
+            "both" | "all" | "qq+telegram" | "qq_telegram" => Ok(Self::Both),
             other => Err(format!(
-                "unsupported channel_backend {other:?}; expected one of: qq_onebot, telegram"
+                "unsupported channel_backend {other:?}; expected one of: qq_onebot, telegram, both"
             )),
         }
     }
@@ -34,6 +38,7 @@ impl ChannelKind {
         match self {
             Self::QqOneBot => "qq_onebot",
             Self::Telegram => "telegram",
+            Self::Both => "both",
         }
     }
 }

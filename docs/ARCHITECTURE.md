@@ -6,28 +6,30 @@ Madoka is structured into **three decoupled layers** so you can swap or add IM c
 flowchart TB
     subgraph L1["1. Consumer / Channel Layer (src/channel/ + scripts/channels/)"]
         QQ["QQ OneBot v11<br/>src/channel/qq/"]
-        TG["Future Channels<br/>Telegram / Discord / Slack"]
-        TraitC["ChannelAdapter trait<br/>ChannelKind / IncomingMessage / OutgoingMessage"]
+        TG["Telegram Bot API<br/>src/channel/telegram/"]
+        TraitC["ChannelAdapter trait<br/>ChannelKind (qq_onebot / telegram / both)"]
         QQ -. implements .-> TraitC
         TG -. implements .-> TraitC
     end
 
     subgraph L2["2. Core Orchestration Layer (src/core/ + scripts/core/)"]
         Cfg["config.rs<br/>Portable paths & ~/.madoka discovery"]
-        Persona["persona.rs<br/>SOUL / SOUL_LIGHT / people memory / stickers"]
-        State["state.rs<br/>Session registry & conversation lifecycle"]
+        Persona["persona.rs<br/>Stat-cached SOUL / memory / incremental compaction scan"]
+        State["state.rs & reply.rs<br/>O(1)-indexed sessions & shared bubble/sticker formatter"]
         Cmd["commands.rs<br/>/a command parser & dispatch"]
-        Guard["loop_guard.rs & group_join.rs<br/>Anti-loop & group moderation"]
+        Guard["loop_guard.rs & group_join.rs<br/>Group-partitioned anti-loop & group moderation"]
         Sandbox["Guest Read-Only Sandbox<br/>guest-pretool-guard.py + reposcope/webscope/biliscope + Docker doc-sandbox"]
     end
 
     subgraph L3["3. Model / Agent Runtime Layer (src/runtime/ + scripts/runtime/)"]
         TraitR["AgentRuntime trait<br/>RuntimeBackend / AgentRequest / RunResult"]
         Agy["AgyRunner (agy_acp)<br/>src/runtime/agy.rs"]
-        Router["Concurrent Intent Router<br/>src/runtime/router.rs"]
-        OtherR["Future Runtimes<br/>Claude Code ACP / OpenAI ACP / Direct HTTP API"]
+        OpenAI["OpenAiApiRunner (openai_api)<br/>src/runtime/llm_http.rs"]
+        Claude["ClaudeApiRunner (claude_api)<br/>src/runtime/llm_http.rs"]
+        Router["Concurrent Intent Router<br/>src/runtime/router.rs (pooled HTTP)"]
         Agy -. implements .-> TraitR
-        OtherR -. implements .-> TraitR
+        OpenAI -. implements .-> TraitR
+        Claude -. implements .-> TraitR
     end
 
     subgraph Private["Local Private Data (NEVER committed to git)"]
@@ -53,32 +55,37 @@ Responsible for talking to external messaging platforms and translating platform
   - Outgoing bubble splitting (`[[split]]`), `[sticker:ID]` resolution, `[at:UID]` mentions, and `[[noreply]]` suppression
   - Friend / group join request handling & scheduled moderation
 - `src/channel/qq/forward.rs`: Recursive merged-forward message parser & media collector.
+- `src/channel/telegram/mod.rs`: `TelegramChannel` powered by pooled `reqwest` over the Telegram Bot API (`getMe`, long-polling `getUpdates`, `sendChatAction`, `sendMessage`, `sendPhoto`, `getFile`). Handles:
+  - Standalone mode (`channel_backend = "telegram"`) or concurrent dual-channel mode (`channel_backend = "both"` or `[telegram] enabled = true`)
+  - Private & group chats, `@bot_username` mention stripping, reply-quote context, `/start`, `/help`, and `/a` commands
+  - Burst message coalescing (`debounce_ms`), ephemeral RAII photo download for multimodal runtimes, `[sticker:ID]` photo delivery, `[[split]]` bubbles, `[[noreply]]`, and owner/guest session isolation (`tg:owner:...` / `tg:guest:...`)
 - `scripts/channels/qq/`:
   - `qq.py` (`qqcli`): Local OneBot API helper & SQLite message cache
   - `qqscope`: Strict read-only chat history query wrapper for guest sandboxes
   - `stickers.py`: Sticker catalog resolver reading `~/.madoka/stickers/`
 
-### Adding a New Channel (e.g., Telegram)
+### Adding Another Channel (e.g., Discord / Slack)
 
-1. Add a variant to `ChannelKind` in `src/channel/mod.rs` (e.g., `Telegram`) and wire its config string in `ChannelKind::from_str_lossy`.
-2. Create `src/channel/telegram/mod.rs` implementing `ChannelAdapter`.
+1. Add a variant to `ChannelKind` in `src/channel/mod.rs` and wire its config string in `ChannelKind::parse`.
+2. Create `src/channel/<platform>/mod.rs` implementing `ChannelAdapter`.
 3. Register the backend dispatch in `src/main.rs`.
-4. Place any channel-specific helper scripts under `scripts/channels/telegram/`.
+4. Place any channel-specific helper scripts under `scripts/channels/<platform>/`.
 
 ## 2. Core Orchestration Layer (`src/core/`, `scripts/core/`)
 
-Platform-agnostic and model-agnostic state, security, and persona primitives:
+Platform-agnostic and model-agnostic state, security, and persona primitives (optimized for hot-path zero-redundancy I/O):
 
-- `src/core/config.rs`: Portable configuration loader (`./madoka.toml` with fallback to `~/.madoka/madoka.toml`), `~/` path expansion, environment variable overrides (`MADOKA_ROOT`, `MADOKA_HOME`, `MADOKA_STATE_DIR`, `MADOKA_SCRIPTS_DIR`), and dynamic resolution of all tool binary paths.
+- `src/core/config.rs`: Portable configuration loader (`./madoka.toml` with fallback to `~/.madoka/madoka.toml`), `~/` path expansion, environment variable overrides (`MADOKA_ROOT`, `MADOKA_HOME`, `MADOKA_STATE_DIR`, `MADOKA_SCRIPTS_DIR`, `OPENAI_*`, `ANTHROPIC_*`, `TELEGRAM_*`), allocation-free rule matchers, and dynamic resolution of tool binary paths.
 - `src/core/persona.rs`:
-  - Full `SOUL.md` vs. compact `SOUL_LIGHT.md` prompt assembly with periodic refresh (`soul_refresh_turns`)
-  - Dynamic per-user profile lookup from `~/.madoka/memory/people.md` (strictly scoped so guests never see unrelated profiles)
-  - Optional sticker manifest loading from `~/.madoka/stickers/`
-  - Optional FTS long-term memory recall hook for owner sessions
-- `src/core/state.rs`: Persistent JSON session registry tracking active session IDs, turn counters, model overrides, and per-chat metadata.
+  - `(len, mtime)` stat-validated caching for `SOUL.md`, `SOUL_LIGHT.md`, and `~/.madoka/memory/*.md` blocks (instant hot-reload on file edit, zero redundant disk reads on unchanged turns)
+  - Streaming FNV-1a hashing for persona/memory change detection without temporary concatenation buffers
+  - Incremental byte-offset tail scanner for `transcript.jsonl` compaction detection (`O(delta_bytes)` instead of rescanning multi-MB transcripts every turn)
+  - Dynamic per-user profile lookup from `~/.madoka/memory/people.md` (strictly scoped so guests never see unrelated profiles) and optional sticker manifest loading from `~/.madoka/stickers/`
+- `src/core/state.rs`: Persistent JSON session registry with `O(1)` secondary indices (`by_chat_uuid`, `by_short_id`), single-pass UTF-8 preview truncation, write-skipping when values are unchanged, and collision-free atomic temp file renames.
+- `src/core/reply.rs`: Platform-neutral `[[noreply]]` detection, capped `[[split]]` bubble splitting, UTF-8-safe chunking, and `[sticker:ID]` token parsing shared by QQ and Telegram channels.
 - `src/core/commands.rs`: Parser for `/a` chat commands (`help`, `ls`, `new`, `status`, `jobs`, `stop`, `fork`, `takeover`, `queue`, `model`, session switching).
-- `src/core/group_join.rs`: Rule-based delayed group-join approval/rejection/hold scheduler persisted to `state_dir`.
-- `src/core/loop_guard.rs`: Circuit breaker that prevents automated bot-to-bot reply storms.
+- `src/core/group_join.rs`: Rule-based delayed group-join approval/rejection/hold scheduler persisted to `state_dir` with `O(1)` flag deduplication.
+- `src/core/loop_guard.rs`: Group-partitioned circuit breaker (`O(1)` bystander observation on inactive groups) that prevents automated bot-to-bot reply storms.
 - `scripts/core/`:
   - `guest-pretool-guard.py`: ACP `PreToolUse` hook enforcing strict read-only boundaries for guests
   - `reposcope`: Scoped, read-only local git repository browser (`status`, `tree`, `ls`, `search`, `read`, `log`, `diff`)
@@ -92,17 +99,22 @@ Platform-agnostic and model-agnostic state, security, and persona primitives:
 
 Decouples the chat orchestrator from any specific AI CLI or LLM protocol:
 
-- `src/runtime/mod.rs`: Defines `RuntimeBackend`, `RuntimeToolPaths`, `AgentRequest`, `RunResult`, and the `AgentRuntime` trait (`backend()`, `run()`).
+- `src/runtime/mod.rs`: Defines `RuntimeBackend` (`agy_acp`, `openai_api`, `claude_api`), `RuntimeToolPaths`, `AgentRequest`, `RunResult`, the `AgentRuntime` trait (`backend()`, `run()`, `list_models()`), and the `build_runtime()` factory.
+- `src/runtime/http_client.rs`: Shared connection-pooled `reqwest` client (using `rustls-tls-webpki-roots`, zero OpenSSL dependency) supporting `proxy_url`, keep-alive, and HTTP/2 multiplexing.
 - `src/runtime/agy.rs`: `AgyRunner` (`agy_acp`), executing Antigravity CLI over stdio JSON-RPC / ACP:
   - Supports streaming output, idle-stream detection, automatic network recovery (`scripts/runtime/agy-net-recover.py`), session resumption, and session forking
   - Distinguishes **Owner / Full-Access** sessions (full workspace tools) from **Guest** sessions (isolated `guest_home` + `empty_cwd` + scoped read-only tool allowlist passed via `--settings`)
-- `src/runtime/router.rs`: Lightweight concurrent turn router. When a user sends a new message while an existing turn is still running, the router classifies whether to `interrupt`, `fork_side` (answer in parallel without disrupting the main task), `fork_takeover`, `queue`, or `steer`.
+- `src/runtime/llm_http.rs`: Native HTTP API runtimes implementing `AgentRuntime`:
+  - `OpenAiApiRunner` (`openai_api`): Calls `/v1/chat/completions` & `/v1/models` on OpenAI or any OpenAI-compatible gateway (DeepSeek, OpenRouter, Ollama, vLLM, etc.).
+  - `ClaudeApiRunner` (`claude_api`): Calls Anthropic `/v1/messages` & `/v1/models` with `x-api-key`, `anthropic-version`, native `system` parameter, strict alternating `user`/`assistant` history normalization, and thinking-block filtering.
+  - Both share persistent JSON session history under `<state_dir>/http_sessions/` with sliding window trimming, owner-vs-guest persona/memory isolation, Base64 multimodal image attachments from `media_dir`, instant `cancel_rx` cancellation via `tokio::select!`, and exponential backoff retries on transient `429`/`5xx`/`529` responses.
+- `src/runtime/router.rs`: Lightweight concurrent turn router supporting `agy_cli`, `openai_api`, and `claude_api` over pooled HTTP. When a user sends a new message while an existing turn is still running, the router classifies whether to `interrupt`, `fork_side` (answer in parallel without disrupting the main task), `fork_takeover`, `queue`, or `steer`.
 
-### Adding a New Model Runtime (e.g., Claude Code ACP or Direct HTTP API)
+### Adding Another Model Runtime
 
-1. Add a variant to `RuntimeBackend` in `src/runtime/mod.rs` (e.g., `ClaudeAcp`, `OpenAiAcp`, `HttpApi`).
+1. Add a variant to `RuntimeBackend` in `src/runtime/mod.rs`.
 2. Create `src/runtime/<backend>.rs` implementing `AgentRuntime`.
-3. Select the runtime implementation from `AppConfig::model_backend` when constructing the runtime runner.
+3. Wire it into `build_runtime()` in `src/runtime/mod.rs` and startup validation in `src/main.rs`.
 
 ## 4. Defense-in-Depth Guest Security Model
 

@@ -10,13 +10,12 @@ use crate::core::group_join::{GroupJoinQueue, ScheduledGroupJoin, now_unix_secs}
 use crate::core::loop_guard::{GroupLoopGuard, LoopDecision, LoopGuidance, strip_at_for_user};
 use crate::core::state::{StateStore, chat_scope_key};
 use crate::runtime::agy::{
-    AgyRunner, guest_conversation_has_ephemeral_workspace, is_cancelled, split_chunks,
-    wait_cancelled,
+    guest_conversation_has_ephemeral_workspace, is_cancelled, split_chunks, wait_cancelled,
 };
 use crate::runtime::router::{
     RouteAction, RouteDecision, RouterInput, decide_route, read_transcript_snapshot,
 };
-use crate::runtime::{AgyError, GuestScope};
+use crate::runtime::{AgentRequest, AgentRuntime, AgyError, GuestScope, build_runtime};
 use forward::{
     BotForwardFetcher, ForwardRef, data_has_forward_content, extract_forward_ref_from_data,
     extract_xml_attr, is_view_multi_msg_xml, render_forward_refs, render_message_with_forwards,
@@ -914,7 +913,7 @@ fn summarize_group_context_text(event: &MsgEvent, incoming: &IncomingParsed) -> 
 
 struct AppCtx {
     cfg: AppConfig,
-    runner: AgyRunner,
+    runner: Arc<dyn AgentRuntime>,
     state: Mutex<StateStore>,
     recalls: Arc<RecallTracker>,
     bursts: StdMutex<HashMap<BurstKey, BurstSlot>>,
@@ -6549,17 +6548,19 @@ async fn run_ask_core(
     let ask_res = ctx
         .runner
         .ask(
-            full_access,
-            &model_prompt,
-            active_uuid.as_deref(),
-            model.as_deref(),
-            last_soul_hash.as_deref(),
-            turns_since_soul,
-            last_compaction_step,
-            media_dir,
-            guest_scope,
-            &repo_ids,
-            progress_file,
+            AgentRequest {
+                is_owner: full_access,
+                prompt: &model_prompt,
+                conversation_id: active_uuid.as_deref(),
+                model: model.as_deref(),
+                last_soul_hash: last_soul_hash.as_deref(),
+                turns_since_soul,
+                last_compaction_step,
+                media_dir,
+                guest_scope,
+                repo_ids: &repo_ids,
+                progress_file,
+            },
             cancel_rx.clone(),
         )
         .await;
@@ -6951,17 +6952,19 @@ async fn handle_wakeup_event(
     let ask_res = ctx
         .runner
         .ask(
-            true,
-            &ev.prompt,
-            active_uuid.as_deref(),
-            model.as_deref(),
-            last_soul_hash.as_deref(),
-            turns_since_soul,
-            last_compaction_step,
-            None,
-            None,
-            &[],
-            None,
+            AgentRequest {
+                is_owner: true,
+                prompt: &ev.prompt,
+                conversation_id: active_uuid.as_deref(),
+                model: model.as_deref(),
+                last_soul_hash: last_soul_hash.as_deref(),
+                turns_since_soul,
+                last_compaction_step,
+                media_dir: None,
+                guest_scope: None,
+                repo_ids: &[],
+                progress_file: None,
+            },
             interrupt_rx.clone(),
         )
         .await;
@@ -7136,8 +7139,9 @@ async fn run_qq_channel(cfg: AppConfig) {
         }
     }
     let group_join_queue = GroupJoinQueue::load(cfg.group_join_schedule_path.clone());
+    let runner = build_runtime(cfg.clone()).expect("Failed to initialize agent runtime");
     let ctx = Arc::new(AppCtx {
-        runner: AgyRunner::new(cfg.clone()),
+        runner,
         cfg,
         state: Mutex::new(state),
         recalls: Arc::new(RecallTracker::new()),

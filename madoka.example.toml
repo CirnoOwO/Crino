@@ -11,12 +11,10 @@
 # ---------------------------------------------------------------------------
 # 1. Three-Layer Backends
 # ---------------------------------------------------------------------------
-# Consumer / IM channel adapter. Currently supported: "qq_onebot".
-# Designed for future extensions such as "telegram" or "discord".
+# Consumer / IM channel adapter. Supported: "qq_onebot", "telegram", "both".
 channel_backend = "qq_onebot"
 
-# Model / Agent runtime backend. Currently supported: "agy_acp".
-# Designed for future extensions such as "claude_acp", "openai_acp", or "http_api".
+# Model / Agent runtime backend. Supported: "agy_acp", "openai_api", "claude_api".
 model_backend = "agy_acp"
 
 # Display name of the bot owner in system notifications & prompts
@@ -85,7 +83,7 @@ debounce_typing_max_ms = 20000
 # Classifies new messages arriving while an active turn is still running
 # into: interrupt / fork_side / fork_takeover / queue / steer.
 router_enabled = true
-router_backend = "agy"                 # "agy" or "openai_compat"
+router_backend = "agy"                 # "agy", "openai_api", or "claude_api"
 router_model = "gemini-2.5-flash"
 router_timeout_secs = 20
 # router_api_url = "https://api.example.com/v1/chat/completions"
@@ -153,3 +151,42 @@ group_context_max_chars = 3000
 # delay_secs = 5
 # reason = ""
 # notify_owners = true
+
+# ---------------------------------------------------------------------------
+# 10. OpenAI / OpenAI-Compatible HTTP API Runtime (`model_backend = "openai_api"`)
+# ---------------------------------------------------------------------------
+[openai]
+api_base = "https://api.openai.com/v1" # Works with OpenAI, DeepSeek, OpenRouter, vLLM, Ollama, etc.
+api_key = ""                           # Or set environment variable OPENAI_API_KEY
+model = "gpt-4o-mini"                  # Or set OPENAI_MODEL
+max_tokens = 4096
+# temperature = 0.7
+max_history_messages = 40              # Persisted under <state_dir>/http_sessions/
+timeout_secs = 120
+
+# ---------------------------------------------------------------------------
+# 11. Anthropic Claude Messages API Runtime (`model_backend = "claude_api"`)
+# ---------------------------------------------------------------------------
+[claude]
+api_base = "https://api.anthropic.com" # Or set ANTHROPIC_API_BASE
+api_key = ""                           # Or set environment variable ANTHROPIC_API_KEY
+model = "claude-sonnet-4-20250514"     # Or set CLAUDE_MODEL / ANTHROPIC_MODEL
+api_version = "2023-06-01"
+max_tokens = 4096
+# temperature = 0.7
+max_history_messages = 40
+timeout_secs = 120
+
+# ---------------------------------------------------------------------------
+# 12. Telegram Bot Channel (`channel_backend = "telegram"` or `"both"`, or `enabled = true`)
+# ---------------------------------------------------------------------------
+[telegram]
+enabled = false                        # Set true to run Telegram alongside QQ in one process
+bot_token = ""                         # From @BotFather, or set TELEGRAM_BOT_TOKEN
+api_base = "https://api.telegram.org"  # Or set TELEGRAM_API_BASE for a custom reverse proxy
+owner_ids = [123456789]                # Telegram numeric user IDs with full owner permissions
+full_access_ids = []
+allowed_chats = []                     # Empty = allow all chats
+ignored_users = []
+poll_timeout_secs = 30
+debounce_ms = 1500

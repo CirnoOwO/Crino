@@ -104,14 +104,28 @@ pub fn is_fast_botlike_reply(latency_ms: u64, msg_chars: usize) -> bool {
 }
 
 pub struct GroupLoopGuard {
-    peers: StdMutex<HashMap<(i64, i64), PeerLoopState>>,
+    /// Partitioned by `group_id -> (user_id -> PeerLoopState)` so bystander events
+    /// on inactive groups return in O(1) without scanning other groups.
+    groups: StdMutex<HashMap<i64, HashMap<i64, PeerLoopState>>>,
 }
 
 impl GroupLoopGuard {
     pub fn new() -> Self {
         Self {
-            peers: StdMutex::new(HashMap::new()),
+            groups: StdMutex::new(HashMap::new()),
         }
+    }
+
+    fn prune_if_oversized(groups: &mut HashMap<i64, HashMap<i64, PeerLoopState>>, now: Instant) {
+        let total: usize = groups.values().map(HashMap::len).sum();
+        if total <= 256 {
+            return;
+        }
+        let stale = Duration::from_secs(STALE_ENTRY_SECS);
+        groups.retain(|_, peers| {
+            peers.retain(|_, p| now.saturating_duration_since(p.last_activity) <= stale);
+            !peers.is_empty()
+        });
     }
 
     pub fn observe_bystander(&self, group_id: i64, user_id: i64) {
@@ -119,17 +133,17 @@ impl GroupLoopGuard {
     }
 
     pub fn observe_bystander_at(&self, group_id: i64, user_id: i64, now: Instant) {
-        let mut map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        for (&(gid, uid), peer) in map.iter_mut() {
-            if gid == group_id && uid != user_id {
+        let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(peers) = groups.get_mut(&group_id) else {
+            return;
+        };
+        for (&uid, peer) in peers.iter_mut() {
+            if uid != user_id {
                 peer.bystander_interrupted_since_reply = true;
                 peer.consecutive_uninterrupted = 0;
             }
         }
-        if map.len() > 256 {
-            let stale = Duration::from_secs(STALE_ENTRY_SECS);
-            map.retain(|_, p| now.saturating_duration_since(p.last_activity) <= stale);
-        }
+        Self::prune_if_oversized(&mut groups, now);
     }
 
     pub fn evaluate_trigger(
@@ -160,23 +174,21 @@ impl GroupLoopGuard {
         now: Instant,
     ) -> LoopDecision {
         let is_quote_only = is_reply_to_bot && !is_at_bot;
-        let mut map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_if_oversized(&mut groups, now);
 
-        if map.len() > 256 {
-            let stale = Duration::from_secs(STALE_ENTRY_SECS);
-            map.retain(|_, p| now.saturating_duration_since(p.last_activity) <= stale);
-        }
+        let peers = groups.entry(group_id).or_default();
 
         // Another peer triggering the bot in the same group counts as group activity for other peers.
-        for (&(gid, uid), other) in map.iter_mut() {
-            if gid == group_id && uid != user_id {
+        for (&uid, other) in peers.iter_mut() {
+            if uid != user_id {
                 other.bystander_interrupted_since_reply = true;
                 other.consecutive_uninterrupted = 0;
             }
         }
 
-        let peer = map
-            .entry((group_id, user_id))
+        let peer = peers
+            .entry(user_id)
             .or_insert_with(|| PeerLoopState::new(now));
         let since_last_activity = now.saturating_duration_since(peer.last_activity);
         if peer.counted_since_last_reply && since_last_activity > Duration::from_secs(15) {
@@ -326,8 +338,10 @@ impl GroupLoopGuard {
     }
 
     pub fn current_guidance(&self, group_id: i64, user_id: i64) -> LoopGuidance {
-        let map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&(group_id, user_id))
+        let groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        groups
+            .get(&group_id)
+            .and_then(|peers| peers.get(&user_id))
             .map(|p| p.last_guidance.clone())
             .unwrap_or_default()
     }
@@ -337,9 +351,11 @@ impl GroupLoopGuard {
     }
 
     pub fn record_bot_reply_at(&self, group_id: i64, user_id: i64, now: Instant) {
-        let mut map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        let peer = map
-            .entry((group_id, user_id))
+        let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        let peer = groups
+            .entry(group_id)
+            .or_default()
+            .entry(user_id)
             .or_insert_with(|| PeerLoopState::new(now));
         peer.last_activity = now;
         peer.last_bot_reply_at = Some(now);
@@ -348,8 +364,8 @@ impl GroupLoopGuard {
     }
 
     pub fn record_bot_noreply(&self, group_id: i64, user_id: i64) {
-        let mut map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(peer) = map.get_mut(&(group_id, user_id)) {
+        let mut groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(peer) = groups.get_mut(&group_id).and_then(|p| p.get_mut(&user_id)) {
             peer.counted_since_last_reply = false;
         }
     }
@@ -406,16 +422,28 @@ pub fn strip_at_for_user(text: &str, user_id: i64) -> String {
         return text.to_string();
     }
 
-    let mut out_lines = Vec::new();
-    for line in text.split('\n') {
-        let mut cleaned = line.replace(&target_at, "").replace(&target_cq, "");
-        // Collapse double spaces caused by stripping an inline @ tag, without touching empty lines.
-        while cleaned.contains("  ") {
-            cleaned = cleaned.replace("  ", " ");
+    let mut out = String::with_capacity(text.len());
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
         }
-        out_lines.push(cleaned.trim_matches(' ').to_string());
+        let cleaned = line.replace(&target_at, "").replace(&target_cq, "");
+        let mut collapsed = String::with_capacity(cleaned.len());
+        let mut prev_space = false;
+        for ch in cleaned.trim_matches(' ').chars() {
+            if ch == ' ' {
+                if !prev_space {
+                    collapsed.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                collapsed.push(ch);
+                prev_space = false;
+            }
+        }
+        out.push_str(&collapsed);
     }
-    out_lines.join("\n").trim().to_string()
+    out.trim().to_string()
 }
 
 #[cfg(test)]

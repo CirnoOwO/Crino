@@ -55,8 +55,9 @@ Responsible for talking to external messaging platforms and translating platform
   - Outgoing bubble splitting (`[[split]]`), `[sticker:ID]` resolution, `[at:UID]` mentions, and `[[noreply]]` suppression
   - Friend / group join request handling & scheduled moderation
 - `src/channel/qq/forward.rs`: Recursive merged-forward message parser & media collector.
-- `src/channel/telegram/mod.rs`: `TelegramChannel` powered by pooled `reqwest` over the Telegram Bot API (`getMe`, long-polling `getUpdates`, `sendChatAction`, `sendMessage`, `sendPhoto`, `getFile`). Handles:
+- `src/channel/telegram/mod.rs` & `src/channel/telegram/access.rs`: `TelegramChannel` powered by pooled `reqwest` over the Telegram Bot API (`getMe`, long-polling `getUpdates`, `sendChatAction`, `sendMessage`, `sendPhoto`, `getFile`). Handles:
   - Standalone mode (`channel_backend = "telegram"`) or concurrent dual-channel mode (`channel_backend = "both"` or `[telegram] enabled = true`)
+  - **Default-deny whitelist & owner approval gate** (`allow_all = false` by default): unapproved users/groups never reach `AgentRuntime`; pending requests are persisted in `<state_dir>/telegram_access.json` with hot-reload, forwarded to Telegram `owner_ids` and optionally `owner_qq`, and managed via `/pending`, `/whitelist`, `/allow <id>`, `/deny <id>`, `/revoke <id>`, or `scripts/channels/telegram/tg_access.py`
   - Private & group chats, `@bot_username` mention stripping, reply-quote context, `/start`, `/help`, and `/a` commands
   - Burst message coalescing (`debounce_ms`), ephemeral RAII photo download for multimodal runtimes, `[sticker:ID]` photo delivery, `[[split]]` bubbles, `[[noreply]]`, and owner/guest session isolation (`tg:owner:...` / `tg:guest:...`)
 - `scripts/channels/qq/`:

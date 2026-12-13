@@ -161,10 +161,14 @@ To connect a **Telegram Bot** (standalone or concurrently alongside QQ):
 # Concurrent QQ + Telegram: channel_backend = "both" (or keep qq_onebot and set enabled = true)
 [telegram]
 enabled = true
+allow_all = false              # Default-deny: unapproved users/groups require owner whitelist approval
 bot_token = "123456789:AAH..." # Or export TELEGRAM_BOT_TOKEN
 owner_ids = [123456789]        # Your Telegram numeric user ID
+notify_owner_on_qq = true      # Forward pending requests to owner_qq when running alongside QQ
 debounce_ms = 1500
 ```
+
+In Telegram, owners can approve or deny requests on the fly with `/pending`, `/whitelist`, `/allow <id>`, `/deny <id>`, and `/revoke <id>` (or from CLI via `scripts/channels/telegram/tg_access.py`, which hot-reloads without restart).
 
 To switch Layer 3 to **Claude API** or **OpenAI / Compatible API**:
 

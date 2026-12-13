@@ -4,6 +4,9 @@
 //! sharing `src/core/` (config, persona, state, commands, reply splitting) and
 //! `src/runtime/` (`agy_acp`, `openai_api`, `claude_api`) seamlessly with the QQ channel.
 
+pub mod access;
+
+use crate::channel::telegram::access::{AccessVerdict, PendingAccessRequest, RecordOutcome, TelegramAccessStore};
 use crate::channel::{ChannelAdapter, ChannelKind};
 use crate::core::commands::{Command, parse_incoming};
 use crate::core::config::AppConfig;
@@ -453,8 +456,8 @@ pub fn normalize_telegram_incoming_text(raw: &str, bot_username: Option<&str>) -
     (cleaned.trim().to_string(), true)
 }
 
-fn help_text(cfg: &AppConfig) -> String {
-    format!(
+fn help_text(cfg: &AppConfig, is_owner: bool) -> String {
+    let mut text = format!(
         "Madoka Telegram 指令（后端：{}）：\n\
         /a help - 查看帮助\n\
         /a ls - 查看当前会话列表\n\
@@ -465,7 +468,132 @@ fn help_text(cfg: &AppConfig) -> String {
         /a model - 查看可用模型\n\
         /a model switch <模型名> - 切换当前会话模型",
         cfg.model_backend.as_str()
+    );
+    if is_owner {
+        text.push_str(
+            "\n\n管理员白名单审核指令：\n\
+            /pending - 查看待审核申请\n\
+            /whitelist - 查看已加白/已拒绝名单\n\
+            /allow <用户或群ID> - 批准并通知对方\n\
+            /deny <用户或群ID> - 拒绝并静默屏蔽\n\
+            /revoke <用户或群ID> - 撤销加白/拒绝记录",
+        );
+    }
+    text
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TgAdminCmd {
+    Pending,
+    List,
+    Allow(i64),
+    Deny(i64),
+    Revoke(i64),
+    Usage(&'static str),
+}
+
+fn parse_tg_admin_command(cleaned_text: &str) -> Option<TgAdminCmd> {
+    let trimmed = cleaned_text.trim();
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next()?.to_ascii_lowercase();
+    let (action, arg) = match first.as_str() {
+        "/pending" => ("pending", parts.next()),
+        "/whitelist" => ("list", parts.next()),
+        "/allow" => ("allow", parts.next()),
+        "/deny" => ("deny", parts.next()),
+        "/revoke" => ("revoke", parts.next()),
+        "/tg" => {
+            let sub = parts.next()?.to_ascii_lowercase();
+            let a = parts.next();
+            return match sub.as_str() {
+                "pending" => Some(TgAdminCmd::Pending),
+                "list" | "ls" | "whitelist" => Some(TgAdminCmd::List),
+                "allow" | "approve" => Some(
+                    a.and_then(|s| s.parse::<i64>().ok())
+                        .map(TgAdminCmd::Allow)
+                        .unwrap_or(TgAdminCmd::Usage("用法：/allow <Telegram数字ID>")),
+                ),
+                "deny" | "reject" => Some(
+                    a.and_then(|s| s.parse::<i64>().ok())
+                        .map(TgAdminCmd::Deny)
+                        .unwrap_or(TgAdminCmd::Usage("用法：/deny <Telegram数字ID>")),
+                ),
+                "revoke" | "rm" | "del" => Some(
+                    a.and_then(|s| s.parse::<i64>().ok())
+                        .map(TgAdminCmd::Revoke)
+                        .unwrap_or(TgAdminCmd::Usage("用法：/revoke <Telegram数字ID>")),
+                ),
+                _ => None,
+            };
+        }
+        _ => return None,
+    };
+
+    match action {
+        "pending" => Some(TgAdminCmd::Pending),
+        "list" => Some(TgAdminCmd::List),
+        "allow" => Some(
+            arg.and_then(|s| s.parse::<i64>().ok())
+                .map(TgAdminCmd::Allow)
+                .unwrap_or(TgAdminCmd::Usage("用法：/allow <Telegram数字ID>")),
+        ),
+        "deny" => Some(
+            arg.and_then(|s| s.parse::<i64>().ok())
+                .map(TgAdminCmd::Deny)
+                .unwrap_or(TgAdminCmd::Usage("用法：/deny <Telegram数字ID>")),
+        ),
+        "revoke" => Some(
+            arg.and_then(|s| s.parse::<i64>().ok())
+                .map(TgAdminCmd::Revoke)
+                .unwrap_or(TgAdminCmd::Usage("用法：/revoke <Telegram数字ID>")),
+        ),
+        _ => None,
+    }
+}
+
+fn format_pending_request_line(req: &PendingAccessRequest) -> String {
+    let kind = if req.is_group { "群聊" } else { "私聊" };
+    let uname = req
+        .sender_username
+        .as_deref()
+        .map(|u| format!(" (@{u})"))
+        .unwrap_or_default();
+    let title = req
+        .chat_title
+        .as_deref()
+        .map(|t| format!("「{t}」"))
+        .unwrap_or_default();
+    format!(
+        "- [{kind}] ID: {}{} | 发起人: {}{} (uid={}) | 消息: {}",
+        req.target_id, title, req.sender_name, uname, req.sender_id, req.first_message
     )
+}
+
+async fn notify_owners_on_qq(cfg: &AppConfig, text: &str) {
+    if !cfg.telegram.notify_owner_on_qq || cfg.owner_qq.is_empty() {
+        return;
+    }
+    let qqcli = cfg.qqcli_bin();
+    if !qqcli.is_file() {
+        return;
+    }
+    let is_py = qqcli.extension().and_then(|e| e.to_str()) == Some("py");
+    for owner_qq in &cfg.owner_qq {
+        let mut cmd = if is_py {
+            let mut c = tokio::process::Command::new("python3");
+            c.arg(&qqcli);
+            c
+        } else {
+            tokio::process::Command::new(&qqcli)
+        };
+        cmd.arg("send-private")
+            .arg(owner_qq.to_string())
+            .arg(text)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = tokio::time::timeout(Duration::from_secs(12), cmd.status()).await;
+    }
 }
 
 // ===========================================================================
@@ -486,6 +614,7 @@ struct TgCtx {
     tg: TgClient,
     runner: Arc<dyn AgentRuntime>,
     state: Mutex<StateStore>,
+    access: Mutex<TelegramAccessStore>,
     active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     pending_bursts: Mutex<HashMap<String, PendingTgBurst>>,
     bot_id: i64,
@@ -498,12 +627,14 @@ pub async fn run_telegram_bot(cfg: AppConfig) -> Result<(), String> {
     let me = tg.get_me().await?;
     let runner = build_runtime(cfg.clone())?;
     let state = StateStore::load(cfg.state_path.clone());
+    let access = TelegramAccessStore::load(cfg.telegram_access_path());
 
     eprintln!(
-        "[telegram] connected as @{} (id={}, runtime={})",
+        "[telegram] connected as @{} (id={}, runtime={}, allow_all={})",
         me.username.as_deref().unwrap_or("unknown"),
         me.id,
-        cfg.model_backend.as_str()
+        cfg.model_backend.as_str(),
+        cfg.telegram.allow_all
     );
 
     let ctx = Arc::new(TgCtx {
@@ -511,6 +642,7 @@ pub async fn run_telegram_bot(cfg: AppConfig) -> Result<(), String> {
         tg,
         runner,
         state: Mutex::new(state),
+        access: Mutex::new(access),
         active_cancels: Mutex::new(HashMap::new()),
         pending_bursts: Mutex::new(HashMap::new()),
         bot_id: me.id,
@@ -549,14 +681,159 @@ pub async fn run_telegram_bot(cfg: AppConfig) -> Result<(), String> {
     }
 }
 
+async fn handle_tg_admin_command(ctx: &Arc<TgCtx>, msg: &TgMessage, cmd: TgAdminCmd) {
+    let reply_to = msg.chat.is_group().then_some(msg.message_id);
+    match cmd {
+        TgAdminCmd::Usage(hint) => {
+            let _ = ctx.tg.send_text(msg.chat.id, hint, reply_to).await;
+        }
+        TgAdminCmd::Pending => {
+            let list = ctx.access.lock().await.list_pending();
+            if list.is_empty() {
+                let _ = ctx
+                    .tg
+                    .send_text(msg.chat.id, "当前没有待审核的 Telegram 白名单申请", reply_to)
+                    .await;
+                return;
+            }
+            let lines: Vec<String> = list.iter().map(format_pending_request_line).collect();
+            let text = format!(
+                "待审核白名单申请（回复 /allow <ID> 通过，/deny <ID> 拒绝）：\n{}",
+                lines.join("\n")
+            );
+            let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
+        }
+        TgAdminCmd::List => {
+            let snap = ctx.access.lock().await.snapshot();
+            let mut owners: Vec<i64> = ctx.cfg.telegram.owner_ids.iter().copied().collect();
+            owners.sort_unstable();
+            let mut static_users: Vec<i64> = ctx.cfg.telegram.allowed_users.iter().copied().collect();
+            static_users.sort_unstable();
+            let mut dyn_users: Vec<i64> = snap.approved_users.iter().copied().collect();
+            dyn_users.sort_unstable();
+            let mut static_chats: Vec<i64> = ctx.cfg.telegram.allowed_chats.iter().copied().collect();
+            static_chats.sort_unstable();
+            let mut dyn_chats: Vec<i64> = snap.approved_chats.iter().copied().collect();
+            dyn_chats.sort_unstable();
+            let mut denied: Vec<i64> = snap
+                .denied_users
+                .iter()
+                .chain(snap.denied_chats.iter())
+                .copied()
+                .collect();
+            denied.sort_unstable();
+            let text = format!(
+                "Telegram 访问白名单（默认拒绝模式={}）：\n\
+                - Owner: {:?}\n\
+                - 静态允许用户: {:?}\n\
+                - 动态已批准用户: {:?}\n\
+                - 静态允许群: {:?}\n\
+                - 动态已批准群: {:?}\n\
+                - 已拒绝名单: {:?}\n\
+                - 待审核数量: {}",
+                !ctx.cfg.telegram.allow_all,
+                owners,
+                static_users,
+                dyn_users,
+                static_chats,
+                dyn_chats,
+                denied,
+                snap.pending.len()
+            );
+            let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
+        }
+        TgAdminCmd::Allow(target_id) => {
+            let res = ctx.access.lock().await.approve(target_id);
+            match res {
+                Ok((is_group, prev)) => {
+                    let kind = if is_group { "群聊" } else { "用户" };
+                    let notify_chat = prev.as_ref().map(|p| p.chat_id).unwrap_or(target_id);
+                    let _ = ctx
+                        .tg
+                        .send_text(
+                            notify_chat,
+                            "管理员已经通过你的白名单申请啦，现在可以直接聊天了",
+                            None,
+                        )
+                        .await;
+                    let _ = ctx
+                        .tg
+                        .send_text(
+                            msg.chat.id,
+                            &format!("已将 Telegram {kind} {target_id} 加入白名单并通知对方"),
+                            reply_to,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    let _ = ctx
+                        .tg
+                        .send_text(msg.chat.id, &format!("保存白名单失败：{e}"), reply_to)
+                        .await;
+                }
+            }
+        }
+        TgAdminCmd::Deny(target_id) => {
+            let res = ctx.access.lock().await.deny(target_id);
+            match res {
+                Ok((is_group, _)) => {
+                    let kind = if is_group { "群聊" } else { "用户" };
+                    let _ = ctx
+                        .tg
+                        .send_text(
+                            msg.chat.id,
+                            &format!("已拒绝 Telegram {kind} {target_id}（后续消息将静默忽略）"),
+                            reply_to,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    let _ = ctx
+                        .tg
+                        .send_text(msg.chat.id, &format!("保存拒绝名单失败：{e}"), reply_to)
+                        .await;
+                }
+            }
+        }
+        TgAdminCmd::Revoke(target_id) => {
+            let res = ctx.access.lock().await.revoke(target_id);
+            match res {
+                Ok(true) => {
+                    let _ = ctx
+                        .tg
+                        .send_text(
+                            msg.chat.id,
+                            &format!("已撤销 Telegram ID {target_id} 的动态白名单/拒绝记录"),
+                            reply_to,
+                        )
+                        .await;
+                }
+                Ok(false) => {
+                    let _ = ctx
+                        .tg
+                        .send_text(
+                            msg.chat.id,
+                            &format!("动态名单里没有找到 {target_id}（静态配置请直接改 madoka.toml）"),
+                            reply_to,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    let _ = ctx
+                        .tg
+                        .send_text(msg.chat.id, &format!("撤销失败：{e}"), reply_to)
+                        .await;
+                }
+            }
+        }
+    }
+}
+
 async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
     let Some(sender) = msg.from.as_ref() else {
         return;
     };
     if sender.is_bot || sender.id == ctx.bot_id {
-        return;
-    }
-    if !ctx.cfg.is_tg_chat_allowed(msg.chat.id) {
         return;
     }
     if ctx.cfg.is_tg_ignored_user(sender.id) {
@@ -582,11 +859,106 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
         .as_ref()
         .and_then(|r| r.from.as_ref())
         .is_some_and(|u| u.id == ctx.bot_id);
+    let is_owner = ctx.cfg.is_tg_owner(sender.id);
+
+    // Owner-only whitelist management commands.
+    if is_owner {
+        if let Some(admin_cmd) = parse_tg_admin_command(&cleaned_text) {
+            handle_tg_admin_command(&ctx, &msg, admin_cmd).await;
+            return;
+        }
+    }
+
+    // Default-deny whitelist gate: strangers & unapproved groups NEVER reach AgentRuntime.
+    let verdict = ctx
+        .access
+        .lock()
+        .await
+        .check_access(&ctx.cfg, is_group, msg.chat.id, sender.id);
+    match verdict {
+        AccessVerdict::Allowed => {}
+        AccessVerdict::Denied => return,
+        AccessVerdict::NeedsApproval => {
+            let explicitly_summoned = !is_group
+                || mentioned_bot
+                || is_reply_to_bot
+                || cleaned_text.eq_ignore_ascii_case("/start")
+                || cleaned_text.eq_ignore_ascii_case("/help")
+                || cleaned_text.starts_with("/a")
+                || cleaned_text.starts_with("/A");
+            if !explicitly_summoned {
+                return;
+            }
+            let preview = if cleaned_text.is_empty() && has_photo {
+                "[图片]"
+            } else {
+                &cleaned_text
+            };
+            let outcome = ctx.access.lock().await.record_pending(
+                is_group,
+                msg.chat.id,
+                msg.chat.title.clone(),
+                sender.id,
+                sender.display_name(),
+                sender.username.clone(),
+                preview,
+            );
+            if let RecordOutcome::NewlyPending(req) = outcome {
+                let reply_to = is_group.then_some(msg.message_id);
+                let polite = format!(
+                    "你好呀，这里目前开启了白名单审核，你的使用申请已经递给管理员啦（ID：{}），通过之后就能聊天了",
+                    req.target_id
+                );
+                let _ = ctx.tg.send_text(msg.chat.id, &polite, reply_to).await;
+
+                let bot_tag = ctx
+                    .bot_username
+                    .as_deref()
+                    .map(|u| format!("@{u}"))
+                    .unwrap_or_else(|| "Telegram Bot".to_string());
+                let kind_label = if req.is_group { "群聊" } else { "私聊" };
+                let uname = req
+                    .sender_username
+                    .as_deref()
+                    .map(|u| format!(" (@{u})"))
+                    .unwrap_or_default();
+                let title_part = req
+                    .chat_title
+                    .as_deref()
+                    .map(|t| format!("「{t}」"))
+                    .unwrap_or_default();
+                let alert = format!(
+                    "[Telegram 白名单申请 | {bot_tag}]\n\
+                    类型：{kind_label}{title_part}\n\
+                    目标 ID：{}\n\
+                    发起人：{}{} (uid={})\n\
+                    消息：{}\n\
+                    在 Telegram 回复 /allow {} 通过（或 /deny {} 拒绝），也可以直接在 QQ 里跟我说「通过 {}」",
+                    req.target_id,
+                    req.sender_name,
+                    uname,
+                    req.sender_id,
+                    req.first_message,
+                    req.target_id,
+                    req.target_id,
+                    req.target_id
+                );
+                for owner_id in &ctx.cfg.telegram.owner_ids {
+                    let _ = ctx.tg.send_text(*owner_id, &alert, None).await;
+                }
+                notify_owners_on_qq(&ctx.cfg, &alert).await;
+            }
+            return;
+        }
+    }
 
     // Handle native Telegram `/start` and `/help` convenience commands.
     if cleaned_text.eq_ignore_ascii_case("/start") || cleaned_text.eq_ignore_ascii_case("/help") {
         let reply_to = is_group.then_some(msg.message_id);
-        let _ = ctx.tg.send_text(msg.chat.id, &help_text(&ctx.cfg), reply_to).await;
+        let _ = ctx
+            .tg
+            .send_text(msg.chat.id, &help_text(&ctx.cfg, is_owner), reply_to)
+            .await;
         return;
     }
 
@@ -617,7 +989,10 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
 
     match cmd {
         Command::Help => {
-            let _ = ctx.tg.send_text(msg.chat.id, &help_text(&ctx.cfg), reply_to).await;
+            let _ = ctx
+                .tg
+                .send_text(msg.chat.id, &help_text(&ctx.cfg, is_owner), reply_to)
+                .await;
         }
         Command::List => {
             let state = ctx.state.lock().await;
@@ -1063,5 +1438,18 @@ mod tests {
         let (t3, m3) = normalize_telegram_incoming_text("普通群消息", Some("MadokaBot"));
         assert_eq!(t3, "普通群消息");
         assert!(!m3);
+    }
+
+    #[test]
+    fn parses_tg_owner_whitelist_commands() {
+        assert_eq!(parse_tg_admin_command("/pending"), Some(TgAdminCmd::Pending));
+        assert_eq!(parse_tg_admin_command("/whitelist"), Some(TgAdminCmd::List));
+        assert_eq!(parse_tg_admin_command("/allow 123456"), Some(TgAdminCmd::Allow(123456)));
+        assert_eq!(parse_tg_admin_command("/deny -100987654"), Some(TgAdminCmd::Deny(-100987654)));
+        assert_eq!(parse_tg_admin_command("/revoke 123456"), Some(TgAdminCmd::Revoke(123456)));
+        assert_eq!(parse_tg_admin_command("/tg allow 42"), Some(TgAdminCmd::Allow(42)));
+        assert_eq!(parse_tg_admin_command("/tg pending"), Some(TgAdminCmd::Pending));
+        assert!(matches!(parse_tg_admin_command("/allow"), Some(TgAdminCmd::Usage(_))));
+        assert_eq!(parse_tg_admin_command("hello"), None);
     }
 }

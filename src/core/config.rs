@@ -428,6 +428,8 @@ pub struct TelegramFileConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
+    pub allow_all: bool,
+    #[serde(default)]
     pub bot_token: String,
     #[serde(default = "default_telegram_api_base")]
     pub api_base: String,
@@ -436,9 +438,13 @@ pub struct TelegramFileConfig {
     #[serde(default)]
     pub full_access_ids: Vec<i64>,
     #[serde(default)]
+    pub allowed_users: Vec<i64>,
+    #[serde(default)]
     pub allowed_chats: Vec<i64>,
     #[serde(default)]
     pub ignored_users: Vec<i64>,
+    #[serde(default = "default_telegram_notify_owner_on_qq")]
+    pub notify_owner_on_qq: bool,
     #[serde(default = "default_telegram_poll_timeout_secs")]
     pub poll_timeout_secs: u64,
     #[serde(default = "default_telegram_debounce_ms")]
@@ -447,6 +453,10 @@ pub struct TelegramFileConfig {
 
 fn default_telegram_api_base() -> String {
     "https://api.telegram.org".to_string()
+}
+
+fn default_telegram_notify_owner_on_qq() -> bool {
+    true
 }
 
 fn default_telegram_poll_timeout_secs() -> u64 {
@@ -461,12 +471,15 @@ impl Default for TelegramFileConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            allow_all: false,
             bot_token: String::new(),
             api_base: default_telegram_api_base(),
             owner_ids: Vec::new(),
             full_access_ids: Vec::new(),
+            allowed_users: Vec::new(),
             allowed_chats: Vec::new(),
             ignored_users: Vec::new(),
+            notify_owner_on_qq: default_telegram_notify_owner_on_qq(),
             poll_timeout_secs: default_telegram_poll_timeout_secs(),
             debounce_ms: default_telegram_debounce_ms(),
         }
@@ -476,12 +489,15 @@ impl Default for TelegramFileConfig {
 #[derive(Debug, Clone)]
 pub struct TelegramConfig {
     pub enabled: bool,
+    pub allow_all: bool,
     pub bot_token: String,
     pub api_base: String,
     pub owner_ids: HashSet<i64>,
     pub full_access_ids: HashSet<i64>,
+    pub allowed_users: HashSet<i64>,
     pub allowed_chats: HashSet<i64>,
     pub ignored_users: HashSet<i64>,
+    pub notify_owner_on_qq: bool,
     pub poll_timeout_secs: u64,
     pub debounce_ms: u64,
 }
@@ -1226,6 +1242,13 @@ impl AppConfig {
                 tg_full_access_ids = parsed;
             }
         }
+        let mut tg_allowed_users: HashSet<i64> = tg_file.allowed_users.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_TG_ALLOWED_USERS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                tg_allowed_users = parsed;
+            }
+        }
         let mut tg_allowed_chats: HashSet<i64> = tg_file.allowed_chats.into_iter().collect();
         if let Ok(raw) = env::var("MADOKA_TG_ALLOWED_CHATS") {
             let parsed = parse_i64_csv(&raw);
@@ -1242,12 +1265,15 @@ impl AppConfig {
         }
         let telegram = TelegramConfig {
             enabled: tg_enabled,
+            allow_all: tg_file.allow_all,
             bot_token: tg_bot_token,
             api_base: tg_api_base,
             owner_ids: tg_owner_ids,
             full_access_ids: tg_full_access_ids,
+            allowed_users: tg_allowed_users,
             allowed_chats: tg_allowed_chats,
             ignored_users: tg_ignored_users,
+            notify_owner_on_qq: tg_file.notify_owner_on_qq,
             poll_timeout_secs: tg_file.poll_timeout_secs.clamp(5, 60),
             debounce_ms: tg_file.debounce_ms,
         };
@@ -1325,8 +1351,22 @@ impl AppConfig {
         self.is_tg_owner(user_id) || self.telegram.full_access_ids.contains(&user_id)
     }
 
-    pub fn is_tg_chat_allowed(&self, chat_id: i64) -> bool {
-        self.telegram.allowed_chats.is_empty() || self.telegram.allowed_chats.contains(&chat_id)
+    /// Static whitelist check (default-deny unless `telegram.allow_all = true`).
+    /// Dynamic runtime approvals are checked by `TelegramAccessStore`.
+    pub fn is_tg_static_allowed(&self, is_group: bool, chat_id: i64, user_id: i64) -> bool {
+        if self.telegram.allow_all || self.has_tg_full_access(user_id) {
+            return true;
+        }
+        if is_group {
+            self.telegram.allowed_chats.contains(&chat_id)
+        } else {
+            self.telegram.allowed_users.contains(&user_id)
+                || self.telegram.allowed_chats.contains(&chat_id)
+        }
+    }
+
+    pub fn telegram_access_path(&self) -> PathBuf {
+        self.state_dir.join("telegram_access.json")
     }
 
     pub fn is_tg_ignored_user(&self, user_id: i64) -> bool {
@@ -1569,12 +1609,15 @@ mod tests {
             claude: ClaudeApiConfig::default(),
             telegram: TelegramConfig {
                 enabled: false,
+                allow_all: false,
                 bot_token: String::new(),
                 api_base: default_telegram_api_base(),
                 owner_ids: HashSet::new(),
                 full_access_ids: HashSet::new(),
+                allowed_users: HashSet::new(),
                 allowed_chats: HashSet::new(),
                 ignored_users: HashSet::new(),
+                notify_owner_on_qq: true,
                 poll_timeout_secs: default_telegram_poll_timeout_secs(),
                 debounce_ms: default_telegram_debounce_ms(),
             },

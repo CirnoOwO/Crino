@@ -182,11 +182,14 @@ timeout_secs = 120
 # ---------------------------------------------------------------------------
 [telegram]
 enabled = false                        # Set true to run Telegram alongside QQ in one process
+allow_all = false                      # Default-deny: require owner whitelist approval before anyone can chat
 bot_token = ""                         # From @BotFather, or set TELEGRAM_BOT_TOKEN
 api_base = "https://api.telegram.org"  # Or set TELEGRAM_API_BASE for a custom reverse proxy
-owner_ids = [123456789]                # Telegram numeric user IDs with full owner permissions
+owner_ids = [123456789]                # Telegram numeric user IDs with full owner permissions & /allow /deny commands
 full_access_ids = []
-allowed_chats = []                     # Empty = allow all chats
+allowed_users = []                     # Static whitelisted Telegram user IDs (also supports runtime /allow)
+allowed_chats = []                     # Static whitelisted Telegram group/chat IDs (also supports runtime /allow)
 ignored_users = []
+notify_owner_on_qq = true              # Forward pending Telegram whitelist requests to owner_qq when QQ is configured
 poll_timeout_secs = 30
 debounce_ms = 1500

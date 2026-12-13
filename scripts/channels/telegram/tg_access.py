@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import urllib.request
@@ -72,16 +73,36 @@ def read_tg_token_and_proxy() -> tuple[str, str, str]:
         if not cand.is_file():
             continue
         try:
-            import tomllib  # Python 3.11+
-
-            parsed = tomllib.loads(cand.read_text(encoding="utf-8"))
-            tg = parsed.get("telegram") or {}
-            if not token and tg.get("bot_token"):
-                token = str(tg["bot_token"]).strip()
-            if tg.get("api_base"):
-                api_base = str(tg["api_base"]).strip()
-            if not proxy and parsed.get("proxy_url"):
-                proxy = str(parsed["proxy_url"]).strip()
+            section = ""
+            for raw in cand.read_text(encoding="utf-8").splitlines():
+                in_sq = in_dq = False
+                cleaned = []
+                for ch in raw:
+                    if ch == "'" and not in_dq:
+                        in_sq = not in_sq
+                    elif ch == '"' and not in_sq:
+                        in_dq = not in_dq
+                    elif ch == "#" and not in_sq and not in_dq:
+                        break
+                    cleaned.append(ch)
+                line = "".join(cleaned).strip()
+                if not line:
+                    continue
+                m_sec = re.match(r"^\[([^\]]+)\]$", line)
+                if m_sec:
+                    section = m_sec.group(1).strip()
+                    continue
+                if "=" not in line:
+                    continue
+                k, v = [x.strip() for x in line.split("=", 1)]
+                val = v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'") else v
+                if section == "" and k == "proxy_url" and not proxy:
+                    proxy = val.strip()
+                elif section == "telegram":
+                    if k == "bot_token" and not token:
+                        token = val.strip()
+                    elif k == "api_base" and val.strip():
+                        api_base = val.strip()
             break
         except Exception:
             continue

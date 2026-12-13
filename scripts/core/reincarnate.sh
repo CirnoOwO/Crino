@@ -126,11 +126,21 @@ PY
 
 read_tg_default_owner() {
   python3 - "$PROJECT_DIR/madoka.toml" <<'PY'
-import os, pathlib, sys
-try:
-    import tomllib
-except ImportError:
-    sys.exit(0)
+import os, pathlib, re, sys
+
+def strip_comment(line: str) -> str:
+    in_sq = in_dq = False
+    out = []
+    for ch in line:
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
 candidates = []
 if os.environ.get("MADOKA_CONFIG"):
     candidates.append(pathlib.Path(os.environ["MADOKA_CONFIG"]).expanduser())
@@ -139,14 +149,23 @@ candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
 for cand in candidates:
     if not cand.is_file():
         continue
-    try:
-        data = tomllib.loads(cand.read_text(encoding="utf-8"))
-        owners = (data.get("telegram") or {}).get("owner_ids") or []
-        if owners:
-            print(int(owners[0]))
-            break
-    except Exception:
-        continue
+    section = ""
+    for raw in cand.read_text(encoding="utf-8").splitlines():
+        line = strip_comment(raw)
+        if not line:
+            continue
+        m_sec = re.match(r'^\[([^\]]+)\]$', line)
+        if m_sec:
+            section = m_sec.group(1).strip()
+            continue
+        if section == "telegram" and "=" in line:
+            k, v = [x.strip() for x in line.split("=", 1)]
+            if k == "owner_ids":
+                nums = re.findall(r'-?\d+', v)
+                if nums:
+                    print(nums[0])
+                    sys.exit(0)
+    break
 PY
 }
 
@@ -154,12 +173,26 @@ send_tg_notify() {
   local msg="$1"
   local chat_id="${2:-}"
   python3 - "$PROJECT_DIR/madoka.toml" "$chat_id" "$msg" <<'PY'
-import json, os, pathlib, sys, urllib.request
-try:
-    import tomllib
-except ImportError:
-    sys.stderr.write("ERROR: Python 3.11+ tomllib required for Telegram notify\n")
-    sys.exit(1)
+import json, os, pathlib, re, sys, urllib.request
+
+def strip_comment(line: str) -> str:
+    in_sq = in_dq = False
+    out = []
+    for ch in line:
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+def unquote(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    return val
 
 cfg_path, raw_chat_id, msg = sys.argv[1], sys.argv[2].strip(), sys.argv[3]
 token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -175,21 +208,32 @@ candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
 for cand in candidates:
     if not cand.is_file():
         continue
-    try:
-        data = tomllib.loads(cand.read_text(encoding="utf-8"))
-        tg = data.get("telegram") or {}
-        if not token and tg.get("bot_token"):
-            token = str(tg["bot_token"]).strip()
-        if tg.get("api_base"):
-            api_base = str(tg["api_base"]).strip()
-        if not proxy and data.get("proxy_url"):
-            proxy = str(data["proxy_url"]).strip()
-        owners = tg.get("owner_ids") or []
-        if owners:
-            default_owner = str(int(owners[0]))
-        break
-    except Exception:
-        continue
+    section = ""
+    for raw in cand.read_text(encoding="utf-8").splitlines():
+        line = strip_comment(raw)
+        if not line:
+            continue
+        m_sec = re.match(r'^\[([^\]]+)\]$', line)
+        if m_sec:
+            section = m_sec.group(1).strip()
+            continue
+        if "=" not in line:
+            continue
+        k, v = [x.strip() for x in line.split("=", 1)]
+        if section == "" and k == "proxy_url" and not proxy:
+            proxy = unquote(v)
+        elif section == "telegram":
+            if k == "bot_token" and not token:
+                token = unquote(v)
+            elif k == "api_base":
+                val = unquote(v)
+                if val:
+                    api_base = val
+            elif k == "owner_ids" and not default_owner:
+                nums = re.findall(r'-?\d+', v)
+                if nums:
+                    default_owner = nums[0]
+    break
 
 target = default_owner if (not raw_chat_id or raw_chat_id == "auto") else raw_chat_id
 if not token or not target:

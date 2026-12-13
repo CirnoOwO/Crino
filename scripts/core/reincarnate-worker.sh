@@ -109,13 +109,28 @@ PY
 
 read_channel_flags() {
   python3 - "$PROJECT_DIR/madoka.toml" <<'PY'
-import os, pathlib, sys
+import os, pathlib, re, sys
+
+def strip_comment(line: str) -> str:
+    in_sq = in_dq = False
+    out = []
+    for ch in line:
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+def unquote(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    return val
+
 need_qq, need_tg, tg_owner = 1, 0, ""
-try:
-    import tomllib
-except ImportError:
-    print(f"{need_qq}\n{need_tg}\n{tg_owner}")
-    sys.exit(0)
 candidates = []
 if os.environ.get("MADOKA_CONFIG"):
     candidates.append(pathlib.Path(os.environ["MADOKA_CONFIG"]).expanduser())
@@ -124,19 +139,32 @@ candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
 for cand in candidates:
     if not cand.is_file():
         continue
-    try:
-        data = tomllib.loads(cand.read_text(encoding="utf-8"))
-        backend = str(data.get("channel_backend", "qq_onebot")).strip().lower()
-        tg = data.get("telegram") or {}
-        tg_enabled = bool(tg.get("enabled", False))
-        need_qq = 1 if backend in ("", "qq", "qq_onebot", "both") else 0
-        need_tg = 1 if (backend in ("telegram", "tg", "both") or tg_enabled) else 0
-        owners = tg.get("owner_ids") or []
-        if owners:
-            tg_owner = str(int(owners[0]))
-        break
-    except Exception:
-        continue
+    section = ""
+    backend = "qq_onebot"
+    tg_enabled = False
+    for raw in cand.read_text(encoding="utf-8").splitlines():
+        line = strip_comment(raw)
+        if not line:
+            continue
+        m_sec = re.match(r'^\[([^\]]+)\]$', line)
+        if m_sec:
+            section = m_sec.group(1).strip()
+            continue
+        if "=" not in line:
+            continue
+        k, v = [x.strip() for x in line.split("=", 1)]
+        if section == "" and k == "channel_backend":
+            backend = unquote(v).strip().lower()
+        elif section == "telegram":
+            if k == "enabled":
+                tg_enabled = v.strip().lower() == "true"
+            elif k == "owner_ids" and not tg_owner:
+                nums = re.findall(r'-?\d+', v)
+                if nums:
+                    tg_owner = nums[0]
+    need_qq = 1 if backend in ("", "qq", "qq_onebot", "both") else 0
+    need_tg = 1 if (backend in ("telegram", "tg", "both") or tg_enabled) else 0
+    break
 print(need_qq)
 print(need_tg)
 print(tg_owner)
@@ -196,8 +224,26 @@ send_telegram() {
   local i
   for i in 1 2 3; do
     if python3 - "$PROJECT_DIR/madoka.toml" "$NOTIFY_TARGET" "$msg" <<'PY'
-import json, os, pathlib, sys, urllib.request
-import tomllib
+import json, os, pathlib, re, sys, urllib.request
+
+def strip_comment(line: str) -> str:
+    in_sq = in_dq = False
+    out = []
+    for ch in line:
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+def unquote(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    return val
 
 cfg_path, target, msg = sys.argv[1], sys.argv[2].strip(), sys.argv[3]
 token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -212,22 +258,32 @@ candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
 for cand in candidates:
     if not cand.is_file():
         continue
-    try:
-        data = tomllib.loads(cand.read_text(encoding="utf-8"))
-        tg = data.get("telegram") or {}
-        if not token and tg.get("bot_token"):
-            token = str(tg["bot_token"]).strip()
-        if tg.get("api_base"):
-            api_base = str(tg["api_base"]).strip()
-        if not proxy and data.get("proxy_url"):
-            proxy = str(data["proxy_url"]).strip()
-        if not target:
-            owners = tg.get("owner_ids") or []
-            if owners:
-                target = str(int(owners[0]))
-        break
-    except Exception:
-        continue
+    section = ""
+    for raw in cand.read_text(encoding="utf-8").splitlines():
+        line = strip_comment(raw)
+        if not line:
+            continue
+        m_sec = re.match(r'^\[([^\]]+)\]$', line)
+        if m_sec:
+            section = m_sec.group(1).strip()
+            continue
+        if "=" not in line:
+            continue
+        k, v = [x.strip() for x in line.split("=", 1)]
+        if section == "" and k == "proxy_url" and not proxy:
+            proxy = unquote(v)
+        elif section == "telegram":
+            if k == "bot_token" and not token:
+                token = unquote(v)
+            elif k == "api_base":
+                val = unquote(v)
+                if val:
+                    api_base = val
+            elif k == "owner_ids" and not target:
+                nums = re.findall(r'-?\d+', v)
+                if nums:
+                    target = nums[0]
+    break
 
 if not token or not target:
     sys.exit(1)

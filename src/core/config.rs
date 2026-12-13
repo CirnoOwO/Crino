@@ -1,0 +1,1424 @@
+use crate::channel::ChannelKind;
+use crate::runtime::{RuntimeBackend, RuntimeToolPaths};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+pub fn user_home_dir() -> PathBuf {
+    env::var_os("MADOKA_REAL_HOME")
+        .or_else(|| env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return user_home_dir();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return user_home_dir().join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn default_madoka_home() -> PathBuf {
+    if let Ok(raw) = env::var("MADOKA_HOME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(trimmed);
+        }
+    }
+    user_home_dir().join(".madoka")
+}
+
+pub fn default_state_dir() -> PathBuf {
+    if let Ok(raw) = env::var("MADOKA_STATE_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(trimmed);
+        }
+    }
+    user_home_dir().join(".local/state/madoka")
+}
+
+pub fn detect_project_root() -> PathBuf {
+    if let Ok(raw) = env::var("MADOKA_ROOT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(trimmed);
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        if cwd.join("scripts").is_dir() && cwd.join("Cargo.toml").is_file() {
+            return cwd;
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            if ancestor.join("scripts").is_dir() && ancestor.join("Cargo.toml").is_file() {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn default_scripts_dir() -> PathBuf {
+    if let Ok(raw) = env::var("MADOKA_SCRIPTS_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(trimmed);
+        }
+    }
+    detect_project_root().join("scripts")
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct GroupRepoConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub groups: Vec<i64>,
+    #[serde(default)]
+    pub group_name_keywords: Vec<String>,
+    #[serde(default)]
+    pub auto_pull_secs: u64,
+    #[serde(default)]
+    pub allow_all_guests: bool,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl GroupRepoConfig {
+    pub fn is_valid_id(id: &str) -> bool {
+        let bytes = id.as_bytes();
+        if bytes.is_empty() || bytes.len() > 64 {
+            return false;
+        }
+        bytes[0].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    }
+
+    pub fn display_name(&self) -> &str {
+        if self.name.trim().is_empty() {
+            &self.id
+        } else {
+            self.name.trim()
+        }
+    }
+
+    pub fn matches(&self, group_id: i64, group_name: Option<&str>) -> bool {
+        if self.groups.contains(&group_id) {
+            return true;
+        }
+        let keywords: Vec<String> = self
+            .group_name_keywords
+            .iter()
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        if keywords.is_empty() {
+            return false;
+        }
+        let Some(name) = group_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let lower_name = name.to_lowercase();
+        keywords.iter().all(|kw| lower_name.contains(kw))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupJoinAction {
+    Approve,
+    Reject,
+    Hold,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupJoinMatchTarget {
+    #[default]
+    Answer,
+    Comment,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn extract_join_answer(comment: &str) -> String {
+    let normalized = comment.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let rest = trimmed
+            .strip_prefix("答案：")
+            .or_else(|| trimmed.strip_prefix("答案:"));
+        if let Some(first_part) = rest {
+            let mut out = String::from(first_part);
+            for tail in &lines[idx + 1..] {
+                out.push('\n');
+                out.push_str(tail);
+            }
+            return out.trim().to_string();
+        }
+    }
+    normalized.trim().to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct GroupJoinRuleConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub groups: Vec<i64>,
+    #[serde(default)]
+    pub group_name_keywords: Vec<String>,
+    #[serde(default)]
+    pub match_target: GroupJoinMatchTarget,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub contains_all: Vec<String>,
+    #[serde(default)]
+    pub contains_any: Vec<String>,
+    #[serde(default)]
+    pub not_contains: Vec<String>,
+    #[serde(default)]
+    pub equals: Option<String>,
+    pub action: GroupJoinAction,
+    #[serde(default)]
+    pub delay_secs: u64,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub notify_owners: bool,
+}
+
+impl GroupJoinRuleConfig {
+    pub fn display_name(&self) -> &str {
+        if self.name.trim().is_empty() {
+            match self.action {
+                GroupJoinAction::Approve => "approve",
+                GroupJoinAction::Reject => "reject",
+                GroupJoinAction::Hold => "hold",
+            }
+        } else {
+            self.name.trim()
+        }
+    }
+
+    pub fn uses_group_name(&self) -> bool {
+        self.enabled
+            && self
+                .group_name_keywords
+                .iter()
+                .any(|k| !k.trim().is_empty())
+    }
+
+    pub fn matches_group(&self, group_id: i64, group_name: Option<&str>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let keywords: Vec<String> = self
+            .group_name_keywords
+            .iter()
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        if self.groups.is_empty() && keywords.is_empty() {
+            return true;
+        }
+        if self.groups.contains(&group_id) {
+            return true;
+        }
+        if keywords.is_empty() {
+            return false;
+        }
+        let Some(name) = group_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let lower_name = name.to_lowercase();
+        keywords.iter().all(|kw| lower_name.contains(kw))
+    }
+
+    pub fn matches_text(&self, comment: &str) -> bool {
+        let raw = match self.match_target {
+            GroupJoinMatchTarget::Answer => extract_join_answer(comment),
+            GroupJoinMatchTarget::Comment => comment.trim().to_string(),
+        };
+        let haystack = if self.case_sensitive {
+            raw
+        } else {
+            raw.to_lowercase()
+        };
+        let norm = |s: &str| -> String {
+            if self.case_sensitive {
+                s.trim().to_string()
+            } else {
+                s.trim().to_lowercase()
+            }
+        };
+
+        if let Some(ref eq) = self.equals {
+            if haystack.trim() != norm(eq) {
+                return false;
+            }
+        }
+
+        let all_pats: Vec<String> = self
+            .contains_all
+            .iter()
+            .map(|p| norm(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !all_pats.is_empty() && !all_pats.iter().all(|p| haystack.contains(p)) {
+            return false;
+        }
+
+        let any_pats: Vec<String> = self
+            .contains_any
+            .iter()
+            .map(|p| norm(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !any_pats.is_empty() && !any_pats.iter().any(|p| haystack.contains(p)) {
+            return false;
+        }
+
+        let not_pats: Vec<String> = self
+            .not_contains
+            .iter()
+            .map(|p| norm(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if not_pats.iter().any(|p| haystack.contains(p)) {
+            return false;
+        }
+
+        true
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FileConfig {
+    #[serde(default = "default_channel_backend")]
+    pub channel_backend: String,
+    #[serde(default = "default_model_backend")]
+    pub model_backend: String,
+    #[serde(default = "default_owner_name")]
+    pub owner_name: String,
+    #[serde(default)]
+    pub madoka_home: Option<String>,
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    #[serde(default)]
+    pub scripts_dir: Option<String>,
+    #[serde(default)]
+    pub stickers_dir: Option<String>,
+    #[serde(default)]
+    pub life_dir: Option<String>,
+    #[serde(default = "default_agy_bin")]
+    pub agy_bin: String,
+    #[serde(default = "default_owner_cwd")]
+    pub owner_cwd: String,
+    #[serde(default = "default_guest_cwd")]
+    pub guest_cwd: String,
+    #[serde(default)]
+    pub guest_home: Option<String>,
+    #[serde(default = "default_proxy_url")]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub auto_compact_override: Option<String>,
+    #[serde(default = "default_owner_mode")]
+    pub owner_mode: String,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u64,
+    #[serde(default = "default_heartbeat_secs")]
+    pub heartbeat_secs: u64,
+    #[serde(default = "default_state_path")]
+    pub state_path: String,
+    #[serde(default = "default_soul_path")]
+    pub soul_path: Option<String>,
+    #[serde(default = "default_soul_light_path")]
+    pub soul_light_path: Option<String>,
+    #[serde(default = "default_memory_dir")]
+    pub memory_dir: Option<String>,
+    #[serde(default = "default_soul_refresh_turns")]
+    pub soul_refresh_turns: u64,
+    #[serde(default = "default_debounce_text_ms")]
+    pub debounce_text_ms: u64,
+    #[serde(default = "default_debounce_media_ms")]
+    pub debounce_media_ms: u64,
+    #[serde(default = "default_debounce_max_ms")]
+    pub debounce_max_ms: u64,
+    #[serde(default = "default_debounce_typing_extend_ms")]
+    pub debounce_typing_extend_ms: u64,
+    #[serde(default = "default_debounce_typing_max_ms")]
+    pub debounce_typing_max_ms: u64,
+    #[serde(default = "default_router_enabled")]
+    pub router_enabled: bool,
+    #[serde(default = "default_router_backend")]
+    pub router_backend: String,
+    #[serde(default = "default_router_model")]
+    pub router_model: String,
+    #[serde(default = "default_router_timeout_secs")]
+    pub router_timeout_secs: u64,
+    #[serde(default)]
+    pub router_api_url: Option<String>,
+    #[serde(default)]
+    pub router_api_key: Option<String>,
+    #[serde(default)]
+    pub side_model: Option<String>,
+    #[serde(default)]
+    pub owner_qq: Vec<i64>,
+    #[serde(default)]
+    pub full_access_qq: Vec<i64>,
+    #[serde(default)]
+    pub short_bubble_qq: Vec<i64>,
+    #[serde(default)]
+    pub group_context_groups: Vec<i64>,
+    #[serde(default = "default_group_context_default_limit")]
+    pub group_context_default_limit: usize,
+    #[serde(default = "default_group_context_max_chars")]
+    pub group_context_max_chars: usize,
+    #[serde(default)]
+    pub group_context_limits: HashMap<String, usize>,
+    #[serde(default)]
+    pub allowed_groups: Vec<i64>,
+    #[serde(default)]
+    pub allowed_users: Vec<i64>,
+    #[serde(default)]
+    pub ignored_users: Vec<i64>,
+    #[serde(default)]
+    pub group_repos: Vec<GroupRepoConfig>,
+    #[serde(default = "default_group_join_schedule_path")]
+    pub group_join_schedule_path: String,
+    #[serde(default)]
+    pub group_join_rules: Vec<GroupJoinRuleConfig>,
+}
+
+fn default_channel_backend() -> String {
+    "qq_onebot".to_string()
+}
+
+fn default_model_backend() -> String {
+    "agy_acp".to_string()
+}
+
+fn default_owner_name() -> String {
+    "管理员".to_string()
+}
+
+fn default_agy_bin() -> String {
+    user_home_dir()
+        .join(".local/bin/agy")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn default_owner_cwd() -> String {
+    detect_project_root().to_string_lossy().into_owned()
+}
+
+fn default_guest_cwd() -> String {
+    detect_project_root()
+        .join("empty_cwd")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn default_proxy_url() -> String {
+    String::new()
+}
+
+fn default_owner_mode() -> String {
+    "bypass".to_string()
+}
+
+fn default_timeout_secs() -> u64 {
+    0
+}
+
+fn default_stream_idle_timeout_secs() -> u64 {
+    60
+}
+
+fn default_heartbeat_secs() -> u64 {
+    300
+}
+
+fn default_state_path() -> String {
+    detect_project_root()
+        .join("data/state.json")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn default_soul_path() -> Option<String> {
+    Some(
+        default_madoka_home()
+            .join("SOUL.md")
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn default_soul_light_path() -> Option<String> {
+    Some(
+        default_madoka_home()
+            .join("SOUL_LIGHT.md")
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn default_memory_dir() -> Option<String> {
+    Some(
+        default_madoka_home()
+            .join("memory")
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn default_soul_refresh_turns() -> u64 {
+    0
+}
+
+fn default_debounce_text_ms() -> u64 {
+    2000
+}
+
+fn default_debounce_media_ms() -> u64 {
+    4500
+}
+
+fn default_debounce_max_ms() -> u64 {
+    7000
+}
+
+fn default_debounce_typing_extend_ms() -> u64 {
+    5500
+}
+
+fn default_debounce_typing_max_ms() -> u64 {
+    20000
+}
+
+fn default_router_enabled() -> bool {
+    true
+}
+
+fn default_router_backend() -> String {
+    "agy".to_string()
+}
+
+fn default_router_model() -> String {
+    "gemini-4-hydrogen-low".to_string()
+}
+
+fn default_router_timeout_secs() -> u64 {
+    20
+}
+
+fn default_group_join_schedule_path() -> String {
+    default_state_dir()
+        .join("scheduled_group_requests.json")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn default_group_context_default_limit() -> usize {
+    15
+}
+
+fn default_group_context_max_chars() -> usize {
+    3000
+}
+
+impl Default for FileConfig {
+    fn default() -> Self {
+        Self {
+            channel_backend: default_channel_backend(),
+            model_backend: default_model_backend(),
+            owner_name: default_owner_name(),
+            madoka_home: None,
+            state_dir: None,
+            scripts_dir: None,
+            stickers_dir: None,
+            life_dir: None,
+            agy_bin: default_agy_bin(),
+            owner_cwd: default_owner_cwd(),
+            guest_cwd: default_guest_cwd(),
+            guest_home: None,
+            proxy_url: default_proxy_url(),
+            default_model: None,
+            auto_compact_override: None,
+            owner_mode: default_owner_mode(),
+            timeout_secs: default_timeout_secs(),
+            stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
+            heartbeat_secs: default_heartbeat_secs(),
+            state_path: default_state_path(),
+            soul_path: default_soul_path(),
+            soul_light_path: default_soul_light_path(),
+            memory_dir: default_memory_dir(),
+            soul_refresh_turns: default_soul_refresh_turns(),
+            debounce_text_ms: default_debounce_text_ms(),
+            debounce_media_ms: default_debounce_media_ms(),
+            debounce_max_ms: default_debounce_max_ms(),
+            debounce_typing_extend_ms: default_debounce_typing_extend_ms(),
+            debounce_typing_max_ms: default_debounce_typing_max_ms(),
+            router_enabled: default_router_enabled(),
+            router_backend: default_router_backend(),
+            router_model: default_router_model(),
+            router_timeout_secs: default_router_timeout_secs(),
+            router_api_url: None,
+            router_api_key: None,
+            side_model: None,
+            owner_qq: Vec::new(),
+            full_access_qq: Vec::new(),
+            short_bubble_qq: Vec::new(),
+            group_context_groups: Vec::new(),
+            group_context_default_limit: default_group_context_default_limit(),
+            group_context_max_chars: default_group_context_max_chars(),
+            group_context_limits: HashMap::new(),
+            allowed_groups: Vec::new(),
+            allowed_users: Vec::new(),
+            ignored_users: Vec::new(),
+            group_repos: Vec::new(),
+            group_join_schedule_path: default_group_join_schedule_path(),
+            group_join_rules: Vec::new(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub channel_backend: ChannelKind,
+    pub model_backend: RuntimeBackend,
+    pub owner_name: String,
+    pub madoka_home: PathBuf,
+    pub state_dir: PathBuf,
+    pub scripts_dir: PathBuf,
+    pub stickers_dir: PathBuf,
+    pub life_dir: PathBuf,
+    pub agy_bin: PathBuf,
+    pub owner_cwd: PathBuf,
+    pub guest_cwd: PathBuf,
+    pub guest_home: Option<PathBuf>,
+    pub proxy_url: String,
+    pub default_model: Option<String>,
+    pub auto_compact_override: Option<String>,
+    pub owner_mode: String,
+    pub timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
+    pub heartbeat_secs: u64,
+    pub state_path: PathBuf,
+    pub soul_path: Option<PathBuf>,
+    pub soul_light_path: Option<PathBuf>,
+    pub memory_dir: Option<PathBuf>,
+    pub soul_refresh_turns: u64,
+    pub debounce_text_ms: u64,
+    pub debounce_media_ms: u64,
+    pub debounce_max_ms: u64,
+    pub debounce_typing_extend_ms: u64,
+    pub debounce_typing_max_ms: u64,
+    pub router_enabled: bool,
+    pub router_backend: String,
+    pub router_model: String,
+    pub router_timeout_secs: u64,
+    pub router_api_url: Option<String>,
+    pub router_api_key: Option<String>,
+    pub side_model: Option<String>,
+    pub owner_qq: HashSet<i64>,
+    pub full_access_qq: HashSet<i64>,
+    pub short_bubble_qq: HashSet<i64>,
+    pub group_context_groups: HashSet<i64>,
+    pub group_context_default_limit: usize,
+    pub group_context_max_chars: usize,
+    pub group_context_limits: HashMap<i64, usize>,
+    pub allowed_groups: HashSet<i64>,
+    pub allowed_users: HashSet<i64>,
+    pub ignored_users: HashSet<i64>,
+    pub group_repos: Vec<GroupRepoConfig>,
+    pub group_join_schedule_path: PathBuf,
+    pub group_join_rules: Vec<GroupJoinRuleConfig>,
+}
+
+fn parse_i64_csv(raw: &str) -> HashSet<i64> {
+    raw.split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<i64>().ok())
+        .collect()
+}
+
+fn resolve_config_path() -> PathBuf {
+    if let Ok(raw) = env::var("MADOKA_CONFIG").or_else(|_| env::var("AGY_QQ_CONFIG")) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(trimmed);
+        }
+    }
+    let cwd_cfg = PathBuf::from("madoka.toml");
+    if cwd_cfg.is_file() {
+        return cwd_cfg;
+    }
+    let home_cfg = default_madoka_home().join("madoka.toml");
+    if home_cfg.is_file() {
+        return home_cfg;
+    }
+    cwd_cfg
+}
+
+impl AppConfig {
+    pub fn load() -> Result<Self, String> {
+        let cfg_path = resolve_config_path();
+        let file_cfg = if cfg_path.exists() {
+            let content = fs::read_to_string(&cfg_path)
+                .map_err(|e| format!("failed to read {}: {e}", cfg_path.display()))?;
+            toml::from_str::<FileConfig>(&content)
+                .map_err(|e| format!("failed to parse {}: {e}", cfg_path.display()))?
+        } else {
+            FileConfig::default()
+        };
+
+        let channel_backend = ChannelKind::parse(
+            &env::var("MADOKA_CHANNEL_BACKEND").unwrap_or(file_cfg.channel_backend),
+        )?;
+        let model_backend = RuntimeBackend::parse(
+            &env::var("MADOKA_MODEL_BACKEND").unwrap_or(file_cfg.model_backend),
+        )?;
+        let owner_name = env::var("MADOKA_OWNER_NAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let trimmed = file_cfg.owner_name.trim();
+                if trimmed.is_empty() {
+                    default_owner_name()
+                } else {
+                    trimmed.to_string()
+                }
+            });
+
+        let madoka_home = env::var("MADOKA_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.madoka_home.filter(|s| !s.trim().is_empty()))
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(default_madoka_home);
+        let state_dir = env::var("MADOKA_STATE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.state_dir.filter(|s| !s.trim().is_empty()))
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(default_state_dir);
+        let scripts_dir = env::var("MADOKA_SCRIPTS_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.scripts_dir.filter(|s| !s.trim().is_empty()))
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(default_scripts_dir);
+        let stickers_dir = env::var("MADOKA_STICKERS_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.stickers_dir.filter(|s| !s.trim().is_empty()))
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| madoka_home.join("stickers"));
+        let life_dir = env::var("MADOKA_LIFE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.life_dir.filter(|s| !s.trim().is_empty()))
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| madoka_home.join("life"));
+
+        let mut owner_qq: HashSet<i64> = file_cfg.owner_qq.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_OWNER_QQ").or_else(|_| env::var("AGY_OWNER_QQ")) {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                owner_qq = parsed;
+            }
+        }
+
+        let mut full_access_qq: HashSet<i64> = file_cfg.full_access_qq.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_FULL_ACCESS_QQ").or_else(|_| env::var("AGY_FULL_ACCESS_QQ"))
+        {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                full_access_qq = parsed;
+            }
+        }
+
+        let mut ignored_users: HashSet<i64> = file_cfg.ignored_users.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_IGNORED_USERS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                ignored_users = parsed;
+            }
+        }
+
+        let mut short_bubble_qq: HashSet<i64> = file_cfg.short_bubble_qq.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_SHORT_BUBBLE_QQ") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                short_bubble_qq = parsed;
+            }
+        }
+
+        let mut group_context_groups: HashSet<i64> =
+            file_cfg.group_context_groups.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_GROUP_CONTEXT_GROUPS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                group_context_groups = parsed;
+            }
+        }
+        let group_context_default_limit = env::var("MADOKA_GROUP_CONTEXT_DEFAULT_LIMIT")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(file_cfg.group_context_default_limit);
+        let group_context_max_chars = env::var("MADOKA_GROUP_CONTEXT_MAX_CHARS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(file_cfg.group_context_max_chars);
+        let mut group_context_limits = HashMap::new();
+        for (raw_gid, limit) in file_cfg.group_context_limits {
+            let gid = raw_gid.trim().parse::<i64>().map_err(|_| {
+                format!("invalid group_context_limits group id: {raw_gid:?}")
+            })?;
+            group_context_limits.insert(gid, limit);
+        }
+
+        let agy_bin = expand_tilde(&env::var("AGY_BIN").unwrap_or(file_cfg.agy_bin));
+        let owner_cwd = expand_tilde(&env::var("AGY_OWNER_CWD").unwrap_or(file_cfg.owner_cwd));
+        let guest_cwd = expand_tilde(&env::var("AGY_GUEST_CWD").unwrap_or(file_cfg.guest_cwd));
+        let guest_home = env::var("AGY_GUEST_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.guest_home.filter(|s| !s.trim().is_empty()))
+            .map(|s| expand_tilde(&s));
+        let proxy_url = env::var("AGY_PROXY_URL").unwrap_or(file_cfg.proxy_url);
+        let default_model = env::var("AGY_DEFAULT_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.default_model.filter(|s| !s.trim().is_empty()));
+        let auto_compact_override = env::var("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                file_cfg
+                    .auto_compact_override
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let owner_mode = env::var("AGY_OWNER_MODE").unwrap_or(file_cfg.owner_mode);
+        let timeout_secs = env::var("AGY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(file_cfg.timeout_secs);
+        let stream_idle_timeout_secs = env::var("MADOKA_STREAM_IDLE_TIMEOUT_SECS")
+            .or_else(|_| env::var("AGY_STREAM_IDLE_TIMEOUT_SECS"))
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(file_cfg.stream_idle_timeout_secs);
+        let heartbeat_secs = env::var("AGY_HEARTBEAT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(file_cfg.heartbeat_secs);
+        let state_path = expand_tilde(&env::var("AGY_STATE_PATH").unwrap_or(file_cfg.state_path));
+        let soul_path = match env::var("MADOKA_SOUL_PATH") {
+            Ok(val) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(expand_tilde(trimmed))
+                }
+            }
+            Err(_) => file_cfg
+                .soul_path
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| expand_tilde(&s)),
+        };
+        let soul_light_path = match env::var("MADOKA_SOUL_LIGHT_PATH") {
+            Ok(val) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(expand_tilde(trimmed))
+                }
+            }
+            Err(_) => file_cfg
+                .soul_light_path
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| expand_tilde(&s)),
+        };
+        let memory_dir = match env::var("MADOKA_MEMORY_DIR") {
+            Ok(val) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(expand_tilde(trimmed))
+                }
+            }
+            Err(_) => file_cfg
+                .memory_dir
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| expand_tilde(&s)),
+        };
+        let soul_refresh_turns = env::var("MADOKA_SOUL_REFRESH_TURNS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(file_cfg.soul_refresh_turns);
+        let debounce_text_ms = env::var("MADOKA_DEBOUNCE_TEXT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(file_cfg.debounce_text_ms);
+        let debounce_media_ms = env::var("MADOKA_DEBOUNCE_MEDIA_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(file_cfg.debounce_media_ms);
+        let debounce_max_ms = env::var("MADOKA_DEBOUNCE_MAX_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(file_cfg.debounce_max_ms);
+        let debounce_typing_extend_ms = env::var("MADOKA_DEBOUNCE_TYPING_EXTEND_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(file_cfg.debounce_typing_extend_ms);
+        let debounce_typing_max_ms = env::var("MADOKA_DEBOUNCE_TYPING_MAX_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(file_cfg.debounce_typing_max_ms);
+        let router_enabled = env::var("MADOKA_ROUTER_ENABLED")
+            .ok()
+            .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            })
+            .unwrap_or(file_cfg.router_enabled);
+        let router_backend = env::var("MADOKA_ROUTER_BACKEND")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(file_cfg.router_backend);
+        let router_model = env::var("MADOKA_ROUTER_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(file_cfg.router_model);
+        let router_timeout_secs = env::var("MADOKA_ROUTER_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(file_cfg.router_timeout_secs);
+        let router_api_url = env::var("MADOKA_ROUTER_API_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.router_api_url.filter(|s| !s.trim().is_empty()));
+        let router_api_key = env::var("MADOKA_ROUTER_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.router_api_key.filter(|s| !s.trim().is_empty()));
+        let side_model = env::var("MADOKA_SIDE_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.side_model.filter(|s| !s.trim().is_empty()));
+
+        let mut seen_repo_ids = HashSet::new();
+        let mut group_repos = file_cfg.group_repos;
+        for repo in &mut group_repos {
+            if !GroupRepoConfig::is_valid_id(&repo.id) {
+                return Err(format!("invalid group_repos id: {:?}", repo.id));
+            }
+            if !seen_repo_ids.insert(repo.id.clone()) {
+                return Err(format!("duplicate group_repos id: {}", repo.id));
+            }
+            let expanded = expand_tilde(&repo.path);
+            if !expanded.is_absolute() {
+                return Err(format!(
+                    "group_repos path must be absolute for {}: {:?}",
+                    repo.id, repo.path
+                ));
+            }
+            repo.path = expanded.to_string_lossy().into_owned();
+        }
+
+        let group_join_schedule_path = expand_tilde(&file_cfg.group_join_schedule_path);
+
+        Ok(Self {
+            channel_backend,
+            model_backend,
+            owner_name,
+            madoka_home,
+            state_dir,
+            scripts_dir,
+            stickers_dir,
+            life_dir,
+            agy_bin,
+            owner_cwd,
+            guest_cwd,
+            guest_home,
+            proxy_url,
+            default_model,
+            auto_compact_override,
+            owner_mode,
+            timeout_secs,
+            stream_idle_timeout_secs,
+            heartbeat_secs,
+            state_path,
+            soul_path,
+            soul_light_path,
+            memory_dir,
+            soul_refresh_turns,
+            debounce_text_ms,
+            debounce_media_ms,
+            debounce_max_ms,
+            debounce_typing_extend_ms,
+            debounce_typing_max_ms,
+            router_enabled,
+            router_backend,
+            router_model,
+            router_timeout_secs,
+            router_api_url,
+            router_api_key,
+            side_model,
+            owner_qq,
+            full_access_qq,
+            short_bubble_qq,
+            group_context_groups,
+            group_context_default_limit,
+            group_context_max_chars,
+            group_context_limits,
+            allowed_groups: file_cfg.allowed_groups.into_iter().collect(),
+            allowed_users: file_cfg.allowed_users.into_iter().collect(),
+            ignored_users,
+            group_repos,
+            group_join_schedule_path,
+            group_join_rules: file_cfg.group_join_rules,
+        })
+    }
+
+    pub fn qqscope_bin(&self) -> PathBuf {
+        self.scripts_dir.join("channels/qq/qqscope")
+    }
+
+    pub fn qqcli_bin(&self) -> PathBuf {
+        if let Ok(raw) = env::var("MADOKA_QQCLI_BIN") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return expand_tilde(trimmed);
+            }
+        }
+        let local_bin = user_home_dir().join(".local/bin/qqcli");
+        if local_bin.is_file() {
+            return local_bin;
+        }
+        self.scripts_dir.join("channels/qq/qq.py")
+    }
+
+    pub fn reposcope_bin(&self) -> PathBuf {
+        self.scripts_dir.join("core/reposcope")
+    }
+
+    pub fn webscope_bin(&self) -> PathBuf {
+        self.scripts_dir.join("core/webscope")
+    }
+
+    pub fn biliscope_bin(&self) -> PathBuf {
+        self.scripts_dir.join("core/biliscope")
+    }
+
+    pub fn progress_bin(&self) -> PathBuf {
+        self.scripts_dir.join("core/madoka-progress")
+    }
+
+    pub fn agy_net_recover_bin(&self) -> PathBuf {
+        self.scripts_dir.join("runtime/agy-net-recover.py")
+    }
+
+    pub fn memory_fts_bin(&self) -> PathBuf {
+        if let Ok(raw) = env::var("MADOKA_MEMORY_FTS_BIN") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return expand_tilde(trimmed);
+            }
+        }
+        user_home_dir().join(".agents/skills/madoka-life/scripts/memory_fts.py")
+    }
+
+    pub fn pending_requests_path(&self) -> PathBuf {
+        self.state_dir.join("pending_requests.json")
+    }
+
+    #[allow(dead_code)]
+    pub fn bg_jobs_dir(&self) -> PathBuf {
+        self.state_dir.join("bg_jobs")
+    }
+
+    #[allow(dead_code)]
+    pub fn wakeups_dir(&self) -> PathBuf {
+        self.state_dir.join("wakeups")
+    }
+
+    pub fn allowed_local_image_roots(&self) -> Vec<PathBuf> {
+        vec![
+            self.life_dir.clone(),
+            user_home_dir().join(".gemini/antigravity-cli/brain"),
+            PathBuf::from("/tmp/madoka-media"),
+        ]
+    }
+
+    pub fn runtime_tool_paths(&self) -> RuntimeToolPaths {
+        RuntimeToolPaths {
+            qqscope_bin: self.qqscope_bin(),
+            reposcope_bin: self.reposcope_bin(),
+            webscope_bin: self.webscope_bin(),
+            biliscope_bin: self.biliscope_bin(),
+            net_recover_bin: self.agy_net_recover_bin(),
+        }
+    }
+
+    pub fn is_owner(&self, user_id: i64) -> bool {
+        self.owner_qq.contains(&user_id)
+    }
+
+    pub fn has_full_access(&self, user_id: i64) -> bool {
+        self.owner_qq.contains(&user_id) || self.full_access_qq.contains(&user_id)
+    }
+
+    pub fn prefers_short_bubbles(&self, user_id: i64) -> bool {
+        self.short_bubble_qq.contains(&user_id)
+    }
+
+    pub fn group_context_limit(&self, group_id: i64) -> Option<usize> {
+        if let Some(&limit) = self.group_context_limits.get(&group_id) {
+            return (limit > 0).then_some(limit);
+        }
+        if self.group_context_groups.contains(&group_id) && self.group_context_default_limit > 0 {
+            return Some(self.group_context_default_limit);
+        }
+        None
+    }
+
+    pub fn matching_group_repos(&self, group_id: i64, group_name: Option<&str>) -> Vec<&GroupRepoConfig> {
+        self.group_repos
+            .iter()
+            .filter(|r| r.matches(group_id, group_name))
+            .collect()
+    }
+
+    pub fn guest_public_repos(&self) -> Vec<&GroupRepoConfig> {
+        self.group_repos
+            .iter()
+            .filter(|r| r.allow_all_guests)
+            .collect()
+    }
+
+    pub fn group_join_rules_need_group_name(&self) -> bool {
+        self.group_join_rules.iter().any(|r| r.uses_group_name())
+    }
+
+    pub fn explicit_group_join_rule_groups(&self) -> Vec<i64> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for rule in &self.group_join_rules {
+            if !rule.enabled {
+                continue;
+            }
+            for &gid in &rule.groups {
+                if seen.insert(gid) {
+                    out.push(gid);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn match_group_join_rule(
+        &self,
+        group_id: i64,
+        group_name: Option<&str>,
+        comment: &str,
+    ) -> Option<&GroupJoinRuleConfig> {
+        self.group_join_rules
+            .iter()
+            .find(|r| r.matches_group(group_id, group_name) && r.matches_text(comment))
+    }
+
+    pub fn is_ignored_user(&self, user_id: i64) -> bool {
+        if self.has_full_access(user_id) {
+            return false;
+        }
+        self.ignored_users.contains(&user_id)
+    }
+
+    pub fn is_allowed(&self, is_group: bool, group_id: Option<i64>, user_id: i64) -> bool {
+        if self.has_full_access(user_id) {
+            return true;
+        }
+        if self.is_ignored_user(user_id) {
+            return false;
+        }
+        if is_group {
+            if self.allowed_groups.is_empty() {
+                return true;
+            }
+            return group_id.is_some_and(|gid| self.allowed_groups.contains(&gid));
+        }
+        if self.allowed_users.is_empty() {
+            return true;
+        }
+        self.allowed_users.contains(&user_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app_config() -> AppConfig {
+        let madoka_home = PathBuf::from("/tmp/test-madoka-home");
+        let state_dir = PathBuf::from("/tmp/test-madoka-state");
+        let scripts_dir = PathBuf::from("/tmp/test-madoka/scripts");
+        AppConfig {
+            channel_backend: ChannelKind::QqOneBot,
+            model_backend: RuntimeBackend::AgyAcp,
+            owner_name: "管理员".to_string(),
+            madoka_home: madoka_home.clone(),
+            state_dir: state_dir.clone(),
+            scripts_dir,
+            stickers_dir: madoka_home.join("stickers"),
+            life_dir: madoka_home.join("life"),
+            agy_bin: PathBuf::from("/usr/local/bin/agy"),
+            owner_cwd: PathBuf::from("/tmp/workspace"),
+            guest_cwd: PathBuf::from("/tmp/workspace/empty_cwd"),
+            guest_home: None,
+            proxy_url: String::new(),
+            default_model: None,
+            auto_compact_override: None,
+            owner_mode: default_owner_mode(),
+            timeout_secs: 0,
+            stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
+            heartbeat_secs: 300,
+            state_path: state_dir.join("state.json"),
+            soul_path: None,
+            soul_light_path: None,
+            memory_dir: None,
+            soul_refresh_turns: 0,
+            debounce_text_ms: 2000,
+            debounce_media_ms: 4500,
+            debounce_max_ms: 7000,
+            debounce_typing_extend_ms: 5500,
+            debounce_typing_max_ms: 20000,
+            router_enabled: true,
+            router_backend: default_router_backend(),
+            router_model: default_router_model(),
+            router_timeout_secs: default_router_timeout_secs(),
+            router_api_url: None,
+            router_api_key: None,
+            side_model: None,
+            owner_qq: HashSet::new(),
+            full_access_qq: HashSet::new(),
+            short_bubble_qq: HashSet::new(),
+            group_context_groups: HashSet::new(),
+            group_context_default_limit: default_group_context_default_limit(),
+            group_context_max_chars: default_group_context_max_chars(),
+            group_context_limits: HashMap::new(),
+            allowed_groups: HashSet::new(),
+            allowed_users: HashSet::new(),
+            ignored_users: HashSet::new(),
+            group_repos: Vec::new(),
+            group_join_schedule_path: state_dir.join("scheduled_group_requests.json"),
+            group_join_rules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn full_access_list_grants_only_listed_and_owner() {
+        let mut cfg = test_app_config();
+        cfg.owner_qq = HashSet::from([200001]);
+        cfg.full_access_qq = HashSet::from([200001, 200002]);
+        cfg.short_bubble_qq = HashSet::from([200002]);
+        cfg.group_context_groups = HashSet::from([100001, 100002, 100003]);
+        cfg.group_context_limits = HashMap::from([(100001, 30), (100002, 0)]);
+        cfg.ignored_users = HashSet::from([200001, 3000000001]);
+
+        assert!(cfg.is_owner(200001));
+        assert!(!cfg.is_owner(200002));
+        assert!(cfg.has_full_access(200001));
+        assert!(cfg.has_full_access(200002));
+        assert!(!cfg.has_full_access(123456789));
+        // Full-access / owner users can never be accidentally ignored.
+        assert!(!cfg.is_ignored_user(200001));
+        assert!(cfg.is_allowed(true, Some(100001), 200001));
+        // Listed non-privileged users (e.g. other bots) are ignored in both group and private chats.
+        assert!(cfg.is_ignored_user(3000000001));
+        assert!(!cfg.is_allowed(true, Some(100001), 3000000001));
+        assert!(!cfg.is_allowed(false, None, 3000000001));
+        assert!(!cfg.is_ignored_user(123456789));
+        assert!(cfg.is_allowed(true, Some(100001), 123456789));
+        assert!(cfg.prefers_short_bubbles(200002));
+        assert!(!cfg.prefers_short_bubbles(200001));
+        assert_eq!(cfg.group_context_limit(100001), Some(30));
+        assert_eq!(cfg.group_context_limit(100003), Some(15));
+        assert_eq!(cfg.group_context_limit(100002), None);
+        assert_eq!(cfg.group_context_limit(100099), None);
+    }
+
+    #[test]
+    fn group_repos_match_explicit_ids_and_future_name_keywords() {
+        let repo = GroupRepoConfig {
+            id: "sample-docs".to_string(),
+            name: "Sample Docs".to_string(),
+            path: "/tmp/repos/sample-docs".to_string(),
+            groups: vec![100002, 100003],
+            group_name_keywords: vec!["openlib".to_string(), "docs".to_string()],
+            auto_pull_secs: 600,
+            allow_all_guests: true,
+            description: "docs".to_string(),
+        };
+
+        assert!(GroupRepoConfig::is_valid_id(&repo.id));
+        assert!(!GroupRepoConfig::is_valid_id("../bad"));
+        assert!(repo.matches(100002, None));
+        assert!(repo.matches(100003, Some("任意名字")));
+        assert!(repo.matches(999999999, Some("Sample OpenLib Docs 3")));
+        assert!(repo.matches(888888888, Some("OpenLib Docs Group 4")));
+        assert!(!repo.matches(100010, Some("OpenLib Ops")));
+        assert!(!repo.matches(100011, Some("General Dev Group")));
+    }
+
+    #[test]
+    fn extract_join_answer_strips_question_prefix() {
+        assert_eq!(
+            extract_join_answer("问题：站点网址\n答案：https://docs.example.org/"),
+            "https://docs.example.org/"
+        );
+        assert_eq!(
+            extract_join_answer("问题：请输入docs.example.org\r\n答案: 不知道"),
+            "不知道"
+        );
+        assert_eq!(
+            extract_join_answer("问题：暗号\n答案：第一行\n第二行"),
+            "第一行\n第二行"
+        );
+        assert_eq!(
+            extract_join_answer("  我是新人 example docs  "),
+            "我是新人 example docs"
+        );
+    }
+
+    #[test]
+    fn group_join_rules_parse_and_evaluate_generically() {
+        let toml_str = r#"
+[[group_join_rules]]
+name = "1群满员延迟拒"
+groups = [100002]
+action = "reject"
+delay_secs = 600
+reason = "已满 请加2群"
+
+[[group_join_rules]]
+name = "2群完整域名秒过"
+groups = [100003]
+contains_all = ["docs.example.org"]
+action = "approve"
+delay_secs = 0
+
+[[group_join_rules]]
+name = "2群模糊词延迟过"
+groups = [100003]
+contains_all = ["example", "docs"]
+action = "approve"
+delay_secs = 600
+
+[[group_join_rules]]
+name = "2群其余搁置"
+groups = [100003]
+action = "hold"
+
+[[group_join_rules]]
+name = "按群名和排除词匹配的通用规则"
+group_name_keywords = ["测试群"]
+contains_any = ["暗号a", "暗号b"]
+not_contains = ["广告"]
+action = "approve"
+"#;
+        let parsed: FileConfig = toml::from_str(toml_str).expect("valid toml");
+        let mut cfg = test_app_config();
+        cfg.group_join_rules = parsed.group_join_rules;
+
+        // Group 1: always reject after 600s
+        let r1 = cfg
+            .match_group_join_rule(100002, None, "问题：站点网址\n答案：https://docs.example.org/")
+            .unwrap();
+        assert_eq!(r1.action, GroupJoinAction::Reject);
+        assert_eq!(r1.delay_secs, 600);
+        assert_eq!(r1.reason, "已满 请加2群");
+
+        // Group 2: exact domain -> instant approve (case-insensitive)
+        let r2_exact = cfg
+            .match_group_join_rule(100003, None, "问题：站点网址\n答案：HTTPS://DOCS.EXAMPLE.ORG/")
+            .unwrap();
+        assert_eq!(r2_exact.action, GroupJoinAction::Approve);
+        assert_eq!(r2_exact.delay_secs, 0);
+
+        // Group 2: contains both example and docs -> approve after 600s
+        let r2_fuzzy = cfg
+            .match_group_join_rule(100003, None, "问题：站点网址\n答案：Example 的 Docs 网站")
+            .unwrap();
+        assert_eq!(r2_fuzzy.action, GroupJoinAction::Approve);
+        assert_eq!(r2_fuzzy.delay_secs, 600);
+
+        // Group 2: question mentions docs.example.org but answer does not -> hold
+        let r2_q_trap = cfg
+            .match_group_join_rule(100003, None, "问题：请填docs.example.org\n答案：不知道")
+            .unwrap();
+        assert_eq!(r2_q_trap.action, GroupJoinAction::Hold);
+
+        // Group 2: only example without docs -> hold
+        let r2_partial = cfg
+            .match_group_join_rule(100003, None, "问题：站点网址\n答案：example.com")
+            .unwrap();
+        assert_eq!(r2_partial.action, GroupJoinAction::Hold);
+
+        // Generic group name + contains_any + not_contains
+        let r_gen_ok = cfg
+            .match_group_join_rule(999, Some("我的测试群"), "答案：暗号A")
+            .unwrap();
+        assert_eq!(r_gen_ok.action, GroupJoinAction::Approve);
+        assert!(cfg
+            .match_group_join_rule(999, Some("我的测试群"), "答案：暗号A 广告")
+            .is_none());
+
+        // Unrelated group -> None
+        assert!(cfg.match_group_join_rule(100099, Some("无关群"), "hello").is_none());
+    }
+
+    #[test]
+    fn expand_tilde_resolves_home_prefix() {
+        let p = expand_tilde("~/.madoka/SOUL.md");
+        assert!(p.ends_with(".madoka/SOUL.md"));
+        assert!(!p.to_string_lossy().starts_with('~'));
+    }
+}

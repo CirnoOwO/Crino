@@ -1,0 +1,155 @@
+# Madoka Configuration Template
+#
+# Copy this file to `./madoka.toml` (gitignored) or `~/.madoka/madoka.toml`
+# and customize it for your environment.
+#
+# Privacy Separation:
+#   - Personal persona (SOUL.md / SOUL_LIGHT.md), long-term memory, stickers,
+#     and autonomous life state live in `~/.madoka` (NEVER inside this git repo).
+#   - Personal agent skills live in `~/.agents/skills` (NEVER inside this git repo).
+
+# ---------------------------------------------------------------------------
+# 1. Three-Layer Backends
+# ---------------------------------------------------------------------------
+# Consumer / IM channel adapter. Currently supported: "qq_onebot".
+# Designed for future extensions such as "telegram" or "discord".
+channel_backend = "qq_onebot"
+
+# Model / Agent runtime backend. Currently supported: "agy_acp".
+# Designed for future extensions such as "claude_acp", "openai_acp", or "http_api".
+model_backend = "agy_acp"
+
+# Display name of the bot owner in system notifications & prompts
+owner_name = "Owner"
+
+# ---------------------------------------------------------------------------
+# 2. Private Persona, Memory & Runtime Paths (all support `~/` expansion)
+# ---------------------------------------------------------------------------
+madoka_home = "~/.madoka"
+state_dir = "~/.local/state/madoka"
+# scripts_dir = "./scripts"            # Auto-detected from project root if omitted
+# stickers_dir = "~/.madoka/stickers"  # Defaults to <madoka_home>/stickers
+# life_dir = "~/.madoka/life"          # Defaults to <madoka_home>/life
+
+soul_path = "~/.madoka/SOUL.md"
+soul_light_path = "~/.madoka/SOUL_LIGHT.md"
+memory_dir = "~/.madoka/memory"
+
+# Periodically re-inject full SOUL.md after N turns in long sessions (0 = only on new session)
+soul_refresh_turns = 20
+
+# Local session registry (JSON)
+state_path = "./data/state.json"
+
+# ---------------------------------------------------------------------------
+# 3. Agent Runtime (Antigravity CLI / ACP)
+# ---------------------------------------------------------------------------
+agy_bin = "~/.local/bin/agy"
+
+# Owner workspace (full read/write tools) vs. isolated empty sandbox for guests
+owner_cwd = "~/workspace"
+guest_cwd = "./empty_cwd"
+
+# Dedicated HOME directory for guest ACP sessions (hooks + isolated auth/cache)
+guest_home = "./guest_home"
+
+# Optional HTTP/SOCKS proxy for outbound runtime traffic (leave empty to disable)
+proxy_url = ""
+
+# Optional default model override (leave commented to use runtime default)
+# default_model = "gemini-2.5-pro"
+
+# Optional auto-compact threshold passed to runtime (e.g. "0.8" or "off")
+# auto_compact_override = "0.8"
+
+# Permission mode for owner sessions ("bypass", "default", etc.)
+owner_mode = "bypass"
+
+# Timeouts & heartbeats (seconds; timeout_secs = 0 disables overall turn timeout)
+timeout_secs = 0
+stream_idle_timeout_secs = 60
+heartbeat_secs = 300
+
+# ---------------------------------------------------------------------------
+# 4. Debounce & Typing-Aware Message Aggregation (milliseconds)
+# ---------------------------------------------------------------------------
+debounce_text_ms = 2000
+debounce_media_ms = 4500
+debounce_max_ms = 7000
+debounce_typing_extend_ms = 5500
+debounce_typing_max_ms = 20000
+
+# ---------------------------------------------------------------------------
+# 5. Concurrent Turn Intent Router
+# ---------------------------------------------------------------------------
+# Classifies new messages arriving while an active turn is still running
+# into: interrupt / fork_side / fork_takeover / queue / steer.
+router_enabled = true
+router_backend = "agy"                 # "agy" or "openai_compat"
+router_model = "gemini-2.5-flash"
+router_timeout_secs = 20
+# router_api_url = "https://api.example.com/v1/chat/completions"
+# router_api_key = ""
+# side_model = "gemini-2.5-flash"
+
+# ---------------------------------------------------------------------------
+# 6. Access Control (Replace with real numeric IDs for QQ / OneBot)
+# ---------------------------------------------------------------------------
+# Owners: full tool access, admin commands, and approval notifications
+owner_qq = [123456789]
+
+# Trusted users with full tool access (optional)
+full_access_qq = []
+
+# Users who prefer compact multi-bubble responses (optional)
+short_bubble_qq = []
+
+# Optional allowlists (empty = allow all peers accepted by the channel server)
+allowed_groups = []
+allowed_users = []
+
+# Users to silently ignore (e.g., other bots to prevent reply loops)
+ignored_users = []
+
+# ---------------------------------------------------------------------------
+# 7. Group Chat Context Injection
+# ---------------------------------------------------------------------------
+# Groups where recent cached chat history is automatically injected on @mention
+group_context_groups = [100000001]
+group_context_default_limit = 15
+group_context_max_chars = 3000
+
+[group_context_limits]
+# "100000001" = 25
+
+# ---------------------------------------------------------------------------
+# 8. Read-Only Group Repository Inspection (reposcope)
+# ---------------------------------------------------------------------------
+# Expose local git repositories read-only to specific groups via `reposcope`.
+# [[group_repos]]
+# id = "my-project"
+# name = "My Open-Source Project"
+# path = "~/workspace/my-project"
+# groups = [100000001]
+# group_name_keywords = ["my-project"]
+# auto_pull_secs = 300
+# allow_all_guests = false
+# description = "Public documentation and source repository"
+
+# ---------------------------------------------------------------------------
+# 9. Automated Group Join Moderation (Optional)
+# ---------------------------------------------------------------------------
+# group_join_schedule_path = "~/.local/state/madoka/scheduled_group_requests.json"
+#
+# [[group_join_rules]]
+# name = "approve-valid-keyword"
+# enabled = true
+# groups = [100000001]
+# match_target = "answer"              # "answer" (after 答案：) or "comment"
+# case_sensitive = false
+# contains_any = ["passphrase"]
+# not_contains = ["spam"]
+# action = "approve"                   # "approve" | "reject" | "hold"
+# delay_secs = 5
+# reason = ""
+# notify_owners = true

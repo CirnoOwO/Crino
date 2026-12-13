@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Send an in-progress milestone update for the active madoka turn.
+
+Appends a JSONL record to MADOKA_PROGRESS_FILE (injected by madoka only for
+full-access turns). The running madoka daemon forwards it to the current QQ
+chat and resets the 5-minute heartbeat timer.
+"""
+
+import json
+import os
+import sys
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(
+            "Usage: madoka-progress \"<进度消息（纯文本，末尾请说明仍在继续处理）>\"",
+            file=sys.stderr,
+        )
+        return 0 if len(sys.argv) >= 2 else 2
+
+    text = " ".join(sys.argv[1:]).strip()
+    if not text:
+        print("Error: progress message cannot be empty", file=sys.stderr)
+        return 1
+
+    progress_file = os.environ.get("MADOKA_PROGRESS_FILE", "").strip()
+    if not progress_file:
+        print(
+            "Error: MADOKA_PROGRESS_FILE is not set (only available inside an active madoka turn)",
+            file=sys.stderr,
+        )
+        return 1
+
+    payload = json.dumps({"text": text}, ensure_ascii=False) + "\n"
+    with open(progress_file, "a", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+    print("Progress update queued (5-minute heartbeat reset).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

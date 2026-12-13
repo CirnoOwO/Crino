@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Read-only, account-isolated Bilibili CLI wrapper for madoka Guest sessions.
+
+Exposes only public read-only commands (`video`, `audio`, `search`, `user`,
+`user-videos`, `hot`, `rank`) backed by `~/.local/bin/bili`. Never exposes
+account-mutating (`like`, `coin`, `triple`, `dynamic-post`, `unfollow`) or
+personal-data (`whoami`, `status`, `history`, `favorites`, `feed`, `login`)
+commands, and confines `audio` downloads strictly to the turn's ephemeral
+`--media-dir` under `/tmp/madoka-media/` with duration, size, and per-turn caps.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+from typing import Any, Dict, List, Sequence, Tuple
+
+REAL_HOME = os.environ.get("MADOKA_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir
+BILI_BIN = os.environ.get("MADOKA_BILI_BIN") or os.path.join(REAL_HOME, ".local", "bin", "bili")
+MEDIA_PARENT_REAL = os.path.realpath("/tmp/madoka-media")
+
+BVID_RE = re.compile(r"^BV[0-9A-Za-z]{6,20}$")
+AVID_RE = re.compile(r"^av[0-9]{1,15}$", re.IGNORECASE)
+ALLOWED_BILI_HOSTS = ("bilibili.com", "b23.tv")
+AUDIO_EXTS = (".m4a", ".mp3", ".wav", ".aac", ".opus", ".ogg", ".flac")
+
+MAX_OUTPUT_CHARS = 18000
+MAX_AUDIO_DURATION_SECS = 1200  # 20 minutes
+MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 25 MiB
+MAX_AUDIO_DOWNLOADS_PER_TURN = 2
+CMD_TIMEOUT_SECS = 45
+AUDIO_TIMEOUT_SECS = 90
+
+
+def _clean_env() -> Dict[str, str]:
+    return {
+        "PATH": f"{os.path.join(REAL_HOME, '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": REAL_HOME,
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "NO_PROXY": "*",
+    }
+
+
+def _to_int(val: Any) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def validate_media_dir(raw_dir: str) -> str:
+    if not raw_dir or "\x00" in raw_dir or ".." in raw_dir.split("/"):
+        raise ValueError(f"非法 media-dir: {raw_dir!r}")
+    real = os.path.realpath(raw_dir)
+    if real == MEDIA_PARENT_REAL or not real.startswith(MEDIA_PARENT_REAL + os.sep):
+        raise ValueError(f"media-dir 必须位于 /tmp/madoka-media/ 子目录内: {raw_dir!r}")
+    rel = real[len(MEDIA_PARENT_REAL) + 1 :]
+    if "/" in rel or not rel:
+        raise ValueError(f"media-dir 必须是单层会话目录: {raw_dir!r}")
+    return raw_dir.rstrip("/")
+
+
+def validate_video_target(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s or s.startswith("-") or any(c in s for c in ("\r", "\n", "\x00")):
+        raise ValueError(f"非法视频标识或链接: {raw!r}")
+    if BVID_RE.match(s) or AVID_RE.match(s):
+        return s
+    parsed = urllib.parse.urlparse(s)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"仅支持 BV/av 号或 bilibili.com / b23.tv 链接: {raw!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("链接不允许携带内嵌凭据")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("链接缺少主机名")
+    allowed = any(host == h or host.endswith("." + h) for h in ALLOWED_BILI_HOSTS)
+    if not allowed:
+        raise ValueError(f"仅允许 bilibili.com / b23.tv 域名，拒绝: {host}")
+    return s
+
+
+def validate_query_arg(raw: str, label: str) -> str:
+    s = (raw or "").strip()
+    if not s or any(c in s for c in ("\r", "\n", "\x00")):
+        raise ValueError(f"{label}不能为空或包含控制字符")
+    if len(s) > 120:
+        raise ValueError(f"{label}过长（最多 120 字符）")
+    return s
+
+
+def _run_bili(args: List[str], timeout: int = CMD_TIMEOUT_SECS) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            [BILI_BIN] + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_clean_env(),
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            args=[BILI_BIN] + args,
+            returncode=124,
+            stdout="",
+            stderr=f"bili 执行超时（>{timeout}s）\n",
+        )
+
+
+def _emit_truncated(proc: subprocess.CompletedProcess) -> int:
+    out = proc.stdout or ""
+    err = proc.stderr or ""
+    if len(out) > MAX_OUTPUT_CHARS:
+        out = out[:MAX_OUTPUT_CHARS] + f"\n... [输出已截断，原长 {len(proc.stdout)} 字符]\n"
+    if out:
+        sys.stdout.write(out)
+    if err:
+        sys.stderr.write(err)
+    return proc.returncode
+
+
+def _load_audio_turn_count(media_dir: str) -> int:
+    state_path = os.path.join(media_dir, ".bili_audio_state.json")
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return max(0, _to_int(data.get("count")))
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return 0
+
+
+def _save_audio_turn_count(media_dir: str, count: int) -> None:
+    state_path = os.path.join(media_dir, ".bili_audio_state.json")
+    try:
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump({"count": count}, f)
+        os.chmod(state_path, 0o600)
+    except OSError:
+        pass
+
+
+def handle_video(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="biliscope video", add_help=True)
+    p.add_argument("target")
+    p.add_argument("-s", "--subtitle", action="store_true")
+    p.add_argument("-st", "--subtitle-timeline", action="store_true")
+    p.add_argument("-c", "--comments", action="store_true")
+    p.add_argument("--ai", action="store_true")
+    p.add_argument("-r", "--related", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--yaml", action="store_true")
+    args = p.parse_args(argv)
+
+    try:
+        target = validate_video_target(args.target)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    cli: List[str] = ["video"]
+    if args.subtitle:
+        cli.append("--subtitle")
+    if args.subtitle_timeline:
+        cli.append("--subtitle-timeline")
+    if args.comments:
+        cli.append("--comments")
+    if args.ai:
+        cli.append("--ai")
+    if args.related:
+        cli.append("--related")
+    if args.json:
+        cli.append("--json")
+    elif args.yaml:
+        cli.append("--yaml")
+    cli.extend(["--", target])
+    return _emit_truncated(_run_bili(cli))
+
+
+def handle_audio(media_dir: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="biliscope audio", add_help=True)
+    p.add_argument("target")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    try:
+        target = validate_video_target(args.target)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    used = _load_audio_turn_count(media_dir)
+    if used >= MAX_AUDIO_DOWNLOADS_PER_TURN:
+        sys.stderr.write(
+            f"本轮 B 站音频下载已达上限（最多 {MAX_AUDIO_DOWNLOADS_PER_TURN} 个视频），请先基于已获取内容回答\n"
+        )
+        return 1
+
+    # 1) Inspect metadata first to enforce duration cap before downloading
+    meta_proc = _run_bili(["video", "--json", "--", target], timeout=CMD_TIMEOUT_SECS)
+    bvid = ""
+    title = ""
+    duration_secs = 0
+    duration_str = ""
+    if meta_proc.returncode == 0 and meta_proc.stdout.strip():
+        try:
+            meta = json.loads(meta_proc.stdout)
+            vinfo = (meta.get("data") or {}).get("video") or {}
+            bvid = str(vinfo.get("bvid") or "").strip()
+            title = str(vinfo.get("title") or "").strip()
+            duration_secs = _to_int(vinfo.get("duration_seconds"))
+            duration_str = str(vinfo.get("duration") or "").strip()
+        except json.JSONDecodeError:
+            pass
+    if duration_secs > MAX_AUDIO_DURATION_SECS:
+        mins = MAX_AUDIO_DURATION_SECS // 60
+        sys.stderr.write(
+            f"视频时长 {duration_str or f'{duration_secs}s'} 超过访客单次音频收听上限（{mins} 分钟），请改用 video --subtitle / --ai / --comments 查看摘要\n"
+        )
+        return 1
+
+    # 2) Download full audio (--no-split) into isolated turn media_dir/bili/
+    bili_root = os.path.join(media_dir, "bili")
+    tmp_sub = os.path.join(bili_root, f"dl-{used + 1}")
+    os.makedirs(tmp_sub, mode=0o755, exist_ok=True)
+    os.chmod(bili_root, 0o755)
+    os.chmod(tmp_sub, 0o755)
+
+    dl_proc = _run_bili(
+        ["audio", "--no-split", "-o", tmp_sub, "--", target],
+        timeout=AUDIO_TIMEOUT_SECS,
+    )
+    if dl_proc.returncode != 0:
+        shutil.rmtree(tmp_sub, ignore_errors=True)
+        err = (dl_proc.stderr or dl_proc.stdout or "").strip() or "下载视频音频失败"
+        sys.stderr.write(f"{err}\n")
+        return dl_proc.returncode or 1
+
+    found_file = ""
+    for name in sorted(os.listdir(tmp_sub)):
+        cand = os.path.join(tmp_sub, name)
+        if os.path.isfile(cand) and name.lower().endswith(AUDIO_EXTS):
+            found_file = cand
+            break
+
+    if not found_file:
+        shutil.rmtree(tmp_sub, ignore_errors=True)
+        sys.stderr.write("未找到下载后的音频文件\n")
+        return 1
+
+    size = os.path.getsize(found_file)
+    if size <= 0 or size > MAX_AUDIO_BYTES:
+        shutil.rmtree(tmp_sub, ignore_errors=True)
+        mb = MAX_AUDIO_BYTES / (1024 * 1024)
+        sys.stderr.write(f"音频文件大小异常或超过上限（{mb:.0f} MB），已清理\n")
+        return 1
+
+    ext = os.path.splitext(found_file)[1].lower() or ".m4a"
+    safe_stem = bvid if BVID_RE.match(bvid) else f"audio-{used + 1}"
+    dest = os.path.join(bili_root, f"{safe_stem}{ext}")
+    if os.path.exists(dest):
+        dest = os.path.join(bili_root, f"{safe_stem}-{used + 1}{ext}")
+    shutil.move(found_file, dest)
+    shutil.rmtree(tmp_sub, ignore_errors=True)
+    os.chmod(dest, 0o444)
+    _save_audio_turn_count(media_dir, used + 1)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "bvid": bvid or target,
+                    "title": title,
+                    "duration": duration_str,
+                    "duration_seconds": duration_secs,
+                    "bytes": size,
+                    "path": dest,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    mb_val = size / (1024 * 1024)
+    meta_desc = f"时长 {duration_str}，" if duration_str else ""
+    title_desc = f"标题：{title} | " if title else ""
+    print(f"{dest} ({title_desc}{meta_desc}大小 {mb_val:.1f} MB，请调用 read_file 直接收听内容)")
+    return 0
+
+
+def handle_search(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="biliscope search", add_help=True)
+    p.add_argument("keyword")
+    p.add_argument("--type", choices=["video", "user"], default="video")
+    p.add_argument("--page", type=int, default=1)
+    p.add_argument("-n", "--max", dest="max_items", type=int, default=10)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--yaml", action="store_true")
+    args = p.parse_args(argv)
+
+    try:
+        kw = validate_query_arg(args.keyword, "搜索关键词")
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    page = max(1, min(5, args.page))
+    max_items = max(1, min(20, args.max_items))
+    cli: List[str] = ["search", "--type", args.type, "--page", str(page), "--max", str(max_items)]
+    if args.json:
+        cli.append("--json")
+    elif args.yaml:
+        cli.append("--yaml")
+    cli.extend(["--", kw])
+    return _emit_truncated(_run_bili(cli))
+
+
+def handle_user(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="biliscope user", add_help=True)
+    p.add_argument("target")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--yaml", action="store_true")
+    args = p.parse_args(argv)
+
+    try:
+        target = validate_query_arg(args.target, "UP 主标识")
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    cli: List[str] = ["user"]
+    if args.json:
+        cli.append("--json")
+    elif args.yaml:
+        cli.append("--yaml")
+    cli.extend(["--", target])
+    return _emit_truncated(_run_bili(cli))
+
+
+def handle_user_videos(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="biliscope user-videos", add_help=True)
+    p.add_argument("target")
+    p.add_argument("-n", "--max", dest="max_items", type=int, default=10)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--yaml", action="store_true")
+    args = p.parse_args(argv)
+
+    try:
+        target = validate_query_arg(args.target, "UP 主标识")
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    max_items = max(1, min(20, args.max_items))
+    cli: List[str] = ["user-videos", "--max", str(max_items)]
+    if args.json:
+        cli.append("--json")
+    elif args.yaml:
+        cli.append("--yaml")
+    cli.extend(["--", target])
+    return _emit_truncated(_run_bili(cli))
+
+
+def handle_hot(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="biliscope hot", add_help=True)
+    p.add_argument("-p", "--page", type=int, default=1)
+    p.add_argument("-n", "--max", dest="max_items", type=int, default=10)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--yaml", action="store_true")
+    args = p.parse_args(argv)
+
+    page = max(1, min(5, args.page))
+    max_items = max(1, min(20, args.max_items))
+    cli: List[str] = ["hot", "--page", str(page), "--max", str(max_items)]
+    if args.json:
+        cli.append("--json")
+    elif args.yaml:
+        cli.append("--yaml")
+    return _emit_truncated(_run_bili(cli))
+
+
+def handle_rank(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="biliscope rank", add_help=True)
+    p.add_argument("--day", choices=["3", "7"], default="3")
+    p.add_argument("-n", "--max", dest="max_items", type=int, default=10)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--yaml", action="store_true")
+    args = p.parse_args(argv)
+
+    max_items = max(1, min(20, args.max_items))
+    cli: List[str] = ["rank", "--day", args.day, "--max", str(max_items)]
+    if args.json:
+        cli.append("--json")
+    elif args.yaml:
+        cli.append("--yaml")
+    return _emit_truncated(_run_bili(cli))
+
+
+def run_self_test() -> int:
+    import tempfile
+
+    # 1. Media dir validation
+    os.makedirs(MEDIA_PARENT_REAL, exist_ok=True)
+    good_dir = tempfile.mkdtemp(prefix="selftest-bili-", dir="/tmp/madoka-media")
+    bad_dir = tempfile.mkdtemp(prefix="other-", dir="/tmp")
+    try:
+        assert validate_media_dir(good_dir) == good_dir.rstrip("/")
+        for bad_path in (bad_dir, "/tmp/madoka-media", REAL_HOME, good_dir + "/../etc"):
+            try:
+                validate_media_dir(bad_path)
+                raise AssertionError(f"Expected ValueError for {bad_path!r}")
+            except ValueError:
+                pass
+
+        # 2. Target validation
+        for ok_t in (
+            "BV19KCEzAEcv",
+            "av170001",
+            "https://www.bilibili.com/video/BV19KCEzAEcv/",
+            "https://b23.tv/abc123",
+        ):
+            assert validate_video_target(ok_t) == ok_t
+        for bad_t in (
+            "",
+            "-o",
+            "--help",
+            "http://127.0.0.1/video/BV19KCEzAEcv",
+            "https://evil.com/video/BV19KCEzAEcv",
+            "file:///etc/passwd",
+        ):
+            try:
+                validate_video_target(bad_t)
+                raise AssertionError(f"Expected ValueError for {bad_t!r}")
+            except ValueError:
+                pass
+
+        # 3. Disallowed mutating/personal subcommands rejected
+        for forbidden in ("login", "logout", "whoami", "status", "like", "coin", "triple", "history", "favorites", "dynamic-post"):
+            proc = subprocess.run(
+                [sys.executable, __file__, "--media-dir", good_dir, forbidden],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert proc.returncode != 0, f"Expected failure for {forbidden}"
+
+        # 4. Audio per-turn cap enforced
+        _save_audio_turn_count(good_dir, MAX_AUDIO_DOWNLOADS_PER_TURN)
+        assert _load_audio_turn_count(good_dir) == MAX_AUDIO_DOWNLOADS_PER_TURN
+        proc_cap = subprocess.run(
+            [sys.executable, __file__, "--media-dir", good_dir, "audio", "BV19KCEzAEcv"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_cap.returncode != 0
+        assert "上限" in proc_cap.stderr
+    finally:
+        shutil.rmtree(good_dir, ignore_errors=True)
+        shutil.rmtree(bad_dir, ignore_errors=True)
+
+    print("BILISCOPE_SELF_TEST_PASS")
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) == 2 and argv[1] == "--self-test":
+        return run_self_test()
+
+    if len(argv) < 4 or argv[1] != "--media-dir":
+        sys.stderr.write(
+            "用法: biliscope --media-dir <DIR> <video|audio|search|user|user-videos|hot|rank> [args...]\n"
+        )
+        return 2
+
+    try:
+        media_dir = validate_media_dir(argv[2])
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    subcmd = argv[3]
+    rest = list(argv[4:])
+
+    if subcmd == "video":
+        return handle_video(rest)
+    if subcmd == "audio":
+        return handle_audio(media_dir, rest)
+    if subcmd == "search":
+        return handle_search(rest)
+    if subcmd == "user":
+        return handle_user(rest)
+    if subcmd == "user-videos":
+        return handle_user_videos(rest)
+    if subcmd == "hot":
+        return handle_hot(rest)
+    if subcmd == "rank":
+        return handle_rank(rest)
+
+    sys.stderr.write(f"不允许的子命令: {subcmd}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

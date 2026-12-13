@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Generic detached multi-worker background job runner for Madoka (madoka-bg).
+
+Spawns a fan-out group of independent `agy` worker processes inside an isolated
+transient launchd job so background work:
+  1. Never occupies Madoka's foreground QQ chat thread/lock.
+  2. Survives main bot service restarts / reincarnations.
+  3. Tracks live per-task state atomically in ~/.local/state/madoka/bg_jobs/<job_id>/job.json.
+  4. Waits until ALL workers finish (join barrier), then atomically drops a wakeup event
+     into ~/.local/state/madoka/wakeups/<job_id>.json so Madoka's main chat session is
+     natively woken up to synthesize and report the final result.
+"""
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import json
+import os
+import plistlib
+import pwd
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+UTC8 = dt.timezone(dt.timedelta(hours=8))
+REAL_HOME = Path(os.environ.get("MADOKA_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+STATE_DIR = Path(os.environ.get("MADOKA_STATE_DIR", str(REAL_HOME / ".local" / "state" / "madoka")))
+JOBS_DIR = STATE_DIR / "bg_jobs"
+WAKEUPS_DIR = STATE_DIR / "wakeups"
+AGY_BIN = os.environ.get("AGY_BIN", str(REAL_HOME / ".local" / "bin" / "agy"))
+DEFAULT_CWD = os.environ.get("AGY_OWNER_CWD", str(PROJECT_ROOT.parent))
+LABEL_PREFIX = os.environ.get("MADOKA_BG_LABEL_PREFIX", "com.madoka.bg")
+
+
+def _detect_default_owner_qq() -> int:
+    for key in ("MADOKA_OWNER_QQ", "AGY_OWNER_QQ"):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            first = raw.split(",")[0].strip()
+            if first.isdigit():
+                return int(first)
+    kovi_conf = Path(os.environ.get("KOVI_CONF_PATH", str(PROJECT_ROOT / "kovi.conf.toml")))
+    if kovi_conf.is_file():
+        m = re.search(r"^\s*main_admin\s*=\s*(\d+)", kovi_conf.read_text(encoding="utf-8", errors="ignore"), re.M)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+DEFAULT_OWNER_QQ = _detect_default_owner_qq()
+PROXY_URL = os.environ.get("AGY_PROXY_URL", os.environ.get("HTTPS_PROXY", ""))
+NO_PROXY = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"
+
+_STATE_LOCK = threading.Lock()
+
+
+def now_iso() -> str:
+    return dt.datetime.now(UTC8).replace(microsecond=0).isoformat()
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
+def load_job(job_id: str) -> Dict[str, Any]:
+    p = JOBS_DIR / job_id / "job.json"
+    if not p.is_file():
+        raise SystemExit(f"Job not found: {job_id}")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def save_job(job_id: str, data: Dict[str, Any]) -> None:
+    with _STATE_LOCK:
+        atomic_write_json(JOBS_DIR / job_id / "job.json", data)
+
+
+def clean_worker_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MADOKA_PROGRESS_FILE"):
+        env.pop(k, None)
+    env["HOME"] = str(REAL_HOME)
+    env["PATH"] = f"{REAL_HOME / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if PROXY_URL:
+        env["HTTP_PROXY"] = PROXY_URL
+        env["HTTPS_PROXY"] = PROXY_URL
+    env["NO_PROXY"] = NO_PROXY
+    env["TZ"] = "Asia/Shanghai"
+    return env
+
+
+def launch_via_launchd(job_id: str, job_dir: Path) -> str:
+    uid = os.getuid()
+    label = f"{LABEL_PREFIX}.{job_id}"
+    plist_path = job_dir / "launchd.plist"
+    sup_log = job_dir / "supervisor.log"
+    env_vars = {
+        "HOME": str(REAL_HOME),
+        "PATH": f"{REAL_HOME / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "NO_PROXY": NO_PROXY,
+        "TZ": "Asia/Shanghai",
+    }
+    if PROXY_URL:
+        env_vars["HTTP_PROXY"] = PROXY_URL
+        env_vars["HTTPS_PROXY"] = PROXY_URL
+    plist_data = {
+        "Label": label,
+        "ProgramArguments": [
+            "/usr/bin/python3",
+            str(Path(__file__).resolve()),
+            "_supervise",
+            job_id,
+        ],
+        "EnvironmentVariables": env_vars,
+        "RunAtLoad": True,
+        "KeepAlive": False,
+        "StandardOutPath": str(sup_log),
+        "StandardErrorPath": str(sup_log),
+        "WorkingDirectory": DEFAULT_CWD,
+    }
+    with plist_path.open("wb") as f:
+        plistlib.dump(plist_data, f)
+
+    subprocess.run(
+        ["launchctl", "bootout", f"gui/{uid}/{label}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    res = subprocess.run(
+        ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"launchctl bootstrap failed: {res.stderr.strip()}")
+    return label
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    WAKEUPS_DIR.mkdir(parents=True, exist_ok=True)
+
+    spec_raw = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    raw_tasks = spec_raw["tasks"] if isinstance(spec_raw, dict) else spec_raw
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise SystemExit("Spec must contain a non-empty list of tasks.")
+
+    stamp = dt.datetime.now(UTC8).strftime("%Y%m%d-%H%M%S")
+    job_id = f"bg-{stamp}-{secrets.token_hex(2)}"
+    job_dir = JOBS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    notify_qq = args.notify_qq if args.notify_qq is not None else DEFAULT_OWNER_QQ
+    notify_group = args.notify_group
+    if args.chat_key:
+        chat_key = args.chat_key
+    elif notify_group is not None:
+        chat_key = f"owner:group:{notify_group}"
+    else:
+        chat_key = f"owner:private:{notify_qq}"
+
+    tasks: List[Dict[str, Any]] = []
+    for idx, t in enumerate(raw_tasks):
+        if not isinstance(t, dict) or not t.get("prompt"):
+            raise SystemExit(f"Task #{idx} must be an object with a non-empty 'prompt'.")
+        tasks.append(
+            {
+                "idx": idx,
+                "name": str(t.get("name") or f"task-{idx + 1}"),
+                "prompt": str(t["prompt"]),
+                "cwd": str(t.get("cwd") or args.cwd or DEFAULT_CWD),
+                "model": t.get("model") or args.model or None,
+                "timeout_secs": int(t.get("timeout_secs") or args.timeout_secs),
+                "status": "pending",
+                "pid": None,
+                "conversation_id": None,
+                "started_at": None,
+                "finished_at": None,
+                "elapsed_secs": None,
+                "exit_code": None,
+                "summary": None,
+                "error": None,
+            }
+        )
+
+    concurrency = max(1, min(int(args.concurrency), len(tasks)))
+    job = {
+        "id": job_id,
+        "title": args.title,
+        "created_at": now_iso(),
+        "started_at": None,
+        "finished_at": None,
+        "status": "queued",
+        "concurrency": concurrency,
+        "chat_key": chat_key,
+        "target_qq": notify_qq,
+        "group_id": notify_group,
+        "launchd_label": f"{LABEL_PREFIX}.{job_id}",
+        "supervisor_pid": None,
+        "wakeup_instructions": args.wakeup_instructions or "",
+        "tasks": tasks,
+    }
+    atomic_write_json(job_dir / "job.json", job)
+
+    if args.no_launchd:
+        proc = subprocess.Popen(
+            ["/usr/bin/python3", str(Path(__file__).resolve()), "_supervise", job_id],
+            cwd=DEFAULT_CWD,
+            stdin=subprocess.DEVNULL,
+            stdout=(job_dir / "supervisor.log").open("ab"),
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            env=clean_worker_env(),
+        )
+        job["launchd_label"] = None
+        job["supervisor_pid"] = proc.pid
+        atomic_write_json(job_dir / "job.json", job)
+    else:
+        launch_via_launchd(job_id, job_dir)
+
+    print(
+        json.dumps(
+            {
+                "started": True,
+                "job_id": job_id,
+                "title": args.title,
+                "task_count": len(tasks),
+                "concurrency": concurrency,
+                "chat_key": chat_key,
+                "job_dir": str(job_dir),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def parse_agy_json(raw_stdout: str) -> Dict[str, Any]:
+    text = raw_stdout.strip()
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        for line in reversed(text.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    return json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+        return {"response": text[-2000:]}
+
+
+def run_single_task(job_id: str, job: Dict[str, Any], idx: int) -> None:
+    job_dir = JOBS_DIR / job_id
+    task = job["tasks"][idx]
+    out_path = job_dir / f"task_{idx:02d}.out"
+    err_path = job_dir / f"task_{idx:02d}.err"
+
+    cmd = [
+        AGY_BIN,
+        "-p",
+        task["prompt"],
+        "--output-format",
+        "json",
+        "--dangerously-skip-permissions",
+    ]
+    if task.get("model"):
+        cmd.extend(["--model", str(task["model"])])
+
+    t0 = time.monotonic()
+    with _STATE_LOCK:
+        task["status"] = "running"
+        task["started_at"] = now_iso()
+        atomic_write_json(job_dir / "job.json", job)
+
+    print(f"[{now_iso()}] [task {idx} {task['name']}] starting...", flush=True)
+    proc = None
+    try:
+        with out_path.open("wb") as fout, err_path.open("wb") as ferr:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=task["cwd"],
+                stdin=subprocess.DEVNULL,
+                stdout=fout,
+                stderr=ferr,
+                env=clean_worker_env(),
+                start_new_session=True,
+            )
+            with _STATE_LOCK:
+                task["pid"] = proc.pid
+                atomic_write_json(job_dir / "job.json", job)
+            try:
+                rc = proc.wait(timeout=int(task["timeout_secs"]))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                elapsed = round(time.monotonic() - t0, 1)
+                with _STATE_LOCK:
+                    task["status"] = "failed"
+                    task["exit_code"] = -1
+                    task["elapsed_secs"] = elapsed
+                    task["finished_at"] = now_iso()
+                    task["error"] = f"Timed out after {task['timeout_secs']}s"
+                    atomic_write_json(job_dir / "job.json", job)
+                print(f"[{now_iso()}] [task {idx} {task['name']}] TIMEOUT ({elapsed}s)", flush=True)
+                return
+
+        elapsed = round(time.monotonic() - t0, 1)
+        raw_out = out_path.read_text(encoding="utf-8", errors="replace")
+        raw_err = err_path.read_text(encoding="utf-8", errors="replace")
+        parsed = parse_agy_json(raw_out)
+        resp_text = str(parsed.get("response") or "").strip()
+        conv_id = parsed.get("conversation_id")
+
+        with _STATE_LOCK:
+            task["exit_code"] = rc
+            task["elapsed_secs"] = elapsed
+            task["finished_at"] = now_iso()
+            task["conversation_id"] = conv_id
+            task["summary"] = resp_text[:3000] if resp_text else None
+            if rc == 0 and str(parsed.get("status", "SUCCESS")).upper() != "ERROR":
+                task["status"] = "done"
+            else:
+                task["status"] = "failed"
+                task["error"] = (raw_err.strip() or resp_text or f"exit code {rc}")[:800]
+            atomic_write_json(job_dir / "job.json", job)
+        print(
+            f"[{now_iso()}] [task {idx} {task['name']}] finished status={task['status']} rc={rc} elapsed={elapsed}s",
+            flush=True,
+        )
+    except Exception as exc:
+        elapsed = round(time.monotonic() - t0, 1)
+        with _STATE_LOCK:
+            task["status"] = "failed"
+            task["elapsed_secs"] = elapsed
+            task["finished_at"] = now_iso()
+            task["error"] = str(exc)[:800]
+            atomic_write_json(job_dir / "job.json", job)
+        print(f"[{now_iso()}] [task {idx} {task['name']}] EXCEPTION: {exc}", flush=True)
+
+
+def build_wakeup_prompt(job: Dict[str, Any], job_dir: Path) -> str:
+    done_cnt = sum(1 for t in job["tasks"] if t["status"] == "done")
+    total = len(job["tasks"])
+    lines = [
+        f"[后台多线程任务组全部完成通知]",
+        f"任务组 ID：{job['id']}",
+        f"任务标题：{job['title']}",
+        f"完成情况：{done_cnt}/{total} 个子任务正常完成（整体状态：{job['status']}）",
+        f"开始时间：{job.get('started_at')} | 结束时间：{job.get('finished_at')}",
+        f"状态详情文件：{job_dir / 'job.json'}",
+        "",
+        "各子任务结果摘要：",
+    ]
+    for t in job["tasks"]:
+        lines.append(
+            f"--- 子任务 {t['idx'] + 1}: {t['name']} | 状态={t['status']} | 耗时={t.get('elapsed_secs')}s ---"
+        )
+        if t.get("summary"):
+            lines.append(t["summary"][:1200])
+        elif t.get("error"):
+            lines.append(f"错误：{t['error'][:500]}")
+        else:
+            lines.append("（无文本摘要，可查看日志文件）")
+        lines.append("")
+    if job.get("wakeup_instructions"):
+        lines.append("附加整理要求：")
+        lines.append(job["wakeup_instructions"])
+        lines.append("")
+    lines.append(
+        "请用你自己的自然口语（纯文本、禁止Markdown、尽量不用句号结尾、自然拆成2~4条短气泡）把这批后台任务的最终汇总结果告诉管理员，同时把值得记录的重要成果顺手记入你的记忆文件。"
+    )
+    return "\n".join(lines)
+
+
+def cmd_supervise(args: argparse.Namespace) -> int:
+    job_id = args.job_id
+    job_dir = JOBS_DIR / job_id
+    job = load_job(job_id)
+
+    job["status"] = "running"
+    job["started_at"] = now_iso()
+    job["supervisor_pid"] = os.getpid()
+    save_job(job_id, job)
+    print(
+        f"[{now_iso()}] [madoka-bg] supervising {job_id} ({job['title']}) "
+        f"tasks={len(job['tasks'])} concurrency={job['concurrency']} pid={os.getpid()}",
+        flush=True,
+    )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=int(job["concurrency"])) as pool:
+        futs = [pool.submit(run_single_task, job_id, job, i) for i in range(len(job["tasks"]))]
+        concurrent.futures.wait(futs)
+
+    all_ok = all(t["status"] == "done" for t in job["tasks"])
+    any_ok = any(t["status"] == "done" for t in job["tasks"])
+    job["status"] = "done" if all_ok else ("partial" if any_ok else "failed")
+    job["finished_at"] = now_iso()
+    save_job(job_id, job)
+
+    WAKEUPS_DIR.mkdir(parents=True, exist_ok=True)
+    wakeup_event = {
+        "id": job_id,
+        "chat_key": job["chat_key"],
+        "target_qq": job.get("target_qq"),
+        "group_id": job.get("group_id"),
+        "source": "madoka-bg",
+        "title": job["title"],
+        "prompt": build_wakeup_prompt(job, job_dir),
+    }
+    atomic_write_json(WAKEUPS_DIR / f"{job_id}.json", wakeup_event)
+    print(
+        f"[{now_iso()}] [madoka-bg] job {job_id} finished status={job['status']}, wakeup dropped!",
+        flush=True,
+    )
+    return 0
+
+
+def cmd_list(_args: argparse.Namespace) -> int:
+    if not JOBS_DIR.is_dir():
+        print("No background jobs found.")
+        return 0
+    jobs = []
+    for entry in JOBS_DIR.iterdir():
+        p = entry / "job.json"
+        if p.is_file():
+            try:
+                jobs.append(json.loads(p.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+    jobs.sort(key=lambda j: (j.get("created_at") or "", j.get("id") or ""), reverse=True)
+    if not jobs:
+        print("No background jobs found.")
+        return 0
+    for j in jobs[:15]:
+        tasks = j.get("tasks") or []
+        done = sum(1 for t in tasks if t.get("status") == "done")
+        running = sum(1 for t in tasks if t.get("status") == "running")
+        failed = sum(1 for t in tasks if t.get("status") == "failed")
+        print(
+            f"{j['id']} | {j['status']:8s} | done={done} run={running} fail={failed}/{len(tasks)} | {j['title']}"
+        )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    job = load_job(args.job_id)
+    print(f"Job: {job['id']} | {job['title']} | status={job['status']}")
+    print(f"Created: {job.get('created_at')} | Started: {job.get('started_at')} | Finished: {job.get('finished_at')}")
+    print(f"Concurrency: {job.get('concurrency')} | Supervisor PID: {job.get('supervisor_pid')}")
+    for t in job["tasks"]:
+        print(
+            f"  [{t['idx']}] {t['name']} | status={t['status']} | pid={t.get('pid')} | elapsed={t.get('elapsed_secs')}s"
+        )
+        if t.get("error"):
+            print(f"      error: {t['error'][:200]}")
+        elif t.get("summary"):
+            first_line = t["summary"].splitlines()[0][:180]
+            print(f"      summary: {first_line}")
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    job = load_job(args.job_id)
+    for t in job["tasks"]:
+        pid = t.get("pid")
+        if pid and t.get("status") == "running":
+            try:
+                os.killpg(int(pid), signal.SIGTERM)
+            except OSError:
+                try:
+                    os.kill(int(pid), signal.SIGTERM)
+                except OSError:
+                    pass
+            t["status"] = "cancelled"
+            t["finished_at"] = now_iso()
+    sup_pid = job.get("supervisor_pid")
+    if sup_pid:
+        try:
+            os.kill(int(sup_pid), signal.SIGTERM)
+        except OSError:
+            pass
+    label = job.get("launchd_label")
+    if label:
+        subprocess.run(
+            ["launchctl", "bootout", f"gui/{os.getuid()}/{label}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    job["status"] = "cancelled"
+    job["finished_at"] = now_iso()
+    save_job(args.job_id, job)
+    print(f"Cancelled {args.job_id}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="madoka-bg")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_start = sub.add_parser("start", help="Start a detached background multi-worker job group")
+    p_start.add_argument("--title", required=True)
+    p_start.add_argument("--spec", required=True, help="Path to JSON task spec file")
+    p_start.add_argument("--concurrency", type=int, default=5)
+    p_start.add_argument("--timeout-secs", type=int, default=7200)
+    p_start.add_argument("--model", default=None)
+    p_start.add_argument("--cwd", default=DEFAULT_CWD)
+    p_start.add_argument("--notify-qq", type=int, default=DEFAULT_OWNER_QQ)
+    p_start.add_argument("--notify-group", type=int, default=None)
+    p_start.add_argument("--chat-key", default=None)
+    p_start.add_argument("--wakeup-instructions", default="")
+    p_start.add_argument("--no-launchd", action="store_true")
+    p_start.set_defaults(func=cmd_start)
+
+    p_sup = sub.add_parser("_supervise")
+    p_sup.add_argument("job_id")
+    p_sup.set_defaults(func=cmd_supervise)
+
+    p_list = sub.add_parser("list", help="List background job groups")
+    p_list.set_defaults(func=cmd_list)
+
+    p_st = sub.add_parser("status", help="Show detailed status of a job group")
+    p_st.add_argument("job_id")
+    p_st.set_defaults(func=cmd_status)
+
+    p_can = sub.add_parser("cancel", help="Cancel a running background job group")
+    p_can.add_argument("job_id")
+    p_can.set_defaults(func=cmd_cancel)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

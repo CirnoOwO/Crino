@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""Scope-locked, read-only Git repository query wrapper for madoka Guest sessions."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import pwd
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_REAL_HOME = os.environ.get("MADOKA_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+MADOKA_TOML = os.environ.get("MADOKA_CONFIG", os.path.join(_PROJECT_ROOT, "madoka.toml"))
+STATE_DIR = os.environ.get("MADOKA_STATE_DIR", os.path.join(_REAL_HOME, ".local", "state", "madoka"))
+GIT_BIN = "/usr/bin/git"
+
+REPO_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+FORBIDDEN_TOP_NAMES = {".git"}
+MAX_READ_LINES = 250
+MAX_READ_BYTES = 24 * 1024
+MAX_LINE_DISPLAY_CHARS = 240
+PULL_TIMEOUT_SECS = 8
+
+
+def _strip_toml_comment(line: str) -> str:
+    in_double = False
+    in_single = False
+    escaped = False
+    out: List[str] = []
+    for ch in line:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            out.append(ch)
+            continue
+        if ch == "#" and not in_double and not in_single:
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+
+def _parse_toml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        inner = val[1:-1]
+        return (
+            inner.replace('\\"', '"')
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace("\\\\", "\\")
+        )
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1]
+    if val.lower() == "true":
+        return True
+    if val.lower() == "false":
+        return False
+    try:
+        return int(val)
+    except ValueError:
+        return val
+
+
+def load_madoka_repo_config(
+    config_path: str = MADOKA_TOML,
+) -> Tuple[str, Dict[str, Dict[str, Any]]]:
+    """Parse proxy_url and [[group_repos]] entries from madoka.toml (Python 3.9 compatible)."""
+    proxy_url = ""
+    repos: Dict[str, Dict[str, Any]] = {}
+    current_repo: Optional[Dict[str, Any]] = None
+    in_group_repos = False
+
+    if not os.path.isfile(config_path):
+        return proxy_url, repos
+
+    def _flush() -> None:
+        nonlocal current_repo
+        if current_repo is not None:
+            rid = str(current_repo.get("id") or "").strip()
+            rpath = str(current_repo.get("path") or "").strip()
+            if rid and rpath and REPO_ID_RE.match(rid):
+                repos[rid] = current_repo
+        current_repo = None
+
+    with open(config_path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = _strip_toml_comment(raw_line)
+            if not line:
+                continue
+            if line.startswith("[[") and line.endswith("]]"):
+                _flush()
+                section = line[2:-2].strip()
+                if section == "group_repos":
+                    in_group_repos = True
+                    current_repo = {}
+                else:
+                    in_group_repos = False
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                _flush()
+                in_group_repos = False
+                continue
+            if "=" not in line:
+                continue
+            key, raw_val = line.split("=", 1)
+            key = key.strip()
+            raw_val = raw_val.strip()
+            if not in_group_repos:
+                if key == "proxy_url":
+                    parsed = _parse_toml_scalar(raw_val)
+                    if isinstance(parsed, str):
+                        proxy_url = parsed
+            elif current_repo is not None:
+                if key in ("id", "name", "path", "description", "auto_pull_secs"):
+                    current_repo[key] = _parse_toml_scalar(raw_val)
+
+    _flush()
+    return proxy_url, repos
+
+
+def _git_env(proxy_url: str = "") -> Dict[str, str]:
+    env = {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    if proxy_url:
+        env["HTTP_PROXY"] = proxy_url
+        env["HTTPS_PROXY"] = proxy_url
+        env["NO_PROXY"] = "localhost,127.0.0.1"
+    return env
+
+
+def is_forbidden_relpath(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p]
+    for p in parts:
+        if p in (".", ".."):
+            return True
+        if p in FORBIDDEN_TOP_NAMES:
+            return True
+        if p == ".env" or (p.startswith(".env.") and p != ".env.example"):
+            return True
+    return False
+
+
+def resolve_repo_path(repo_root: str, rel_path: Optional[str]) -> Tuple[str, str]:
+    """Validate and resolve a relative path strictly inside repo_root.
+
+    Returns (real_abs_path, normalized_rel_path).
+    """
+    real_root = os.path.realpath(repo_root)
+    if not os.path.isdir(real_root):
+        raise ValueError(f"仓库目录不存在: {repo_root}")
+
+    if rel_path is None or rel_path.strip() in ("", "."):
+        return real_root, ""
+
+    raw = rel_path.strip()
+    if "\x00" in raw:
+        raise ValueError("路径包含非法空字节")
+    if os.path.isabs(raw) or raw.startswith("~"):
+        raise ValueError(f"只允许仓库内相对路径: {rel_path}")
+    if is_forbidden_relpath(raw):
+        raise ValueError(f"不允许访问该路径: {rel_path}")
+
+    joined = os.path.join(real_root, raw)
+    real_target = os.path.realpath(joined)
+    if real_target != real_root and not real_target.startswith(real_root + os.sep):
+        raise ValueError(f"路径越界: {rel_path}")
+
+    norm_rel = os.path.relpath(real_target, real_root).replace("\\", "/")
+    if norm_rel == ".":
+        norm_rel = ""
+    if is_forbidden_relpath(norm_rel):
+        raise ValueError(f"不允许访问该路径: {rel_path}")
+
+    return real_target, norm_rel
+
+
+def maybe_auto_pull(repo_id: str, repo_root: str, auto_pull_secs: int, proxy_url: str) -> None:
+    if auto_pull_secs <= 0:
+        return
+    if not os.path.isdir(os.path.join(repo_root, ".git")):
+        return
+
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+    except OSError:
+        return
+
+    stamp_path = os.path.join(STATE_DIR, f"reposcope-sync-{repo_id}.stamp")
+    lock_path = os.path.join(STATE_DIR, f"reposcope-sync-{repo_id}.lock")
+    now = time.time()
+    try:
+        if os.path.exists(stamp_path):
+            age = now - os.path.getmtime(stamp_path)
+            if age < auto_pull_secs:
+                return
+    except OSError:
+        pass
+
+    try:
+        lock_fd = open(lock_path, "w", encoding="utf-8")
+    except OSError:
+        return
+
+    try:
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+
+        # Re-check age after acquiring lock
+        try:
+            if os.path.exists(stamp_path) and (time.time() - os.path.getmtime(stamp_path)) < auto_pull_secs:
+                return
+        except OSError:
+            pass
+
+        env = _git_env(proxy_url)
+        # Only pull when worktree has no local edits
+        st = subprocess.run(
+            [GIT_BIN, "-C", repo_root, "status", "--porcelain"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=3,
+        )
+        if st.returncode == 0 and not st.stdout.strip():
+            subprocess.run(
+                [GIT_BIN, "-C", repo_root, "pull", "--ff-only", "--quiet"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=PULL_TIMEOUT_SECS,
+            )
+        try:
+            with open(stamp_path, "w", encoding="utf-8") as sf:
+                sf.write(f"{int(time.time())}\n")
+        except OSError:
+            pass
+    except (subprocess.SubprocessError, OSError):
+        pass
+    finally:
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fd.close()
+
+
+def _truncate_line(line: str, limit: int = MAX_LINE_DISPLAY_CHARS) -> str:
+    clean = line.rstrip("\r\n")
+    if len(clean) <= limit:
+        return clean
+    return clean[:limit] + "...（已截断）"
+
+
+def _list_repo_files(repo_root: str, norm_subpath: str) -> List[str]:
+    cmd = [GIT_BIN, "-C", repo_root, "-c", "core.quotepath=false", "ls-files"]
+    if norm_subpath:
+        cmd.extend(["--", norm_subpath])
+    proc = subprocess.run(
+        cmd,
+        env=_git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode == 0:
+        return [
+            line.strip()
+            for line in proc.stdout.splitlines()
+            if line.strip() and not is_forbidden_relpath(line.strip())
+        ]
+
+    # Fallback walk if not a git repo
+    real_root = os.path.realpath(repo_root)
+    start_dir = os.path.join(real_root, norm_subpath) if norm_subpath else real_root
+    results: List[str] = []
+    for root, dirs, files in os.walk(start_dir):
+        dirs[:] = sorted(d for d in dirs if d not in FORBIDDEN_TOP_NAMES)
+        for fname in sorted(files):
+            rel = os.path.relpath(os.path.join(root, fname), real_root).replace("\\", "/")
+            if not is_forbidden_relpath(rel):
+                results.append(rel)
+    return results
+
+
+def handle_find(repo_root: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="reposcope find", add_help=True)
+    p.add_argument("pos_query", nargs="?")
+    p.add_argument("--query", "-q", dest="opt_query")
+    p.add_argument("--path", "-p", default="")
+    p.add_argument("--limit", type=int, default=30)
+    args = p.parse_args(argv)
+
+    if args.pos_query is not None and args.opt_query is not None:
+        sys.stderr.write("参数错误：不能同时提供位置参数和 --query\n")
+        return 2
+    query = args.opt_query if args.opt_query is not None else args.pos_query
+    if not query:
+        sys.stderr.write("参数错误：必须提供文件名关键词\n")
+        return 2
+
+    try:
+        _, norm_sub = resolve_repo_path(repo_root, args.path)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    limit = max(1, min(100, args.limit))
+    files = _list_repo_files(repo_root, norm_sub)
+    terms = [t.lower() for t in query.split() if t.strip()]
+    if not terms:
+        terms = [query.lower()]
+
+    matches: List[str] = []
+    total = 0
+    for fpath in files:
+        low = fpath.lower()
+        if all(t in low for t in terms):
+            total += 1
+            if len(matches) < limit:
+                matches.append(fpath)
+
+    if not matches:
+        print(f"未找到路径包含「{query}」的文件。")
+        return 0
+
+    for m in matches:
+        print(m)
+    if total > len(matches):
+        print(f"... 共命中 {total} 个文件，已显示前 {len(matches)} 个（可用 --path 或 --limit 缩小/扩大范围）")
+    return 0
+
+
+def handle_search(repo_root: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="reposcope search", add_help=True)
+    p.add_argument("pos_query", nargs="?")
+    p.add_argument("--query", "-q", dest="opt_query")
+    p.add_argument("--path", "-p", default="")
+    p.add_argument("--limit", type=int, default=30)
+    p.add_argument("--regex", action="store_true")
+    args = p.parse_args(argv)
+
+    if args.pos_query is not None and args.opt_query is not None:
+        sys.stderr.write("参数错误：不能同时提供位置参数和 --query\n")
+        return 2
+    query = args.opt_query if args.opt_query is not None else args.pos_query
+    if not query:
+        sys.stderr.write("参数错误：必须提供搜索关键词\n")
+        return 2
+
+    try:
+        _, norm_sub = resolve_repo_path(repo_root, args.path)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    limit = max(1, min(100, args.limit))
+    cmd = [
+        GIT_BIN,
+        "-C",
+        repo_root,
+        "-c",
+        "core.quotepath=false",
+        "grep",
+        "-n",
+        "-i",
+        "-I",
+        "-E" if args.regex else "-F",
+        "-e",
+        query,
+        "--",
+    ]
+    if norm_sub:
+        cmd.append(norm_sub)
+    else:
+        cmd.extend([".", ":(exclude)pnpm-lock.yaml", ":(exclude)package-lock.json", ":(exclude)Cargo.lock"])
+
+    proc = subprocess.run(
+        cmd,
+        env=_git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=20,
+    )
+    if proc.returncode == 1:
+        print(f"仓库内未检索到「{query}」。")
+        return 0
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or "搜索失败"
+        sys.stderr.write(f"{err}\n")
+        return proc.returncode
+
+    shown = 0
+    total = 0
+    for raw_line in proc.stdout.splitlines():
+        if not raw_line:
+            continue
+        file_part = raw_line.split(":", 1)[0]
+        if is_forbidden_relpath(file_part):
+            continue
+        total += 1
+        if shown < limit:
+            print(_truncate_line(raw_line))
+            shown += 1
+
+    if total == 0:
+        print(f"仓库内未检索到「{query}」。")
+        return 0
+    if total > shown:
+        print(f"... 共命中 {total} 处，已显示前 {shown} 处（可用 --path 限定子目录或 --limit 调整条数）")
+    return 0
+
+
+def handle_read(repo_root: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="reposcope read", add_help=True)
+    p.add_argument("relpath")
+    p.add_argument("--start", type=int, default=1)
+    p.add_argument("--end", type=int, default=0)
+    args = p.parse_args(argv)
+
+    try:
+        real_target, norm_rel = resolve_repo_path(repo_root, args.relpath)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    if not os.path.isfile(real_target):
+        sys.stderr.write(f"文件不存在: {args.relpath}\n")
+        return 1
+
+    try:
+        with open(real_target, "rb") as bf:
+            head = bf.read(4096)
+        if b"\x00" in head:
+            sys.stderr.write(f"不支持读取二进制文件: {norm_rel}\n")
+            return 1
+        with open(real_target, "r", encoding="utf-8", errors="replace") as tf:
+            lines = tf.readlines()
+    except OSError as e:
+        sys.stderr.write(f"读取文件失败: {e}\n")
+        return 1
+
+    total_lines = len(lines)
+    start = max(1, args.start)
+    if args.end and args.end >= start:
+        end = min(total_lines, args.end, start + MAX_READ_LINES - 1)
+    else:
+        end = min(total_lines, start + MAX_READ_LINES - 1)
+
+    if total_lines == 0:
+        print(f"=== {norm_rel} (空文件) ===")
+        return 0
+    if start > total_lines:
+        print(f"=== {norm_rel} (共 {total_lines} 行，起始行 {start} 超出范围) ===")
+        return 0
+
+    print(f"=== {norm_rel} (第 {start}-{end} 行 / 共 {total_lines} 行) ===")
+    bytes_used = 0
+    last_printed = start - 1
+    for lineno in range(start, end + 1):
+        text = lines[lineno - 1].rstrip("\r\n")
+        formatted = f"{lineno}: {text}\n"
+        encoded_len = len(formatted.encode("utf-8"))
+        if bytes_used + encoded_len > MAX_READ_BYTES and last_printed >= start:
+            print(f"...（已达单次输出字节上限，剩余内容请传 --start {lineno} 继续读取）")
+            return 0
+        sys.stdout.write(formatted)
+        bytes_used += encoded_len
+        last_printed = lineno
+
+    if end < total_lines:
+        print(f"...（剩余 {total_lines - end} 行未显示，可传 --start {end + 1} 继续读取）")
+    return 0
+
+
+def handle_tree(repo_root: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="reposcope tree", add_help=True)
+    p.add_argument("pos_path", nargs="?")
+    p.add_argument("--path", "-p", dest="opt_path")
+    p.add_argument("--depth", type=int, default=2)
+    p.add_argument("--limit", type=int, default=80)
+    args = p.parse_args(argv)
+
+    sub = args.opt_path if args.opt_path is not None else (args.pos_path or "")
+    try:
+        real_target, norm_rel = resolve_repo_path(repo_root, sub)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    if not os.path.isdir(real_target):
+        sys.stderr.write(f"目录不存在: {sub or '.'}\n")
+        return 1
+
+    max_depth = max(1, min(4, args.depth))
+    limit = max(1, min(200, args.limit))
+    entries: List[str] = []
+    truncated = False
+
+    def _walk(cur_dir: str, prefix_rel: str, depth: int) -> None:
+        nonlocal truncated
+        if depth > max_depth or truncated:
+            return
+        try:
+            names = sorted(os.listdir(cur_dir))
+        except OSError:
+            return
+        for name in names:
+            rel = f"{prefix_rel}/{name}" if prefix_rel else name
+            if is_forbidden_relpath(rel):
+                continue
+            full = os.path.join(cur_dir, name)
+            is_dir = os.path.isdir(full) and not os.path.islink(full)
+            entries.append(rel + ("/" if is_dir else ""))
+            if len(entries) >= limit:
+                truncated = True
+                return
+            if is_dir and depth < max_depth:
+                _walk(full, rel, depth + 1)
+
+    _walk(real_target, norm_rel, 1)
+    if not entries:
+        print(f"目录为空: {norm_rel or '.'}")
+        return 0
+    for item in entries:
+        print(item)
+    if truncated:
+        print(f"...（已达显示上限 {limit} 条，可用 --path 指定子目录或用 find 按名检索）")
+    return 0
+
+
+def handle_log(repo_root: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="reposcope log", add_help=True)
+    p.add_argument("--limit", type=int, default=15)
+    p.add_argument("--path", "-p", default="")
+    args = p.parse_args(argv)
+
+    try:
+        _, norm_sub = resolve_repo_path(repo_root, args.path)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    limit = max(1, min(50, args.limit))
+    cmd = [
+        GIT_BIN,
+        "-C",
+        repo_root,
+        "-c",
+        "core.quotepath=false",
+        "log",
+        f"-n{limit}",
+        "--date=short",
+        "--pretty=format:%h %ad %s",
+    ]
+    if norm_sub:
+        cmd.extend(["--", norm_sub])
+    proc = subprocess.run(
+        cmd,
+        env=_git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or "获取提交记录失败"
+        sys.stderr.write(f"{err}\n")
+        return proc.returncode
+    sys.stdout.write(proc.stdout)
+    if proc.stdout and not proc.stdout.endswith("\n"):
+        sys.stdout.write("\n")
+    return 0
+
+
+def handle_status(repo_id: str, repo_cfg: Dict[str, Any], argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="reposcope status", add_help=True)
+    p.add_argument("--no-sync", action="store_true")
+    p.parse_args(argv)
+
+    repo_root = str(repo_cfg["path"])
+    name = str(repo_cfg.get("name") or repo_id)
+    desc = str(repo_cfg.get("description") or "").strip()
+
+    proc = subprocess.run(
+        [GIT_BIN, "-C", repo_root, "log", "-n1", "--date=iso-strict", "--pretty=format:%h | %ad | %s"],
+        env=_git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+    )
+    head_info = proc.stdout.strip() if proc.returncode == 0 else "unknown"
+    print(f"repo={repo_id} ({name})")
+    print(f"head={head_info}")
+    if desc:
+        print(f"description={desc}")
+    return 0
+
+
+def run_self_test() -> int:
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="reposcope-test-") as tmp:
+        toml_file = os.path.join(tmp, "madoka.toml")
+        repo_dir = os.path.join(tmp, "sample-repo")
+        outside_file = os.path.join(tmp, "secret.txt")
+        os.makedirs(os.path.join(repo_dir, "public", "doc"), exist_ok=True)
+        with open(outside_file, "w", encoding="utf-8") as f:
+            f.write("top secret\n")
+        with open(os.path.join(repo_dir, "public", "doc", "线性代数.md"), "w", encoding="utf-8") as f:
+            f.write("# 线性代数\nMATH10862 期末试卷\n")
+        with open(os.path.join(repo_dir, ".env"), "w", encoding="utf-8") as f:
+            f.write("SECRET=1\n")
+        os.symlink(outside_file, os.path.join(repo_dir, "escape.txt"))
+
+        with open(toml_file, "w", encoding="utf-8") as f:
+            f.write(
+                f'proxy_url = "http://127.0.0.1:7897"\n'
+                f'[[group_repos]]\n'
+                f'id = "demo-repo"\n'
+                f'name = "Demo"\n'
+                f'path = "{repo_dir}"\n'
+                f'auto_pull_secs = 0\n'
+                f'description = "测试仓库"\n'
+            )
+
+        proxy, repos = load_madoka_repo_config(toml_file)
+        assert proxy == "http://127.0.0.1:7897"
+        assert "demo-repo" in repos
+        assert repos["demo-repo"]["path"] == repo_dir
+
+        real_p, rel_p = resolve_repo_path(repo_dir, "public/doc/线性代数.md")
+        assert rel_p == "public/doc/线性代数.md"
+        assert os.path.isfile(real_p)
+
+        for bad in (
+            "/etc/passwd",
+            "../secret.txt",
+            "public/../../secret.txt",
+            ".git/config",
+            ".env",
+            "escape.txt",
+        ):
+            try:
+                resolve_repo_path(repo_dir, bad)
+                raise AssertionError(f"Expected ValueError for {bad!r}")
+            except ValueError:
+                pass
+
+    print("REPOSCOPE_SELF_TEST_PASS")
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) == 2 and argv[1] == "--self-test":
+        return run_self_test()
+
+    if len(argv) < 4 or argv[1] != "--repo":
+        sys.stderr.write(
+            "用法: reposcope --repo <repo_id> <find|search|read|tree|log|status> [args...]\n"
+        )
+        return 2
+
+    repo_id = argv[2].strip()
+    if not REPO_ID_RE.match(repo_id):
+        sys.stderr.write(f"非法 --repo 参数: {repo_id!r}\n")
+        return 2
+
+    proxy_url, repos = load_madoka_repo_config()
+    repo_cfg = repos.get(repo_id)
+    if not repo_cfg:
+        sys.stderr.write(f"未配置该仓库权限: {repo_id}\n")
+        return 2
+
+    repo_root = str(repo_cfg.get("path") or "").strip()
+    if not repo_root or not os.path.isdir(repo_root):
+        sys.stderr.write(f"仓库目录不存在: {repo_id}\n")
+        return 1
+
+    subcmd = argv[3]
+    rest = list(argv[4:])
+
+    auto_pull_secs = int(repo_cfg.get("auto_pull_secs") or 0)
+    if not (subcmd == "status" and "--no-sync" in rest):
+        maybe_auto_pull(repo_id, repo_root, auto_pull_secs, proxy_url)
+
+    if subcmd == "find":
+        return handle_find(repo_root, rest)
+    if subcmd == "search":
+        return handle_search(repo_root, rest)
+    if subcmd == "read":
+        return handle_read(repo_root, rest)
+    if subcmd == "tree":
+        return handle_tree(repo_root, rest)
+    if subcmd == "log":
+        return handle_log(repo_root, rest)
+    if subcmd == "status":
+        return handle_status(repo_id, repo_cfg, rest)
+
+    sys.stderr.write(f"不允许的子命令: {subcmd}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

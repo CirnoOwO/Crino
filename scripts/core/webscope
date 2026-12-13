@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Read-only, SSRF-hardened public HTTP/HTTPS fetcher (safe curl) for madoka Guest sessions."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import html
+import ipaddress
+import os
+import re
+import socket
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from typing import Dict, List, Optional, Sequence, Tuple
+
+MAX_REDIRECTS = 5
+MAX_DOWNLOAD_BYTES = 6 * 1024 * 1024  # 6 MiB (WeChat articles can be ~4 MiB raw HTML)
+DEFAULT_MAX_CHARS = 12000
+HARD_MAX_CHARS = 30000
+REQUEST_TIMEOUT_SECS = 20.0
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+BLOCKED_HOST_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".lan",
+    ".home.arpa",
+    ".ts.net",
+)
+
+DIRECT_DOMAINS = (
+    "qq.com",
+    "qq.com.cn",
+    "qpic.cn",
+    "weixin.qq.com",
+    "zhihu.com",
+    "bilibili.com",
+    "b23.tv",
+    "weibo.com",
+    "baidu.com",
+    "163.com",
+    "126.com",
+    "sina.com.cn",
+    "douban.com",
+    "xiaohongshu.com",
+    "jd.com",
+    "taobao.com",
+    "tmall.com",
+    "csdn.net",
+    "juejin.cn",
+    "gitee.com",
+    "feishu.cn",
+    "larkoffice.com",
+)
+
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_ip_public(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        return False
+    if isinstance(addr, ipaddress.IPv4Address) and addr in CGNAT_NET:
+        return False
+    return True
+
+
+def validate_public_url(raw_url: str, resolve_dns: bool = True) -> urllib.parse.ParseResult:
+    url = (raw_url or "").strip()
+    if not url or any(ch in url for ch in ("\r", "\n", "\x00")):
+        raise ValueError("非法 URL")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"仅允许 http/https 协议，拒绝: {parsed.scheme or '空'}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("URL 缺少主机名")
+    if parsed.username or parsed.password:
+        raise ValueError("URL 不允许携带内嵌凭据")
+    if host == "localhost" or any(host.endswith(suf) for suf in BLOCKED_HOST_SUFFIXES):
+        raise ValueError(f"禁止访问本机或内网域名: {host}")
+
+    # Direct IP literal check
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        is_literal_ip = False
+    else:
+        is_literal_ip = True
+        if not _is_ip_public(host):
+            raise ValueError(f"禁止访问非公网 IP: {host}")
+
+    if resolve_dns and not is_literal_ip:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as e:
+            raise ValueError(f"DNS 解析失败 ({host}): {e}") from e
+        if not infos:
+            raise ValueError(f"DNS 解析无结果: {host}")
+        for info in infos:
+            ip_str = info[4][0]
+            if not _is_ip_public(ip_str):
+                raise ValueError(f"禁止访问解析到内网/保留 IP 的域名: {host} -> {ip_str}")
+
+    return parsed
+
+
+def _should_go_direct(host: str) -> bool:
+    h = host.lower().rstrip(".")
+    if h.endswith(".cn"):
+        return True
+    for dom in DIRECT_DOMAINS:
+        if h == dom or h.endswith("." + dom):
+            return True
+    return False
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_opener(host: str) -> urllib.request.OpenerDirector:
+    handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+    if _should_go_direct(host):
+        handlers.append(urllib.request.ProxyHandler({}))
+    else:
+        proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip()
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        else:
+            handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
+
+
+def _request_once(
+    url: str,
+    method: str,
+    timeout: float,
+) -> Tuple[int, str, Dict[str, str], bytes]:
+    current_url = url
+    for _ in range(MAX_REDIRECTS + 1):
+        parsed = validate_public_url(current_url, resolve_dns=True)
+        host = (parsed.hostname or "").lower()
+        opener = _build_opener(host)
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+        }
+        req = urllib.request.Request(current_url, method=method, headers=headers)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                body = b"" if method == "HEAD" else resp.read(MAX_DOWNLOAD_BYTES + 1)
+                return status, current_url, resp_headers, body
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                loc = e.headers.get("Location")
+                if not loc:
+                    raise RuntimeError(f"HTTP {e.code} 重定向缺少 Location") from e
+                current_url = urllib.parse.urljoin(current_url, loc.strip())
+                continue
+            resp_headers = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+            err_body = b"" if method == "HEAD" else e.read(65536)
+            return e.code, current_url, resp_headers, err_body
+    raise RuntimeError(f"重定向次数超过上限 ({MAX_REDIRECTS})")
+
+
+def _decompress_body(body: bytes, content_encoding: str) -> bytes:
+    enc = (content_encoding or "").lower()
+    if not body:
+        return body
+    try:
+        if "gzip" in enc:
+            return gzip.decompress(body)
+        if "deflate" in enc:
+            try:
+                return zlib.decompress(body)
+            except zlib.error:
+                return zlib.decompress(body, -zlib.MAX_WBITS)
+    except Exception:
+        return body
+    return body
+
+
+def _decode_bytes(body: bytes, content_type: str) -> str:
+    m = re.search(r"charset=([a-zA-Z0-9._-]+)", content_type or "", re.I)
+    candidates = []
+    if m:
+        candidates.append(m.group(1))
+    # Sniff meta charset for HTML
+    head_snip = body[:4096].decode("ascii", errors="ignore")
+    m2 = re.search(r'charset=["\']?([a-zA-Z0-9._-]+)', head_snip, re.I)
+    if m2:
+        candidates.append(m2.group(1))
+    candidates.extend(["utf-8", "gb18030", "latin-1"])
+    for enc in candidates:
+        try:
+            return body.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return body.decode("utf-8", errors="replace")
+
+
+def _strip_html_to_text(fragment: str) -> str:
+    s = re.sub(r"<!--.*?-->", " ", fragment, flags=re.S)
+    s = re.sub(r"<(script|style|noscript|svg|template)\b[^>]*>.*?</\1>", " ", s, flags=re.S | re.I)
+    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
+    s = re.sub(r"</(p|div|li|h[1-6]|tr|section|article|blockquote|pre|dt|dd)>", "\n", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = html.unescape(s)
+    lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in s.splitlines()]
+    lines = [ln for ln in lines if ln]
+    return "\n".join(lines)
+
+
+def _extract_meta(raw_html: str, attr_name: str, attr_val: str) -> str:
+    pat1 = rf'<meta\b[^>]*{attr_name}=["\']{re.escape(attr_val)}["\'][^>]*content=["\']([^"\']*)["\']'
+    pat2 = rf'<meta\b[^>]*content=["\']([^"\']*)["\'][^>]*{attr_name}=["\']{re.escape(attr_val)}["\']'
+    for pat in (pat1, pat2):
+        m = re.search(pat, raw_html, flags=re.I | re.S)
+        if m:
+            return html.unescape(m.group(1)).strip()
+    return ""
+
+
+def extract_readable_html(raw_html: str, final_url: str) -> str:
+    title = _extract_meta(raw_html, "property", "og:title")
+    if not title:
+        m = re.search(r"<title[^>]*>(.*?)</title>", raw_html, flags=re.I | re.S)
+        if m:
+            title = html.unescape(re.sub(r"\s+", " ", m.group(1))).strip()
+    desc = _extract_meta(raw_html, "property", "og:description") or _extract_meta(raw_html, "name", "description")
+
+    host = (urllib.parse.urlparse(final_url).hostname or "").lower()
+    body_text = ""
+
+    if host == "mp.weixin.qq.com" or host.endswith(".weixin.qq.com"):
+        author = _extract_meta(raw_html, "name", "author")
+        m_nick = re.search(r'var\s+nickname\s*=\s*htmlDecode\("([^"]*)"\)', raw_html)
+        if not author and m_nick:
+            author = html.unescape(m_nick.group(1)).strip()
+        m_js = re.search(r'<div[^>]*id=["\']js_content["\'][^>]*>(.*?)</div>\s*(?:<script|<div\s+class="ct_mpda)', raw_html, flags=re.S | re.I)
+        if not m_js:
+            m_js = re.search(r'<div[^>]*id=["\']js_content["\'][^>]*>(.*?)</div>\s*<script', raw_html, flags=re.S | re.I)
+        if m_js:
+            body_text = _strip_html_to_text(m_js.group(1))
+        header_lines = []
+        if title:
+            header_lines.append(f"标题: {title}")
+        if author:
+            header_lines.append(f"来源/作者: {author}")
+        if desc and desc not in body_text:
+            header_lines.append(f"摘要: {desc}")
+        if body_text:
+            return "\n".join(header_lines + ["", body_text]).strip()
+
+    # Generic HTML fallback: prefer <article> or <main>, else <body>
+    for tag in ("article", "main", "body"):
+        m = re.search(rf"<{tag}\b[^>]*>(.*?)</{tag}>", raw_html, flags=re.S | re.I)
+        if m:
+            candidate = _strip_html_to_text(m.group(1))
+            if len(candidate) >= 60:
+                body_text = candidate
+                break
+    if not body_text:
+        body_text = _strip_html_to_text(raw_html)
+
+    header_lines = []
+    if title:
+        header_lines.append(f"标题: {title}")
+    if desc and desc not in body_text[:400]:
+        header_lines.append(f"摘要: {desc}")
+    if header_lines:
+        return "\n".join(header_lines + ["", body_text]).strip()
+    return body_text
+
+
+def handle_fetch(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="webscope fetch", add_help=True)
+    p.add_argument("url")
+    p.add_argument("--raw", action="store_true", help="输出原始文本（不做 HTML 正文提取）")
+    p.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
+    args = p.parse_args(argv)
+
+    max_chars = max(500, min(HARD_MAX_CHARS, args.max_chars))
+    try:
+        status, final_url, headers, raw_body = _request_once(args.url, "GET", REQUEST_TIMEOUT_SECS)
+    except Exception as e:
+        sys.stderr.write(f"抓取失败: {e}\n")
+        return 1
+
+    truncated_bytes = len(raw_body) > MAX_DOWNLOAD_BYTES
+    if truncated_bytes:
+        raw_body = raw_body[:MAX_DOWNLOAD_BYTES]
+    body = _decompress_body(raw_body, headers.get("content-encoding", ""))
+    ctype = headers.get("content-type", "")
+
+    if any(t in ctype.lower() for t in ("image/", "video/", "audio/", "application/octet-stream", "application/pdf", "application/zip")):
+        print(f"HTTP {status} | URL: {final_url}")
+        print(f"Content-Type: {ctype} | Bytes: {len(body)} (二进制内容不支持直接打印)")
+        return 0
+
+    text = _decode_bytes(body, ctype)
+    is_html = ("html" in ctype.lower()) or ("<html" in text[:1000].lower()) or ("<!doctype html" in text[:1000].lower())
+    rendered = text if (args.raw or not is_html) else extract_readable_html(text, final_url)
+
+    clipped = len(rendered) > max_chars
+    if clipped:
+        rendered = rendered[:max_chars] + f"\n\n[内容过长，已截断至前 {max_chars} 字符]"
+
+    print(f"HTTP {status} | URL: {final_url}")
+    if truncated_bytes:
+        print(f"[注意：响应体超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB 上限，已截断读取]")
+    print("---")
+    print(rendered)
+    return 0
+
+
+def handle_head(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="webscope head", add_help=True)
+    p.add_argument("url")
+    args = p.parse_args(argv)
+
+    try:
+        status, final_url, headers, _ = _request_once(args.url, "HEAD", REQUEST_TIMEOUT_SECS)
+    except Exception as e:
+        sys.stderr.write(f"请求失败: {e}\n")
+        return 1
+
+    print(f"HTTP {status} | URL: {final_url}")
+    for key in ("content-type", "content-length", "last-modified", "server", "cache-control"):
+        if key in headers:
+            print(f"{key}: {headers[key]}")
+    return 0
+
+
+def run_self_test() -> int:
+    # 1. Public IP / SSRF checks
+    assert _is_ip_public("1.1.1.1")
+    assert _is_ip_public("8.8.8.8")
+    for bad_ip in (
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.5.4",
+        "192.168.0.1",
+        "100.64.0.1",
+        "100.100.100.100",
+        "169.254.169.254",
+        "0.0.0.0",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:100.64.0.2",
+    ):
+        assert not _is_ip_public(bad_ip), f"Should block {bad_ip}"
+
+    # 2. URL validation checks
+    for bad_url in (
+        "file:///etc/passwd",
+        "ftp://example.com/a",
+        "http://localhost:3001/get_login_info",
+        "http://127.0.0.1:8080/",
+        "http://100.64.0.2:8080/",
+        "http://host.example.ts.net/",
+        "http://router.local/",
+        "http://user:pass@example.com/",
+        "http://169.254.169.254/latest/meta-data/",
+    ):
+        try:
+            validate_public_url(bad_url, resolve_dns=False)
+            raise AssertionError(f"Expected ValueError for {bad_url}")
+        except ValueError:
+            pass
+
+    parsed = validate_public_url("https://mp.weixin.qq.com/s/xBot2t7LZNgVMz8F1ftarg", resolve_dns=False)
+    assert parsed.hostname == "mp.weixin.qq.com"
+    assert _should_go_direct("mp.weixin.qq.com")
+    assert not _should_go_direct("github.com")
+
+    # 3. WeChat HTML extraction test
+    sample = (
+        '<html><head><meta property="og:title" content="测试标题" />'
+        '<meta name="author" content="测试号" /></head>'
+        '<body><div id="js_content"><p>第一段内容</p><p>第二段&amp;细节</p></div><script>evil()</script></body></html>'
+    )
+    out = extract_readable_html(sample, "https://mp.weixin.qq.com/s/abc")
+    assert "标题: 测试标题" in out
+    assert "来源/作者: 测试号" in out
+    assert "第一段内容" in out and "第二段&细节" in out
+    assert "evil()" not in out
+
+    print("WEBSCOPE_SELF_TEST_PASS")
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) == 2 and argv[1] == "--self-test":
+        return run_self_test()
+    if len(argv) < 3:
+        sys.stderr.write("用法: webscope <fetch|head> <http(s)://URL> [--raw] [--max-chars N]\n")
+        return 2
+    subcmd = argv[1]
+    rest = list(argv[2:])
+    if subcmd == "fetch":
+        return handle_fetch(rest)
+    if subcmd == "head":
+        return handle_head(rest)
+    sys.stderr.write(f"不允许的子命令: {subcmd}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

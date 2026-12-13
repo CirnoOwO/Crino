@@ -1,0 +1,31 @@
+# Rust build artifacts & compiled local binaries
+/target/
+/bin/
+
+# Private runtime configuration (use *.example.toml as templates)
+/madoka.toml
+/kovi.conf.toml
+/kovi.plugin.toml
+
+# Local runtime state, sandbox homes, and legacy personal data
+/data/
+/guest_home/
+/empty_cwd/
+/.madoka/
+
+# Logs, SQLite databases, and environment secrets
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.env
+.env.*
+
+# Python & OS clutter
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,604 @@
+import datetime as dt
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qq
+
+
+def make_group_msg(seq: int, msg_time: int, text: str, sender_id: int = 1001, nickname: str = "Alice", card: str = "") -> dict:
+    return {
+        "time": msg_time,
+        "message_type": "group",
+        "message_id": 100000 + seq,
+        "message_seq": seq,
+        "group_id": 9999,
+        "user_id": sender_id,
+        "message": [{"type": "text", "data": {"text": text}}],
+        "raw_message": text,
+        "sender": {"user_id": sender_id, "nickname": nickname, "card": card},
+    }
+
+
+def make_private_msg(mid: int, seq: int, msg_time: int, text: str, sender_id: int, nickname: str = "User") -> dict:
+    return {
+        "time": msg_time,
+        "message_type": "private",
+        "message_id": mid,
+        "message_seq": seq,
+        "user_id": sender_id,
+        "message": [{"type": "text", "data": {"text": text}}],
+        "raw_message": text,
+        "sender": {"user_id": sender_id, "nickname": nickname},
+    }
+
+
+class TestQQCli(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "qq_cache.db")
+        self.conn = qq.open_cache_db(self.db_path)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmpdir.cleanup()
+
+    def test_initial_sync_cache_hit_and_incremental_bridge(self):
+        msgs = [make_group_msg(i, 1700000000 + i, f"msg-{i}") for i in range(1, 61)]
+        calls = []
+
+        def fake_onebot(endpoint, payload):
+            calls.append((endpoint, dict(payload)))
+            self.assertEqual(endpoint, "/get_group_msg_history")
+            cnt = payload["count"]
+            mid = payload.get("message_id", 0)
+            if mid == 0:
+                return {"status": "ok", "retcode": 0, "data": {"messages": msgs[-cnt:]}}
+            idx = next(i for i, m in enumerate(msgs) if m["message_id"] == mid)
+            start = max(0, idx - cnt + 1)
+            return {"status": "ok", "retcode": 0, "data": {"messages": msgs[start : idx + 1]}}
+
+        with patch.object(qq, "call_onebot", side_effect=fake_onebot):
+            # 1) Initial sync: 1 API call
+            info1 = qq.sync_chat_history(self.conn, "group", 9999, need_count=20, page_size=20, delay_secs=0.0, refresh_ttl=15)
+            self.assertEqual(info1["api_calls"], 1)
+            rows1, _ = qq.query_cached_history(self.conn, "group", 9999, limit=20)
+            self.assertEqual([r["message_seq"] for r in rows1], list(range(41, 61)))
+
+            # 2) Immediate repeat within TTL: 0 API calls
+            info2 = qq.sync_chat_history(self.conn, "group", 9999, need_count=20, page_size=20, delay_secs=0.0, refresh_ttl=15)
+            self.assertEqual(info2["api_calls"], 0)
+            self.assertTrue(info2["from_cache"])
+
+            # 3) Expire TTL and add 3 new messages -> overlaps 44..60, 1 API call
+            self.conn.execute("UPDATE sync_state SET last_sync_at = 0 WHERE chat_type='group' AND chat_id=9999")
+            self.conn.commit()
+            for i in range(61, 64):
+                msgs.append(make_group_msg(i, 1700000000 + i, f"msg-{i}"))
+            info3 = qq.sync_chat_history(self.conn, "group", 9999, need_count=23, page_size=20, delay_secs=0.0, refresh_ttl=15)
+            self.assertEqual(info3["api_calls"], 1)
+            self.assertEqual(info3["state"]["oldest_msg_id"], 100041)
+            self.assertEqual(info3["state"]["newest_msg_id"], 100063)
+
+            # 4) Expire TTL and add 25 new messages with page_size=10 -> bridges 3 pages back to 100063
+            self.conn.execute("UPDATE sync_state SET last_sync_at = 0 WHERE chat_type='group' AND chat_id=9999")
+            self.conn.commit()
+            for i in range(64, 89):
+                msgs.append(make_group_msg(i, 1700000000 + i, f"msg-{i}"))
+            info4 = qq.sync_chat_history(self.conn, "group", 9999, need_count=30, page_size=10, delay_secs=0.0, refresh_ttl=15)
+            self.assertEqual(info4["api_calls"], 3)
+            self.assertEqual(info4["state"]["oldest_msg_id"], 100041)
+            self.assertEqual(info4["state"]["newest_msg_id"], 100088)
+
+    def test_walk_backward_pagination_and_reached_oldest(self):
+        msgs = [make_group_msg(i, 1700000000 + i, f"old-{i}") for i in range(1, 46)]
+
+        def fake_onebot(endpoint, payload):
+            cnt = payload["count"]
+            mid = payload.get("message_id", 0)
+            if mid == 0:
+                return {"status": "ok", "retcode": 0, "data": {"messages": msgs[-cnt:]}}
+            idx = next(i for i, m in enumerate(msgs) if m["message_id"] == mid)
+            start = max(0, idx - cnt + 1)
+            return {"status": "ok", "retcode": 0, "data": {"messages": msgs[start : idx + 1]}}
+
+        with patch.object(qq, "call_onebot", side_effect=fake_onebot):
+            info1 = qq.sync_chat_history(self.conn, "group", 9999, need_count=15, page_size=15, delay_secs=0.0)
+            self.assertEqual(info1["api_calls"], 1)
+            self.assertFalse(info1["reached_oldest"])
+
+            # Ask for 100 -> walks back 2 pages (16..30, 1..15) and then hits end
+            info2 = qq.sync_chat_history(self.conn, "group", 9999, need_count=100, page_size=15, max_pages=10, delay_secs=0.0)
+            self.assertTrue(info2["reached_oldest"])
+            rows, has_more = qq.query_cached_history(self.conn, "group", 9999, limit=100)
+            self.assertEqual(len(rows), 45)
+            self.assertEqual([r["message_seq"] for r in rows], list(range(1, 46)))
+            self.assertFalse(has_more)
+
+    def test_private_non_monotonic_seq_ordering(self):
+        # Peer seqs ~61575, self seqs ~27859, plus same-second multi-page anchor overlap
+        all_msgs = [
+            make_private_msg(-10, 61570, 1700000200, "p1-same-sec-oldest", 200001),
+            make_private_msg(-11, 27850, 1700000200, "p2-same-sec-self", 900001),
+            make_private_msg(-12, 61575, 1700000200, "p3-same-sec-anchor", 200001),
+            make_private_msg(-13, 27859, 1700000201, "p4-next-sec-self", 900001),
+            make_private_msg(-14, 61576, 1700000202, "p5-latest-peer", 200001),
+        ]
+
+        def fake_onebot(endpoint, payload):
+            self.assertEqual(endpoint, "/get_friend_msg_history")
+            cnt = payload["count"]
+            mid = payload.get("message_id", 0)
+            if mid == 0:
+                return {"status": "ok", "retcode": 0, "data": {"messages": all_msgs[-cnt:]}}
+            idx = next(i for i, m in enumerate(all_msgs) if m["message_id"] == mid)
+            start = max(0, idx - cnt + 1)
+            return {"status": "ok", "retcode": 0, "data": {"messages": all_msgs[start : idx + 1]}}
+
+        with patch.object(qq, "call_onebot", side_effect=fake_onebot):
+            qq.sync_chat_history(self.conn, "private", 200001, need_count=3, page_size=3, delay_secs=0.0)
+            qq.sync_chat_history(self.conn, "private", 200001, need_count=10, page_size=3, delay_secs=0.0)
+            rows, _ = qq.query_cached_history(self.conn, "private", 200001, limit=10, order="asc")
+            self.assertEqual([r["text_content"] for r in rows], [m["raw_message"] for m in all_msgs])
+
+    def test_time_parsing_and_range_filters(self):
+        now = int(time.time())
+        t_2h = qq.parse_time_spec("2h")
+        self.assertAlmostEqual(t_2h, now - 7200, delta=5)
+        t_1d = qq.parse_time_spec("1d")
+        self.assertAlmostEqual(t_1d, now - 86400, delta=5)
+        t_today = qq.parse_time_spec("today")
+        expected_today = int(dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        self.assertEqual(t_today, expected_today)
+        self.assertEqual(qq.parse_time_spec("1795680465"), 1795680465)
+        self.assertIsInstance(qq.parse_time_spec("2026-11-26 12:30"), int)
+
+        msgs = [make_group_msg(i, 1700000000 + i * 100, f"t-{i}") for i in range(1, 11)]
+        qq.upsert_messages(self.conn, "group", 9999, msgs)
+        rows, _ = qq.query_cached_history(
+            self.conn, "group", 9999, limit=10, since_ts=1700000300, until_ts=1700000700, order="asc"
+        )
+        self.assertEqual([r["message_seq"] for r in rows], [3, 4, 5, 6, 7])
+
+        before_rows, _ = qq.query_cached_history(self.conn, "group", 9999, limit=2, before_id=100006, order="asc")
+        self.assertEqual([r["message_seq"] for r in before_rows], [4, 5])
+
+        after_rows, _ = qq.query_cached_history(self.conn, "group", 9999, limit=2, after_id=100005, order="asc")
+        self.assertEqual([r["message_seq"] for r in after_rows], [6, 7])
+
+    def test_search_fts5_short_word_regex_sender_context(self):
+        msgs = [
+            make_group_msg(1, 1700000001, "第一条上下文", sender_id=101, nickname="甲"),
+            make_group_msg(2, 1700000002, "欢迎使用 madoka 机器人", sender_id=102, nickname="乙"),
+            make_group_msg(3, 1700000003, "紧随其后的上下文", sender_id=101, nickname="甲"),
+            make_group_msg(4, 1700000004, "群里测试单字检索", sender_id=103, nickname="丙"),
+        ]
+        qq.upsert_messages(self.conn, "group", 9999, msgs)
+
+        # >= 3 chars -> FTS5 trigram
+        hits_fts = qq.search_cached_messages(self.conn, "madoka")
+        self.assertEqual(len(hits_fts), 1)
+        self.assertEqual(hits_fts[0]["message_id"], 100002)
+
+        # < 3 chars -> LIKE fallback
+        hits_short = qq.search_cached_messages(self.conn, "群")
+        self.assertEqual(len(hits_short), 1)
+        self.assertEqual(hits_short[0]["message_id"], 100004)
+
+        # regex + sender filter
+        hits_re = qq.search_cached_messages(self.conn, r"mad\w+a", sender_id=102, regex=True)
+        self.assertEqual(len(hits_re), 1)
+        self.assertEqual(len(qq.search_cached_messages(self.conn, r"mad\w+a", sender_id=101, regex=True)), 0)
+
+        # context=1 around msg 2
+        ctx_rows = qq._fetch_context_around(self.conn, hits_fts[0], 1)
+        self.assertEqual([r["message_id"] for r in ctx_rows], [100001, 100002, 100003])
+
+    def test_render_dedup_reply_and_forward_cache(self):
+        segs = [
+            {"type": "markdown", "data": {"content": "告警通知"}},
+            {"type": "text", "data": {"text": "告警通知"}},
+        ]
+        txt, has_media = qq.render_segments(segs)
+        self.assertEqual(txt, "告警通知")
+        self.assertFalse(has_media)
+
+        # Reply expand from local cache
+        qq.upsert_messages(self.conn, "group", 9999, [make_group_msg(1, 1700000001, "被引用原话", sender_id=222, nickname="Bob")])
+        r_txt, _ = qq.render_segments(
+            [{"type": "reply", "data": {"id": "100001"}}, {"type": "text", "data": {"text": "赞同"}}],
+            conn=self.conn,
+            expand_reply=True,
+        )
+        self.assertIn("Bob: 被引用原话", r_txt)
+        self.assertIn("赞同", r_txt)
+
+        # Forward expand + forward_cache hit on second call
+        fwd_calls = []
+
+        def fake_fwd(endpoint, payload):
+            fwd_calls.append(endpoint)
+            return {
+                "status": "ok",
+                "retcode": 0,
+                "data": {
+                    "messages": [
+                        make_group_msg(99, 1700000050, "转发里的消息", sender_id=333, nickname="Carol")
+                    ]
+                },
+            }
+
+        with patch.object(qq, "call_onebot", side_effect=fake_fwd):
+            f_txt1, _ = qq.render_segments(
+                [{"type": "forward", "data": {"id": "res_abc"}}],
+                conn=self.conn,
+                expand_forward=True,
+            )
+            f_txt2, _ = qq.render_segments(
+                [{"type": "forward", "data": {"id": "res_abc"}}],
+                conn=self.conn,
+                expand_forward=True,
+            )
+        self.assertEqual(len(fwd_calls), 1)
+        self.assertIn("Carol: 转发里的消息", f_txt1)
+        self.assertEqual(f_txt1, f_txt2)
+
+    def test_build_segments_regression(self):
+        g_segs = qq.build_segments("[at:200002]晚上好", allow_at=True)
+        self.assertEqual(
+            g_segs,
+            [
+                {"type": "at", "data": {"qq": "200002"}},
+                {"type": "text", "data": {"text": " "}},
+                {"type": "text", "data": {"text": "晚上好"}},
+            ],
+        )
+        p_segs = qq.build_segments("[at:200002] 晚上好", allow_at=False)
+        self.assertEqual(p_segs, [{"type": "text", "data": {"text": "晚上好"}}])
+
+    def test_essence_filter_format_and_cmd(self):
+        items = [
+            {
+                "msg_seq": 200,
+                "sender_id": 1001,
+                "sender_nick": "Alice",
+                "sender_time": 1796000000,
+                "operator_id": 2001,
+                "operator_nick": "AdminA",
+                "operator_time": 1796000100,
+                "message_id": 50002,
+                "content": [
+                    {"type": "text", "data": {"text": "第二条精华\n换行测试"}},
+                    {"type": "image", "data": {"file": "", "url": "https://example.com/a.png"}},
+                ],
+            },
+            {
+                "msg_seq": 100,
+                "sender_id": 1002,
+                "sender_nick": "Bob",
+                "sender_time": 1701000000,
+                "operator_id": 2002,
+                "operator_nick": "AdminB",
+                "operator_time": 1701000050,
+                "message_id": 50001,
+                "content": [{"type": "text", "data": {"text": "早期名场面"}}],
+            },
+        ]
+
+        # Default desc order
+        all_matched = qq.filter_essence_messages(items)
+        self.assertEqual([it["message_id"] for it, _ in all_matched], [50002, 50001])
+
+        # Asc order
+        asc_matched = qq.filter_essence_messages(items, order="asc")
+        self.assertEqual([it["message_id"] for it, _ in asc_matched], [50001, 50002])
+
+        # Query + sender + operator + time filter
+        self.assertEqual(len(qq.filter_essence_messages(items, query="名场面")), 1)
+        self.assertEqual(len(qq.filter_essence_messages(items, query="admina")), 1)
+        self.assertEqual(len(qq.filter_essence_messages(items, sender_id=1001)), 1)
+        self.assertEqual(len(qq.filter_essence_messages(items, operator_id=2002)), 1)
+        self.assertEqual(len(qq.filter_essence_messages(items, since_ts=1750000000)), 1)
+        self.assertEqual(len(qq.filter_essence_messages(items, until_ts=1750000000)), 1)
+
+        line = qq.format_essence_line(1, items[0])
+        self.assertIn("Alice(1001) #50002", line)
+        self.assertIn("加精:AdminA", line)
+        self.assertIn("第二条精华 ↵ 换行测试[图片]", line)
+
+    def test_resolve_emoji_like_id_and_cmd_react(self):
+        self.assertEqual(qq.resolve_emoji_like_id("76"), ("76", "#76"))
+        self.assertEqual(qq.resolve_emoji_like_id("㊗️"), ("12951", "㊗(12951)"))
+        self.assertEqual(qq.resolve_emoji_like_id("👍"), ("128077", "👍(128077)"))
+        self.assertEqual(qq.resolve_emoji_like_id("12951"), ("12951", "㊗(12951)"))
+        for bad in ("", "0", "-5", "abc", "👍🏻", "👍👍"):
+            with self.assertRaises(ValueError):
+                qq.resolve_emoji_like_id(bad)
+
+        calls = []
+
+        def fake_onebot(endpoint, payload):
+            calls.append((endpoint, dict(payload)))
+            return {"status": "ok", "retcode": 0, "data": None}
+
+        parser = qq.build_parser()
+        args_add = parser.parse_args(["react", "-100000030", "㊗️"])
+        args_del = parser.parse_args(["react", "--unset", "-100000030", "76"])
+        with patch.object(qq, "call_onebot", side_effect=fake_onebot):
+            qq.cmd_react(args_add)
+            qq.cmd_react(args_del)
+
+        self.assertEqual(
+            calls,
+            [
+                ("/set_msg_emoji_like", {"message_id": -100000030, "emoji_id": "12951", "set": True}),
+                ("/set_msg_emoji_like", {"message_id": -100000030, "emoji_id": "76", "set": False}),
+            ],
+        )
+
+    def test_collect_downloadable_segments_respects_depth_3_and_inline_nodes(self):
+        # Level 1 -> Level 2 (inline node) -> Level 3 -> Level 4 (must be skipped at max_depth=3)
+        fwd_map = {
+            "f1": [
+                {"message": [{"type": "video", "data": {"file": "v1.mp4", "url": "https://example.com/v1.mp4"}}]},
+                {
+                    "message": [
+                        {
+                            "type": "forward",
+                            "data": {
+                                "content": [
+                                    {
+                                        "type": "node",
+                                        "data": {
+                                            "content": [
+                                                {"type": "video", "data": {"file": "v2.mp4", "url": "https://example.com/v2.mp4"}},
+                                                {"type": "forward", "data": {"id": "f3"}},
+                                            ]
+                                        },
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                },
+            ],
+            "f3": [
+                {"message": [{"type": "video", "data": {"file": "v3.mp4", "url": "https://example.com/v3.mp4"}}]},
+                {"message": [{"type": "forward", "data": {"id": "f4"}}]},
+            ],
+            "f4": [
+                {"message": [{"type": "video", "data": {"file": "v4_too_deep.mp4", "url": "https://example.com/v4.mp4"}}]},
+            ],
+        }
+
+        def fake_fetch(fid, conn=None, use_cache=True):
+            return fwd_map.get(fid, [])
+
+        outer = [{"type": "forward", "data": {"id": "f1"}}]
+        with patch.object(qq, "fetch_forward_nodes", side_effect=fake_fetch):
+            segs = qq._collect_downloadable_segments(outer, conn=self.conn, max_depth=3)
+
+        files = [s["data"]["file"] for s in segs]
+        self.assertEqual(files, ["v1.mp4", "v2.mp4", "v3.mp4"])
+
+    def test_cmd_download_slices_video_and_deletes_raw_file(self):
+        import io
+        import json
+
+        out_dir = os.path.join(self.tmpdir.name, "dl")
+        os.makedirs(out_dir, exist_ok=True)
+
+        msg_data = {
+            "message": [
+                {"type": "video", "data": {"file": "ok.mp4", "url": "https://example.com/ok.mp4"}},
+                {"type": "video", "data": {"file": "bad.mp4", "url": "https://example.com/bad.mp4"}},
+                {"type": "file", "data": {"file": "ignored.zip", "url": "https://example.com/ignored.zip"}},
+            ]
+        }
+
+        def fake_api_post(endpoint, payload):
+            if endpoint == "/get_msg":
+                return {"status": "ok", "retcode": 0, "data": msg_data}
+            raise AssertionError(f"unexpected endpoint {endpoint}")
+
+        def fake_stream(opener, req, dest, timeout=60.0, max_bytes=0):
+            with open(dest, "wb") as fw:
+                fw.write(b"fake-mp4-bytes")
+            return 14
+
+        def fake_slice(video_path, max_frames=9):
+            if "bad.mp4" in video_path:
+                return None
+            grid = os.path.join(os.path.dirname(video_path), "0_ok_video_frames.png")
+            with open(grid, "wb") as fw:
+                fw.write(b"\x89PNG\r\n\x1a\nfake")
+            return {
+                "ok": True,
+                "duration_secs": 10.4,
+                "width": 720,
+                "height": 1280,
+                "sampled_frames": 9,
+                "grid_path": grid,
+            }
+
+        parser = qq.build_parser()
+        args = parser.parse_args(
+            [
+                "download",
+                "--out",
+                out_dir,
+                "--depth",
+                "3",
+                "--visual-only",
+                "--delete-raw-video",
+                "--max-videos",
+                "2",
+                "--json",
+                "12345",
+            ]
+        )
+        buf = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), \
+             patch.object(qq, "get_cache_db_path", return_value=self.db_path), \
+             patch.object(qq, "_stream_download_with_limit", side_effect=fake_stream), \
+             patch.object(qq, "_maybe_extract_video_frames", side_effect=fake_slice), \
+             patch("sys.stdout", buf):
+            qq.cmd_download(args)
+
+        items = json.loads(buf.getvalue())
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["type"], "video")
+        self.assertTrue(items[0]["video_sliced"])
+        self.assertTrue(items[0]["raw_deleted"])
+        self.assertTrue(items[0]["frames_path"].endswith("_video_frames.png"))
+        self.assertTrue(os.path.isfile(items[0]["frames_path"]))
+        # Raw mp4 files must be deleted (both succeeded and failed)
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "0_ok.mp4")))
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "1_bad.mp4")))
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "2_ignored.zip")))
+
+    def test_group_files_search_and_sandbox_get_enforces_limits(self):
+        import io
+        import json
+        out_dir = os.path.join(self.tmpdir.name, "gfile_out")
+
+        def fake_api_post(endpoint, payload):
+            if endpoint == "/get_group_root_files":
+                return {
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {
+                        "folders": [
+                            {
+                                "folder_id": "/hist-1",
+                                "folder_name": "社团资料",
+                                "total_file_count": 1,
+                            }
+                        ],
+                        "files": [
+                            {
+                                "group_id": 100001,
+                                "file_id": "/big-1",
+                                "busid": 102,
+                                "file_name": "huge.pdf",
+                                "file_size": 25 * 1024 * 1024,
+                                "upload_time": 1700000000,
+                                "modify_time": 1700000000,
+                                "uploader": 1001,
+                                "uploader_name": "Tester",
+                            },
+                            {
+                                "group_id": 100001,
+                                "file_id": "/exe-1",
+                                "busid": 102,
+                                "file_name": "tool.exe",
+                                "file_size": 1024,
+                                "upload_time": 1700000000,
+                                "modify_time": 1700000000,
+                                "uploader": 1001,
+                                "uploader_name": "Tester",
+                            },
+                        ],
+                    },
+                }
+            if endpoint == "/get_group_files_by_folder" and payload.get("folder_id") == "/hist-1":
+                return {
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {
+                        "folders": [],
+                        "files": [
+                            {
+                                "group_id": 100001,
+                                "file_id": "/doc-1",
+                                "busid": 102,
+                                "file_name": "大事记.txt",
+                                "file_size": 128,
+                                "upload_time": 1700000100,
+                                "modify_time": 1700000100,
+                                "uploader": 1002,
+                                "uploader_name": "萌主",
+                            }
+                        ],
+                    },
+                }
+            if endpoint == "/get_group_file_url" and payload.get("file_id") == "/doc-1":
+                return {
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {"url": "https://njc-download.ftn.qq.com/ftn_handler/abc?fname=doc"},
+                }
+            raise AssertionError(f"unexpected api_post: {endpoint} {payload}")
+
+        parser = qq.build_parser()
+        # 1. Search finds nested file in subfolder
+        args_list = parser.parse_args(["files", "100001", "-q", "大事记", "--json"])
+        buf = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), patch("sys.stdout", buf):
+            qq.cmd_files(args_list)
+        listed = json.loads(buf.getvalue())
+        self.assertEqual(listed["total_matched"], 1)
+        self.assertEqual(listed["files"][0]["display_path"], "社团资料/大事记.txt")
+        self.assertTrue(listed["files"][0]["supported"])
+        self.assertTrue(listed["files"][0]["within_limit"])
+
+        # 2. >20MB file rejected before downloading
+        args_big = parser.parse_args(["file-get", "100001", "/big-1", "--out", out_dir, "--sandbox"])
+        with patch.object(qq, "api_post", side_effect=fake_api_post):
+            with self.assertRaises(ValueError) as ctx:
+                qq.cmd_file_get(args_big)
+            self.assertIn("超过上限", str(ctx.exception))
+
+        # 3. Unsupported .exe rejected before downloading
+        args_exe = parser.parse_args(["file-get", "100001", "/exe-1", "--out", out_dir, "--sandbox"])
+        with patch.object(qq, "api_post", side_effect=fake_api_post):
+            with self.assertRaises(ValueError) as ctx:
+                qq.cmd_file_get(args_exe)
+            self.assertIn("白名单", str(ctx.exception))
+
+        # 4. Valid file passes through doc_sandbox
+        def fake_stream(opener, req, dest, timeout=60.0, max_bytes=0):
+            with open(dest, "wb") as fw:
+                fw.write("测试正文".encode("utf-8"))
+            return 12
+
+        class FakeSandbox:
+            @staticmethod
+            def classify_extension(name):
+                if name.endswith(".txt"):
+                    return True, ".txt", "text"
+                if name.endswith(".pdf"):
+                    return True, ".pdf", "pdf"
+                return False, ".exe", "unsupported"
+
+            @staticmethod
+            def sanitize_stem(name, fallback="document"):
+                return "大事记"
+
+            @staticmethod
+            def inspect_and_extract(raw_path, out_d, fname, **kwargs):
+                os.unlink(raw_path)
+                txt_p = os.path.join(out_d, "大事记.extracted.txt")
+                with open(txt_p, "w", encoding="utf-8") as fw:
+                    fw.write("测试正文\n")
+                return {"ok": True, "kind": "text", "text_path": txt_p, "chars": 4}
+
+        args_ok = parser.parse_args(["file-get", "100001", "/doc-1", "--out", out_dir, "--sandbox", "--json"])
+        buf_ok = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), \
+             patch.object(qq, "_stream_download_with_limit", side_effect=fake_stream), \
+             patch.object(qq, "_load_doc_sandbox", return_value=FakeSandbox), \
+             patch("sys.stdout", buf_ok):
+            qq.cmd_file_get(args_ok)
+        got = json.loads(buf_ok.getvalue())
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["display_path"], "社团资料/大事记.txt")
+        self.assertTrue(os.path.isfile(got["text_path"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

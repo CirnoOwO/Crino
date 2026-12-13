@@ -1,0 +1,15 @@
+# Kovi OneBot v11 Connection Template
+# Copy to `./kovi.conf.toml` (gitignored) and set your OneBot server credentials.
+
+[config]
+main_admin = 123456789
+admins = []
+debug = false
+
+[server]
+host = "127.0.0.1"
+port = 3001
+access_token = "change-me-to-a-strong-random-token"
+secure = false
+path = "/"
+all_in_one = false

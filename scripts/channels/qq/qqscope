@@ -1,0 +1,1484 @@
+#!/usr/bin/env python3
+"""Scope-locked, read-only QQ OneBot query wrapper for madoka Guest sessions."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import pwd
+import re
+import sqlite3
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+REAL_HOME = os.environ.get("MADOKA_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir
+PROJECT_ROOT = str(Path(__file__).resolve().parents[3])
+STATE_DIR = os.environ.get("MADOKA_STATE_DIR", os.path.join(REAL_HOME, ".local", "state", "madoka"))
+QQCLI_BIN = os.environ.get(
+    "MADOKA_QQCLI_BIN",
+    os.path.join(PROJECT_ROOT, "scripts", "channels", "qq", "qq.py"),
+)
+CACHE_DB = os.environ.get("QQCLI_CACHE_DB", os.path.join(STATE_DIR, "qq_cache.db"))
+ESCALATIONS_FILE = os.environ.get(
+    "MADOKA_ESCALATIONS_FILE", os.path.join(STATE_DIR, "escalations.jsonl")
+)
+KOVI_CONF = os.environ.get("KOVI_CONF_PATH", os.path.join(PROJECT_ROOT, "kovi.conf.toml"))
+MEDIA_PARENT_REAL = os.path.realpath("/tmp/madoka-media")
+FALLBACK_SELF_ID = int(os.environ.get("MADOKA_BOT_QQ", "0") or "0")
+OWNER_LABEL = os.environ.get("MADOKA_OWNER_NAME", "管理员").strip() or "管理员"
+
+SCOPE_RE = re.compile(r"^(group|private):([1-9][0-9]{4,14})$")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+MAX_IMAGE_BYTES = 35 * 1024 * 1024
+MAX_VIDEO_DOWNLOAD_BYTES = 50 * 1024 * 1024
+MAX_DOWNLOAD_IMAGES = 4
+MAX_DOWNLOAD_VIDEOS = 2
+MAX_GROUP_FILE_BYTES = 20 * 1024 * 1024
+MAX_GROUP_FILES_PER_TURN = 3
+MAX_FORWARD_DEPTH = 3
+MAX_REACTIONS_PER_TURN = 3
+MAX_ESCALATIONS_PER_TURN = 1
+SPECIAL_TAG_RE = re.compile(
+    r"\[(?:at|sticker|image|poke|reply|CQ):[^\]]*\]|\[(?:poke|noquote)\]|\[\[(?:split|noreply)\]\]",
+    re.IGNORECASE,
+)
+
+
+def _clean_env() -> Dict[str, str]:
+    return {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": REAL_HOME,
+        "QQCLI_CACHE_DB": CACHE_DB,
+        "KOVI_CONF_PATH": KOVI_CONF,
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+    }
+
+
+def _to_int(val: Any) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _load_kovi_onebot_conf() -> Dict[str, Any]:
+    section = ""
+    vals = {
+        "config.main_admin": "",
+        "server.host": "127.0.0.1",
+        "server.port": "3011",
+        "server.access_token": "",
+    }
+    if os.path.exists(KOVI_CONF):
+        try:
+            with open(KOVI_CONF, "r", encoding="utf-8") as f:
+                for raw in f:
+                    line = raw.split("#", 1)[0].strip()
+                    if not line:
+                        continue
+                    m = re.match(r"^\[([^\]]+)\]$", line)
+                    if m:
+                        section = m.group(1).strip()
+                        continue
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        key = f"{section}.{k.strip()}"
+                        if key in vals:
+                            vals[key] = v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+    try:
+        http_port = int(vals["server.port"]) - 1
+    except ValueError:
+        http_port = 3010
+    return {
+        "main_admin": _to_int(vals["config.main_admin"]),
+        "host": vals["server.host"] or "127.0.0.1",
+        "http_port": http_port,
+        "access_token": vals["server.access_token"],
+    }
+
+
+def _onebot_post(endpoint: str, payload: Dict[str, Any], timeout: float = 5.0) -> Optional[Dict[str, Any]]:
+    conf = _load_kovi_onebot_conf()
+    url = f"http://{conf['host']}:{conf['http_port']}{endpoint}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {conf['access_token']}",
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def load_self_id() -> int:
+    """Best-effort lookup of bot self_id via OneBot HTTP /get_login_info."""
+    payload = _onebot_post("/get_login_info", {}, timeout=3.0)
+    if isinstance(payload, dict):
+        uid = _to_int((payload.get("data") or {}).get("user_id"))
+        if uid > 0:
+            return uid
+    return FALLBACK_SELF_ID
+
+
+def parse_scope(raw: str) -> Tuple[str, int]:
+    m = SCOPE_RE.match(raw or "")
+    if not m:
+        raise ValueError(f"非法 --scope 参数: {raw!r}")
+    return m.group(1), int(m.group(2))
+
+
+def validate_media_dir(raw: str) -> str:
+    if not raw or "\x00" in raw:
+        raise ValueError("非法 --media-dir 参数")
+    real_dir = os.path.realpath(raw)
+    if not os.path.isdir(real_dir):
+        raise ValueError(f"--media-dir 目录不存在: {raw}")
+    parent = os.path.dirname(real_dir)
+    base = os.path.basename(real_dir)
+    if parent != MEDIA_PARENT_REAL or not base.startswith(("turn-", "selftest-")):
+        raise ValueError(f"--media-dir 越界: {raw}")
+    return raw.rstrip("/")
+
+
+def is_msg_in_scope(data: Dict[str, Any], scope_type: str, scope_id: int, self_id: int) -> bool:
+    if not isinstance(data, dict) or not data:
+        return False
+    mtype = str(data.get("message_type") or "")
+    gid = _to_int(data.get("group_id"))
+    if scope_type == "group":
+        return mtype == "group" and gid == scope_id
+    if scope_type == "private":
+        if mtype != "private" or gid != 0:
+            return False
+        u = _to_int(data.get("user_id"))
+        t = _to_int(data.get("target_id"))
+        if t != 0:
+            if u == self_id and self_id != 0:
+                return t == scope_id
+            return (t == scope_id) or (u == scope_id and self_id != 0 and t == self_id)
+        return u == scope_id and (self_id == 0 or scope_id != self_id)
+    return False
+
+
+def _run_qqcli(cli_args: Sequence[str], timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [QQCLI_BIN, *cli_args],
+        env=_clean_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _fetch_and_verify_msg(
+    message_id: int, scope_type: str, scope_id: int, scope_str: str
+) -> Tuple[Optional[Dict[str, Any]], int]:
+    proc = _run_qqcli(["msg", "--json", str(message_id)])
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or f"获取消息 #{message_id} 失败"
+        sys.stderr.write(f"{err}\n")
+        return None, proc.returncode or 1
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        sys.stderr.write(f"解析消息 #{message_id} 失败\n")
+        return None, 1
+    self_id = _to_int(data.get("self_id")) or load_self_id()
+    if not is_msg_in_scope(data, scope_type, scope_id, self_id):
+        sys.stderr.write(f"权限拒绝：消息 #{message_id} 不属于当前会话 ({scope_str})\n")
+        return None, 1
+    return data, 0
+
+
+def handle_history(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="qqscope history", add_help=True)
+    p.add_argument("--limit", type=int, default=30)
+    p.add_argument("--since")
+    p.add_argument("--until")
+    p.add_argument("--before", type=int)
+    p.add_argument("--after", type=int)
+    p.add_argument("--order", choices=["asc", "desc"], default="asc")
+    p.add_argument("--expand-reply", action="store_true")
+    p.add_argument("--expand-forward", action="store_true")
+    p.add_argument("--cache-only", action="store_true")
+    p.add_argument("--refresh", action="store_true")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    limit = max(1, min(100, args.limit))
+    target_flag = ["--group", str(scope_id)] if scope_type == "group" else ["--user", str(scope_id)]
+    cli_args: List[str] = ["history", *target_flag, "--limit", str(limit), "--max-pages", "5", "--order", args.order]
+    if args.since:
+        cli_args.extend(["--since", args.since])
+    if args.until:
+        cli_args.extend(["--until", args.until])
+    if args.before is not None:
+        cli_args.extend(["--before", str(args.before)])
+    if args.after is not None:
+        cli_args.extend(["--after", str(args.after)])
+    if args.expand_reply:
+        cli_args.append("--expand-reply")
+    if args.expand_forward:
+        cli_args.append("--expand-forward")
+    if args.cache_only:
+        cli_args.append("--cache-only")
+    if args.refresh:
+        cli_args.append("--refresh")
+    if args.json:
+        cli_args.append("--json")
+
+    proc = _run_qqcli(cli_args)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def handle_search(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="qqscope search", add_help=True)
+    p.add_argument("pos_query", nargs="?")
+    p.add_argument("--query", "-q", dest="opt_query")
+    p.add_argument("--sender", type=int)
+    p.add_argument("--since")
+    p.add_argument("--until")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--context", type=int, default=0)
+    p.add_argument("--regex", action="store_true")
+    p.add_argument("--sync", action="store_true")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    if args.pos_query is not None and args.opt_query is not None:
+        sys.stderr.write("参数错误：不能同时提供位置参数和 --query\n")
+        return 2
+    query = args.opt_query if args.opt_query is not None else args.pos_query
+    if not query:
+        sys.stderr.write("参数错误：必须提供搜索关键词\n")
+        return 2
+
+    limit = max(1, min(50, args.limit))
+    ctx = max(0, min(5, args.context))
+    target_flag = ["--group", str(scope_id)] if scope_type == "group" else ["--user", str(scope_id)]
+    cli_args: List[str] = [
+        "search",
+        "--query",
+        query,
+        *target_flag,
+        "--limit",
+        str(limit),
+        "--context",
+        str(ctx),
+        "--max-pages",
+        "5",
+    ]
+    if args.sender is not None:
+        cli_args.extend(["--sender", str(args.sender)])
+    if args.since:
+        cli_args.extend(["--since", args.since])
+    if args.until:
+        cli_args.extend(["--until", args.until])
+    if args.regex:
+        cli_args.append("--regex")
+    if args.sync:
+        cli_args.append("--sync")
+    if args.json:
+        cli_args.append("--json")
+
+    proc = _run_qqcli(cli_args)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def handle_members(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
+    if scope_type != "group":
+        sys.stderr.write("members 仅支持群聊会话\n")
+        return 2
+    p = argparse.ArgumentParser(prog="qqscope members", add_help=True)
+    p.add_argument("--query", "-q")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    cli_args: List[str] = ["members", str(scope_id)]
+    if args.query:
+        cli_args.extend(["--query", args.query])
+    if args.json:
+        cli_args.append("--json")
+
+    proc = _run_qqcli(cli_args)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def handle_essence(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
+    if scope_type != "group":
+        sys.stderr.write("essence 仅支持群聊会话\n")
+        return 2
+    p = argparse.ArgumentParser(prog="qqscope essence", add_help=True)
+    p.add_argument("--query", "-q")
+    p.add_argument("--sender", type=int)
+    p.add_argument("--operator", type=int)
+    p.add_argument("--since")
+    p.add_argument("--until")
+    p.add_argument("--limit", type=int, default=30)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--order", choices=["desc", "asc"], default="desc")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    limit = max(1, min(100, args.limit))
+    offset = max(0, args.offset)
+    cli_args: List[str] = [
+        "essence",
+        str(scope_id),
+        "--limit",
+        str(limit),
+        "--offset",
+        str(offset),
+        "--order",
+        args.order,
+    ]
+    if args.query:
+        cli_args.extend(["--query", args.query])
+    if args.sender is not None:
+        cli_args.extend(["--sender", str(args.sender)])
+    if args.operator is not None:
+        cli_args.extend(["--operator", str(args.operator)])
+    if args.since:
+        cli_args.extend(["--since", args.since])
+    if args.until:
+        cli_args.extend(["--until", args.until])
+    if args.json:
+        cli_args.append("--json")
+
+    proc = _run_qqcli(cli_args)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def _is_msg_in_group_essence(group_id: int, message_id: int) -> bool:
+    proc = _run_qqcli(["essence", str(group_id), "--limit", "0", "--json"])
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return False
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return False
+    for item in payload.get("messages") or []:
+        if isinstance(item, dict) and _to_int(item.get("message_id")) == message_id:
+            return True
+    return False
+
+
+def handle_msg(scope_type: str, scope_id: int, scope_str: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="qqscope msg", add_help=True)
+    p.add_argument("message_id", type=int)
+    p.add_argument("--no-refresh", action="store_true")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    if args.no_refresh:
+        if not os.path.exists(CACHE_DB):
+            sys.stderr.write(f"权限拒绝或缓存无此消息 #{args.message_id}\n")
+            return 1
+        conn = sqlite3.connect(f"file:{CACHE_DB}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT raw_json FROM messages WHERE chat_type=? AND chat_id=? AND message_id=? LIMIT 1",
+                (scope_type, scope_id, args.message_id),
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            sys.stderr.write(f"权限拒绝或缓存无此消息 #{args.message_id}\n")
+            return 1
+        data = json.loads(row[0])
+        self_id = _to_int(data.get("self_id")) or FALLBACK_SELF_ID
+        if not is_msg_in_scope(data, scope_type, scope_id, self_id):
+            sys.stderr.write(f"权限拒绝：消息 #{args.message_id} 不属于当前会话 ({scope_str})\n")
+            return 1
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0
+        proc = _run_qqcli(["msg", "--no-refresh", str(args.message_id)])
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        return proc.returncode
+
+    data, code = _fetch_and_verify_msg(args.message_id, scope_type, scope_id, scope_str)
+    if data is None:
+        return code
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    proc = _run_qqcli(["msg", str(args.message_id)])
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def handle_forward(scope_type: str, scope_id: int, scope_str: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="qqscope forward", add_help=True)
+    p.add_argument("message_id", type=int)
+    p.add_argument("--depth", type=int, default=MAX_FORWARD_DEPTH)
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    data, code = _fetch_and_verify_msg(args.message_id, scope_type, scope_id, scope_str)
+    if data is None:
+        return code
+
+    depth = max(1, min(MAX_FORWARD_DEPTH, args.depth))
+    cli_args: List[str] = ["forward", "--depth", str(depth)]
+    if args.json:
+        cli_args.append("--json")
+    cli_args.append(str(args.message_id))
+
+    proc = _run_qqcli(cli_args)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def handle_download(
+    scope_type: str, scope_id: int, scope_str: str, media_dir: str, argv: Sequence[str]
+) -> int:
+    p = argparse.ArgumentParser(prog="qqscope download", add_help=True)
+    p.add_argument("message_id", type=int)
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    data, code = _fetch_and_verify_msg(args.message_id, scope_type, scope_id, scope_str)
+    from_essence = False
+    if data is None:
+        if scope_type == "group" and _is_msg_in_group_essence(scope_id, args.message_id):
+            from_essence = True
+        else:
+            return code
+
+    id_tag = str(args.message_id) if args.message_id >= 0 else f"n{abs(args.message_id)}"
+    dl_root = os.path.join(media_dir, "dl")
+    out_dir = os.path.join(dl_root, f"msg-{id_tag}")
+    os.makedirs(out_dir, mode=0o755, exist_ok=True)
+    os.chmod(dl_root, 0o755)
+    os.chmod(out_dir, 0o755)
+
+    dl_args: List[str] = [
+        "download",
+        "--out",
+        out_dir,
+        "--depth",
+        str(MAX_FORWARD_DEPTH),
+        "--visual-only",
+        "--delete-raw-video",
+        "--max-files",
+        str(MAX_DOWNLOAD_IMAGES),
+        "--max-videos",
+        str(MAX_DOWNLOAD_VIDEOS),
+        "--max-video-bytes",
+        str(MAX_VIDEO_DOWNLOAD_BYTES),
+        "--json",
+    ]
+    if scope_type == "group" and from_essence:
+        dl_args.extend(["--group", str(scope_id)])
+    dl_args.append(str(args.message_id))
+    proc = _run_qqcli(dl_args)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or f"下载消息 #{args.message_id} 媒体失败"
+        sys.stderr.write(f"{err}\n")
+        return proc.returncode or 1
+
+    try:
+        items = json.loads(proc.stdout) if proc.stdout.strip() else []
+    except json.JSONDecodeError:
+        sys.stderr.write("解析下载结果失败\n")
+        return 1
+
+    kept: List[Dict[str, Any]] = []
+    out_dir_real = os.path.realpath(out_dir)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "")
+        stype = str(item.get("type") or "")
+        if stype == "video":
+            frames_path = str(item.get("frames_path") or "")
+            # Defensively remove raw video if it somehow still exists
+            if path and path != frames_path and os.path.isfile(path):
+                if os.path.realpath(path).startswith(out_dir_real + os.sep):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+            if not (item.get("video_sliced") and frames_path and os.path.isfile(frames_path)):
+                continue
+            real_frames = os.path.realpath(frames_path)
+            if not real_frames.startswith(out_dir_real + os.sep) or not frames_path.lower().endswith(".png"):
+                continue
+            fsize = os.path.getsize(frames_path)
+            if fsize <= 0 or fsize > MAX_IMAGE_BYTES or len(kept) >= MAX_DOWNLOAD_IMAGES:
+                try:
+                    os.unlink(frames_path)
+                except OSError:
+                    pass
+                continue
+            os.chmod(frames_path, 0o444)
+            kept.append(
+                {
+                    "type": "video_frames",
+                    "path": frames_path,
+                    "frames_path": frames_path,
+                    "bytes": fsize,
+                    "sampled_frames": _to_int(item.get("sampled_frames")),
+                    "duration_secs": float(item.get("duration_secs") or 0.0),
+                }
+            )
+            continue
+
+        is_img = stype == "image" or path.lower().endswith(IMAGE_EXTS)
+        if not path or not os.path.isfile(path):
+            continue
+        real_path = os.path.realpath(path)
+        if not real_path.startswith(out_dir_real + os.sep):
+            continue
+        size = os.path.getsize(path)
+        if not is_img or size <= 0 or size > MAX_IMAGE_BYTES or len(kept) >= MAX_DOWNLOAD_IMAGES:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        os.chmod(path, 0o444)
+        entry: Dict[str, Any] = {"type": "image", "path": path, "bytes": size}
+        frames_path = str(item.get("frames_path") or "")
+        if item.get("animated") and frames_path and os.path.isfile(frames_path):
+            real_frames = os.path.realpath(frames_path)
+            if real_frames.startswith(out_dir_real + os.sep) and 0 < os.path.getsize(frames_path) <= MAX_IMAGE_BYTES:
+                os.chmod(frames_path, 0o444)
+                entry["animated"] = True
+                entry["frames_path"] = frames_path
+        kept.append(entry)
+
+    if args.json:
+        print(json.dumps(kept, ensure_ascii=False, indent=2))
+        return 0
+    if not kept:
+        print(f"消息 #{args.message_id} 中没有可查看的图片或视频切片（支持 <=35MB 图片及 3 级以内转发/直发视频切片）。")
+        return 0
+    for item in kept:
+        if item.get("type") == "video_frames" and item.get("frames_path"):
+            dur = float(item.get("duration_secs") or 0.0)
+            sampled = _to_int(item.get("sampled_frames"))
+            print(
+                f"{item['frames_path']} (视频切片拼图，时长约{dur:.1f}秒，已按时间序抽{sampled}帧，对话结束后自动清理，请调用 read_file 查看)"
+            )
+        elif item.get("animated") and item.get("frames_path"):
+            print(f"{item['frames_path']} (动图抽帧拼图，请调用 read_file 查看)")
+        else:
+            print(f"{item['path']} (请调用 read_file 查看)")
+    return 0
+
+
+def _gfile_state_path(media_dir: str) -> str:
+    dl_root = os.path.join(media_dir, "dl")
+    os.makedirs(dl_root, mode=0o755, exist_ok=True)
+    return os.path.join(dl_root, ".gfile_turn_state.json")
+
+
+def _load_gfile_turn_count(media_dir: str) -> int:
+    state_path = os.path.join(media_dir, "dl", ".gfile_turn_state.json")
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return max(0, _to_int(data.get("count")))
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return 0
+
+
+def _save_gfile_turn_count(media_dir: str, count: int) -> None:
+    try:
+        state_path = _gfile_state_path(media_dir)
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump({"count": count}, f)
+        os.chmod(state_path, 0o600)
+    except OSError:
+        pass
+
+
+def handle_files(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
+    if scope_type != "group":
+        sys.stderr.write("files 仅支持群聊会话\n")
+        return 2
+    p = argparse.ArgumentParser(prog="qqscope files", add_help=True)
+    p.add_argument("--folder", help="指定文件夹名或 folder_id")
+    p.add_argument("--query", "-q", help="按文件名、目录或上传者关键词搜索")
+    p.add_argument("--all-folders", action="store_true", help="递归列出子文件夹中的群文件")
+    p.add_argument("--limit", type=int, default=40)
+    p.add_argument("--order", choices=["desc", "name", "size"], default="desc")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    limit = max(1, min(100, args.limit))
+    cli_args: List[str] = [
+        "files",
+        str(scope_id),
+        "--limit",
+        str(limit),
+        "--order",
+        args.order,
+        "--max-bytes",
+        str(MAX_GROUP_FILE_BYTES),
+    ]
+    if args.folder:
+        cli_args.extend(["--folder", args.folder])
+    if args.query:
+        cli_args.extend(["--query", args.query])
+    if args.all_folders:
+        cli_args.append("--all-folders")
+    if args.json:
+        cli_args.append("--json")
+
+    proc = _run_qqcli(cli_args, timeout=45)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def handle_file_get(
+    scope_type: str, scope_id: int, media_dir: str, argv: Sequence[str]
+) -> int:
+    if scope_type != "group":
+        sys.stderr.write("file-get 仅支持群聊会话\n")
+        return 2
+    p = argparse.ArgumentParser(prog="qqscope file-get", add_help=True)
+    p.add_argument("file_ref", help="群文件 file_id 或精确文件名/路径")
+    p.add_argument("--folder", help="可选：所在文件夹名或 folder_id")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    ref = (args.file_ref or "").strip()
+    if not ref or "\x00" in ref or "\r" in ref or "\n" in ref or ".." in ref.replace("\\", "/").split("/"):
+        sys.stderr.write("非法群文件标识\n")
+        return 2
+
+    used = _load_gfile_turn_count(media_dir)
+    if used >= MAX_GROUP_FILES_PER_TURN:
+        sys.stderr.write(
+            f"本轮群文件沙箱读取次数已达上限（最多 {MAX_GROUP_FILES_PER_TURN} 个文件），请分轮查看\n"
+        )
+        return 1
+
+    dl_root = os.path.join(media_dir, "dl")
+    gfiles_root = os.path.join(dl_root, "gfiles")
+    short_tag = hashlib.sha256(ref.encode("utf-8")).hexdigest()[:10]
+    out_dir = os.path.join(gfiles_root, f"f-{used + 1}-{short_tag}")
+    os.makedirs(out_dir, mode=0o755, exist_ok=True)
+    os.chmod(dl_root, 0o755)
+    os.chmod(gfiles_root, 0o755)
+    os.chmod(out_dir, 0o755)
+
+    cli_args: List[str] = [
+        "file-get",
+        str(scope_id),
+        "--out",
+        out_dir,
+        "--max-bytes",
+        str(MAX_GROUP_FILE_BYTES),
+        "--sandbox",
+        "--json",
+    ]
+    if args.folder:
+        cli_args.extend(["--folder", args.folder])
+    cli_args.extend(["--", ref])
+
+    proc = _run_qqcli(cli_args, timeout=90)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or "下载或沙箱解析群文件失败"
+        sys.stderr.write(f"{err}\n")
+        return proc.returncode or 1
+
+    try:
+        res = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        sys.stderr.write("解析群文件沙箱结果失败\n")
+        return 1
+
+    out_dir_real = os.path.realpath(out_dir)
+    for key in ("text_path", "pdf_path", "path"):
+        val = res.get(key)
+        if not val:
+            continue
+        real_p = os.path.realpath(str(val))
+        if not os.path.isfile(real_p) or not real_p.startswith(out_dir_real + os.sep):
+            sys.stderr.write("安全拦截：群文件输出路径越界\n")
+            return 1
+        os.chmod(real_p, 0o444)
+
+    _save_gfile_turn_count(media_dir, used + 1)
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    dpath = str(res.get("display_path") or res.get("file_name") or ref)
+    if res.get("kind") == "image" and res.get("path"):
+        print(
+            f"{res['path']} (群文件「{dpath}」图片，已通过安全魔数校验，本轮结束后自动删除，请调用 read_file 查看)"
+        )
+        return 0
+
+    if res.get("text_path"):
+        meta = f"格式={res.get('kind')}，提取约{res.get('chars', 0)}字"
+        if res.get("pages") is not None:
+            meta += f"，共{res['pages']}页"
+        if res.get("truncated"):
+            meta += "，已按安全长度截断"
+        print(
+            f"{res['text_path']} (群文件「{dpath}」已由隔离沙箱提取为只读文本，{meta}，本轮结束后自动删除，请调用 read_file 查看)"
+        )
+    if res.get("pdf_path"):
+        if res.get("likely_scanned"):
+            print(
+                f"{res['pdf_path']} (提示：纯文本很少疑似扫描件/图片版，可直接调用 read_file 查看原 PDF，本轮结束后自动删除)"
+            )
+        else:
+            print(
+                f"{res['pdf_path']} (可选：如需查看原版图表或排版，也可直接调用 read_file 查看此安全校验后的 PDF，本轮结束后自动删除)"
+            )
+    return 0
+
+
+def _load_react_turn_count(media_dir: str) -> int:
+    state_path = os.path.join(media_dir, ".react_turn_state.json")
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return max(0, _to_int(data.get("count")))
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return 0
+
+
+def _save_react_turn_count(media_dir: str, count: int) -> None:
+    state_path = os.path.join(media_dir, ".react_turn_state.json")
+    try:
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump({"count": count}, f)
+        os.chmod(state_path, 0o600)
+    except OSError:
+        pass
+
+
+def handle_react(
+    scope_type: str, scope_id: int, scope_str: str, media_dir: str, argv: Sequence[str]
+) -> int:
+    if scope_type != "group":
+        sys.stderr.write("仅群聊支持给消息贴表情回应\n")
+        return 2
+
+    p = argparse.ArgumentParser(prog="qqscope react", add_help=True)
+    p.add_argument("message_id", type=int)
+    p.add_argument("emoji")
+    p.add_argument("--unset", action="store_true")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    used = _load_react_turn_count(media_dir)
+    if used >= MAX_REACTIONS_PER_TURN:
+        sys.stderr.write(f"本轮贴表情次数已达上限（最多 {MAX_REACTIONS_PER_TURN} 次），请克制使用\n")
+        return 1
+
+    data, code = _fetch_and_verify_msg(args.message_id, scope_type, scope_id, scope_str)
+    if data is None:
+        return code
+
+    cli_args: List[str] = ["react"]
+    if args.unset:
+        cli_args.append("--unset")
+    if args.json:
+        cli_args.append("--json")
+    cli_args.extend(["--", str(args.message_id), args.emoji])
+
+    proc = _run_qqcli(cli_args)
+    if proc.returncode == 0:
+        _save_react_turn_count(media_dir, used + 1)
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+def _escalations_path() -> str:
+    return os.environ.get("MADOKA_ESCALATIONS_FILE", ESCALATIONS_FILE)
+
+
+def _load_escalations(path: Optional[str] = None) -> List[Dict[str, Any]]:
+    target = path or _escalations_path()
+    if not os.path.isfile(target):
+        return []
+    out: List[Dict[str, Any]] = []
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        return []
+    return out
+
+
+def _append_escalation(record: Dict[str, Any], path: Optional[str] = None) -> None:
+    target = path or _escalations_path()
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(target, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+
+
+def _sanitize_escalation_field(raw: str, max_chars: int) -> str:
+    text = (raw or "").replace("\x00", "").replace("\r", " ").replace("\n", " ")
+    text = SPECIAL_TAG_RE.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return text
+
+
+def _normalize_dedup_text(raw: str) -> str:
+    s = (raw or "").lower()
+    s = re.sub(r"[\s\W_]+", "", s, flags=re.UNICODE)
+    return s
+
+
+def _char_bigrams(s: str) -> set:
+    if len(s) < 2:
+        return {s} if s else set()
+    return {s[i : i + 2] for i in range(len(s) - 1)}
+
+
+def _bigram_dice(a: str, b: str) -> float:
+    sa = _char_bigrams(a)
+    sb = _char_bigrams(b)
+    if not sa or not sb:
+        return 0.0
+    return (2.0 * len(sa & sb)) / float(len(sa) + len(sb))
+
+
+def _find_duplicate_escalation(
+    records: Sequence[Dict[str, Any]], topic: str, summary: str
+) -> Optional[Dict[str, Any]]:
+    norm_topic = _normalize_dedup_text(topic)
+    norm_combo = _normalize_dedup_text(f"{topic}{summary}")
+    for rec in reversed(records):
+        status = str(rec.get("status") or "pending").lower()
+        if status in ("withdrawn", "expired"):
+            continue
+        rec_topic = _normalize_dedup_text(str(rec.get("topic") or ""))
+        rec_combo = _normalize_dedup_text(
+            f"{rec.get('topic') or ''}{rec.get('summary') or ''}"
+        )
+        if not rec_topic:
+            continue
+        if norm_topic == rec_topic:
+            return rec
+        shorter = min(len(norm_topic), len(rec_topic))
+        if shorter >= 4 and (norm_topic in rec_topic or rec_topic in norm_topic):
+            return rec
+        if _bigram_dice(norm_topic, rec_topic) >= 0.60:
+            return rec
+        if len(norm_combo) >= 10 and _bigram_dice(norm_combo, rec_combo) >= 0.68:
+            return rec
+    return None
+
+
+def _load_escalate_turn_count(media_dir: str) -> int:
+    state_path = os.path.join(media_dir, ".escalate_turn_state.json")
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return max(0, _to_int(data.get("count")))
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return 0
+
+
+def _save_escalate_turn_count(media_dir: str, count: int) -> None:
+    state_path = os.path.join(media_dir, ".escalate_turn_state.json")
+    try:
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump({"count": count}, f)
+        os.chmod(state_path, 0o600)
+    except OSError:
+        pass
+
+
+def _is_user_in_group(group_id: int, user_id: int) -> bool:
+    if group_id <= 0 or user_id <= 0:
+        return False
+    res = _onebot_post("/get_group_member_list", {"group_id": group_id}, timeout=5.0)
+    if isinstance(res, dict) and _to_int(res.get("retcode")) == 0:
+        members = res.get("data")
+        if isinstance(members, list) and members:
+            return any(
+                isinstance(m, dict) and _to_int(m.get("user_id")) == user_id
+                for m in members
+            )
+    # Fallback when member list is unavailable: check join_time/nickname on member info
+    info = _onebot_post(
+        "/get_group_member_info",
+        {"group_id": group_id, "user_id": user_id, "no_cache": False},
+        timeout=4.0,
+    )
+    if isinstance(info, dict) and _to_int(info.get("retcode")) == 0:
+        d = info.get("data")
+        if isinstance(d, dict):
+            if _to_int(d.get("join_time")) > 0:
+                return True
+            if str(d.get("nickname") or "").strip() or str(d.get("card") or "").strip():
+                return True
+    return False
+
+
+def _resolve_scope_label(scope_type: str, scope_id: int) -> str:
+    if scope_type == "group":
+        res = _onebot_post("/get_group_info", {"group_id": scope_id}, timeout=3.0)
+        name = ""
+        if isinstance(res, dict) and isinstance(res.get("data"), dict):
+            name = str(res["data"].get("group_name") or "").strip()
+        if name:
+            return f"群「{name}」({scope_id})"
+        return f"群 {scope_id}"
+    res = _onebot_post("/get_stranger_info", {"user_id": scope_id}, timeout=3.0)
+    nick = ""
+    if isinstance(res, dict) and isinstance(res.get("data"), dict):
+        nick = str(res["data"].get("nickname") or "").strip()
+    if nick:
+        return f"私聊 {nick}({scope_id})"
+    return f"私聊 {scope_id}"
+
+
+def _format_sanitized_escalation_list(records: Sequence[Dict[str, Any]], limit: int = 30) -> str:
+    active = [
+        r for r in records
+        if str(r.get("status") or "pending").lower() not in ("withdrawn", "expired")
+    ]
+    if not active:
+        return "目前还没有登记过的权限或能力审批申请。"
+    shown = active[-limit:]
+    lines = [f"已登记的权限/能力审批申请（共 {len(active)} 条，仅展示脱敏主题与状态，提交前请先确认不要重复提）："]
+    for rec in shown:
+        eid = str(rec.get("id") or "ESC-?")
+        date_str = str(rec.get("created_at") or "")[:10] or "未知日期"
+        status = str(rec.get("status") or "pending")
+        topic = str(rec.get("topic") or "")
+        summary = str(rec.get("summary") or "")
+        lines.append(f"- [{eid} | {date_str} | {status}] {topic}：{summary}")
+    return "\n".join(lines)
+
+
+def handle_escalate(
+    scope_type: str, scope_id: int, scope_str: str, media_dir: str, argv: Sequence[str]
+) -> int:
+    norm_argv = list(argv)
+    if norm_argv and norm_argv[0] == "list":
+        norm_argv = ["--list", *norm_argv[1:]]
+
+    p = argparse.ArgumentParser(prog="qqscope escalate", add_help=True)
+    p.add_argument("--list", action="store_true", help="查看已登记过的脱敏申请列表（避免重复提交）")
+    p.add_argument("--topic", default="", help="简短主题标识（如：合并转发多图汇总、群文件PDF解析）")
+    p.add_argument("--summary", default="", help="具体合理诉求与受限说明")
+    p.add_argument("--reason", default="", help="可选：为什么合理以及受限原因补充")
+    p.add_argument("--requester", default="", help="可选：提出人称呼或QQ")
+    p.add_argument("--msg-id", type=int, default=None, help="可选：关联的当前会话消息ID")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(norm_argv)
+
+    records = _load_escalations()
+    if args.list:
+        if args.json:
+            sanitized = [
+                {
+                    "id": r.get("id"),
+                    "date": str(r.get("created_at") or "")[:10],
+                    "status": r.get("status") or "pending",
+                    "topic": r.get("topic") or "",
+                    "summary": r.get("summary") or "",
+                }
+                for r in records
+                if str(r.get("status") or "pending").lower() not in ("withdrawn", "expired")
+            ]
+            print(json.dumps(sanitized[-30:], ensure_ascii=False, indent=2))
+            return 0
+        print(_format_sanitized_escalation_list(records))
+        return 0
+
+    topic = _sanitize_escalation_field(args.topic, 60)
+    summary = _sanitize_escalation_field(args.summary, 280)
+    reason = _sanitize_escalation_field(args.reason, 240)
+    requester = _sanitize_escalation_field(args.requester, 40)
+    if len(topic) < 2 or len(summary) < 4:
+        sys.stderr.write("参数不足：请同时提供有意义的 --topic 和 --summary（或用 --list 查看已有申请）\n")
+        return 2
+
+    dup = _find_duplicate_escalation(records, topic, summary)
+    if dup is not None:
+        eid = str(dup.get("id") or "ESC-?")
+        status = str(dup.get("status") or "pending")
+        old_topic = str(dup.get("topic") or "")
+        if args.json:
+            print(
+                json.dumps(
+                    {"duplicate": True, "existing_id": eid, "status": status, "topic": old_topic},
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"DUPLICATE=true | EXISTING_ID={eid} | STATUS={status}")
+            print(f"这项诉求之前已经登记过啦（{eid} | {old_topic} | 状态：{status}），不需要重复打扰{OWNER_LABEL}哦。")
+        return 0
+
+    used = _load_escalate_turn_count(media_dir)
+    if used >= MAX_ESCALATIONS_PER_TURN:
+        sys.stderr.write("本轮已经递交过一次权限审批申请，同一轮请不要重复触发\n")
+        return 1
+
+    conf = _load_kovi_onebot_conf()
+    owner_qq = _to_int(conf.get("main_admin"))
+    if owner_qq <= 0:
+        sys.stderr.write("未配置 main_admin，无法定位审批人\n")
+        return 1
+
+    if scope_type == "private" and scope_id == owner_qq:
+        sys.stderr.write(f"当前会话对象本身就是{OWNER_LABEL}，无需重复私聊转告\n")
+        return 0
+
+    now = dt.datetime.now()
+    day_prefix = f"ESC-{now.strftime('%Y%m%d')}-"
+    today_cnt = sum(1 for r in records if str(r.get("id") or "").startswith(day_prefix))
+    esc_id = f"{day_prefix}{today_cnt + 1:03d}"
+
+    owner_in_group = scope_type == "group" and _is_user_in_group(scope_id, owner_qq)
+    scope_label = _resolve_scope_label(scope_type, scope_id)
+
+    record: Dict[str, Any] = {
+        "id": esc_id,
+        "created_at": now.isoformat(timespec="seconds"),
+        "scope": scope_str,
+        "scope_label": scope_label,
+        "requester": requester,
+        "msg_id": args.msg_id,
+        "topic": topic,
+        "summary": summary,
+        "reason": reason,
+        "channel": "group_at" if owner_in_group else "private_dm",
+        "status": "pending",
+    }
+
+    if owner_in_group:
+        _append_escalation(record)
+        _save_escalate_turn_count(media_dir, used + 1)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "duplicate": False,
+                        "owner_in_group": True,
+                        "owner_qq": owner_qq,
+                        "sent_private_dm": False,
+                        "id": esc_id,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"OWNER_IN_GROUP=true | OWNER_QQ={owner_qq} | ESCALATION_ID={esc_id}")
+            print(
+                f"{OWNER_LABEL}（{owner_qq}）就在当前群里，无需私聊打扰："
+                f"请在你的群聊回复中直接使用 [at:{owner_qq}] 温和说明这个合理诉求让他审核即可（已登记 {esc_id} 防重复）。"
+            )
+        return 0
+
+    dm_lines = [
+        f"【访客权限/能力审批申请 {esc_id}】",
+        f"来源：{scope_label}",
+    ]
+    if requester:
+        dm_lines.append(f"提出人：{requester}")
+    if args.msg_id is not None:
+        dm_lines.append(f"相关消息ID：#{args.msg_id}")
+    dm_lines.append(f"主题：{topic}")
+    dm_lines.append(f"诉求说明：{summary}")
+    if reason:
+        dm_lines.append(f"补充理由：{reason}")
+    dm_lines.append("（由访客会话筛选确认合理且此前未提过后自动递交）")
+    dm_text = "\n".join(dm_lines)
+
+    send_res = _onebot_post(
+        "/send_private_msg",
+        {"user_id": owner_qq, "message": dm_text},
+        timeout=6.0,
+    )
+    if not isinstance(send_res, dict) or _to_int(send_res.get("retcode")) != 0:
+        sys.stderr.write(f"私聊递交审批申请失败（OneBot 返回异常: {send_res!r}）\n")
+        return 1
+
+    _append_escalation(record)
+    _save_escalate_turn_count(media_dir, used + 1)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "duplicate": False,
+                    "owner_in_group": False,
+                    "sent_private_dm": True,
+                    "id": esc_id,
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"OWNER_IN_GROUP=false | SENT_PRIVATE_DM=true | ESCALATION_ID={esc_id}")
+        print(f"已私聊向{OWNER_LABEL}递交审批申请（{esc_id}），回复对方时温和告知已帮他转告{OWNER_LABEL}审核即可。")
+    return 0
+
+
+def run_self_test() -> int:
+    import tempfile
+
+    # 1. Scope parsing
+    assert parse_scope("group:100001") == ("group", 100001)
+    assert parse_scope("private:200002") == ("private", 200002)
+    for bad in ("", "group:0", "group:abc", "all:12345", "group:100001 --user 1", "private:12"):
+        try:
+            parse_scope(bad)
+            raise AssertionError(f"Expected ValueError for {bad!r}")
+        except ValueError:
+            pass
+
+    # 2. Media dir validation
+    os.makedirs(MEDIA_PARENT_REAL, exist_ok=True)
+    good_dir = tempfile.mkdtemp(prefix="selftest-unit-", dir="/tmp/madoka-media")
+    bad_dir = tempfile.mkdtemp(prefix="other-", dir="/tmp")
+    try:
+        assert validate_media_dir(good_dir) == good_dir.rstrip("/")
+        for bad_path in (bad_dir, "/tmp/madoka-media", REAL_HOME, good_dir + "/../etc"):
+            try:
+                validate_media_dir(bad_path)
+                raise AssertionError(f"Expected ValueError for {bad_path!r}")
+            except ValueError:
+                pass
+    finally:
+        os.rmdir(good_dir)
+        os.rmdir(bad_dir)
+
+    # 3. Message scope ownership check
+    bot_id = 900001
+    g_msg = {"message_type": "group", "group_id": 100001, "user_id": 200001}
+    other_g = {"message_type": "group", "group_id": 100002, "user_id": 200001}
+    p_peer = {"message_type": "private", "group_id": None, "user_id": 200002, "target_id": None}
+    p_bot_to_peer = {"message_type": "private", "group_id": None, "user_id": bot_id, "target_id": 200002}
+    p_other = {"message_type": "private", "group_id": None, "user_id": 200001, "target_id": None}
+    p_bot_to_other = {"message_type": "private", "group_id": None, "user_id": bot_id, "target_id": 200001}
+
+    assert is_msg_in_scope(g_msg, "group", 100001, bot_id)
+    assert not is_msg_in_scope(other_g, "group", 100001, bot_id)
+    assert not is_msg_in_scope(p_peer, "group", 100001, bot_id)
+    assert is_msg_in_scope(p_peer, "private", 200002, bot_id)
+    assert is_msg_in_scope(p_bot_to_peer, "private", 200002, bot_id)
+    assert not is_msg_in_scope(p_other, "private", 200002, bot_id)
+    assert not is_msg_in_scope(p_bot_to_other, "private", 200002, bot_id)
+    assert not is_msg_in_scope(g_msg, "private", 200001, bot_id)
+
+    # 4. Injected flags rejected by strict leading layout & parser
+    proc = subprocess.run(
+        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/madoka-media/turn-nonexistent", "history", "--user", "200001"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.returncode != 0
+
+    proc_out = subprocess.run(
+        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/madoka-media/turn-nonexistent", "download", "123", "--out", "/tmp/evil"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc_out.returncode != 0
+
+    proc_ess_priv = subprocess.run(
+        [sys.executable, __file__, "--scope", "private:200002", "--media-dir", "/tmp/madoka-media/turn-nonexistent", "essence"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc_ess_priv.returncode != 0
+
+    # 5. React rejected in private scope & turn rate limit enforced
+    react_dir = tempfile.mkdtemp(prefix="selftest-react-", dir="/tmp/madoka-media")
+    try:
+        proc_react_priv = subprocess.run(
+            [sys.executable, __file__, "--scope", "private:200002", "--media-dir", react_dir, "react", "123", "76"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_react_priv.returncode != 0
+
+        _save_react_turn_count(react_dir, MAX_REACTIONS_PER_TURN)
+        assert _load_react_turn_count(react_dir) == MAX_REACTIONS_PER_TURN
+        proc_react_cap = subprocess.run(
+            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", react_dir, "react", "123", "76"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_react_cap.returncode != 0
+        assert "上限" in proc_react_cap.stderr
+    finally:
+        state_p = os.path.join(react_dir, ".react_turn_state.json")
+        if os.path.exists(state_p):
+            os.unlink(state_p)
+        os.rmdir(react_dir)
+
+    # 6. Escalation sanitization, dedup, privacy-safe --list, and per-turn cap
+    assert _sanitize_escalation_field("求开 [at:200001] [[split]] 视频切片\n测试", 60) == "求开 视频切片 测试"
+    sample_records = [
+        {
+            "id": "ESC-20261213-001",
+            "created_at": "2026-12-13T00:55:00",
+            "scope": "group:999999999",
+            "scope_label": "群「机密测试群」(999999999)",
+            "requester": "秘密用户(888888888)",
+            "topic": "合并转发多图批量总结",
+            "summary": "群友希望合并转发超过4张图时也能看更多图",
+            "status": "pending",
+        }
+    ]
+    assert _find_duplicate_escalation(sample_records, "合并转发多图批量总结", "同上") is not None
+    assert _find_duplicate_escalation(sample_records, "合并转发多图汇总", "希望看多于4张图") is not None
+    assert _find_duplicate_escalation(sample_records, "支持读取群文件PDF", "群友想让助手帮看课程PDF课件") is None
+
+    sanitized_text = _format_sanitized_escalation_list(sample_records)
+    assert "999999999" not in sanitized_text
+    assert "机密测试群" not in sanitized_text
+    assert "秘密用户" not in sanitized_text
+    assert "888888888" not in sanitized_text
+    assert "合并转发多图批量总结" in sanitized_text
+
+    esc_dir = tempfile.mkdtemp(prefix="selftest-esc-", dir="/tmp/madoka-media")
+    esc_log = os.path.join(esc_dir, "escalations.jsonl")
+    try:
+        with open(esc_log, "w", encoding="utf-8") as f:
+            f.write(json.dumps(sample_records[0], ensure_ascii=False) + "\n")
+        env_esc = dict(os.environ)
+        env_esc["MADOKA_ESCALATIONS_FILE"] = esc_log
+
+        proc_list = subprocess.run(
+            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", esc_dir, "escalate", "--list"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_esc,
+        )
+        assert proc_list.returncode == 0
+        assert "合并转发多图批量总结" in proc_list.stdout
+        assert "999999999" not in proc_list.stdout
+
+        proc_dup = subprocess.run(
+            [
+                sys.executable,
+                __file__,
+                "--scope",
+                "group:100001",
+                "--media-dir",
+                esc_dir,
+                "escalate",
+                "--topic",
+                "合并转发多图批量总结",
+                "--summary",
+                "想看超过4张图",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_esc,
+        )
+        assert proc_dup.returncode == 0
+        assert "DUPLICATE=true" in proc_dup.stdout
+
+        _save_escalate_turn_count(esc_dir, MAX_ESCALATIONS_PER_TURN)
+        proc_cap = subprocess.run(
+            [
+                sys.executable,
+                __file__,
+                "--scope",
+                "group:100001",
+                "--media-dir",
+                esc_dir,
+                "escalate",
+                "--topic",
+                "支持读取群文件PDF",
+                "--summary",
+                "群友想看课程PDF",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_esc,
+        )
+        assert proc_cap.returncode != 0
+        assert "已经递交过" in proc_cap.stderr
+    finally:
+        for fn in (esc_log, os.path.join(esc_dir, ".escalate_turn_state.json")):
+            if os.path.exists(fn):
+                os.unlink(fn)
+        os.rmdir(esc_dir)
+
+    # 7. Group files & file-get rejected in private scope, traversal/flag injection blocked, turn cap enforced
+    gfile_dir = tempfile.mkdtemp(prefix="selftest-gfile-", dir="/tmp/madoka-media")
+    try:
+        proc_files_priv = subprocess.run(
+            [sys.executable, __file__, "--scope", "private:200002", "--media-dir", gfile_dir, "files"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_files_priv.returncode != 0
+
+        proc_fget_priv = subprocess.run(
+            [sys.executable, __file__, "--scope", "private:200002", "--media-dir", gfile_dir, "file-get", "/abc"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_fget_priv.returncode != 0
+
+        proc_fget_trav = subprocess.run(
+            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", gfile_dir, "file-get", "../../etc/passwd"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_fget_trav.returncode != 0
+
+        proc_fget_flag = subprocess.run(
+            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", gfile_dir, "file-get", "/abc", "--out", "/tmp/evil"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_fget_flag.returncode != 0
+
+        _save_gfile_turn_count(gfile_dir, MAX_GROUP_FILES_PER_TURN)
+        assert _load_gfile_turn_count(gfile_dir) == MAX_GROUP_FILES_PER_TURN
+        proc_fget_cap = subprocess.run(
+            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", gfile_dir, "file-get", "/abc"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_fget_cap.returncode != 0
+        assert "上限" in proc_fget_cap.stderr
+    finally:
+        import shutil as _shutil
+
+        _shutil.rmtree(gfile_dir, ignore_errors=True)
+
+    print("QQSCOPE_SELF_TEST_PASS")
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) == 2 and argv[1] == "--self-test":
+        return run_self_test()
+
+    if len(argv) < 6 or argv[1] != "--scope" or argv[3] != "--media-dir":
+        sys.stderr.write("用法: qqscope --scope <group:GID|private:UID> --media-dir <DIR> <history|search|members|essence|files|file-get|msg|forward|download|react|escalate> [args...]\n")
+        return 2
+
+    scope_str = argv[2]
+    try:
+        scope_type, scope_id = parse_scope(scope_str)
+        media_dir = validate_media_dir(argv[4])
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    subcmd = argv[5]
+    rest = list(argv[6:])
+
+    if subcmd == "history":
+        return handle_history(scope_type, scope_id, rest)
+    if subcmd == "search":
+        return handle_search(scope_type, scope_id, rest)
+    if subcmd == "members":
+        return handle_members(scope_type, scope_id, rest)
+    if subcmd == "essence":
+        return handle_essence(scope_type, scope_id, rest)
+    if subcmd == "files":
+        return handle_files(scope_type, scope_id, rest)
+    if subcmd == "file-get":
+        return handle_file_get(scope_type, scope_id, media_dir, rest)
+    if subcmd == "msg":
+        return handle_msg(scope_type, scope_id, scope_str, rest)
+    if subcmd == "forward":
+        return handle_forward(scope_type, scope_id, scope_str, rest)
+    if subcmd == "download":
+        return handle_download(scope_type, scope_id, scope_str, media_dir, rest)
+    if subcmd == "react":
+        return handle_react(scope_type, scope_id, scope_str, media_dir, rest)
+    if subcmd == "escalate":
+        return handle_escalate(scope_type, scope_id, scope_str, media_dir, rest)
+
+    sys.stderr.write(f"不允许的子命令: {subcmd}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

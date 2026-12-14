@@ -11,31 +11,108 @@ BIN_DIR="$PROJECT_DIR/bin"
 LIVE_BIN="$BIN_DIR/madoka"
 LOCK_DIR="$STATE_DIR/reincarnate.lock"
 JOB_FILE="$STATE_DIR/reincarnate-job.json"
+PID_FILE="${MADOKA_PID_FILE:-$STATE_DIR/madoka.pid}"
 WORKER_SCRIPT="$SCRIPT_DIR/reincarnate-worker.sh"
 SECRET_GUARD="$SCRIPT_DIR/secret-guard.py"
+OS_NAME="$(uname -s 2>/dev/null || echo Unknown)"
+
+_build_portable_path() {
+  local extra="$USER_HOME/.local/bin:$USER_HOME/.cargo/bin"
+  if [ -d "/opt/homebrew/bin" ]; then
+    extra="$extra:/opt/homebrew/bin"
+  fi
+  extra="$extra:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  local combined="${extra}:${PATH:-}"
+  local out=""
+  local IFS=':'
+  local dir
+  for dir in $combined; do
+    [ -z "$dir" ] && continue
+    case ":$out:" in
+      *":$dir:"*) ;;
+      *) out="${out:+${out}:}${dir}" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+export PATH="$(_build_portable_path)"
 
 _detect_service_label() {
   if [ -n "${MADOKA_SERVICE_LABEL:-}" ]; then
     printf '%s' "$MADOKA_SERVICE_LABEL"
     return
   fi
-  local p
-  for p in "$USER_HOME"/Library/LaunchAgents/*.madoka.plist "$USER_HOME"/Library/LaunchAgents/com.madoka.bot.plist; do
-    if [ -f "$p" ]; then
-      basename "$p" .plist
-      return
-    fi
-  done
+  if [ "$OS_NAME" = "Darwin" ]; then
+    local p
+    for p in "$USER_HOME"/Library/LaunchAgents/*.madoka.plist "$USER_HOME"/Library/LaunchAgents/com.madoka.bot.plist; do
+      if [ -f "$p" ]; then
+        basename "$p" .plist
+        return
+      fi
+    done
+  fi
   printf '%s' "com.madoka.bot"
 }
 
 SERVICE_LABEL="$(_detect_service_label)"
 SERVICE_PLIST="${MADOKA_SERVICE_PLIST:-$USER_HOME/Library/LaunchAgents/${SERVICE_LABEL}.plist}"
+SYSTEMD_UNIT="${MADOKA_SYSTEMD_UNIT:-madoka.service}"
+SYSTEMD_SCOPE="${MADOKA_SYSTEMD_SCOPE:-auto}"
 WORKER_LABEL="${SERVICE_LABEL}.reincarnate"
 WORKER_PLIST="$STATE_DIR/${WORKER_LABEL}.plist"
 UID_NUM="$(id -u)"
 
-export PATH="$USER_HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+_detect_systemd_scope() {
+  if [ "$SYSTEMD_SCOPE" = "user" ] || [ "$SYSTEMD_SCOPE" = "system" ]; then
+    printf '%s' "$SYSTEMD_SCOPE"
+    return
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    local st
+    st="$(systemctl --user show "$SYSTEMD_UNIT" -p LoadState --value 2>/dev/null || true)"
+    if [ "$st" = "loaded" ]; then
+      printf '%s' "user"
+      return
+    fi
+    st="$(systemctl show "$SYSTEMD_UNIT" -p LoadState --value 2>/dev/null || true)"
+    if [ "$st" = "loaded" ]; then
+      printf '%s' "system"
+      return
+    fi
+  fi
+  printf '%s' "user"
+}
+
+_detect_service_manager() {
+  if [ -n "${MADOKA_SERVICE_MANAGER:-}" ]; then
+    printf '%s' "$MADOKA_SERVICE_MANAGER"
+    return
+  fi
+  if [ "$OS_NAME" = "Darwin" ] && command -v launchctl >/dev/null 2>&1; then
+    if [ -f "$SERVICE_PLIST" ] || launchctl list "$SERVICE_LABEL" >/dev/null 2>&1; then
+      printf '%s' "launchd"
+      return
+    fi
+  fi
+  if [ "$OS_NAME" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
+    local st
+    st="$(systemctl --user show "$SYSTEMD_UNIT" -p LoadState --value 2>/dev/null || true)"
+    if [ "$st" = "loaded" ]; then
+      printf '%s' "systemd"
+      return
+    fi
+    st="$(systemctl show "$SYSTEMD_UNIT" -p LoadState --value 2>/dev/null || true)"
+    if [ "$st" = "loaded" ]; then
+      printf '%s' "systemd"
+      return
+    fi
+  fi
+  printf '%s' "pidfile"
+}
+
+SERVICE_MANAGER="$(_detect_service_manager)"
+RESOLVED_SYSTEMD_SCOPE="$(_detect_systemd_scope)"
 
 mkdir -p "$STATE_DIR" "$RELEASES_DIR" "$BACKUPS_DIR" "$BIN_DIR"
 
@@ -43,9 +120,14 @@ usage() {
   cat <<'EOF'
 Usage: reincarnate.sh <command> [options]
 
+Cross-platform service managers (auto-detected, override with MADOKA_SERVICE_MANAGER):
+  - launchd  (macOS LaunchAgent plist)
+  - systemd  (Linux systemd user/system unit; MADOKA_SYSTEMD_UNIT=madoka.service)
+  - pidfile  (generic Linux/BSD/WSL/container background process via madoka.pid)
+
 Commands:
   status
-      Show running madoka PID, live binary target, OneBot connection, and recent releases.
+      Show running madoka PID, service manager, live binary target, OneBot connection, and recent releases.
 
   guard [--mode worktree|staged|all]
       Run open-source leak / secret guard scan against the repository.
@@ -59,15 +141,15 @@ Commands:
          [--notify-qq <qq> | --notify-group <gid> | --notify-tg <chat_id|auto>]
          [--resume <prompt>] [--drain-secs <n>]
       Hand off atomic switch + graceful drain + restart + healthcheck + auto-rollback +
-      post-success secret-checked git commit & push + QQ/Telegram notify to an independent
-      launchd job (<service_label>.reincarnate). Returns immediately.
+      post-success secret-checked git commit & push + QQ/Telegram notify to a detached
+      worker (launchd / systemd-run / detached background process). Returns immediately.
       Note: when the git working tree has uncommitted changes, --commit-msg / -m is required
       unless --no-git is explicitly passed.
 
   rollback [--to <release_id>] [--reason <text>]
            [--notify-qq <qq> | --notify-group <gid> | --notify-tg <chat_id|auto>]
            [--drain-secs <n>]
-      Roll back live binary to last_good (or specified release_id) via detached launchd worker.
+      Roll back live binary to last_good (or specified release_id) via detached worker.
 
   stop-children [--grace <secs>]
       Gracefully stop child processes (e.g. hung agy workers) of current madoka without restarting madoka.
@@ -77,15 +159,127 @@ Commands:
 EOF
 }
 
+_systemctl_cmd() {
+  if [ "$RESOLVED_SYSTEMD_SCOPE" = "system" ]; then
+    systemctl "$@"
+  else
+    systemctl --user "$@"
+  fi
+}
+
 get_service_pid() {
-  launchctl list "$SERVICE_LABEL" 2>/dev/null | awk -F'= ' '/"PID"/{gsub(/;/,"",$2); print $2}' || true
+  case "$SERVICE_MANAGER" in
+    launchd)
+      launchctl list "$SERVICE_LABEL" 2>/dev/null | awk -F'= ' '/"PID"/{gsub(/;/,"",$2); print $2}' || true
+      ;;
+    systemd)
+      local mpid
+      mpid="$(_systemctl_cmd show "$SYSTEMD_UNIT" -p MainPID --value 2>/dev/null || true)"
+      if [ -n "$mpid" ] && [ "$mpid" != "0" ] && kill -0 "$mpid" 2>/dev/null; then
+        printf '%s' "$mpid"
+      fi
+      ;;
+    pidfile|*)
+      if [ -f "$PID_FILE" ]; then
+        local fpid
+        fpid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+        if [ -n "$fpid" ] && kill -0 "$fpid" 2>/dev/null; then
+          printf '%s' "$fpid"
+        fi
+      fi
+      ;;
+  esac
+}
+
+get_configured_program() {
+  case "$SERVICE_MANAGER" in
+    launchd)
+      if [ -x /usr/libexec/PlistBuddy ] && [ -f "$SERVICE_PLIST" ]; then
+        /usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$SERVICE_PLIST" 2>/dev/null || true
+      fi
+      ;;
+    systemd)
+      local raw
+      raw="$(_systemctl_cmd show "$SYSTEMD_UNIT" -p ExecStart --value 2>/dev/null || true)"
+      if [[ "$raw" =~ path=([^[:space:];]+) ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+      fi
+      ;;
+    pidfile|*)
+      if [ -L "$LIVE_BIN" ] || [ -x "$LIVE_BIN" ]; then
+        printf '%s' "$LIVE_BIN"
+      fi
+      ;;
+  esac
+}
+
+list_child_pids() {
+  local ppid="$1"
+  [ -z "$ppid" ] && return 0
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -P "$ppid" 2>/dev/null || true
+  else
+    ps -eo pid=,ppid= 2>/dev/null | awk -v p="$ppid" '$2 == p {print $1}' || true
+  fi
+}
+
+port_is_connected() {
+  local pid="$1"
+  local port="$2"
+  [ -z "$pid" ] || [ -z "$port" ] && return 1
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -a -p "$pid" -iTCP:"$port" -sTCP:ESTABLISHED >/dev/null 2>&1
+    return $?
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    ss -Htnp state established "( dport = :$port or sport = :$port )" 2>/dev/null | grep -q "pid=${pid},"
+    return $?
+  fi
+  python3 - "$pid" "$port" <<'PY'
+import glob, os, sys
+
+pid, target_port = sys.argv[1], int(sys.argv[2])
+inodes = set()
+for fd_path in glob.glob(f"/proc/{pid}/fd/*"):
+    try:
+        link = os.readlink(fd_path)
+    except OSError:
+        continue
+    if link.startswith("socket:[") and link.endswith("]"):
+        inodes.add(link[8:-1])
+
+if not inodes:
+    sys.exit(1)
+
+for proc_net in ("/proc/net/tcp", "/proc/net/tcp6"):
+    if not os.path.isfile(proc_net):
+        continue
+    try:
+        with open(proc_net, "r", encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                parts = line.split()
+                if len(parts) < 10:
+                    continue
+                state = parts[3]
+                inode = parts[9]
+                if state != "01" or inode not in inodes:
+                    continue
+                local_port = int(parts[1].split(":")[1], 16)
+                rem_port = int(parts[2].split(":")[1], 16)
+                if local_port == target_port or rem_port == target_port:
+                    sys.exit(0)
+    except OSError:
+        continue
+sys.exit(1)
+PY
 }
 
 find_ancestor_agy_pid() {
   local p="$$"
   while [ -n "$p" ] && [ "$p" -gt 1 ]; do
     local cmd
-    cmd="$(ps -o command= -p "$p" 2>/dev/null || true)"
+    cmd="$(ps -o command= -p "$p" 2>/dev/null || ps -o args= -p "$p" 2>/dev/null || true)"
     if [[ "$cmd" == *"/agy "* ]] || [[ "$cmd" == *"/agy" ]]; then
       echo "$p"
       return 0
@@ -272,20 +466,31 @@ send_qq_notify() {
     notify_target="$main_admin"
   fi
 
-  local endpoint payload
-  if [ "$notify_type" = "group" ]; then
-    endpoint="${base_url}/send_group_msg"
-    payload="$(jq -n --argjson gid "$notify_target" --arg msg "$msg" '{group_id: $gid, message: $msg}')"
-  else
-    endpoint="${base_url}/send_private_msg"
-    payload="$(jq -n --argjson uid "$notify_target" --arg msg "$msg" '{user_id: $uid, message: $msg}')"
-  fi
+  python3 - "$base_url" "$token" "$notify_type" "$notify_target" "$msg" <<'PY'
+import json, sys, urllib.request
 
-  curl -sS --noproxy '*' -m 10 \
-    -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${token}" \
-    -d "$payload" \
-    "$endpoint" >/dev/null
+base_url, token, notify_type, target, msg = sys.argv[1:6]
+if notify_type == "group":
+    url = f"{base_url.rstrip('/')}/send_group_msg"
+    payload = {"group_id": int(target), "message": msg}
+else:
+    url = f"{base_url.rstrip('/')}/send_private_msg"
+    payload = {"user_id": int(target), "message": msg}
+
+data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+req = urllib.request.Request(
+    url,
+    data=data,
+    headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    },
+    method="POST",
+)
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(req, timeout=10) as resp:
+    resp.read()
+PY
 }
 
 run_secret_guard() {
@@ -332,18 +537,27 @@ cmd_guard() {
 }
 
 cmd_status() {
-  local pid
+  local pid configured_prog
   pid="$(get_service_pid)"
-  echo "service_label=$SERVICE_LABEL"
+  configured_prog="$(get_configured_program)"
+  echo "platform=$OS_NAME"
+  echo "service_manager=$SERVICE_MANAGER"
+  if [ "$SERVICE_MANAGER" = "systemd" ]; then
+    echo "service_unit=$SYSTEMD_UNIT ($RESOLVED_SYSTEMD_SCOPE)"
+  elif [ "$SERVICE_MANAGER" = "launchd" ]; then
+    echo "service_label=$SERVICE_LABEL"
+  else
+    echo "pid_file=$PID_FILE"
+  fi
   echo "service_pid=${pid:-NOT_RUNNING}"
   if [ -L "$LIVE_BIN" ]; then
     echo "live_bin=$LIVE_BIN -> $(readlink "$LIVE_BIN")"
   elif [ -f "$LIVE_BIN" ]; then
     echo "live_bin=$LIVE_BIN (regular file)"
   else
-    echo "live_bin=UNSET (still using plist target)"
+    echo "live_bin=UNSET"
   fi
-  echo "plist_program=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$SERVICE_PLIST" 2>/dev/null || echo 'UNKNOWN')"
+  echo "configured_program=${configured_prog:-UNKNOWN}"
   if [ -L "$RELEASES_DIR/last_good" ]; then
     echo "last_good=$(readlink "$RELEASES_DIR/last_good")"
   else
@@ -352,13 +566,13 @@ cmd_status() {
   if [ -n "$pid" ]; then
     local ws_port
     ws_port="$(read_kovi_conf | sed -n '3p')"
-    if [ -n "$ws_port" ] && lsof -nP -a -p "$pid" -iTCP:"$ws_port" -sTCP:ESTABLISHED >/dev/null 2>&1; then
+    if [ -n "$ws_port" ] && port_is_connected "$pid" "$ws_port"; then
       echo "onebot_ws=CONNECTED (port $ws_port)"
     else
       echo "onebot_ws=DISCONNECTED (port ${ws_port:-unset})"
     fi
     local children
-    children="$(pgrep -P "$pid" 2>/dev/null | tr '\n' ' ' || true)"
+    children="$(list_child_pids "$pid" | tr '\n' ' ' || true)"
     echo "child_pids=${children:-none}"
   fi
   if [ -d "$LOCK_DIR" ]; then
@@ -389,7 +603,10 @@ cmd_build() {
 
   # Ensure current live binary is backed up BEFORE cargo build touches target/release/madoka
   local current_prog
-  current_prog="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$SERVICE_PLIST" 2>/dev/null || echo "$PROJECT_DIR/target/release/madoka")"
+  current_prog="$(get_configured_program)"
+  if [ -z "$current_prog" ]; then
+    current_prog="$PROJECT_DIR/target/release/madoka"
+  fi
   if [ ! -L "$RELEASES_DIR/last_good" ] && [ -x "$current_prog" ]; then
     local seed_id="baseline-$(date +%Y%m%d-%H%M%S)"
     local seed_dir="$RELEASES_DIR/$seed_id"
@@ -426,6 +643,8 @@ cmd_build() {
 }
 
 write_worker_plist() {
+  local bash_bin
+  bash_bin="$(command -v bash || echo /bin/bash)"
   cat > "$WORKER_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -435,7 +654,7 @@ write_worker_plist() {
   <string>${WORKER_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
+    <string>${bash_bin}</string>
     <string>${WORKER_SCRIPT}</string>
     <string>${JOB_FILE}</string>
   </array>
@@ -446,7 +665,7 @@ write_worker_plist() {
     <key>HOME</key>
     <string>${USER_HOME}</string>
     <key>PATH</key>
-    <string>${USER_HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>${PATH}</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -459,6 +678,46 @@ write_worker_plist() {
 </dict>
 </plist>
 EOF
+}
+
+spawn_detached_worker() {
+  local worker_log="$STATE_DIR/reincarnate-worker.log"
+  if [ "$SERVICE_MANAGER" = "launchd" ] && command -v launchctl >/dev/null 2>&1; then
+    write_worker_plist
+    launchctl bootout "gui/${UID_NUM}/${WORKER_LABEL}" >/dev/null 2>&1 || true
+    launchctl bootstrap "gui/${UID_NUM}" "$WORKER_PLIST"
+    return 0
+  fi
+
+  if [ "$SERVICE_MANAGER" = "systemd" ] && command -v systemd-run >/dev/null 2>&1; then
+    local unit_name="madoka-reincarnate-$(date +%s)"
+    local sd_args=(--unit "$unit_name" --collect --working-directory "$PROJECT_DIR" -p "StandardOutput=append:${worker_log}" -p "StandardError=append:${worker_log}")
+    if [ "$RESOLVED_SYSTEMD_SCOPE" = "user" ]; then
+      if systemd-run --user "${sd_args[@]}" /usr/bin/env bash "$WORKER_SCRIPT" "$JOB_FILE" >/dev/null 2>&1; then
+        return 0
+      fi
+    else
+      if systemd-run "${sd_args[@]}" /usr/bin/env bash "$WORKER_SCRIPT" "$JOB_FILE" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+  fi
+
+  # Universal POSIX detached fallback (survives parent shell & service exit)
+  python3 - "$WORKER_SCRIPT" "$JOB_FILE" "$PROJECT_DIR" "$worker_log" <<'PY'
+import os, subprocess, sys
+worker_script, job_file, cwd, log_path = sys.argv[1:5]
+with open(log_path, "ab") as logf:
+    subprocess.Popen(
+        ["bash", worker_script, job_file],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+PY
 }
 
 launch_worker_job() {
@@ -493,45 +752,61 @@ launch_worker_job() {
     notify_target="$(read_kovi_conf | sed -n '1p')"
   fi
 
-  jq -n \
-    --arg action "$action" \
-    --arg release_id "$release_id" \
-    --arg staged_bin "$staged_bin" \
-    --arg backup_bin "$backup_bin" \
-    --arg old_pid "$old_pid" \
-    --arg trigger_agy_pid "$trigger_agy_pid" \
-    --arg reason "$reason" \
-    --arg notify_type "$notify_type" \
-    --arg notify_target "$notify_target" \
-    --arg resume_prompt "$resume_prompt" \
-    --arg commit_msg "$commit_msg" \
-    --argjson auto_git_push "$auto_git_push" \
-    --argjson drain_secs "$drain_secs" \
-    --argjson started_at "$started_at" \
-    '{
-      action: $action,
-      release_id: $release_id,
-      staged_bin: $staged_bin,
-      backup_bin: $backup_bin,
-      old_pid: $old_pid,
-      trigger_agy_pid: $trigger_agy_pid,
-      reason: $reason,
-      notify_type: $notify_type,
-      notify_target: $notify_target,
-      resume_prompt: $resume_prompt,
-      commit_msg: $commit_msg,
-      auto_git_push: $auto_git_push,
-      drain_secs: $drain_secs,
-      started_at: $started_at
-    }' > "$JOB_FILE"
+  python3 - "$JOB_FILE" \
+    "$action" "$release_id" "$staged_bin" "$backup_bin" \
+    "$old_pid" "$trigger_agy_pid" "$reason" "$notify_type" \
+    "$notify_target" "$resume_prompt" "$commit_msg" \
+    "$auto_git_push" "$drain_secs" "$started_at" \
+    "$SERVICE_MANAGER" "$RESOLVED_SYSTEMD_SCOPE" <<'PY'
+import json, sys
 
-  write_worker_plist
+(
+    job_file,
+    action,
+    release_id,
+    staged_bin,
+    backup_bin,
+    old_pid,
+    trigger_agy_pid,
+    reason,
+    notify_type,
+    notify_target,
+    resume_prompt,
+    commit_msg,
+    auto_git_push,
+    drain_secs,
+    started_at,
+    service_manager,
+    systemd_scope,
+) = sys.argv[1:18]
 
-  # Clean any finished previous job instance and launch detached worker in gui/$UID
-  launchctl bootout "gui/${UID_NUM}/${WORKER_LABEL}" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/${UID_NUM}" "$WORKER_PLIST"
+payload = {
+    "action": action,
+    "release_id": release_id,
+    "staged_bin": staged_bin,
+    "backup_bin": backup_bin,
+    "old_pid": old_pid,
+    "trigger_agy_pid": trigger_agy_pid,
+    "reason": reason,
+    "notify_type": notify_type,
+    "notify_target": notify_target,
+    "resume_prompt": resume_prompt,
+    "commit_msg": commit_msg,
+    "auto_git_push": auto_git_push.lower() == "true",
+    "drain_secs": int(drain_secs or 0),
+    "started_at": int(started_at or 0),
+    "service_manager": service_manager,
+    "systemd_scope": systemd_scope,
+}
+with open(job_file, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+
+  spawn_detached_worker
 
   echo "REINCARNATE_LAUNCHED=true"
+  echo "SERVICE_MANAGER=$SERVICE_MANAGER"
   echo "ACTION=$action"
   echo "RELEASE_ID=$release_id"
   echo "NOTIFY=${notify_type}:${notify_target}"
@@ -596,7 +871,10 @@ cmd_launch() {
   elif [ -L "$LIVE_BIN" ] && [ -x "$LIVE_BIN" ]; then
     backup_bin="$(readlink "$LIVE_BIN")"
   else
-    backup_bin="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$SERVICE_PLIST" 2>/dev/null || echo "$PROJECT_DIR/target/release/madoka")"
+    backup_bin="$(get_configured_program)"
+    if [ -z "$backup_bin" ]; then
+      backup_bin="$PROJECT_DIR/target/release/madoka"
+    fi
   fi
 
   launch_worker_job "upgrade" "$release_id" "$staged_bin" "$backup_bin" "$reason" "$notify_type" "$notify_target" "$drain_secs" "$resume_prompt" "$commit_msg" "$auto_git_push"
@@ -655,7 +933,7 @@ cmd_stop_children() {
   fi
 
   local targets=()
-  for cpid in $(pgrep -P "$pid" 2>/dev/null || true); do
+  for cpid in $(list_child_pids "$pid"); do
     if [ "$cpid" != "$self_agy" ]; then
       targets+=("$cpid")
     fi

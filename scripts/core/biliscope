@@ -14,17 +14,52 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 from typing import Any, Dict, List, Sequence, Tuple
 
-REAL_HOME = os.environ.get("MADOKA_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir
-BILI_BIN = os.environ.get("MADOKA_BILI_BIN") or os.path.join(REAL_HOME, ".local", "bin", "bili")
-MEDIA_PARENT_REAL = os.path.realpath("/tmp/madoka-media")
+
+def _detect_real_home() -> str:
+    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    if env_home:
+        return os.path.expanduser(env_home)
+    if pwd is not None and hasattr(os, "getuid"):
+        try:
+            return pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            pass
+    return os.path.expanduser("~")
+
+
+def _build_portable_path(real_home: str) -> str:
+    parts: List[str] = [os.path.join(real_home, ".local", "bin")]
+    if os.name != "nt":
+        for cand in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
+            if os.path.isdir(cand):
+                parts.append(cand)
+    existing = os.environ.get("PATH", "")
+    if existing:
+        parts.extend(existing.split(os.pathsep))
+    seen = set()
+    return os.pathsep.join(p for p in parts if p and not (p in seen or seen.add(p)))
+
+
+REAL_HOME = _detect_real_home()
+BILI_BIN = os.environ.get("MADOKA_BILI_BIN") or shutil.which("bili") or os.path.join(REAL_HOME, ".local", "bin", "bili")
+_DEFAULT_MEDIA_ROOT = (
+    os.path.join(tempfile.gettempdir(), "madoka-media")
+    if os.name == "nt"
+    else "/tmp/madoka-media"
+)
+MEDIA_PARENT_REAL = os.path.realpath(os.environ.get("MADOKA_MEDIA_ROOT") or _DEFAULT_MEDIA_ROOT)
 
 BVID_RE = re.compile(r"^BV[0-9A-Za-z]{6,20}$")
 AVID_RE = re.compile(r"^av[0-9]{1,15}$", re.IGNORECASE)
@@ -41,7 +76,7 @@ AUDIO_TIMEOUT_SECS = 90
 
 def _clean_env() -> Dict[str, str]:
     return {
-        "PATH": f"{os.path.join(REAL_HOME, '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "PATH": _build_portable_path(REAL_HOME),
         "HOME": REAL_HOME,
         "LANG": "en_US.UTF-8",
         "LC_ALL": "en_US.UTF-8",

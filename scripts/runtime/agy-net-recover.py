@@ -4,12 +4,20 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -17,7 +25,33 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-_REAL_HOME = os.environ.get("MADOKA_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir
+
+def _detect_real_home() -> str:
+    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    if env_home:
+        return os.path.expanduser(env_home)
+    if pwd is not None and hasattr(os, "getuid"):
+        try:
+            return pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            pass
+    return os.path.expanduser("~")
+
+
+def _build_portable_path(real_home: str) -> str:
+    parts: List[str] = [os.path.join(real_home, ".local", "bin")]
+    if os.name != "nt":
+        for cand in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
+            if os.path.isdir(cand):
+                parts.append(cand)
+    existing = os.environ.get("PATH", "")
+    if existing:
+        parts.extend(existing.split(os.pathsep))
+    seen = set()
+    return os.pathsep.join(p for p in parts if p and not (p in seen or seen.add(p)))
+
+
+_REAL_HOME = _detect_real_home()
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
 _STATE_DIR = os.environ.get("MADOKA_STATE_DIR", os.path.join(_REAL_HOME, ".local", "state", "madoka"))
 
@@ -27,10 +61,10 @@ GROUP_NAME = os.environ.get("MADOKA_PROXY_GROUP", "GoogleAI")
 AUTO_SUBGROUP = os.environ.get("MADOKA_PROXY_AUTO_GROUP", "GoogleAI-Auto")
 PROVIDER_NAME = os.environ.get("MADOKA_PROXY_PROVIDER", "")
 PROXY_URL = os.environ.get("AGY_PROXY_URL", "http://127.0.0.1:7897")
-AGY_BIN = os.environ.get("AGY_BIN", os.path.join(_REAL_HOME, ".local", "bin", "agy"))
+AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or os.path.join(_REAL_HOME, ".local", "bin", "agy")
 GUEST_HOME = os.environ.get("AGY_GUEST_HOME", os.path.join(_PROJECT_ROOT, "guest_home"))
 GUEST_SETTINGS = os.path.join(GUEST_HOME, ".gemini", "antigravity-cli", "settings.json")
-LOCK_FILE = "/tmp/agy-net-recover.lock"
+LOCK_FILE = os.path.join(tempfile.gettempdir(), "agy-net-recover.lock")
 STATE_FILE = os.path.join(_STATE_DIR, "net-recover-state.json")
 LOG_FILE = os.path.join(_STATE_DIR, "net-recover.log")
 DELAY_TEST_URL = "https://www.google.com/generate_204"
@@ -136,7 +170,7 @@ def fast_preprobe(proxy_url: str = PROXY_URL, timeout: float = 4.0) -> Tuple[boo
 
 def live_agy_probe(proxy_url: str = PROXY_URL, timeout: float = 30.0) -> Tuple[bool, str]:
     env = {
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "PATH": _build_portable_path(_REAL_HOME),
         "HOME": GUEST_HOME,
         "HTTP_PROXY": proxy_url,
         "HTTPS_PROXY": proxy_url,
@@ -157,7 +191,7 @@ def live_agy_probe(proxy_url: str = PROXY_URL, timeout: float = 30.0) -> Tuple[b
     try:
         proc = subprocess.run(
             cmd,
-            cwd="/tmp",
+            cwd=tempfile.gettempdir(),
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -390,7 +424,8 @@ def main() -> int:
 
     lock_fd = open(LOCK_FILE, "w", encoding="utf-8")
     try:
-        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
         client = MihomoClient()
         code, payload = recover_with_deps(
             client,
@@ -403,10 +438,11 @@ def main() -> int:
         print(json.dumps(payload, ensure_ascii=False))
         return code
     finally:
-        try:
-            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
         lock_fd.close()
 
 

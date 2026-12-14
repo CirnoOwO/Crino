@@ -193,3 +193,5 @@ ignored_users = []
 notify_owner_on_qq = true              # Forward pending Telegram whitelist requests to owner_qq when QQ is configured
 poll_timeout_secs = 30
 debounce_ms = 1500
+streaming = true                       # Live-edit Telegram replies as tokens stream from agy / OpenAI / Claude
+stream_edit_interval_ms = 700          # Minimum interval between Telegram editMessageText updates (250..=5000 ms)

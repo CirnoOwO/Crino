@@ -88,22 +88,52 @@ def normalize_image(src: Path, dst: Path, max_dim: int) -> None:
     if ext == ".gif":
         shutil.copy2(src, dst)
         return
-    if max_dim > 0 and shutil.which("sips"):
-        fmt = "jpeg" if ext in (".jpg", ".jpeg") else "png"
-        cmd = [
-            "sips",
-            "-Z",
-            str(max_dim),
-            "--setProperty",
-            "format",
-            fmt,
-            str(src),
-            "--out",
-            str(dst),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
-            return
+    if max_dim > 0:
+        # 1) macOS native sips (zero extra dependencies)
+        if shutil.which("sips"):
+            fmt = "jpeg" if ext in (".jpg", ".jpeg") else "png"
+            cmd = [
+                "sips",
+                "-Z",
+                str(max_dim),
+                "--setProperty",
+                "format",
+                fmt,
+                str(src),
+                "--out",
+                str(dst),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+                return
+        # 2) Cross-platform Pillow
+        try:
+            from PIL import Image  # type: ignore
+
+            with Image.open(src) as img:
+                img.thumbnail((max_dim, max_dim))
+                if dst.suffix.lower() in (".jpg", ".jpeg") and img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+                img.save(dst)
+                if dst.exists() and dst.stat().st_size > 0:
+                    return
+        except Exception:
+            pass
+        # 3) Cross-platform ImageMagick
+        im_bin = shutil.which("magick") or shutil.which("convert")
+        if im_bin:
+            cmd = [im_bin, str(src), "-resize", f"{max_dim}x{max_dim}>", str(dst)]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+                return
+        # 4) Cross-platform ffmpeg
+        ff_bin = shutil.which("ffmpeg")
+        if ff_bin:
+            vf = f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+            cmd = [ff_bin, "-y", "-loglevel", "error", "-i", str(src), "-vf", vf, "-frames:v", "1", str(dst)]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+                return
     shutil.copy2(src, dst)
 
 

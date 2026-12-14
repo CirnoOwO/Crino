@@ -17,11 +17,27 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-_REAL_HOME = os.environ.get("MADOKA_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir
+
+def _detect_real_home() -> str:
+    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    if env_home:
+        return os.path.expanduser(env_home)
+    if pwd is not None and hasattr(os, "getuid"):
+        try:
+            return pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            pass
+    return os.path.expanduser("~")
+
+
+_REAL_HOME = _detect_real_home()
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[3])
 _MADOKA_HOME = os.environ.get("MADOKA_HOME", os.path.join(_REAL_HOME, ".madoka"))
 _STATE_DIR = os.environ.get("MADOKA_STATE_DIR", os.path.join(_REAL_HOME, ".local", "state", "madoka"))
@@ -37,6 +53,7 @@ ANIM_FRAMES_BIN = os.environ.get(
 VIDEO_FRAMES_BIN = os.environ.get(
     "MADOKA_VIDEO_FRAMES_BIN", os.path.join(_PROJECT_ROOT, "bin", "madoka-video-frames")
 )
+MEDIA_FRAMES_PY = os.path.join(_PROJECT_ROOT, "scripts", "core", "extract_media_frames.py")
 DEFAULT_MAX_GROUP_FILE_BYTES = 20 * 1024 * 1024  # 20 MiB
 MAX_GROUP_FOLDERS_SCAN = 40
 MAX_FORWARD_MEDIA_NODES = 80
@@ -1970,16 +1987,20 @@ def _guess_ext(url: str, stype: str) -> str:
 
 
 def _maybe_extract_anim_frames(image_path: str, max_frames: int = 6) -> Optional[Dict[str, Any]]:
-    if not os.path.isfile(ANIM_FRAMES_BIN) or not os.access(ANIM_FRAMES_BIN, os.X_OK):
-        return None
     p = Path(image_path)
     grid_path = str(p.with_name(f"{p.stem}_frames.png"))
+    if os.path.isfile(ANIM_FRAMES_BIN) and os.access(ANIM_FRAMES_BIN, os.X_OK):
+        cmd = [ANIM_FRAMES_BIN, image_path, grid_path, str(max_frames)]
+    elif os.path.isfile(MEDIA_FRAMES_PY):
+        cmd = [sys.executable, MEDIA_FRAMES_PY, "anim", image_path, grid_path, str(max_frames)]
+    else:
+        return None
     try:
         res = subprocess.run(
-            [ANIM_FRAMES_BIN, image_path, grid_path, str(max_frames)],
+            cmd,
             capture_output=True,
             text=True,
-            timeout=5.0,
+            timeout=10.0,
         )
         if res.returncode != 0 or not res.stdout.strip():
             return None
@@ -1992,14 +2013,18 @@ def _maybe_extract_anim_frames(image_path: str, max_frames: int = 6) -> Optional
 
 
 def _maybe_extract_video_frames(video_path: str, max_frames: int = 9) -> Optional[Dict[str, Any]]:
-    if not os.path.isfile(VIDEO_FRAMES_BIN) or not os.access(VIDEO_FRAMES_BIN, os.X_OK):
-        return None
     p = Path(video_path)
     grid_path = str(p.with_name(f"{p.stem}_video_frames.png"))
     clamped = max(1, min(12, int(max_frames)))
+    if os.path.isfile(VIDEO_FRAMES_BIN) and os.access(VIDEO_FRAMES_BIN, os.X_OK):
+        cmd = [VIDEO_FRAMES_BIN, video_path, grid_path, str(clamped)]
+    elif os.path.isfile(MEDIA_FRAMES_PY):
+        cmd = [sys.executable, MEDIA_FRAMES_PY, "video", video_path, grid_path, str(clamped)]
+    else:
+        return None
     try:
         res = subprocess.run(
-            [VIDEO_FRAMES_BIN, video_path, grid_path, str(clamped)],
+            cmd,
             capture_output=True,
             text=True,
             timeout=25.0,

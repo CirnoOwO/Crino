@@ -15,7 +15,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 /// Supported model/agent runtime backends selectable via `model_backend` in `madoka.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +106,15 @@ pub enum AgentError {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamChunk {
+    /// Incremental text delta belonging to the current assistant message.
+    Delta(String),
+    /// Reset the visible draft buffer (e.g., an intermediate tool call started
+    /// after narration, or the runtime retried after a transient network error).
+    Reset,
+}
+
 /// Request envelope passed from the orchestration/channel layer to an `AgentRuntime`.
 pub struct AgentRequest<'a> {
     pub is_owner: bool,
@@ -119,6 +128,7 @@ pub struct AgentRequest<'a> {
     pub guest_scope: Option<GuestScope>,
     pub repo_ids: &'a [&'a str],
     pub progress_file: Option<&'a Path>,
+    pub stream_tx: Option<mpsc::UnboundedSender<StreamChunk>>,
 }
 
 /// Backend-agnostic contract for plugging different LLM/Agent runtimes into Madoka.

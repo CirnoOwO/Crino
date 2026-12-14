@@ -449,6 +449,10 @@ pub struct TelegramFileConfig {
     pub poll_timeout_secs: u64,
     #[serde(default = "default_telegram_debounce_ms")]
     pub debounce_ms: u64,
+    #[serde(default = "default_telegram_streaming")]
+    pub streaming: bool,
+    #[serde(default = "default_telegram_stream_edit_interval_ms")]
+    pub stream_edit_interval_ms: u64,
 }
 
 fn default_telegram_api_base() -> String {
@@ -467,6 +471,14 @@ fn default_telegram_debounce_ms() -> u64 {
     1500
 }
 
+fn default_telegram_streaming() -> bool {
+    true
+}
+
+fn default_telegram_stream_edit_interval_ms() -> u64 {
+    700
+}
+
 impl Default for TelegramFileConfig {
     fn default() -> Self {
         Self {
@@ -482,6 +494,8 @@ impl Default for TelegramFileConfig {
             notify_owner_on_qq: default_telegram_notify_owner_on_qq(),
             poll_timeout_secs: default_telegram_poll_timeout_secs(),
             debounce_ms: default_telegram_debounce_ms(),
+            streaming: default_telegram_streaming(),
+            stream_edit_interval_ms: default_telegram_stream_edit_interval_ms(),
         }
     }
 }
@@ -500,6 +514,8 @@ pub struct TelegramConfig {
     pub notify_owner_on_qq: bool,
     pub poll_timeout_secs: u64,
     pub debounce_ms: u64,
+    pub streaming: bool,
+    pub stream_edit_interval_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1276,6 +1292,8 @@ impl AppConfig {
             notify_owner_on_qq: tg_file.notify_owner_on_qq,
             poll_timeout_secs: tg_file.poll_timeout_secs.clamp(5, 60),
             debounce_ms: tg_file.debounce_ms,
+            streaming: tg_file.streaming,
+            stream_edit_interval_ms: tg_file.stream_edit_interval_ms.clamp(250, 5000),
         };
 
         Ok(Self {
@@ -1620,6 +1638,8 @@ mod tests {
                 notify_owner_on_qq: true,
                 poll_timeout_secs: default_telegram_poll_timeout_secs(),
                 debounce_ms: default_telegram_debounce_ms(),
+                streaming: default_telegram_streaming(),
+                stream_edit_interval_ms: default_telegram_stream_edit_interval_ms(),
             },
         }
     }

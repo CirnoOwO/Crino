@@ -10,7 +10,9 @@
 use crate::core::config::AppConfig;
 use crate::core::persona::{load_memory_block, load_text_file_cached, soul_and_memory_hash};
 use crate::runtime::http_client::build_http_client;
-use crate::runtime::{AgentError, AgentReply, AgentRequest, AgentRuntime, RuntimeBackend};
+use crate::runtime::{
+    AgentError, AgentReply, AgentRequest, AgentRuntime, RuntimeBackend, StreamChunk,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 static CONV_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_INLINE_IMAGES: usize = 6;
@@ -354,6 +356,203 @@ where
     Err(AgentError::Failed("HTTP request exhausted retries".to_string()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseDialect {
+    OpenAi,
+    Claude,
+}
+
+fn extract_sse_text_delta(dialect: SseDialect, data_payload: &str) -> Option<String> {
+    let trimmed = data_payload.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return None;
+    }
+    let v: Value = serde_json::from_str(trimmed).ok()?;
+    match dialect {
+        SseDialect::OpenAi => {
+            let delta = v.get("choices")?.as_array()?.first()?.get("delta")?;
+            if let Some(s) = delta.get("content").and_then(Value::as_str) {
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+            None
+        }
+        SseDialect::Claude => {
+            let ev_type = v.get("type").and_then(Value::as_str)?;
+            if ev_type != "content_block_delta" {
+                return None;
+            }
+            let delta = v.get("delta")?;
+            if delta.get("type").and_then(Value::as_str) != Some("text_delta") {
+                return None;
+            }
+            let s = delta.get("text").and_then(Value::as_str)?;
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        }
+    }
+}
+
+async fn send_sse_with_cancel_and_retry<F>(
+    dialect: SseDialect,
+    mut build_req: F,
+    stream_tx: &mpsc::UnboundedSender<StreamChunk>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(u16, String, bool), AgentError>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    for attempt in 0..=MAX_HTTP_RETRIES {
+        if *cancel_rx.borrow() {
+            return Err(AgentError::Cancelled);
+        }
+        let req = build_req();
+        let resp_res = tokio::select! {
+            res = req.send() => res,
+            _ = async {
+                while !*cancel_rx.borrow() {
+                    if cancel_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                return Err(AgentError::Cancelled);
+            }
+        };
+
+        match resp_res {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
+                if !(200..300).contains(&status) {
+                    let body = tokio::select! {
+                        b = resp.text() => b.unwrap_or_default(),
+                        _ = async {
+                            while !*cancel_rx.borrow() {
+                                if cancel_rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => {
+                            return Err(AgentError::Cancelled);
+                        }
+                    };
+                    if attempt < MAX_HTTP_RETRIES && is_retryable_status(status) {
+                        let backoff = Duration::from_millis(800 * (1u64 << attempt));
+                        tokio::select! {
+                            _ = tokio::time::sleep(backoff) => {}
+                            _ = cancel_rx.changed() => {
+                                if *cancel_rx.borrow() {
+                                    return Err(AgentError::Cancelled);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    return Ok((status, body, false));
+                }
+
+                let is_sse = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+                if !is_sse {
+                    // Graceful fallback if upstream ignored `stream: true` and returned JSON.
+                    let body = tokio::select! {
+                        b = resp.text() => b.unwrap_or_default(),
+                        _ = async {
+                            while !*cancel_rx.borrow() {
+                                if cancel_rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => {
+                            return Err(AgentError::Cancelled);
+                        }
+                    };
+                    return Ok((status, body, false));
+                }
+
+                let mut assembled = String::new();
+                let mut line_buf = String::new();
+                let mut raw_bytes: Vec<u8> = Vec::new();
+                loop {
+                    let chunk_res = tokio::select! {
+                        c = resp.chunk() => c,
+                        _ = async {
+                            while !*cancel_rx.borrow() {
+                                if cancel_rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => {
+                            return Err(AgentError::Cancelled);
+                        }
+                    };
+                    match chunk_res {
+                        Ok(Some(bytes)) => {
+                            raw_bytes.extend_from_slice(&bytes);
+                            while let Some(nl) = raw_bytes.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = raw_bytes.drain(..=nl).collect();
+                                let line = String::from_utf8_lossy(&line_bytes);
+                                let trimmed = line.trim_end_matches(['\r', '\n']);
+                                if let Some(data) = trimmed.strip_prefix("data:") {
+                                    if let Some(delta) = extract_sse_text_delta(dialect, data) {
+                                        assembled.push_str(&delta);
+                                        let _ = stream_tx.send(StreamChunk::Delta(delta));
+                                    }
+                                }
+                                line_buf.clear();
+                            }
+                        }
+                        Ok(None) => {
+                            if !raw_bytes.is_empty() {
+                                let tail = String::from_utf8_lossy(&raw_bytes);
+                                for line in tail.lines() {
+                                    if let Some(data) = line.trim().strip_prefix("data:") {
+                                        if let Some(delta) = extract_sse_text_delta(dialect, data) {
+                                            assembled.push_str(&delta);
+                                            let _ = stream_tx.send(StreamChunk::Delta(delta));
+                                        }
+                                    }
+                                }
+                            }
+                            return Ok((status, assembled.trim().to_string(), true));
+                        }
+                        Err(e) => {
+                            if !assembled.is_empty() {
+                                return Ok((status, assembled.trim().to_string(), true));
+                            }
+                            return Err(AgentError::Failed(format!("SSE stream read failed: {e}")));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if attempt < MAX_HTTP_RETRIES && (e.is_timeout() || e.is_connect()) {
+                    let _ = stream_tx.send(StreamChunk::Reset);
+                    let backoff = Duration::from_millis(800 * (1u64 << attempt));
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = cancel_rx.changed() => {
+                            if *cancel_rx.borrow() {
+                                return Err(AgentError::Cancelled);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                return Err(AgentError::Failed(format!("HTTP request failed: {e}")));
+            }
+        }
+    }
+    Err(AgentError::Failed("HTTP request exhausted retries".to_string()))
+}
+
 // ===========================================================================
 // 1. OpenAI Chat Completions API Runtime (`openai_api`)
 // ===========================================================================
@@ -559,21 +758,42 @@ impl AgentRuntime for OpenAiApiRunner {
             }
 
             let url = openai_chat_completions_url(&self.cfg.openai.api_base);
-            let (status, body) = send_with_cancel_and_retry(
-                || self.client.post(&url).bearer_auth(api_key).json(&payload),
-                &mut cancel_rx,
-            )
-            .await?;
-
-            if !(200..300).contains(&status) {
-                return Err(AgentError::Failed(format!(
-                    "OpenAI API HTTP {}: {}",
-                    status,
-                    extract_api_error_message(&body)
-                )));
-            }
-
-            let reply_text = parse_openai_response_text(&body).map_err(AgentError::Failed)?;
+            let reply_text = if let Some(ref stx) = req.stream_tx {
+                payload["stream"] = json!(true);
+                let (status, body, streamed) = send_sse_with_cancel_and_retry(
+                    SseDialect::OpenAi,
+                    || self.client.post(&url).bearer_auth(api_key).json(&payload),
+                    stx,
+                    &mut cancel_rx,
+                )
+                .await?;
+                if !(200..300).contains(&status) {
+                    return Err(AgentError::Failed(format!(
+                        "OpenAI API HTTP {}: {}",
+                        status,
+                        extract_api_error_message(&body)
+                    )));
+                }
+                if streamed {
+                    body
+                } else {
+                    parse_openai_response_text(&body).map_err(AgentError::Failed)?
+                }
+            } else {
+                let (status, body) = send_with_cancel_and_retry(
+                    || self.client.post(&url).bearer_auth(api_key).json(&payload),
+                    &mut cancel_rx,
+                )
+                .await?;
+                if !(200..300).contains(&status) {
+                    return Err(AgentError::Failed(format!(
+                        "OpenAI API HTTP {}: {}",
+                        status,
+                        extract_api_error_message(&body)
+                    )));
+                }
+                parse_openai_response_text(&body).map_err(AgentError::Failed)?
+            };
             let final_text = if reply_text.is_empty() {
                 "（空回复）".to_string()
             } else {
@@ -819,27 +1039,54 @@ impl AgentRuntime for ClaudeApiRunner {
 
             let url = claude_messages_url(&self.cfg.claude.api_base);
             let version = self.cfg.claude.api_version.as_str();
-            let (status, body) = send_with_cancel_and_retry(
-                || {
-                    self.client
-                        .post(&url)
-                        .header("x-api-key", api_key)
-                        .header("anthropic-version", version)
-                        .json(&payload)
-                },
-                &mut cancel_rx,
-            )
-            .await?;
-
-            if !(200..300).contains(&status) {
-                return Err(AgentError::Failed(format!(
-                    "Claude API HTTP {}: {}",
-                    status,
-                    extract_api_error_message(&body)
-                )));
-            }
-
-            let reply_text = parse_claude_response_text(&body).map_err(AgentError::Failed)?;
+            let reply_text = if let Some(ref stx) = req.stream_tx {
+                payload["stream"] = json!(true);
+                let (status, body, streamed) = send_sse_with_cancel_and_retry(
+                    SseDialect::Claude,
+                    || {
+                        self.client
+                            .post(&url)
+                            .header("x-api-key", api_key)
+                            .header("anthropic-version", version)
+                            .json(&payload)
+                    },
+                    stx,
+                    &mut cancel_rx,
+                )
+                .await?;
+                if !(200..300).contains(&status) {
+                    return Err(AgentError::Failed(format!(
+                        "Claude API HTTP {}: {}",
+                        status,
+                        extract_api_error_message(&body)
+                    )));
+                }
+                if streamed {
+                    body
+                } else {
+                    parse_claude_response_text(&body).map_err(AgentError::Failed)?
+                }
+            } else {
+                let (status, body) = send_with_cancel_and_retry(
+                    || {
+                        self.client
+                            .post(&url)
+                            .header("x-api-key", api_key)
+                            .header("anthropic-version", version)
+                            .json(&payload)
+                    },
+                    &mut cancel_rx,
+                )
+                .await?;
+                if !(200..300).contains(&status) {
+                    return Err(AgentError::Failed(format!(
+                        "Claude API HTTP {}: {}",
+                        status,
+                        extract_api_error_message(&body)
+                    )));
+                }
+                parse_claude_response_text(&body).map_err(AgentError::Failed)?
+            };
             let final_text = if reply_text.is_empty() {
                 "（空回复）".to_string()
             } else {
@@ -958,5 +1205,31 @@ mod tests {
         assert_eq!(encode_base64(b"a"), "YQ==");
         assert_eq!(encode_base64(b"ab"), "YWI=");
         assert_eq!(encode_base64(b"abc"), "YWJj");
+    }
+
+    #[test]
+    fn extracts_openai_and_claude_sse_deltas() {
+        assert_eq!(
+            extract_sse_text_delta(
+                SseDialect::OpenAi,
+                r#"{"choices":[{"delta":{"content":"你好"}}]}"#
+            ),
+            Some("你好".into())
+        );
+        assert_eq!(extract_sse_text_delta(SseDialect::OpenAi, "[DONE]"), None);
+        assert_eq!(
+            extract_sse_text_delta(
+                SseDialect::Claude,
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"早安"}}"#
+            ),
+            Some("早安".into())
+        );
+        assert_eq!(
+            extract_sse_text_delta(
+                SseDialect::Claude,
+                r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"..."}}"#
+            ),
+            None
+        );
     }
 }

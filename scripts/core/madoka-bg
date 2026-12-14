@@ -17,24 +17,59 @@ import datetime as dt
 import json
 import os
 import plistlib
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _detect_real_home() -> Path:
+    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    if pwd is not None and hasattr(os, "getuid"):
+        try:
+            return Path(pwd.getpwuid(os.getuid()).pw_dir)
+        except KeyError:
+            pass
+    return Path.home()
+
+
+def _build_portable_path(real_home: Path) -> str:
+    parts: List[str] = [str(real_home / ".local" / "bin"), str(real_home / ".cargo" / "bin")]
+    if os.name != "nt":
+        for cand in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+            if os.path.isdir(cand):
+                parts.append(cand)
+    existing = os.environ.get("PATH", "")
+    if existing:
+        parts.extend(existing.split(os.pathsep))
+    seen = set()
+    deduped = []
+    for p in parts:
+        if p and p not in seen:
+            seen.add(p)
+            deduped.append(p)
+    return os.pathsep.join(deduped)
+
 
 UTC8 = dt.timezone(dt.timedelta(hours=8))
-REAL_HOME = Path(os.environ.get("MADOKA_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir)
+REAL_HOME = _detect_real_home()
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STATE_DIR = Path(os.environ.get("MADOKA_STATE_DIR", str(REAL_HOME / ".local" / "state" / "madoka")))
 JOBS_DIR = STATE_DIR / "bg_jobs"
 WAKEUPS_DIR = STATE_DIR / "wakeups"
-AGY_BIN = os.environ.get("AGY_BIN", str(REAL_HOME / ".local" / "bin" / "agy"))
+AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or str(REAL_HOME / ".local" / "bin" / "agy")
 DEFAULT_CWD = os.environ.get("AGY_OWNER_CWD", str(PROJECT_ROOT.parent))
 LABEL_PREFIX = os.environ.get("MADOKA_BG_LABEL_PREFIX", "com.madoka.bg")
 
@@ -89,12 +124,12 @@ def clean_worker_env() -> Dict[str, str]:
     for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MADOKA_PROGRESS_FILE"):
         env.pop(k, None)
     env["HOME"] = str(REAL_HOME)
-    env["PATH"] = f"{REAL_HOME / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    env["PATH"] = _build_portable_path(REAL_HOME)
     if PROXY_URL:
         env["HTTP_PROXY"] = PROXY_URL
         env["HTTPS_PROXY"] = PROXY_URL
     env["NO_PROXY"] = NO_PROXY
-    env["TZ"] = "Asia/Shanghai"
+    env.setdefault("TZ", "Asia/Shanghai")
     return env
 
 
@@ -105,9 +140,9 @@ def launch_via_launchd(job_id: str, job_dir: Path) -> str:
     sup_log = job_dir / "supervisor.log"
     env_vars = {
         "HOME": str(REAL_HOME),
-        "PATH": f"{REAL_HOME / '.local' / 'bin'}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH": _build_portable_path(REAL_HOME),
         "NO_PROXY": NO_PROXY,
-        "TZ": "Asia/Shanghai",
+        "TZ": os.environ.get("TZ", "Asia/Shanghai"),
     }
     if PROXY_URL:
         env_vars["HTTP_PROXY"] = PROXY_URL
@@ -115,7 +150,7 @@ def launch_via_launchd(job_id: str, job_dir: Path) -> str:
     plist_data = {
         "Label": label,
         "ProgramArguments": [
-            "/usr/bin/python3",
+            sys.executable,
             str(Path(__file__).resolve()),
             "_supervise",
             job_id,
@@ -143,6 +178,70 @@ def launch_via_launchd(job_id: str, job_dir: Path) -> str:
     if res.returncode != 0:
         raise RuntimeError(f"launchctl bootstrap failed: {res.stderr.strip()}")
     return label
+
+
+def launch_via_systemd(job_id: str, job_dir: Path) -> Optional[str]:
+    if not shutil.which("systemd-run"):
+        return None
+    unit = f"madoka-bg-{job_id}"
+    sup_log = job_dir / "supervisor.log"
+    cmd = [
+        "systemd-run",
+        "--user",
+        "--unit",
+        unit,
+        "--collect",
+        "--working-directory",
+        DEFAULT_CWD,
+        "-p",
+        f"StandardOutput=append:{sup_log}",
+        "-p",
+        f"StandardError=append:{sup_log}",
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "_supervise",
+        job_id,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, env=clean_worker_env())
+    if res.returncode == 0:
+        return unit
+    return None
+
+
+def launch_detached_process(job_id: str, job_dir: Path) -> int:
+    popen_kwargs: Dict[str, Any] = {
+        "cwd": DEFAULT_CWD,
+        "stdin": subprocess.DEVNULL,
+        "stdout": (job_dir / "supervisor.log").open("ab"),
+        "stderr": subprocess.STDOUT,
+        "env": clean_worker_env(),
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "_supervise", job_id],
+        **popen_kwargs,
+    )
+    return proc.pid
+
+
+def launch_supervisor(job_id: str, job_dir: Path, no_launchd: bool = False) -> Tuple[str, Optional[str], Optional[int]]:
+    """Launch detached supervisor via launchd (macOS), systemd-run (Linux), or detached process."""
+    if not no_launchd:
+        if sys.platform == "darwin" and shutil.which("launchctl"):
+            label = launch_via_launchd(job_id, job_dir)
+            return ("launchd", label, None)
+        if sys.platform.startswith("linux"):
+            unit = launch_via_systemd(job_id, job_dir)
+            if unit:
+                return ("systemd", unit, None)
+    pid = launch_detached_process(job_id, job_dir)
+    return ("detached", None, pid)
 
 
 def cmd_start(args: argparse.Namespace) -> int:
@@ -204,28 +303,24 @@ def cmd_start(args: argparse.Namespace) -> int:
         "chat_key": chat_key,
         "target_qq": notify_qq,
         "group_id": notify_group,
-        "launchd_label": f"{LABEL_PREFIX}.{job_id}",
+        "runner_backend": None,
+        "launchd_label": None,
+        "systemd_unit": None,
         "supervisor_pid": None,
         "wakeup_instructions": args.wakeup_instructions or "",
         "tasks": tasks,
     }
     atomic_write_json(job_dir / "job.json", job)
 
-    if args.no_launchd:
-        proc = subprocess.Popen(
-            ["/usr/bin/python3", str(Path(__file__).resolve()), "_supervise", job_id],
-            cwd=DEFAULT_CWD,
-            stdin=subprocess.DEVNULL,
-            stdout=(job_dir / "supervisor.log").open("ab"),
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            env=clean_worker_env(),
-        )
-        job["launchd_label"] = None
-        job["supervisor_pid"] = proc.pid
-        atomic_write_json(job_dir / "job.json", job)
-    else:
-        launch_via_launchd(job_id, job_dir)
+    backend, unit_or_label, sup_pid = launch_supervisor(job_id, job_dir, no_launchd=args.no_launchd)
+    job["runner_backend"] = backend
+    if backend == "launchd":
+        job["launchd_label"] = unit_or_label
+    elif backend == "systemd":
+        job["systemd_unit"] = unit_or_label
+    if sup_pid is not None:
+        job["supervisor_pid"] = sup_pid
+    atomic_write_json(job_dir / "job.json", job)
 
     print(
         json.dumps(
@@ -480,30 +575,42 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _terminate_pid(pid: int, force: bool = False) -> None:
+    sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
+    if os.name != "nt" and hasattr(os, "killpg"):
+        try:
+            os.killpg(pid, sig)
+            return
+        except OSError:
+            pass
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
 def cmd_cancel(args: argparse.Namespace) -> int:
     job = load_job(args.job_id)
     for t in job["tasks"]:
         pid = t.get("pid")
         if pid and t.get("status") == "running":
-            try:
-                os.killpg(int(pid), signal.SIGTERM)
-            except OSError:
-                try:
-                    os.kill(int(pid), signal.SIGTERM)
-                except OSError:
-                    pass
+            _terminate_pid(int(pid), force=False)
             t["status"] = "cancelled"
             t["finished_at"] = now_iso()
     sup_pid = job.get("supervisor_pid")
     if sup_pid:
-        try:
-            os.kill(int(sup_pid), signal.SIGTERM)
-        except OSError:
-            pass
+        _terminate_pid(int(sup_pid), force=False)
     label = job.get("launchd_label")
-    if label:
+    if label and sys.platform == "darwin" and shutil.which("launchctl"):
         subprocess.run(
             ["launchctl", "bootout", f"gui/{os.getuid()}/{label}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    sd_unit = job.get("systemd_unit")
+    if sd_unit and shutil.which("systemctl"):
+        subprocess.run(
+            ["systemctl", "--user", "stop", sd_unit],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

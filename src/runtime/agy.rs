@@ -5,7 +5,7 @@ use crate::core::persona::{
 use crate::runtime::router::transcript_path_for_conversation;
 use crate::runtime::{
     AgentError, AgentReply, AgentRequest, AgentRuntime, AgyError, AgyReply, GuestScope,
-    RuntimeBackend, RuntimeToolPaths,
+    RuntimeBackend, RuntimeToolPaths, StreamChunk,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,7 +18,7 @@ use std::process::{ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader as TokioBufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 
 pub(crate) fn sanitize_cli_arg(s: &str) -> std::borrow::Cow<'_, str> {
@@ -100,11 +100,22 @@ struct StreamWatchState {
     user_input_persisted: bool,
     saw_any_work_step: bool,
     active_non_llm_steps: HashSet<u64>,
+    current_response_step: Option<u64>,
+    emitted_any_text: bool,
     final_result: Option<AgyJsonResponse>,
 }
 
 impl StreamWatchState {
+    #[allow(dead_code)]
     fn ingest_line(&mut self, line: &str) -> bool {
+        self.ingest_line_with_stream(line, None)
+    }
+
+    fn ingest_line_with_stream(
+        &mut self,
+        line: &str,
+        stream_tx: Option<&mpsc::UnboundedSender<StreamChunk>>,
+    ) -> bool {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
             return false;
@@ -155,17 +166,41 @@ impl StreamWatchState {
                         }
                         "system_message" => {}
                         "agent_response" => {
-                            let has_delta = su
+                            let delta = su
                                 .get("text_delta")
                                 .and_then(|x| x.as_str())
-                                .is_some_and(|s| !s.is_empty());
-                            if has_delta || matches!(state.as_str(), "DONE" | "COMPLETED") {
+                                .filter(|s| !s.is_empty());
+                            if let Some(chunk) = delta {
+                                self.saw_any_work_step = true;
+                                if let Some(tx) = stream_tx {
+                                    if step_index.is_some()
+                                        && self.current_response_step.is_some()
+                                        && self.current_response_step != step_index
+                                        && self.emitted_any_text
+                                    {
+                                        let _ = tx.send(StreamChunk::Reset);
+                                        self.emitted_any_text = false;
+                                    }
+                                    if step_index.is_some() {
+                                        self.current_response_step = step_index;
+                                    }
+                                    let _ = tx.send(StreamChunk::Delta(chunk.to_string()));
+                                    self.emitted_any_text = true;
+                                }
+                            } else if matches!(state.as_str(), "DONE" | "COMPLETED") {
                                 self.saw_any_work_step = true;
                             }
                         }
                         other if !other.is_empty() => {
                             // Tool calls, shell commands, subagents, workflows, compaction, etc.
                             self.saw_any_work_step = true;
+                            if self.emitted_any_text {
+                                if let Some(tx) = stream_tx {
+                                    let _ = tx.send(StreamChunk::Reset);
+                                }
+                                self.emitted_any_text = false;
+                                self.current_response_step = None;
+                            }
                             if let Some(idx) = step_index {
                                 if matches!(
                                     state.as_str(),
@@ -494,6 +529,7 @@ impl AgyRunner {
         guest_scope: Option<GuestScope>,
         repo_ids: &[&str],
         progress_file: Option<&Path>,
+        stream_tx: Option<mpsc::UnboundedSender<StreamChunk>>,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<AgyReply, AgyError> {
         if is_cancelled(&cancel_rx) {
@@ -580,7 +616,13 @@ impl AgyRunner {
             );
 
             match self
-                .execute_ask_command_streaming(&mut cmd, idle_budget, progress_file, &mut cancel_rx)
+                .execute_ask_command_streaming(
+                    &mut cmd,
+                    idle_budget,
+                    progress_file,
+                    stream_tx.as_ref(),
+                    &mut cancel_rx,
+                )
                 .await
             {
                 Ok(p) => {
@@ -590,6 +632,9 @@ impl AgyRunner {
                 Err(AskExecError::Cancelled) => return Err(AgyError::Cancelled),
                 Err(AskExecError::StreamIdleTimeout(info)) => {
                     if attempt < 2 && !is_cancelled(&cancel_rx) {
+                        if let Some(ref tx) = stream_tx {
+                            let _ = tx.send(StreamChunk::Reset);
+                        }
                         eprintln!(
                             "[stream-watchdog] attempt={} idle {}s > {}s (conv={:?} user_input_persisted={} saw_work={}) -> recovering & retrying",
                             attempt + 1,
@@ -634,6 +679,9 @@ impl AgyRunner {
                         && !is_cancelled(&cancel_rx)
                     {
                         net_recovered_once = true;
+                        if let Some(ref tx) = stream_tx {
+                            let _ = tx.send(StreamChunk::Reset);
+                        }
                         eprintln!("[net-recover] caught recoverable agy error: {err_msg}");
                         if self.try_network_recovery(&err_msg, &mut cancel_rx).await? {
                             continue;
@@ -667,6 +715,9 @@ impl AgyRunner {
         // with an empty response (e.g. hook missed or timed out), feed the denial back into the
         // same conversation once so the agent can pivot to allowed read-only tools or decline in character.
         if !is_owner && trimmed_resp.is_none() && has_denied && !conv_id.is_empty() {
+            if let Some(ref tx) = stream_tx {
+                let _ = tx.send(StreamChunk::Reset);
+            }
             let recovery_prompt = build_denied_recovery_prompt(denied);
             let mut retry_cmd = self.build_ask_command(
                 false,
@@ -686,6 +737,7 @@ impl AgyRunner {
                     &mut retry_cmd,
                     denied_idle_budget,
                     None,
+                    stream_tx.as_ref(),
                     &mut cancel_rx,
                 )
                 .await
@@ -861,6 +913,7 @@ impl AgyRunner {
         cmd: &mut Command,
         idle_timeout_secs: u64,
         progress_file: Option<&Path>,
+        stream_tx: Option<&mpsc::UnboundedSender<StreamChunk>>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<AgyJsonResponse, AskExecError> {
         run_ask_command_streaming(
@@ -868,6 +921,7 @@ impl AgyRunner {
             self.cfg.timeout_secs,
             idle_timeout_secs,
             progress_file,
+            stream_tx,
             cancel_rx,
         )
         .await
@@ -904,6 +958,7 @@ impl AgentRuntime for AgyRunner {
                 req.guest_scope,
                 req.repo_ids,
                 req.progress_file,
+                req.stream_tx,
                 cancel_rx,
             )
             .await
@@ -916,6 +971,7 @@ async fn run_ask_command_streaming(
     overall_timeout_secs: u64,
     idle_timeout_secs: u64,
     progress_file: Option<&Path>,
+    stream_tx: Option<&mpsc::UnboundedSender<StreamChunk>>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<AgyJsonResponse, AskExecError> {
         if is_cancelled(cancel_rx) {
@@ -971,7 +1027,7 @@ async fn run_ask_command_streaming(
                                 raw_stdout_tail.push_str(&line);
                                 raw_stdout_tail.push('\n');
                             }
-                            if watch_state.ingest_line(&line) {
+                            if watch_state.ingest_line_with_stream(&line, stream_tx) {
                                 last_activity = Instant::now();
                             }
                         }
@@ -1990,7 +2046,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"t-conv","status":"
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let ok_res = run_ask_command_streaming(&mut tool_cmd, 0, 2, None, &mut cancel_rx)
+        let ok_res = run_ask_command_streaming(&mut tool_cmd, 0, 2, None, None, &mut cancel_rx)
             .await
             .expect("active tool should pause idle watchdog and succeed");
         assert_eq!(ok_res.response.as_deref(), Some("tool-ok"));
@@ -2009,7 +2065,7 @@ sleep 20"#,
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let started = Instant::now();
-        let err = run_ask_command_streaming(&mut stall_cmd, 0, 2, None, &mut cancel_rx)
+        let err = run_ask_command_streaming(&mut stall_cmd, 0, 2, None, None, &mut cancel_rx)
             .await
             .expect_err("silent stall should trigger StreamIdleTimeout");
         assert!(started.elapsed() < Duration::from_secs(8));
@@ -2021,5 +2077,42 @@ sleep 20"#,
             }
             other => panic!("expected StreamIdleTimeout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stream_watch_forwards_deltas_and_resets_on_tool_step() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut st = StreamWatchState::default();
+        assert!(st.ingest_line_with_stream(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"先帮你"}}"#,
+            Some(&tx),
+        ));
+        assert!(st.ingest_line_with_stream(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"查一下"}}"#,
+            Some(&tx),
+        ));
+        // Intermediate tool call resets obsolete pre-tool narration.
+        assert!(st.ingest_line_with_stream(
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file"}}"#,
+            Some(&tx),
+        ));
+        assert!(st.ingest_line_with_stream(
+            r#"{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"agent_response","text_delta":"查到了"}}"#,
+            Some(&tx),
+        ));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(
+            events,
+            vec![
+                StreamChunk::Delta("先帮你".into()),
+                StreamChunk::Delta("查一下".into()),
+                StreamChunk::Reset,
+                StreamChunk::Delta("查到了".into()),
+            ]
+        );
     }
 }

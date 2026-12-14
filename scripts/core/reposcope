@@ -4,21 +4,54 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import os
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
 import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-_REAL_HOME = os.environ.get("MADOKA_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir
+
+def _detect_real_home() -> str:
+    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    if env_home:
+        return os.path.expanduser(env_home)
+    if pwd is not None and hasattr(os, "getuid"):
+        try:
+            return pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            pass
+    return os.path.expanduser("~")
+
+
+def _build_portable_path() -> str:
+    parts: List[str] = []
+    if os.name != "nt":
+        for cand in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
+            if os.path.isdir(cand):
+                parts.append(cand)
+    existing = os.environ.get("PATH", "")
+    if existing:
+        parts.extend(existing.split(os.pathsep))
+    seen = set()
+    return os.pathsep.join(p for p in parts if p and not (p in seen or seen.add(p)))
+
+
+_REAL_HOME = _detect_real_home()
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
 MADOKA_TOML = os.environ.get("MADOKA_CONFIG", os.path.join(_PROJECT_ROOT, "madoka.toml"))
 STATE_DIR = os.environ.get("MADOKA_STATE_DIR", os.path.join(_REAL_HOME, ".local", "state", "madoka"))
-GIT_BIN = "/usr/bin/git"
+GIT_BIN = shutil.which("git") or "/usr/bin/git"
 
 REPO_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 FORBIDDEN_TOP_NAMES = {".git"}
@@ -137,7 +170,7 @@ def load_madoka_repo_config(
 
 def _git_env(proxy_url: str = "") -> Dict[str, str]:
     env = {
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "PATH": _build_portable_path(),
         "LANG": "en_US.UTF-8",
         "LC_ALL": "en_US.UTF-8",
         "GIT_TERMINAL_PROMPT": "0",
@@ -226,10 +259,11 @@ def maybe_auto_pull(repo_id: str, repo_root: str, auto_pull_secs: int, proxy_url
         return
 
     try:
-        try:
-            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return
 
         # Re-check age after acquiring lock
         try:
@@ -265,10 +299,11 @@ def maybe_auto_pull(repo_id: str, repo_root: str, auto_pull_secs: int, proxy_url
     except (subprocess.SubprocessError, OSError):
         pass
     finally:
-        try:
-            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
         lock_fd.close()
 
 

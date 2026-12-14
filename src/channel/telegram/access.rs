@@ -358,6 +358,8 @@ mod tests {
                 notify_owner_on_qq: true,
                 poll_timeout_secs: 30,
                 debounce_ms: 1500,
+                streaming: true,
+                stream_edit_interval_ms: 700,
             },
         }
     }

@@ -6853,6 +6853,7 @@ async fn run_ask_core(
                 guest_scope,
                 repo_ids: &repo_ids,
                 progress_file,
+                stream_tx: None,
             },
             cancel_rx.clone(),
         )
@@ -7257,6 +7258,7 @@ async fn handle_wakeup_event(
                 guest_scope: None,
                 repo_ids: &[],
                 progress_file: None,
+                stream_tx: None,
             },
             interrupt_rx.clone(),
         )

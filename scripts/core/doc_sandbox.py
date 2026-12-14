@@ -15,7 +15,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
 import re
 import shutil
 import subprocess
@@ -24,19 +27,58 @@ import tempfile
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-REAL_HOME = os.environ.get("MADOKA_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir
-DOCKER_BIN = os.environ.get("MADOKA_DOCKER_BIN", "/opt/homebrew/bin/docker")
+
+def _detect_real_home() -> str:
+    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    if env_home:
+        return os.path.expanduser(env_home)
+    if pwd is not None and hasattr(os, "getuid"):
+        try:
+            return pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            pass
+    return os.path.expanduser("~")
+
+
+def _build_portable_path() -> str:
+    parts: List[str] = []
+    if os.name != "nt":
+        for cand in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
+            if os.path.isdir(cand):
+                parts.append(cand)
+    existing = os.environ.get("PATH", "")
+    if existing:
+        parts.extend(existing.split(os.pathsep))
+    seen = set()
+    out = []
+    for p in parts:
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return os.pathsep.join(out)
+
+
+REAL_HOME = _detect_real_home()
+DOCKER_BIN = os.environ.get("MADOKA_DOCKER_BIN", "").strip()
 
 
 def _detect_docker_host() -> str:
     explicit = (os.environ.get("MADOKA_SANDBOX_DOCKER_HOST") or os.environ.get("DOCKER_HOST") or "").strip()
     if explicit:
         return explicit
-    for candidate in (
+    if os.name == "nt":
+        return ""
+    candidates = [
         os.path.join(REAL_HOME, ".colima", "snowluma", "docker.sock"),
         os.path.join(REAL_HOME, ".colima", "default", "docker.sock"),
-        "/var/run/docker.sock",
-    ):
+        os.path.join(REAL_HOME, ".orbstack", "run", "docker.sock"),
+        os.path.join(REAL_HOME, ".rd", "docker.sock"),
+        os.path.join(REAL_HOME, ".docker", "run", "docker.sock"),
+    ]
+    if hasattr(os, "getuid"):
+        candidates.append(f"/run/user/{os.getuid()}/docker.sock")
+    candidates.append("/var/run/docker.sock")
+    for candidate in candidates:
         if os.path.exists(candidate):
             return f"unix://{candidate}"
     return "unix:///var/run/docker.sock"
@@ -179,22 +221,27 @@ def _preflight_magic_check(path: str, ext: str, category: str) -> None:
 
 
 def _docker_bin() -> str:
-    if os.path.isfile(DOCKER_BIN) and os.access(DOCKER_BIN, os.X_OK):
+    if DOCKER_BIN and os.path.isfile(DOCKER_BIN) and os.access(DOCKER_BIN, os.X_OK):
         return DOCKER_BIN
     found = shutil.which("docker")
     if found:
         return found
+    for fallback in ("/opt/homebrew/bin/docker", "/usr/local/bin/docker", "/usr/bin/docker"):
+        if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+            return fallback
     raise SandboxError("未找到 docker CLI，无法启动隔离文档沙箱")
 
 
 def _docker_env() -> Dict[str, str]:
-    return {
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    env = {
+        "PATH": _build_portable_path(),
         "HOME": REAL_HOME,
-        "DOCKER_HOST": COLIMA_DOCKER_HOST,
         "LANG": "en_US.UTF-8",
         "LC_ALL": "en_US.UTF-8",
     }
+    if COLIMA_DOCKER_HOST:
+        env["DOCKER_HOST"] = COLIMA_DOCKER_HOST
+    return env
 
 
 def _kill_container_best_effort(docker_bin: str, cname: str) -> None:

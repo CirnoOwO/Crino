@@ -142,6 +142,8 @@ python3 scripts/channels/qq/qqscope --self-test
 python3 scripts/channels/telegram/tg_access.py --self-test
 python3 scripts/core/webscope --self-test
 python3 scripts/core/biliscope --self-test
+python3 scripts/core/extract_media_frames.py --self-test
+python3 scripts/core/secret-guard.py --self-test
 python3 scripts/core/doc_sandbox.py --self-test
 
 # Build release binary and validate configuration
@@ -170,9 +172,20 @@ bot_token = "123456789:AAH..." # Or export TELEGRAM_BOT_TOKEN
 owner_ids = [123456789]        # Your Telegram numeric user ID
 notify_owner_on_qq = true      # Forward pending requests to owner_qq when running alongside QQ
 debounce_ms = 1500
+streaming = true               # Live-edit replies as tokens stream in (works with agy / OpenAI / Claude)
+stream_edit_interval_ms = 700
 ```
 
 In Telegram, owners can approve or deny requests on the fly with `/pending`, `/whitelist`, `/allow <id>`, `/deny <id>`, and `/revoke <id>` (or from CLI via `scripts/channels/telegram/tg_access.py`, which hot-reloads without restart).
+
+### Cross-Platform Support (Linux / macOS / Windows)
+
+All helper scripts and service orchestration work across platforms without macOS-only tools:
+
+- **Safe upgrade & rollback (`scripts/core/reincarnate.sh`)**: Automatically detects `launchd` (macOS), `systemd` user/system units (Linux, `MADOKA_SYSTEMD_UNIT=madoka.service`), or falls back to a portable `pidfile` manager (`madoka.pid`, works on minimal Linux/BSD/WSL/containers). Zero `jq` or BSD `stat`/`lsof` hard dependencies.
+- **Detached background jobs (`scripts/core/madoka-bg`)**: Automatically selects `launchd` (macOS), `systemd-run --user` (Linux), or detached subprocesses (generic POSIX / Windows).
+- **Media & stickers (`scripts/core/extract_media_frames.py`, `scripts/channels/qq/stickers.py`)**: Uses native macOS Swift/`sips` when present, and automatically falls back to cross-platform Pillow / `ffmpeg`+`ffprobe` / ImageMagick on Linux and Windows.
+- **File locking & Docker sandbox (`scripts/core/madoka-lock`, `scripts/core/doc_sandbox.py`)**: Supports both POSIX `fcntl.flock` and Windows `msvcrt.locking`, and auto-detects Docker CLI & sockets across Colima, OrbStack, Rancher Desktop, Docker Desktop, Linux rootless/root `/var/run/docker.sock`, and Windows named pipes.
 
 To switch Layer 3 to **Claude API** or **OpenAI / Compatible API**:
 

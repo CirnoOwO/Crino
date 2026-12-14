@@ -58,8 +58,9 @@ Responsible for talking to external messaging platforms and translating platform
 - `src/channel/telegram/mod.rs` & `src/channel/telegram/access.rs`: `TelegramChannel` powered by pooled `reqwest` over the Telegram Bot API (`getMe`, long-polling `getUpdates`, `sendChatAction`, `sendMessage`, `sendPhoto`, `getFile`). Handles:
   - Standalone mode (`channel_backend = "telegram"`) or concurrent dual-channel mode (`channel_backend = "both"` or `[telegram] enabled = true`)
   - **Default-deny whitelist & owner approval gate** (`allow_all = false` by default): unapproved users/groups never reach `AgentRuntime`; pending requests are persisted in `<state_dir>/telegram_access.json` with hot-reload, forwarded to Telegram `owner_ids` and optionally `owner_qq`, and managed via `/pending`, `/whitelist`, `/allow <id>`, `/deny <id>`, `/revoke <id>`, or `scripts/channels/telegram/tg_access.py`
-  - Private & group chats, `@bot_username` mention stripping, reply-quote context, `/start`, `/help`, and `/a` commands
-  - Burst message coalescing (`debounce_ms`), ephemeral RAII photo download for multimodal runtimes, `[sticker:ID]` photo delivery, `[[split]]` bubbles, `[[noreply]]`, and owner/guest session isolation (`tg:owner:...` / `tg:guest:...`)
+  - Private & group chats, `@bot_username` mention stripping, reply-quote context, `/start`, `/help`, `/jobs`, and top-level slash shortcuts (`/new`, `/ls`, `/status`, `/model`, `/stop`)
+  - **End-to-end streaming replies** (`streaming = true`, throttled `editMessageText` every `stream_edit_interval_ms`) across all three Layer 3 runtimes (`agy_acp`, `openai_api`, `claude_api`), with live `[[split]]` multi-bubble splitting, incomplete tag masking, `[[noreply]]` suppression, and tool-turn reset handling
+  - Burst message coalescing (`debounce_ms`), ephemeral RAII photo download for multimodal runtimes, `[sticker:ID]` photo delivery, `[[split]]` bubbles, `[[noreply]]`, 5-minute heartbeat + incremental `madoka-progress`, and owner/guest session isolation (`tg:owner:...` / `tg:guest:...`)
 - `scripts/channels/qq/`:
   - `qq.py` (`qqcli`): Local OneBot API helper & SQLite message cache
   - `qqscope`: Strict read-only chat history query wrapper for guest sandboxes
@@ -93,8 +94,9 @@ Platform-agnostic and model-agnostic state, security, and persona primitives (op
   - `webscope`: SSRF-hardened read-only web fetch/search wrapper (blocks loopback/private/link-local/metadata IPs)
   - `biliscope`: Read-only Bilibili metadata, subtitle, and videoshot storyboard inspector
   - `doc_sandbox.py` + `docker/doc-sandbox/`: Isolated container (`--network=none`, `--read-only`, `--cap-drop=ALL`, memory/CPU/PID limits) for safely extracting text & page images from untrusted PDF/DOCX/XLSX/PPTX/ZIP/EPUB attachments
-  - `madoka-bg`, `madoka-lock`, `madoka-progress`: Detached background job runner, file lock helper, and long-task progress announcer
-  - `reincarnate.sh` & `reincarnate-worker.sh`: Safe build, check, drain, atomic upgrade, rollback, and auto-resume lifecycle manager
+  - `madoka-bg`, `madoka-lock`, `madoka-progress`: Cross-platform detached background job runner (`launchd` / `systemd-run` / detached process), POSIX+Windows file lock helper, and long-task progress announcer
+  - `extract_media_frames.py`: Cross-platform animated image & video contact-sheet extractor (Pillow / `ffmpeg`+`ffprobe`, paired with optional macOS Swift fast paths)
+  - `reincarnate.sh`, `reincarnate-worker.sh`, `secret-guard.py`: Cross-platform (`launchd` / `systemd` / `pidfile`) safe build, leak-check, drain, atomic upgrade, rollback, post-success git commit+push, and auto-resume lifecycle manager
 
 ## 3. Model / Agent Runtime Layer (`src/runtime/`, `scripts/runtime/`)
 

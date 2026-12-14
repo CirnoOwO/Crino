@@ -15,7 +15,7 @@ use crate::core::reply::{
 };
 use crate::core::state::{StateStore, prefixed_chat_scope_key};
 use crate::runtime::http_client::build_http_client;
-use crate::runtime::{AgentError, AgentRequest, AgentRuntime, GuestScope, build_runtime};
+use crate::runtime::{AgentError, AgentRequest, AgentRuntime, GuestScope, StreamChunk, build_runtime};
 use reqwest::{Client, multipart};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 
 const TG_MAX_MESSAGE_CHARS: usize = 4000;
 const TG_MAX_REPLY_BUBBLES: usize = 6;
@@ -397,6 +397,89 @@ impl TgClient {
         let _ = self
             .http
             .post(self.method_url("sendChatAction"))
+            .json(&payload)
+            .send()
+            .await;
+    }
+
+    async fn send_text_returning_id(
+        &self,
+        chat_id: i64,
+        text: &str,
+        reply_to: Option<i64>,
+    ) -> Result<i64, String> {
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "text": text,
+        });
+        if let Some(mid) = reply_to {
+            payload["reply_to_message_id"] = json!(mid);
+            payload["allow_sending_without_reply"] = json!(true);
+        }
+        let resp = self
+            .http
+            .post(self.method_url("sendMessage"))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("sendMessage failed: {e}"))?;
+        let parsed: TgApiResp<Value> = resp
+            .json()
+            .await
+            .map_err(|e| format!("sendMessage JSON parse failed: {e}"))?;
+        if !parsed.ok {
+            return Err(parsed
+                .description
+                .unwrap_or_else(|| "sendMessage returned ok=false".to_string()));
+        }
+        parsed
+            .result
+            .and_then(|v| v.get("message_id").and_then(Value::as_i64))
+            .ok_or_else(|| "sendMessage did not return message_id".to_string())
+    }
+
+    async fn edit_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+    ) -> Result<(), String> {
+        let payload = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+        });
+        let resp = self
+            .http
+            .post(self.method_url("editMessageText"))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("editMessageText failed: {e}"))?;
+        let parsed: TgApiResp<Value> = resp
+            .json()
+            .await
+            .map_err(|e| format!("editMessageText JSON parse failed: {e}"))?;
+        if parsed.ok {
+            return Ok(());
+        }
+        let desc = parsed
+            .description
+            .unwrap_or_else(|| "editMessageText returned ok=false".to_string());
+        if desc.to_ascii_lowercase().contains("message is not modified") {
+            return Ok(());
+        }
+        Err(desc)
+    }
+
+    async fn delete_message(&self, chat_id: i64, message_id: i64) {
+        let payload = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+        });
+        let _ = self
+            .http
+            .post(self.method_url("deleteMessage"))
             .json(&payload)
             .send()
             .await;
@@ -1593,6 +1676,22 @@ async fn run_agent_turn(
         }
     });
 
+    let stream_enabled = ctx.cfg.telegram.streaming;
+    let (stream_tx, stream_handle) = if stream_enabled {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(run_telegram_stream_consumer(
+            ctx.tg.clone(),
+            msg.chat.id,
+            reply_to,
+            ctx.cfg.telegram.stream_edit_interval_ms,
+            rx,
+            cancel_rx.clone(),
+        ));
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
     let ask_res = ctx
         .runner
         .ask(
@@ -1608,6 +1707,7 @@ async fn run_agent_turn(
                 guest_scope,
                 repo_ids: &[],
                 progress_file: progress_guard.as_ref().map(TgProgressFile::path),
+                stream_tx,
             },
             cancel_rx.clone(),
         )
@@ -1621,9 +1721,17 @@ async fn run_agent_turn(
         map.remove(chat_key);
     }
 
+    let streamed_messages = match stream_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+
     match ask_res {
         Ok(reply) => {
             if *cancel_rx.borrow() {
+                for (mid, _) in streamed_messages {
+                    ctx.tg.delete_message(msg.chat.id, mid).await;
+                }
                 return;
             }
             let model_label = model.as_deref().unwrap_or(ctx.cfg.model_backend.as_str());
@@ -1641,26 +1749,297 @@ async fn run_agent_turn(
             }
 
             if is_noreply_response(&reply.response) {
+                for (mid, _) in streamed_messages {
+                    ctx.tg.delete_message(msg.chat.id, mid).await;
+                }
                 return;
             }
 
             let bubbles = split_bubbles_capped(&reply.response, TG_MAX_REPLY_BUBBLES);
-            for (idx, bubble) in bubbles.iter().enumerate() {
-                let quote_id = if idx == 0 { reply_to } else { None };
-                send_telegram_bubble(&ctx, msg.chat.id, bubble, quote_id).await;
-                if idx + 1 < bubbles.len() {
-                    tokio::time::sleep(Duration::from_millis(350)).await;
-                }
+            finalize_telegram_bubbles(&ctx, msg.chat.id, &bubbles, reply_to, streamed_messages)
+                .await;
+        }
+        Err(AgentError::Cancelled) => {
+            for (mid, _) in streamed_messages {
+                ctx.tg.delete_message(msg.chat.id, mid).await;
             }
         }
-        Err(AgentError::Cancelled) => {}
         Err(AgentError::Failed(err)) => {
+            for (mid, _) in streamed_messages {
+                ctx.tg.delete_message(msg.chat.id, mid).await;
+            }
             eprintln!("[telegram] runtime error in {chat_key}: {err}");
             let _ = ctx
                 .tg
                 .send_text(msg.chat.id, &format!("刚才出了一点小状况：{err}"), reply_to)
                 .await;
         }
+    }
+}
+
+/// Strip completed `[sticker:...]` tokens and hide any trailing incomplete `[` tag
+/// (such as `[[sp` or `[sticker:hi`) so live Telegram edits never flash raw markup.
+fn sanitize_streaming_bubble_preview(raw: &str, is_tail_segment: bool) -> Option<String> {
+    let trimmed_all = raw.trim();
+    if trimmed_all.is_empty() {
+        return None;
+    }
+    // Suppress while the whole text still looks like a prefix of `[[noreply]]`.
+    let lower_all = trimmed_all.to_ascii_lowercase();
+    if "[[noreply]]".starts_with(&lower_all) {
+        return None;
+    }
+
+    let mut working = raw;
+    if is_tail_segment {
+        while let Some(last_open) = working.rfind('[') {
+            if !working[last_open..].contains(']') {
+                working = &working[..last_open];
+            } else {
+                break;
+            }
+        }
+    }
+
+    let parts = parse_sticker_parts(working);
+    let mut acc = String::new();
+    for p in parts {
+        if let TextOrSticker::Text(t) = p {
+            acc.push_str(t);
+        }
+    }
+    let cleaned = acc.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.chars().count() <= TG_MAX_MESSAGE_CHARS {
+        Some(cleaned.to_string())
+    } else {
+        Some(cleaned.chars().take(TG_MAX_MESSAGE_CHARS).collect())
+    }
+}
+
+/// Split a live streaming buffer on `[[split]]` markers (case-insensitive) and sanitize
+/// each visible bubble preview for Telegram `sendMessage` / `editMessageText`.
+fn split_streaming_bubbles(raw: &str, max_bubbles: usize) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if "[[noreply]]".starts_with(&trimmed.to_ascii_lowercase()) {
+        return Vec::new();
+    }
+
+    let marker = "[[split]]";
+    let lower = raw.to_ascii_lowercase();
+    let mut segments: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(marker) {
+        let abs = start + rel;
+        segments.push(&raw[start..abs]);
+        start = abs + marker.len();
+    }
+    segments.push(&raw[start..]);
+
+    let cap = max_bubbles.max(1);
+    let seg_count = segments.len();
+    let mut out = Vec::new();
+    for (idx, seg) in segments.into_iter().enumerate() {
+        let is_tail = idx + 1 == seg_count;
+        if let Some(preview) = sanitize_streaming_bubble_preview(seg, is_tail) {
+            if out.len() < cap {
+                out.push(preview);
+            } else if let Some(last) = out.last_mut() {
+                if !last.is_empty() {
+                    last.push_str("\n\n");
+                }
+                last.push_str(&preview);
+                if last.chars().count() > TG_MAX_MESSAGE_CHARS {
+                    *last = last.chars().take(TG_MAX_MESSAGE_CHARS).collect();
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn flush_telegram_stream_draft(
+    tg: &TgClient,
+    chat_id: i64,
+    reply_to: Option<i64>,
+    pending_raw: &str,
+    sent_messages: &mut Vec<(i64, String)>,
+) {
+    let desired = split_streaming_bubbles(pending_raw, TG_MAX_REPLY_BUBBLES);
+    if desired.is_empty() {
+        return;
+    }
+    // Wait until the very first bubble has at least a few characters so we avoid tiny 1-char flashes.
+    if sent_messages.is_empty()
+        && desired.len() == 1
+        && desired[0].chars().count() < 6
+    {
+        return;
+    }
+    for (idx, target_text) in desired.iter().enumerate() {
+        if idx < sent_messages.len() {
+            if sent_messages[idx].1 != *target_text {
+                let mid = sent_messages[idx].0;
+                if tg.edit_message_text(chat_id, mid, target_text).await.is_ok() {
+                    sent_messages[idx].1 = target_text.clone();
+                }
+            }
+        } else {
+            let quote = if idx == 0 { reply_to } else { None };
+            match tg.send_text_returning_id(chat_id, target_text, quote).await {
+                Ok(mid) => {
+                    eprintln!("[telegram] [reply] chat={chat_id} stream_msg={mid}");
+                    sent_messages.push((mid, target_text.clone()));
+                }
+                Err(e) => {
+                    eprintln!("[telegram] stream sendMessage failed: {e}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn run_telegram_stream_consumer(
+    tg: TgClient,
+    chat_id: i64,
+    reply_to: Option<i64>,
+    edit_interval_ms: u64,
+    mut stream_rx: mpsc::UnboundedReceiver<StreamChunk>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Vec<(i64, String)> {
+    let mut sent_messages: Vec<(i64, String)> = Vec::new();
+    let mut pending_raw = String::new();
+    let mut dirty = false;
+    let interval = Duration::from_millis(edit_interval_ms.clamp(250, 5000));
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut channel_open = true;
+
+    while channel_open {
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_ev = stream_rx.recv() => {
+                match maybe_ev {
+                    Some(StreamChunk::Delta(delta)) => {
+                        pending_raw.push_str(&delta);
+                        dirty = true;
+                        // Emit the very first bubble quickly once we have a handful of chars.
+                        if sent_messages.is_empty() && pending_raw.chars().count() >= 12 {
+                            flush_telegram_stream_draft(
+                                &tg,
+                                chat_id,
+                                reply_to,
+                                &pending_raw,
+                                &mut sent_messages,
+                            ).await;
+                            dirty = false;
+                        }
+                    }
+                    Some(StreamChunk::Reset) => {
+                        pending_raw.clear();
+                        dirty = false;
+                    }
+                    None => {
+                        channel_open = false;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if dirty && !*cancel_rx.borrow() {
+                    flush_telegram_stream_draft(
+                        &tg,
+                        chat_id,
+                        reply_to,
+                        &pending_raw,
+                        &mut sent_messages,
+                    ).await;
+                    dirty = false;
+                }
+            }
+        }
+    }
+
+    sent_messages
+}
+
+async fn finalize_telegram_bubbles(
+    ctx: &TgCtx,
+    chat_id: i64,
+    bubbles: &[String],
+    reply_to: Option<i64>,
+    sent_messages: Vec<(i64, String)>,
+) {
+    let mut used_drafts = 0usize;
+
+    for (idx, bubble) in bubbles.iter().enumerate() {
+        let quote_id = if idx == 0 { reply_to } else { None };
+        let parts = parse_sticker_parts(bubble);
+        let mut text_acc = String::new();
+        let mut sticker_ids = Vec::new();
+        for part in parts {
+            match part {
+                TextOrSticker::Text(t) => text_acc.push_str(t),
+                TextOrSticker::Sticker(id) => sticker_ids.push(id),
+            }
+        }
+        let trimmed_text = text_acc.trim();
+
+        if !trimmed_text.is_empty() {
+            if used_drafts < sent_messages.len() {
+                let (mid, ref last_sent) = sent_messages[used_drafts];
+                used_drafts += 1;
+                let chunks = split_utf8_chunks(trimmed_text, TG_MAX_MESSAGE_CHARS);
+                if let Some(first_chunk) = chunks.first() {
+                    if last_sent != first_chunk {
+                        if let Err(e) = ctx.tg.edit_message_text(chat_id, mid, first_chunk).await {
+                            eprintln!("[telegram] finalize editMessageText failed: {e}");
+                        }
+                    }
+                }
+                for extra_chunk in chunks.iter().skip(1) {
+                    if let Err(e) = ctx.tg.send_text(chat_id, extra_chunk, None).await {
+                        eprintln!("[telegram] finalize send_text overflow failed: {e}");
+                    } else {
+                        eprintln!("[telegram] [reply] chat={chat_id}");
+                    }
+                }
+            } else {
+                if idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                if let Err(e) = ctx.tg.send_text(chat_id, trimmed_text, quote_id).await {
+                    eprintln!("[telegram] send_text failed: {e}");
+                } else {
+                    eprintln!("[telegram] [reply] chat={chat_id}");
+                }
+            }
+        }
+
+        for sid in sticker_ids {
+            let candidate = ctx.cfg.stickers_dir.join(format!("{sid}.png"));
+            if candidate.is_file() {
+                match ctx.tg.send_photo_file(chat_id, &candidate, quote_id).await {
+                    Ok(()) => eprintln!("[telegram] [reply] chat={chat_id} sticker={sid}"),
+                    Err(e) => eprintln!("[telegram] send_photo_file failed for {sid}: {e}"),
+                }
+            }
+        }
+    }
+
+    // Delete any leftover draft messages that are no longer needed (e.g., after a Reset).
+    for (mid, _) in sent_messages.into_iter().skip(used_drafts) {
+        ctx.tg.delete_message(chat_id, mid).await;
     }
 }
 
@@ -1827,6 +2206,7 @@ async fn handle_tg_wakeup_event(
                 guest_scope: None,
                 repo_ids: &[],
                 progress_file: None,
+                stream_tx: None,
             },
             cancel_rx.clone(),
         )
@@ -2053,5 +2433,24 @@ mod tests {
         writeln!(f, " line\"}}").expect("append remainder");
         let second = read_tg_progress_messages(guard.path(), &mut offset);
         assert_eq!(second, vec!["incomplete line"]);
+    }
+
+    #[test]
+    fn sanitizes_and_splits_streaming_previews_cleanly() {
+        assert_eq!(sanitize_streaming_bubble_preview("[[nor", true), None);
+        assert_eq!(sanitize_streaming_bubble_preview("[[noreply]]", true), None);
+        assert_eq!(
+            sanitize_streaming_bubble_preview("你好呀 [[sp", true),
+            Some("你好呀".into())
+        );
+        assert_eq!(
+            sanitize_streaming_bubble_preview("好开心 [sticker:hi]", true),
+            Some("好开心".into())
+        );
+        assert_eq!(
+            split_streaming_bubbles("第一条气泡 [[split]] 第二条还在打字 [stick", 6),
+            vec!["第一条气泡".to_string(), "第二条还在打字".to_string()]
+        );
+        assert!(split_streaming_bubbles("[[noreply]]", 6).is_empty());
     }
 }

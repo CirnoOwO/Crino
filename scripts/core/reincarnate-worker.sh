@@ -11,29 +11,55 @@ BACKUPS_DIR="$STATE_DIR/backups"
 BIN_DIR="$PROJECT_DIR/bin"
 LIVE_BIN="$BIN_DIR/madoka"
 LOCK_DIR="$STATE_DIR/reincarnate.lock"
+PID_FILE="${MADOKA_PID_FILE:-$STATE_DIR/madoka.pid}"
 SECRET_GUARD="$SCRIPT_DIR/secret-guard.py"
+OS_NAME="$(uname -s 2>/dev/null || echo Unknown)"
+
+_build_portable_path() {
+  local extra="$USER_HOME/.local/bin:$USER_HOME/.cargo/bin"
+  if [ -d "/opt/homebrew/bin" ]; then
+    extra="$extra:/opt/homebrew/bin"
+  fi
+  extra="$extra:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  local combined="${extra}:${PATH:-}"
+  local out=""
+  local IFS=':'
+  local dir
+  for dir in $combined; do
+    [ -z "$dir" ] && continue
+    case ":$out:" in
+      *":$dir:"*) ;;
+      *) out="${out:+${out}:}${dir}" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+export PATH="$(_build_portable_path)"
 
 _detect_service_label() {
   if [ -n "${MADOKA_SERVICE_LABEL:-}" ]; then
     printf '%s' "$MADOKA_SERVICE_LABEL"
     return
   fi
-  local p
-  for p in "$USER_HOME"/Library/LaunchAgents/*.madoka.plist "$USER_HOME"/Library/LaunchAgents/com.madoka.bot.plist; do
-    if [ -f "$p" ]; then
-      basename "$p" .plist
-      return
-    fi
-  done
+  if [ "$OS_NAME" = "Darwin" ]; then
+    local p
+    for p in "$USER_HOME"/Library/LaunchAgents/*.madoka.plist "$USER_HOME"/Library/LaunchAgents/com.madoka.bot.plist; do
+      if [ -f "$p" ]; then
+        basename "$p" .plist
+        return
+      fi
+    done
+  fi
   printf '%s' "com.madoka.bot"
 }
 
 SERVICE_LABEL="$(_detect_service_label)"
 SERVICE_PLIST="${MADOKA_SERVICE_PLIST:-$USER_HOME/Library/LaunchAgents/${SERVICE_LABEL}.plist}"
+SYSTEMD_UNIT="${MADOKA_SYSTEMD_UNIT:-madoka.service}"
 STDERR_LOG="$STATE_DIR/stderr.log"
+STDOUT_LOG="$STATE_DIR/stdout.log"
 UID_NUM="$(id -u)"
-
-export PATH="$USER_HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 log() {
   printf '[%s] [reincarnate-worker] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
@@ -61,22 +87,128 @@ if [ ! -f "$JOB_FILE" ]; then
   exit 1
 fi
 
-ACTION="$(jq -r '.action // "upgrade"' "$JOB_FILE")"
-RELEASE_ID="$(jq -r '.release_id // ""' "$JOB_FILE")"
-STAGED_BIN="$(jq -r '.staged_bin // ""' "$JOB_FILE")"
-BACKUP_BIN="$(jq -r '.backup_bin // ""' "$JOB_FILE")"
-OLD_PID="$(jq -r '.old_pid // ""' "$JOB_FILE")"
-TRIGGER_AGY_PID="$(jq -r '.trigger_agy_pid // ""' "$JOB_FILE")"
-REASON="$(jq -r '.reason // "常规更新"' "$JOB_FILE")"
-NOTIFY_TYPE="$(jq -r '.notify_type // "private"' "$JOB_FILE")"
-NOTIFY_TARGET="$(jq -r '.notify_target // ""' "$JOB_FILE")"
-RESUME_PROMPT="$(jq -r '.resume_prompt // ""' "$JOB_FILE")"
-COMMIT_MSG="$(jq -r '.commit_msg // ""' "$JOB_FILE")"
-AUTO_GIT_PUSH="$(jq -r '.auto_git_push // false' "$JOB_FILE")"
-DRAIN_SECS="$(jq -r '.drain_secs // 0' "$JOB_FILE")"
-STARTED_AT="$(jq -r '.started_at // 0' "$JOB_FILE")"
+read_job_field() {
+  local key="$1"
+  local fallback="${2:-}"
+  python3 - "$JOB_FILE" "$key" "$fallback" <<'PY'
+import json, sys
+job_file, key, fallback = sys.argv[1:4]
+with open(job_file, "r", encoding="utf-8") as f:
+    data = json.load(f)
+val = data.get(key)
+if val is None:
+    print(fallback)
+elif isinstance(val, bool):
+    print("true" if val else "false")
+else:
+    print(str(val))
+PY
+}
 
-log "Starting job: action=$ACTION release=$RELEASE_ID notify=${NOTIFY_TYPE}:${NOTIFY_TARGET} auto_git_push=$AUTO_GIT_PUSH old_pid=$OLD_PID trigger_agy_pid=$TRIGGER_AGY_PID"
+ACTION="$(read_job_field action upgrade)"
+RELEASE_ID="$(read_job_field release_id "")"
+STAGED_BIN="$(read_job_field staged_bin "")"
+BACKUP_BIN="$(read_job_field backup_bin "")"
+OLD_PID="$(read_job_field old_pid "")"
+TRIGGER_AGY_PID="$(read_job_field trigger_agy_pid "")"
+REASON="$(read_job_field reason "常规更新")"
+NOTIFY_TYPE="$(read_job_field notify_type private)"
+NOTIFY_TARGET="$(read_job_field notify_target "")"
+RESUME_PROMPT="$(read_job_field resume_prompt "")"
+COMMIT_MSG="$(read_job_field commit_msg "")"
+AUTO_GIT_PUSH="$(read_job_field auto_git_push false)"
+DRAIN_SECS="$(read_job_field drain_secs 0)"
+STARTED_AT="$(read_job_field started_at 0)"
+SERVICE_MANAGER="$(read_job_field service_manager "")"
+RESOLVED_SYSTEMD_SCOPE="$(read_job_field systemd_scope user)"
+
+if [ -z "$SERVICE_MANAGER" ]; then
+  if [ -n "${MADOKA_SERVICE_MANAGER:-}" ]; then
+    SERVICE_MANAGER="$MADOKA_SERVICE_MANAGER"
+  elif [ "$OS_NAME" = "Darwin" ] && command -v launchctl >/dev/null 2>&1 && [ -f "$SERVICE_PLIST" ]; then
+    SERVICE_MANAGER="launchd"
+  elif [ "$OS_NAME" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
+    SERVICE_MANAGER="systemd"
+  else
+    SERVICE_MANAGER="pidfile"
+  fi
+fi
+
+log "Starting job: platform=$OS_NAME manager=$SERVICE_MANAGER action=$ACTION release=$RELEASE_ID notify=${NOTIFY_TYPE}:${NOTIFY_TARGET} auto_git_push=$AUTO_GIT_PUSH old_pid=$OLD_PID trigger_agy_pid=$TRIGGER_AGY_PID"
+
+file_size_bytes() {
+  local path="$1"
+  python3 - "$path" <<'PY'
+import os, sys
+p = sys.argv[1]
+try:
+    print(os.path.getsize(p) if os.path.isfile(p) else 0)
+except OSError:
+    print(0)
+PY
+}
+
+list_child_pids() {
+  local ppid="$1"
+  [ -z "$ppid" ] && return 0
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -P "$ppid" 2>/dev/null || true
+  else
+    ps -eo pid=,ppid= 2>/dev/null | awk -v p="$ppid" '$2 == p {print $1}' || true
+  fi
+}
+
+port_is_connected() {
+  local pid="$1"
+  local port="$2"
+  [ -z "$pid" ] || [ -z "$port" ] && return 1
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -a -p "$pid" -iTCP:"$port" -sTCP:ESTABLISHED >/dev/null 2>&1
+    return $?
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    ss -Htnp state established "( dport = :$port or sport = :$port )" 2>/dev/null | grep -q "pid=${pid},"
+    return $?
+  fi
+  python3 - "$pid" "$port" <<'PY'
+import glob, os, sys
+
+pid, target_port = sys.argv[1], int(sys.argv[2])
+inodes = set()
+for fd_path in glob.glob(f"/proc/{pid}/fd/*"):
+    try:
+        link = os.readlink(fd_path)
+    except OSError:
+        continue
+    if link.startswith("socket:[") and link.endswith("]"):
+        inodes.add(link[8:-1])
+
+if not inodes:
+    sys.exit(1)
+
+for proc_net in ("/proc/net/tcp", "/proc/net/tcp6"):
+    if not os.path.isfile(proc_net):
+        continue
+    try:
+        with open(proc_net, "r", encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                parts = line.split()
+                if len(parts) < 10:
+                    continue
+                state = parts[3]
+                inode = parts[9]
+                if state != "01" or inode not in inodes:
+                    continue
+                local_port = int(parts[1].split(":")[1], 16)
+                rem_port = int(parts[2].split(":")[1], 16)
+                if local_port == target_port or rem_port == target_port:
+                    sys.exit(0)
+    except OSError:
+        continue
+sys.exit(1)
+PY
+}
 
 read_kovi_conf() {
   python3 - "$PROJECT_DIR/kovi.conf.toml" <<'PY'
@@ -194,22 +326,34 @@ fi
 
 send_qq() {
   local msg="$1"
-  local endpoint payload
-  if [ "$NOTIFY_TYPE" = "group" ]; then
-    endpoint="${OB_HTTP_URL}/send_group_msg"
-    payload="$(jq -n --argjson gid "$NOTIFY_TARGET" --arg msg "$msg" '{group_id: $gid, message: $msg}')"
-  else
-    endpoint="${OB_HTTP_URL}/send_private_msg"
-    payload="$(jq -n --argjson uid "$NOTIFY_TARGET" --arg msg "$msg" '{user_id: $uid, message: $msg}')"
-  fi
-
   local i
   for i in 1 2 3; do
-    if curl -sS --noproxy '*' -m 10 \
-      -H "Content-Type: application/json" \
-      -H "Authorization: Bearer ${OB_TOKEN}" \
-      -d "$payload" \
-      "$endpoint" >/dev/null 2>&1; then
+    if python3 - "$OB_HTTP_URL" "$OB_TOKEN" "$NOTIFY_TYPE" "$NOTIFY_TARGET" "$msg" <<'PY'
+import json, sys, urllib.request
+
+base_url, token, notify_type, target, msg = sys.argv[1:6]
+if notify_type == "group":
+    url = f"{base_url.rstrip('/')}/send_group_msg"
+    payload = {"group_id": int(target), "message": msg}
+else:
+    url = f"{base_url.rstrip('/')}/send_private_msg"
+    payload = {"user_id": int(target), "message": msg}
+
+data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+req = urllib.request.Request(
+    url,
+    data=data,
+    headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    },
+    method="POST",
+)
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(req, timeout=10) as resp:
+    resp.read()
+PY
+    then
       log "QQ notification sent ($NOTIFY_TYPE -> $NOTIFY_TARGET)"
       return 0
     fi
@@ -317,8 +461,36 @@ send_notify() {
   fi
 }
 
+_systemctl_cmd() {
+  if [ "$RESOLVED_SYSTEMD_SCOPE" = "system" ]; then
+    systemctl "$@"
+  else
+    systemctl --user "$@"
+  fi
+}
+
 get_service_pid() {
-  launchctl list "$SERVICE_LABEL" 2>/dev/null | awk -F'= ' '/"PID"/{gsub(/;/,"",$2); print $2}' || true
+  case "$SERVICE_MANAGER" in
+    launchd)
+      launchctl list "$SERVICE_LABEL" 2>/dev/null | awk -F'= ' '/"PID"/{gsub(/;/,"",$2); print $2}' || true
+      ;;
+    systemd)
+      local mpid
+      mpid="$(_systemctl_cmd show "$SYSTEMD_UNIT" -p MainPID --value 2>/dev/null || true)"
+      if [ -n "$mpid" ] && [ "$mpid" != "0" ] && kill -0 "$mpid" 2>/dev/null; then
+        printf '%s' "$mpid"
+      fi
+      ;;
+    pidfile|*)
+      if [ -f "$PID_FILE" ]; then
+        local fpid
+        fpid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+        if [ -n "$fpid" ] && kill -0 "$fpid" 2>/dev/null; then
+          printf '%s' "$fpid"
+        fi
+      fi
+      ;;
+  esac
 }
 
 atomic_swap_live_bin() {
@@ -331,6 +503,9 @@ atomic_swap_live_bin() {
 }
 
 plist_uses_live_bin() {
+  if [ "$SERVICE_MANAGER" != "launchd" ]; then
+    return 0
+  fi
   local cur_prog
   cur_prog="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$SERVICE_PLIST" 2>/dev/null || true)"
   [ "$cur_prog" = "$LIVE_BIN" ]
@@ -340,6 +515,9 @@ PLIST_MIGRATED=0
 PLIST_BACKUP="$BACKUPS_DIR/${SERVICE_LABEL}.plist.pre-migrate"
 
 ensure_plist_points_to_live_bin() {
+  if [ "$SERVICE_MANAGER" != "launchd" ]; then
+    return 0
+  fi
   if plist_uses_live_bin; then
     return 0
   fi
@@ -351,7 +529,7 @@ ensure_plist_points_to_live_bin() {
 }
 
 restore_plist_if_migrated() {
-  if [ "$PLIST_MIGRATED" -eq 1 ] && [ -f "$PLIST_BACKUP" ]; then
+  if [ "$SERVICE_MANAGER" = "launchd" ] && [ "$PLIST_MIGRATED" -eq 1 ] && [ -f "$PLIST_BACKUP" ]; then
     cp -p "$PLIST_BACKUP" "$SERVICE_PLIST"
     log "Restored original plist from $PLIST_BACKUP"
   fi
@@ -375,7 +553,7 @@ drain_active_children() {
       active_trigger=1
     fi
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-      active_children="$(pgrep -P "$OLD_PID" 2>/dev/null | tr '\n' ' ' || true)"
+      active_children="$(list_child_pids "$OLD_PID" | tr '\n' ' ' || true)"
     fi
 
     local cur_reply_count="$last_reply_count"
@@ -409,7 +587,7 @@ drain_active_children() {
   log "Explicit drain timeout (${DRAIN_SECS}s) reached; stopping lingering child processes..."
   if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
     local cpids
-    cpids="$(pgrep -P "$OLD_PID" 2>/dev/null || true)"
+    cpids="$(list_child_pids "$OLD_PID")"
     if [ -n "$cpids" ]; then
       kill -TERM $cpids 2>/dev/null || true
       sleep 3
@@ -424,35 +602,76 @@ drain_active_children() {
 
 restart_service() {
   local need_reload="$1"
-  if [ "$need_reload" -eq 1 ]; then
-    log "Reloading $SERVICE_LABEL via bootout + bootstrap..."
-    launchctl bootout "gui/${UID_NUM}/${SERVICE_LABEL}" >/dev/null 2>&1 || true
-    local b=0
-    while [ "$b" -lt 8 ] && launchctl list "$SERVICE_LABEL" >/dev/null 2>&1; do
-      sleep 1
-      b=$((b + 1))
-    done
-    local ok=0
-    local attempt
-    for attempt in 1 2 3; do
-      if launchctl bootstrap "gui/${UID_NUM}" "$SERVICE_PLIST"; then
-        ok=1
-        break
+  case "$SERVICE_MANAGER" in
+    launchd)
+      if [ "$need_reload" -eq 1 ]; then
+        log "Reloading $SERVICE_LABEL via bootout + bootstrap..."
+        launchctl bootout "gui/${UID_NUM}/${SERVICE_LABEL}" >/dev/null 2>&1 || true
+        local b=0
+        while [ "$b" -lt 8 ] && launchctl list "$SERVICE_LABEL" >/dev/null 2>&1; do
+          sleep 1
+          b=$((b + 1))
+        done
+        local ok=0
+        local attempt
+        for attempt in 1 2 3; do
+          if launchctl bootstrap "gui/${UID_NUM}" "$SERVICE_PLIST"; then
+            ok=1
+            break
+          fi
+          log "bootstrap attempt $attempt failed, retrying..."
+          sleep 1
+        done
+        if [ "$ok" -ne 1 ]; then
+          log "ERROR: launchctl bootstrap failed after 3 attempts!"
+          return 1
+        fi
+        launchctl kickstart -k "gui/${UID_NUM}/${SERVICE_LABEL}" >/dev/null 2>&1 || true
+      else
+        log "Restarting $SERVICE_LABEL via launchctl kickstart -k..."
+        launchctl kickstart -k "gui/${UID_NUM}/${SERVICE_LABEL}"
       fi
-      log "bootstrap attempt $attempt failed, retrying..."
-      sleep 1
-    done
-    if [ "$ok" -ne 1 ]; then
-      log "ERROR: launchctl bootstrap failed after 3 attempts!"
-      return 1
-    fi
-    launchctl kickstart -k "gui/${UID_NUM}/${SERVICE_LABEL}" >/dev/null 2>&1 || true
-  else
-    log "Restarting $SERVICE_LABEL via launchctl kickstart -k..."
-    launchctl kickstart -k "gui/${UID_NUM}/${SERVICE_LABEL}"
-  fi
+      ;;
+    systemd)
+      log "Restarting $SYSTEMD_UNIT via systemctl ($RESOLVED_SYSTEMD_SCOPE)..."
+      _systemctl_cmd restart "$SYSTEMD_UNIT"
+      ;;
+    pidfile|*)
+      log "Restarting madoka via pidfile manager ($PID_FILE)..."
+      local cur_pid
+      cur_pid="$(get_service_pid)"
+      if [ -n "$cur_pid" ] && kill -0 "$cur_pid" 2>/dev/null; then
+        kill -TERM "$cur_pid" 2>/dev/null || true
+        local w=0
+        while [ "$w" -lt 8 ] && kill -0 "$cur_pid" 2>/dev/null; do
+          sleep 1
+          w=$((w + 1))
+        done
+        if kill -0 "$cur_pid" 2>/dev/null; then
+          kill -KILL "$cur_pid" 2>/dev/null || true
+        fi
+      fi
+      mkdir -p "$STATE_DIR"
+      python3 - "$LIVE_BIN" "$PROJECT_DIR" "$STDOUT_LOG" "$STDERR_LOG" "$PID_FILE" <<'PY'
+import subprocess, sys
+bin_path, cwd, out_log, err_log, pid_file = sys.argv[1:6]
+with open(out_log, "ab") as fout, open(err_log, "ab") as ferr:
+    proc = subprocess.Popen(
+        [bin_path],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=fout,
+        stderr=ferr,
+        start_new_session=True,
+        close_fds=True,
+    )
+with open(pid_file, "w", encoding="utf-8") as pf:
+    pf.write(f"{proc.pid}\n")
+PY
+      ;;
+  esac
 
-  # Ensure old PID is actually gone and no orphaned children remain
+  # Ensure old PID is actually gone
   if [ -n "$OLD_PID" ]; then
     local w=0
     while [ "$w" -lt 8 ] && kill -0 "$OLD_PID" 2>/dev/null; do
@@ -469,6 +688,7 @@ restart_service() {
 
 HEALTH_ERROR=""
 NEW_PID=""
+HEALTH_TIMEOUT_SECS="${MADOKA_HEALTH_TIMEOUT_SECS:-35}"
 
 health_check() {
   local log_offset="$1"
@@ -476,18 +696,19 @@ health_check() {
   HEALTH_ERROR=""
   NEW_PID=""
 
-  # Phase 1: wait up to 15s for a new PID to start and enabled channels to connect
+  # Phase 1: wait up to HEALTH_TIMEOUT_SECS (default 35s, accommodates launchd ThrottleInterval
+  # + proxy TLS handshake for Telegram getMe) for a new PID to start and enabled channels to connect.
   local i qq_ok=0 tg_ok=0
   [ "$NEED_QQ" -eq 0 ] && qq_ok=1
   [ "$NEED_TG" -eq 0 ] && tg_ok=1
 
-  for i in $(seq 1 15); do
+  for i in $(seq 1 "$HEALTH_TIMEOUT_SECS"); do
     local pid
     pid="$(get_service_pid)"
     if [ -n "$pid" ] && [ "$pid" != "$prev_pid" ] && kill -0 "$pid" 2>/dev/null; then
       NEW_PID="$pid"
       if [ "$qq_ok" -eq 0 ] && [ -n "$WS_PORT" ]; then
-        if lsof -nP -a -p "$pid" -iTCP:"$WS_PORT" -sTCP:ESTABLISHED >/dev/null 2>&1; then
+        if port_is_connected "$pid" "$WS_PORT"; then
           qq_ok=1
           log "New PID $NEW_PID established OneBot WS connection on port $WS_PORT (${i}s)"
         fi
@@ -504,19 +725,28 @@ health_check() {
         break
       fi
     fi
+    # Fail fast if fatal startup panic/config error already appeared in stderr
+    if [ -f "$STDERR_LOG" ]; then
+      local early_logs
+      early_logs="$(tail -c +"$((log_offset + 1))" "$STDERR_LOG" 2>/dev/null || true)"
+      if echo "$early_logs" | grep -qE 'panicked at|Failed to load madoka config|Failed to load kovi|\[telegram\] fatal error'; then
+        HEALTH_ERROR="启动日志检测到致命报错"
+        return 1
+      fi
+    fi
     sleep 1
   done
 
   if [ -z "$NEW_PID" ]; then
-    HEALTH_ERROR="新进程未成功拉起"
+    HEALTH_ERROR="新进程 ${HEALTH_TIMEOUT_SECS} 秒内未成功拉起"
     return 1
   fi
   if [ "$qq_ok" -ne 1 ]; then
-    HEALTH_ERROR="新进程 (PID $NEW_PID) 15秒内未建立 OneBot WS 连接 (port $WS_PORT)"
+    HEALTH_ERROR="新进程 (PID $NEW_PID) ${HEALTH_TIMEOUT_SECS} 秒内未建立 OneBot WS 连接 (port $WS_PORT)"
     return 1
   fi
   if [ "$tg_ok" -ne 1 ]; then
-    HEALTH_ERROR="新进程 (PID $NEW_PID) 15秒内未建立 Telegram Bot 连接"
+    HEALTH_ERROR="新进程 (PID $NEW_PID) ${HEALTH_TIMEOUT_SECS} 秒内未建立 Telegram Bot 连接"
     return 1
   fi
 
@@ -531,7 +761,7 @@ health_check() {
       return 1
     fi
     if [ "$NEED_QQ" -eq 1 ] && [ -n "$WS_PORT" ]; then
-      if ! lsof -nP -a -p "$NEW_PID" -iTCP:"$WS_PORT" -sTCP:ESTABLISHED >/dev/null 2>&1; then
+      if ! port_is_connected "$NEW_PID" "$WS_PORT"; then
         HEALTH_ERROR="新进程 (PID $NEW_PID) 的 OneBot WS 连接在稳定期断开"
         return 1
       fi
@@ -654,6 +884,119 @@ auto_git_commit_and_push() {
   fi
 }
 
+drop_wakeup_json() {
+  local dst="$1"
+  local tmp="${dst}.tmp"
+  shift
+  python3 - "$tmp" "$@" <<'PY'
+import json, sys
+tmp_path = sys.argv[1]
+payload = {}
+for kv in sys.argv[2:]:
+    k, typ, v = kv.split(":", 2)
+    if typ == "int":
+        payload[k] = int(v)
+    else:
+        payload[k] = v
+with open(tmp_path, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+  mv -f "$tmp" "$dst"
+}
+
+drop_self_wakeup() {
+  local wake_id="$1"
+  local wake_title="$2"
+  local wake_prompt="$3"
+
+  if [ "$NOTIFY_TYPE" = "telegram" ]; then
+    local wakeups_dir="$STATE_DIR/wakeups/telegram"
+    mkdir -p "$wakeups_dir"
+    local target_id="${NOTIFY_TARGET:-$TG_DEFAULT_OWNER}"
+    [ -z "$target_id" ] && return 1
+    local wake_dst="$wakeups_dir/${wake_id}.json"
+    local tg_chat_key="tg:owner:private:${target_id}"
+    if [ "${target_id:-0}" -lt 0 ] 2>/dev/null; then
+      tg_chat_key="tg:owner:group:${target_id}"
+    fi
+    drop_wakeup_json "$wake_dst" \
+      "id:str:${wake_id}" \
+      "chat_key:str:${tg_chat_key}" \
+      "chat_id:int:${target_id}" \
+      "source:str:reincarnate" \
+      "title:str:${wake_title}" \
+      "prompt:str:${wake_prompt}"
+    log "Dropped Telegram self-wakeup event: $wake_dst"
+    return 0
+  else
+    local wakeups_dir="$STATE_DIR/wakeups"
+    mkdir -p "$wakeups_dir"
+    local target_id="${NOTIFY_TARGET:-$MAIN_ADMIN}"
+    [ -z "$target_id" ] && return 1
+    local wake_dst="$wakeups_dir/${wake_id}.json"
+    if [ "$NOTIFY_TYPE" = "group" ]; then
+      drop_wakeup_json "$wake_dst" \
+        "id:str:${wake_id}" \
+        "chat_key:str:owner:group:${target_id}" \
+        "group_id:int:${target_id}" \
+        "source:str:reincarnate" \
+        "title:str:${wake_title}" \
+        "prompt:str:${wake_prompt}"
+    else
+      drop_wakeup_json "$wake_dst" \
+        "id:str:${wake_id}" \
+        "chat_key:str:owner:private:${target_id}" \
+        "target_qq:int:${target_id}" \
+        "source:str:reincarnate" \
+        "title:str:${wake_title}" \
+        "prompt:str:${wake_prompt}"
+    fi
+    log "Dropped QQ self-wakeup event: $wake_dst"
+    return 0
+  fi
+}
+
+cooldown_allows() {
+  local stamp_file="$1"
+  local min_secs="$2"
+  local now
+  now="$(date +%s)"
+  if [ -f "$stamp_file" ]; then
+    local prev
+    prev="$(tr -d '[:space:]' < "$stamp_file" 2>/dev/null || echo 0)"
+    if [ -n "$prev" ] && [ $((now - prev)) -lt "$min_secs" ]; then
+      return 1
+    fi
+  fi
+  printf '%s\n' "$now" > "$stamp_file"
+  return 0
+}
+
+spawn_offline_rescue_agent() {
+  local diag_prompt="$1"
+  local agy_bin="${AGY_BIN:-$(command -v agy 2>/dev/null || echo "$USER_HOME/.local/bin/agy")}"
+  if [ "${MADOKA_FAIL_AUTO_AGY:-1}" = "0" ] || [ ! -x "$agy_bin" ]; then
+    return 1
+  fi
+  local rescue_log="$STATE_DIR/reincarnate-rescue-agent.log"
+  log "Service appears offline after rollback; launching one-shot detached AI rescue via $agy_bin"
+  python3 - "$agy_bin" "$PROJECT_DIR" "$rescue_log" "$diag_prompt" <<'PY'
+import subprocess, sys
+agy_bin, cwd, log_path, prompt = sys.argv[1:5]
+with open(log_path, "ab") as logf:
+    subprocess.Popen(
+        [agy_bin, "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions"],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+PY
+}
+
 # --- Main Execution ---
 if [ ! -x "$STAGED_BIN" ]; then
   log "ERROR: Staged binary not executable: $STAGED_BIN"
@@ -665,12 +1008,9 @@ fi
 drain_active_children
 
 # Step 2: Capture stderr log byte offset before swap
-LOG_OFFSET=0
-if [ -f "$STDERR_LOG" ]; then
-  LOG_OFFSET="$(stat -f%z "$STDERR_LOG" 2>/dev/null || echo 0)"
-fi
+LOG_OFFSET="$(file_size_bytes "$STDERR_LOG")"
 
-# Step 3: Atomic binary swap + plist migration if needed
+# Step 3: Atomic binary swap + plist migration if needed (macOS launchd only)
 atomic_swap_live_bin "$STAGED_BIN"
 ensure_plist_points_to_live_bin
 
@@ -705,97 +1045,101 @@ if [ "$RESTART_OK" -eq 1 ]; then
 刚刚已完成安全轮回并切换到新版本 ${RELEASE_ID}（原因：${REASON}，耗时 ${ELAPSED}s${GIT_REPORT:+；Git：${GIT_REPORT}}）。
 请直接继续推进轮回前交代的后续事项：
 ${RESUME_PROMPT}"
-
-    if [ "$NOTIFY_TYPE" = "telegram" ]; then
-      WAKEUPS_DIR="$STATE_DIR/wakeups/telegram"
-      mkdir -p "$WAKEUPS_DIR"
-      TARGET_ID="${NOTIFY_TARGET:-$TG_DEFAULT_OWNER}"
-      WAKE_TMP="$WAKEUPS_DIR/${WAKE_ID}.json.tmp"
-      WAKE_DST="$WAKEUPS_DIR/${WAKE_ID}.json"
-      if [ "${TARGET_ID:-0}" -lt 0 ] 2>/dev/null; then
-        TG_CHAT_KEY="tg:owner:group:${TARGET_ID}"
-      else
-        TG_CHAT_KEY="tg:owner:private:${TARGET_ID}"
-      fi
-      jq -n \
-        --arg id "$WAKE_ID" \
-        --arg chat_key "$TG_CHAT_KEY" \
-        --argjson chat_id "$TARGET_ID" \
-        --arg source "reincarnate" \
-        --arg title "轮回后自唤醒（${RELEASE_ID}）" \
-        --arg prompt "$FULL_WAKE_PROMPT" \
-        '{id: $id, chat_key: $chat_key, chat_id: $chat_id, source: $source, title: $title, prompt: $prompt}' > "$WAKE_TMP"
-      mv -f "$WAKE_TMP" "$WAKE_DST"
-      log "Dropped post-reincarnation Telegram self-wakeup event: $WAKE_DST"
-    else
-      WAKEUPS_DIR="$STATE_DIR/wakeups"
-      mkdir -p "$WAKEUPS_DIR"
-      TARGET_ID="${NOTIFY_TARGET:-$MAIN_ADMIN}"
-      WAKE_TMP="$WAKEUPS_DIR/${WAKE_ID}.json.tmp"
-      WAKE_DST="$WAKEUPS_DIR/${WAKE_ID}.json"
-      if [ "$NOTIFY_TYPE" = "group" ] && [ -n "$TARGET_ID" ]; then
-        jq -n \
-          --arg id "$WAKE_ID" \
-          --arg chat_key "owner:group:${TARGET_ID}" \
-          --argjson group_id "$TARGET_ID" \
-          --arg source "reincarnate" \
-          --arg title "轮回后自唤醒（${RELEASE_ID}）" \
-          --arg prompt "$FULL_WAKE_PROMPT" \
-          '{id: $id, chat_key: $chat_key, group_id: $group_id, source: $source, title: $title, prompt: $prompt}' > "$WAKE_TMP"
-      else
-        jq -n \
-          --arg id "$WAKE_ID" \
-          --arg chat_key "owner:private:${TARGET_ID}" \
-          --argjson target_qq "$TARGET_ID" \
-          --arg source "reincarnate" \
-          --arg title "轮回后自唤醒（${RELEASE_ID}）" \
-          --arg prompt "$FULL_WAKE_PROMPT" \
-          '{id: $id, chat_key: $chat_key, target_qq: $target_qq, source: $source, title: $title, prompt: $prompt}' > "$WAKE_TMP"
-      fi
-      mv -f "$WAKE_TMP" "$WAKE_DST"
-      log "Dropped post-reincarnation QQ self-wakeup event: $WAKE_DST"
-    fi
+    drop_self_wakeup "$WAKE_ID" "轮回后自唤醒（${RELEASE_ID}）" "$FULL_WAKE_PROMPT" || true
   fi
   exit 0
 fi
 
-# --- Automatic Rollback Path ---
+# --- Automatic Rollback & AI Self-Diagnosis Path ---
 ORIG_ERROR="$HEALTH_ERROR"
 log "FAILURE: $ORIG_ERROR. Initiating automatic rollback to $BACKUP_BIN"
 ERR_TAIL=""
 if [ -f "$STDERR_LOG" ]; then
-  ERR_TAIL="$(tail -c +"$((LOG_OFFSET + 1))" "$STDERR_LOG" 2>/dev/null | tail -n 6 | tr '\r' ' ' || true)"
+  ERR_TAIL="$(tail -c +"$((LOG_OFFSET + 1))" "$STDERR_LOG" 2>/dev/null | tail -n 15 | tr '\r' ' ' || true)"
 fi
 
 ROLLBACK_OK=0
+ROLLBACK_ERROR=""
 if [ -n "$BACKUP_BIN" ] && [ -x "$BACKUP_BIN" ]; then
   atomic_swap_live_bin "$BACKUP_BIN"
   restore_plist_if_migrated
   FAILED_PID="$(get_service_pid)"
-  RB_OFFSET=0
-  if [ -f "$STDERR_LOG" ]; then
-    RB_OFFSET="$(stat -f%z "$STDERR_LOG" 2>/dev/null || echo 0)"
-  fi
+  RB_OFFSET="$(file_size_bytes "$STDERR_LOG")"
   if restart_service "$PLIST_MIGRATED" && health_check "$RB_OFFSET" "$FAILED_PID"; then
     ROLLBACK_OK=1
     log "ROLLBACK SUCCESS: restored $BACKUP_BIN (PID $NEW_PID)"
   else
-    log "CRITICAL: Rollback health check failed: $HEALTH_ERROR"
+    ROLLBACK_ERROR="$HEALTH_ERROR"
+    log "CRITICAL: Rollback health check failed: $ROLLBACK_ERROR"
+  fi
+fi
+
+WORKER_TAIL=""
+if [ -f "$STATE_DIR/reincarnate-worker.log" ]; then
+  WORKER_TAIL="$(tail -n 20 "$STATE_DIR/reincarnate-worker.log" 2>/dev/null | tr '\r' ' ' || true)"
+fi
+
+ALIVE_PID="$(get_service_pid)"
+FAIL_DIAG_ID="reincarnate-fail-${RELEASE_ID:-$(date +%s)}-$(date +%H%M%S)"
+FAIL_DIAG_PROMPT="[轮回失败自动自检通知]
+刚才执行轮回未通过健康检查，系统已自动把问题交给你来排查（不要让管理员手动翻日志）：
+- 动作：${ACTION} | 目标版本：${RELEASE_ID} | 原因：${REASON}
+- 原始失败原因：${ORIG_ERROR}
+- 自动回退状态：ROLLBACK_OK=${ROLLBACK_OK}${ROLLBACK_ERROR:+（回退检查报错：${ROLLBACK_ERROR}）} | 当前存活 PID：${ALIVE_PID:-none}
+- 未触发 git commit/push
+- Worker 日志：${STATE_DIR}/reincarnate-worker.log
+- 服务日志：${STDERR_LOG}
+
+最近 stderr 日志：
+${ERR_TAIL:-（无）}
+
+最近 worker 日志：
+${WORKER_TAIL:-（无）}
+
+请你立即：
+1. 根据上述日志和实际代码查明真正根因（不要猜）。
+2. 如果根因明确且修复安全（例如脚本/配置/健康检查或小代码 bug），直接修好、验证并决定是否重新安全轮回；如果根因存在风险或连续失败超过一次，请先停止自动重试并把精准根因与建议方案用自然口语告诉管理员。"
+
+DIAG_TRIGGERED=0
+if [ -n "$ALIVE_PID" ] && kill -0 "$ALIVE_PID" 2>/dev/null; then
+  if cooldown_allows "$STATE_DIR/last-reincarnate-fail-diag.ts" 90; then
+    if drop_self_wakeup "$FAIL_DIAG_ID" "轮回失败自动自检（${RELEASE_ID}）" "$FAIL_DIAG_PROMPT"; then
+      DIAG_TRIGGERED=1
+    fi
+  else
+    log "Skipping duplicate failure self-diagnosis wakeup (within 90s cooldown)"
+  fi
+else
+  # Process truly did not come back up: drop wakeup for later AND try one-shot detached AI rescue
+  drop_self_wakeup "$FAIL_DIAG_ID" "轮回失败自动自检（${RELEASE_ID}）" "$FAIL_DIAG_PROMPT" || true
+  if cooldown_allows "$STATE_DIR/last-reincarnate-dead-rescue.ts" 300; then
+    NOTIFY_FLAG="--notify-qq"
+    if [ "$NOTIFY_TYPE" = "telegram" ]; then
+      NOTIFY_FLAG="--notify-tg"
+    elif [ "$NOTIFY_TYPE" = "group" ]; then
+      NOTIFY_FLAG="--notify-group"
+    fi
+    OFFLINE_PROMPT="${FAIL_DIAG_PROMPT}
+
+注意：当前主进程未存活，请排查完后用 ${SCRIPT_DIR}/reincarnate.sh notify ${NOTIFY_FLAG} ${NOTIFY_TARGET} --message \"...\" 向管理员汇报结果，切勿陷入死循环。"
+    if spawn_offline_rescue_agent "$OFFLINE_PROMPT"; then
+      DIAG_TRIGGERED=1
+    fi
+  else
+    log "Skipping offline AI rescue (within 300s cooldown)"
   fi
 fi
 
 if [ "$ROLLBACK_OK" -eq 1 ]; then
-  MSG="刚才切进新一轮时出了点意外（${ORIG_ERROR}），不过我已经退回上一版了，没事的（也没有触发 git 提交）
-具体记在 ${STATE_DIR}/reincarnate-worker.log"
+  if [ "$DIAG_TRIGGERED" -eq 1 ]; then
+    MSG="刚才切进新一轮时卡了一下（${ORIG_ERROR}），我已经先退回上一版稳住了，也没动 git，正在自己读日志查原因，一会儿直接告诉你结果"
+  else
+    MSG="刚才切进新一轮时出了点意外（${ORIG_ERROR}），已经退回上一版稳住了（近期刚触发过一次自检，先暂停自动重查避免循环）"
+  fi
+elif [ "$DIAG_TRIGGERED" -eq 1 ]; then
+  MSG="刚才切进新一轮没通过健康检查（${ORIG_ERROR}），我已经自动拉起自检去查日志定位了，有结果马上跟你说"
 else
-  MSG="刚才切进新一轮没成功（${ORIG_ERROR}），退回上一版也没能起来……可能得麻烦你帮我看一眼 ${STATE_DIR}/reincarnate-worker.log 了"
-fi
-
-if [ -n "$ERR_TAIL" ]; then
-  MSG="${MSG}
-
-最近报错：
-${ERR_TAIL}"
+  MSG="刚才切进新一轮没成功（${ORIG_ERROR}），回退检查也没过，而且已在冷却期内停止自动重试了，可能得麻烦你看一眼 ${STATE_DIR}/reincarnate-worker.log"
 fi
 
 send_notify "$MSG"

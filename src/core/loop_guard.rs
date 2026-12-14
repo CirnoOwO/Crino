@@ -8,12 +8,14 @@ const QUOTE_ONLY_COOLDOWN_SECS: u64 = 180;
 const HARD_BOT_LOOP_COOLDOWN_SECS: u64 = 120;
 const STALE_ENTRY_SECS: u64 = 3600;
 
-const CIRCUIT_BREAKER_MIN_EXCHANGES: u32 = 3;
-const CIRCUIT_BREAKER_MIN_QUOTE_ONLY: usize = 3;
+const CIRCUIT_BREAKER_MIN_UNINTERRUPTED_QUOTES: u32 = 3;
+const CIRCUIT_BREAKER_MIN_QUOTE_ONLY_WINDOW: usize = 5;
+const CIRCUIT_BREAKER_MIN_FAST_EXCHANGES: u32 = 3;
 const CIRCUIT_BREAKER_MIN_FAST_BOTLIKE: u32 = 2;
 
-const WARNING_MIN_EXCHANGES: u32 = 3;
-const WARNING_MIN_QUOTE_ONLY: usize = 4;
+const WARNING_MIN_UNINTERRUPTED_QUOTES: u32 = 3;
+const WARNING_MIN_QUOTE_ONLY_WINDOW: usize = 5;
+const WARNING_MIN_FAST_EXCHANGES: u32 = 3;
 const WARNING_MIN_FAST_BOTLIKE: u32 = 2;
 
 const QUOTE_COOLDOWN_FAST_MIN_COUNT: usize = 6;
@@ -48,6 +50,7 @@ struct PeerLoopState {
     bystander_interrupted_since_reply: bool,
     rolling_exchanges: u32,
     consecutive_uninterrupted: u32,
+    consecutive_quote_uninterrupted: u32,
     fast_botlike_count: u32,
     last_latency_ms: Option<u64>,
     last_msg_chars: usize,
@@ -67,6 +70,7 @@ impl PeerLoopState {
             bystander_interrupted_since_reply: false,
             rolling_exchanges: 0,
             consecutive_uninterrupted: 0,
+            consecutive_quote_uninterrupted: 0,
             fast_botlike_count: 0,
             last_latency_ms: None,
             last_msg_chars: 0,
@@ -141,6 +145,7 @@ impl GroupLoopGuard {
             if uid != user_id {
                 peer.bystander_interrupted_since_reply = true;
                 peer.consecutive_uninterrupted = 0;
+                peer.consecutive_quote_uninterrupted = 0;
             }
         }
         Self::prune_if_oversized(&mut groups, now);
@@ -184,6 +189,7 @@ impl GroupLoopGuard {
             if uid != user_id {
                 other.bystander_interrupted_since_reply = true;
                 other.consecutive_uninterrupted = 0;
+                other.consecutive_quote_uninterrupted = 0;
             }
         }
 
@@ -241,9 +247,16 @@ impl GroupLoopGuard {
                 peer.rolling_exchanges = peer.rolling_exchanges.saturating_add(1);
                 if peer.bystander_interrupted_since_reply {
                     peer.consecutive_uninterrupted = 1;
+                    peer.consecutive_quote_uninterrupted = u32::from(is_quote_only);
                 } else {
                     peer.consecutive_uninterrupted =
                         peer.consecutive_uninterrupted.saturating_add(1);
+                    if is_quote_only {
+                        peer.consecutive_quote_uninterrupted =
+                            peer.consecutive_quote_uninterrupted.saturating_add(1);
+                    } else {
+                        peer.consecutive_quote_uninterrupted = 0;
+                    }
                 }
                 if let Some(ms) = latency_ms {
                     if is_fast_botlike_reply(ms, msg_chars) {
@@ -253,6 +266,7 @@ impl GroupLoopGuard {
             } else {
                 peer.rolling_exchanges = 1;
                 peer.consecutive_uninterrupted = 1;
+                peer.consecutive_quote_uninterrupted = u32::from(is_quote_only);
                 peer.fast_botlike_count = 0;
             }
 
@@ -301,18 +315,29 @@ impl GroupLoopGuard {
             }
 
             // 6. Compute soft guidance & protocol-level circuit breaker.
-            let strip_quote_and_at_sender = peer.rolling_exchanges >= CIRCUIT_BREAKER_MIN_EXCHANGES
-                || peer.fast_botlike_count >= CIRCUIT_BREAKER_MIN_FAST_BOTLIKE
-                || quote_only_in_window >= CIRCUIT_BREAKER_MIN_QUOTE_ONLY;
+            // Normal humans explicitly @-mentioning the bot (or chatting with bystanders in
+            // between) should never have their reply quote stripped. Only cut the quote/mention
+            // wire when:
+            //   (a) pure quote-only ping-pong hits >= 3 uninterrupted turns (or >= 5 pure quotes in 5m), OR
+            //   (b) rapid bot-like replies hit >= 2 within an active >= 3-turn exchange chain.
+            let strip_quote_and_at_sender = (is_quote_only
+                && (peer.consecutive_quote_uninterrupted
+                    >= CIRCUIT_BREAKER_MIN_UNINTERRUPTED_QUOTES
+                    || quote_only_in_window >= CIRCUIT_BREAKER_MIN_QUOTE_ONLY_WINDOW))
+                || (peer.fast_botlike_count >= CIRCUIT_BREAKER_MIN_FAST_BOTLIKE
+                    && peer.rolling_exchanges >= CIRCUIT_BREAKER_MIN_FAST_EXCHANGES);
 
-            let should_warn = peer.rolling_exchanges >= WARNING_MIN_EXCHANGES
-                || peer.fast_botlike_count >= WARNING_MIN_FAST_BOTLIKE
-                || quote_only_in_window >= WARNING_MIN_QUOTE_ONLY;
+            let should_warn = (is_quote_only
+                && (peer.consecutive_quote_uninterrupted >= WARNING_MIN_UNINTERRUPTED_QUOTES
+                    || quote_only_in_window >= WARNING_MIN_QUOTE_ONLY_WINDOW))
+                || (peer.fast_botlike_count >= WARNING_MIN_FAST_BOTLIKE
+                    && peer.rolling_exchanges >= WARNING_MIN_FAST_EXCHANGES);
 
             let warning_prompt = if should_warn {
                 Some(build_loop_warning_prompt(
                     peer.rolling_exchanges,
                     peer.consecutive_uninterrupted,
+                    peer.consecutive_quote_uninterrupted,
                     quote_only_in_window,
                     peer.fast_botlike_count,
                     peer.last_latency_ms,
@@ -375,6 +400,7 @@ impl GroupLoopGuard {
 fn build_loop_warning_prompt(
     rolling_exchanges: u32,
     consecutive_uninterrupted: u32,
+    consecutive_quote_uninterrupted: u32,
     quote_only_in_window: usize,
     fast_botlike_count: u32,
     last_latency_ms: Option<u64>,
@@ -383,7 +409,9 @@ fn build_loop_warning_prompt(
     strip_quote_and_at_sender: bool,
 ) -> String {
     let mut facts = vec![format!("连续来回已达 {rolling_exchanges} 轮")];
-    if consecutive_uninterrupted >= 2 {
+    if consecutive_quote_uninterrupted >= 2 {
+        facts.push(format!("中间无他人插话纯引用 {consecutive_quote_uninterrupted} 轮"));
+    } else if consecutive_uninterrupted >= 2 {
         facts.push(format!("中间无他人插话 {consecutive_uninterrupted} 轮"));
     }
     if quote_only_in_window >= 2 {
@@ -575,7 +603,71 @@ mod tests {
     }
 
     #[test]
-    fn bystander_resets_uninterrupted_but_rolling_still_catches_watched_bot_loop() {
+    fn normal_slow_human_explicit_at_with_or_without_bystanders_is_never_stripped() {
+        let guard = GroupLoopGuard::new();
+        let mut now = Instant::now();
+        let gid = 100005;
+        let human = 222333444;
+        let bystander = 555666777;
+
+        for turn in 1..=6 {
+            let d = guard.evaluate_trigger_at(gid, human, true, true, 14, now);
+            match d {
+                LoopDecision::Allow(g) => {
+                    assert_eq!(g.fast_botlike_count, 0);
+                    assert!(
+                        !g.strip_quote_and_at_sender,
+                        "explicit @ human turn {turn} must not lose quote"
+                    );
+                    assert!(
+                        g.warning_prompt.is_none(),
+                        "explicit @ human turn {turn} must not trigger loop warning"
+                    );
+                }
+                other => panic!("human explicit @ turn {turn} must be allowed, got {other:?}"),
+            }
+            now += Duration::from_secs(3);
+            guard.record_bot_reply_at(gid, human, now);
+            if turn % 2 == 0 {
+                now += Duration::from_secs(5);
+                guard.observe_bystander_at(gid, bystander, now);
+            }
+            now += Duration::from_secs(20);
+        }
+    }
+
+    #[test]
+    fn normal_human_quote_chat_interrupted_by_bystanders_keeps_quote_until_window_limit() {
+        let guard = GroupLoopGuard::new();
+        let mut now = Instant::now();
+        let gid = 100006;
+        let human = 333444555;
+        let bystander = 666777888;
+
+        // 4 slow quote-only turns with bystanders speaking between every turn -> never stripped.
+        for turn in 1..=4 {
+            let d = guard.evaluate_trigger_at(gid, human, false, true, 12, now);
+            match d {
+                LoopDecision::Allow(g) => {
+                    assert_eq!(g.consecutive_uninterrupted, 1);
+                    assert!(
+                        !g.strip_quote_and_at_sender,
+                        "bystander-interrupted human quote turn {turn} must keep quote"
+                    );
+                    assert!(g.warning_prompt.is_none());
+                }
+                other => panic!("turn {turn} should allow, got {other:?}"),
+            }
+            now += Duration::from_secs(3);
+            guard.record_bot_reply_at(gid, human, now);
+            now += Duration::from_secs(5);
+            guard.observe_bystander_at(gid, bystander, now);
+            now += Duration::from_secs(20);
+        }
+    }
+
+    #[test]
+    fn bystander_resets_uninterrupted_but_fast_bot_still_triggers_breaker() {
         let guard = GroupLoopGuard::new();
         let mut now = Instant::now();
         let gid = 100004;
@@ -589,6 +681,7 @@ mod tests {
                     LoopDecision::Allow(g) => {
                         assert_eq!(g.rolling_exchanges, 3);
                         assert_eq!(g.consecutive_uninterrupted, 1);
+                        assert_eq!(g.fast_botlike_count, 2);
                         assert!(g.strip_quote_and_at_sender);
                     }
                     other => panic!("expected breaker even with bystander laughing, got {other:?}"),

@@ -294,6 +294,7 @@ mod tests {
     fn sample_cfg() -> AppConfig {
         let state_dir = std::env::temp_dir().join("madoka-tg-access-cfg");
         AppConfig {
+            config_path: None,
             channel_backend: ChannelKind::Telegram,
             model_backend: RuntimeBackend::AgyAcp,
             owner_name: "Owner".to_string(),

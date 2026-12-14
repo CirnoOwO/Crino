@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 pub fn user_home_dir() -> PathBuf {
     env::var_os("MADOKA_REAL_HOME")
@@ -830,9 +832,220 @@ impl Default for FileConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl ConfigFileStamp {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DynamicRuntimePolicy {
+    short_bubble_qq: HashSet<i64>,
+    banter_groups: HashSet<i64>,
+    banter_prompt_path: Option<PathBuf>,
+    group_context_groups: HashSet<i64>,
+    group_context_default_limit: usize,
+    group_context_max_chars: usize,
+    group_context_limits: HashMap<i64, usize>,
+    allowed_groups: HashSet<i64>,
+    allowed_users: HashSet<i64>,
+    ignored_users: HashSet<i64>,
+}
+
+impl DynamicRuntimePolicy {
+    fn from_file_config(file_cfg: &FileConfig) -> Result<Self, String> {
+        let mut ignored_users: HashSet<i64> = file_cfg.ignored_users.iter().copied().collect();
+        if let Ok(raw) = env::var("MADOKA_IGNORED_USERS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                ignored_users = parsed;
+            }
+        }
+
+        let mut short_bubble_qq: HashSet<i64> = file_cfg.short_bubble_qq.iter().copied().collect();
+        if let Ok(raw) = env::var("MADOKA_SHORT_BUBBLE_QQ") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                short_bubble_qq = parsed;
+            }
+        }
+
+        let mut banter_groups: HashSet<i64> = file_cfg.banter_groups.iter().copied().collect();
+        if let Ok(raw) = env::var("MADOKA_BANTER_GROUPS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                banter_groups = parsed;
+            }
+        }
+
+        let banter_prompt_path = match env::var("MADOKA_BANTER_PROMPT_PATH") {
+            Ok(val) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(expand_tilde(trimmed))
+                }
+            }
+            Err(_) => file_cfg
+                .banter_prompt_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde),
+        };
+
+        let mut group_context_groups: HashSet<i64> =
+            file_cfg.group_context_groups.iter().copied().collect();
+        if let Ok(raw) = env::var("MADOKA_GROUP_CONTEXT_GROUPS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                group_context_groups = parsed;
+            }
+        }
+        let group_context_default_limit = env::var("MADOKA_GROUP_CONTEXT_DEFAULT_LIMIT")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(file_cfg.group_context_default_limit);
+        let group_context_max_chars = env::var("MADOKA_GROUP_CONTEXT_MAX_CHARS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(file_cfg.group_context_max_chars);
+
+        let mut group_context_limits = HashMap::new();
+        for (raw_gid, &limit) in &file_cfg.group_context_limits {
+            let gid = raw_gid.trim().parse::<i64>().map_err(|_| {
+                format!("invalid group_context_limits group id: {raw_gid:?}")
+            })?;
+            group_context_limits.insert(gid, limit);
+        }
+
+        Ok(Self {
+            short_bubble_qq,
+            banter_groups,
+            banter_prompt_path,
+            group_context_groups,
+            group_context_default_limit,
+            group_context_max_chars,
+            group_context_limits,
+            allowed_groups: file_cfg.allowed_groups.iter().copied().collect(),
+            allowed_users: file_cfg.allowed_users.iter().copied().collect(),
+            ignored_users,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedDynamicPolicy {
+    stamp: ConfigFileStamp,
+    policy: Arc<DynamicRuntimePolicy>,
+}
+
+fn dynamic_policy_cache() -> &'static Mutex<HashMap<PathBuf, CachedDynamicPolicy>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedDynamicPolicy>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn seed_dynamic_policy_cache(path: &Path, policy: DynamicRuntimePolicy) {
+    let Some(stamp) = ConfigFileStamp::from_path(path) else {
+        return;
+    };
+    let mut cache = dynamic_policy_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.insert(
+        path.to_path_buf(),
+        CachedDynamicPolicy {
+            stamp,
+            policy: Arc::new(policy),
+        },
+    );
+}
+
+fn load_dynamic_policy_cached(path: &Path) -> Option<Arc<DynamicRuntimePolicy>> {
+    let stamp = ConfigFileStamp::from_path(path)?;
+    let previous = {
+        let cache = dynamic_policy_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(path) {
+            if entry.stamp == stamp {
+                return Some(Arc::clone(&entry.policy));
+            }
+            Some(Arc::clone(&entry.policy))
+        } else {
+            None
+        }
+    };
+
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "[config] hot-reload read failed for {}, keeping previous policy: {err}",
+                path.display()
+            );
+            return previous;
+        }
+    };
+    let parsed_file = match toml::from_str::<FileConfig>(&content) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!(
+                "[config] hot-reload parse failed for {}, keeping previous policy: {err}",
+                path.display()
+            );
+            return previous;
+        }
+    };
+    let policy = match DynamicRuntimePolicy::from_file_config(&parsed_file) {
+        Ok(p) => Arc::new(p),
+        Err(err) => {
+            eprintln!(
+                "[config] hot-reload policy validation failed for {}, keeping previous policy: {err}",
+                path.display()
+            );
+            return previous;
+        }
+    };
+
+    if previous.is_some() {
+        eprintln!(
+            "[config] hot-reloaded dynamic policy from {} (banter_groups={}, ignored_users={}, short_bubble_qq={})",
+            path.display(),
+            policy.banter_groups.len(),
+            policy.ignored_users.len(),
+            policy.short_bubble_qq.len(),
+        );
+    }
+
+    let mut cache = dynamic_policy_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.insert(
+        path.to_path_buf(),
+        CachedDynamicPolicy {
+            stamp,
+            policy: Arc::clone(&policy),
+        },
+    );
+    Some(policy)
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    pub config_path: Option<PathBuf>,
     pub channel_backend: ChannelKind,
     pub model_backend: RuntimeBackend,
     pub owner_name: String,
@@ -918,14 +1131,21 @@ fn resolve_config_path() -> PathBuf {
 impl AppConfig {
     pub fn load() -> Result<Self, String> {
         let cfg_path = resolve_config_path();
-        let file_cfg = if cfg_path.exists() {
+        let (config_path, file_cfg) = if cfg_path.exists() {
             let content = fs::read_to_string(&cfg_path)
                 .map_err(|e| format!("failed to read {}: {e}", cfg_path.display()))?;
-            toml::from_str::<FileConfig>(&content)
-                .map_err(|e| format!("failed to parse {}: {e}", cfg_path.display()))?
+            let parsed = toml::from_str::<FileConfig>(&content)
+                .map_err(|e| format!("failed to parse {}: {e}", cfg_path.display()))?;
+            let resolved = fs::canonicalize(&cfg_path).unwrap_or(cfg_path);
+            (Some(resolved), parsed)
         } else {
-            FileConfig::default()
+            (None, FileConfig::default())
         };
+
+        let dynamic_policy = DynamicRuntimePolicy::from_file_config(&file_cfg)?;
+        if let Some(ref path) = config_path {
+            seed_dynamic_policy_cache(path, dynamic_policy.clone());
+        }
 
         let channel_backend = ChannelKind::parse(
             &env::var("MADOKA_CHANNEL_BACKEND").unwrap_or(file_cfg.channel_backend),
@@ -994,67 +1214,16 @@ impl AppConfig {
             }
         }
 
-        let mut ignored_users: HashSet<i64> = file_cfg.ignored_users.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_IGNORED_USERS") {
-            let parsed = parse_i64_csv(&raw);
-            if !parsed.is_empty() {
-                ignored_users = parsed;
-            }
-        }
-
-        let mut short_bubble_qq: HashSet<i64> = file_cfg.short_bubble_qq.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_SHORT_BUBBLE_QQ") {
-            let parsed = parse_i64_csv(&raw);
-            if !parsed.is_empty() {
-                short_bubble_qq = parsed;
-            }
-        }
-
-        let mut banter_groups: HashSet<i64> = file_cfg.banter_groups.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_BANTER_GROUPS") {
-            let parsed = parse_i64_csv(&raw);
-            if !parsed.is_empty() {
-                banter_groups = parsed;
-            }
-        }
-        let banter_prompt_path = match env::var("MADOKA_BANTER_PROMPT_PATH") {
-            Ok(val) => {
-                let trimmed = val.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(expand_tilde(trimmed))
-                }
-            }
-            Err(_) => file_cfg
-                .banter_prompt_path
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| expand_tilde(&s)),
-        };
-
-        let mut group_context_groups: HashSet<i64> =
-            file_cfg.group_context_groups.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_GROUP_CONTEXT_GROUPS") {
-            let parsed = parse_i64_csv(&raw);
-            if !parsed.is_empty() {
-                group_context_groups = parsed;
-            }
-        }
-        let group_context_default_limit = env::var("MADOKA_GROUP_CONTEXT_DEFAULT_LIMIT")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(file_cfg.group_context_default_limit);
-        let group_context_max_chars = env::var("MADOKA_GROUP_CONTEXT_MAX_CHARS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(file_cfg.group_context_max_chars);
-        let mut group_context_limits = HashMap::new();
-        for (raw_gid, limit) in file_cfg.group_context_limits {
-            let gid = raw_gid.trim().parse::<i64>().map_err(|_| {
-                format!("invalid group_context_limits group id: {raw_gid:?}")
-            })?;
-            group_context_limits.insert(gid, limit);
-        }
+        let ignored_users = dynamic_policy.ignored_users;
+        let short_bubble_qq = dynamic_policy.short_bubble_qq;
+        let banter_groups = dynamic_policy.banter_groups;
+        let banter_prompt_path = dynamic_policy.banter_prompt_path;
+        let group_context_groups = dynamic_policy.group_context_groups;
+        let group_context_default_limit = dynamic_policy.group_context_default_limit;
+        let group_context_max_chars = dynamic_policy.group_context_max_chars;
+        let group_context_limits = dynamic_policy.group_context_limits;
+        let allowed_groups = dynamic_policy.allowed_groups;
+        let allowed_users = dynamic_policy.allowed_users;
 
         let agy_bin = expand_tilde(&env::var("AGY_BIN").unwrap_or(file_cfg.agy_bin));
         let owner_cwd = expand_tilde(&env::var("AGY_OWNER_CWD").unwrap_or(file_cfg.owner_cwd));
@@ -1327,6 +1496,7 @@ impl AppConfig {
         };
 
         Ok(Self {
+            config_path,
             channel_backend,
             model_backend,
             owner_name,
@@ -1372,8 +1542,8 @@ impl AppConfig {
             group_context_default_limit,
             group_context_max_chars,
             group_context_limits,
-            allowed_groups: file_cfg.allowed_groups.into_iter().collect(),
-            allowed_users: file_cfg.allowed_users.into_iter().collect(),
+            allowed_groups,
+            allowed_users,
             ignored_users,
             group_repos,
             group_join_schedule_path,
@@ -1522,15 +1692,45 @@ impl AppConfig {
         self.owner_qq.contains(&user_id) || self.full_access_qq.contains(&user_id)
     }
 
+    fn hot_dynamic_policy(&self) -> Option<Arc<DynamicRuntimePolicy>> {
+        self.config_path
+            .as_deref()
+            .and_then(load_dynamic_policy_cached)
+    }
+
     pub fn prefers_short_bubbles(&self, user_id: i64) -> bool {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            return policy.short_bubble_qq.contains(&user_id);
+        }
         self.short_bubble_qq.contains(&user_id)
     }
 
     pub fn allows_banter_in_group(&self, group_id: i64) -> bool {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            return policy.banter_groups.contains(&group_id);
+        }
         self.banter_groups.contains(&group_id)
     }
 
+    pub fn banter_prompt_path(&self) -> Option<PathBuf> {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            return policy.banter_prompt_path.clone();
+        }
+        self.banter_prompt_path.clone()
+    }
+
     pub fn group_context_limit(&self, group_id: i64) -> Option<usize> {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            if let Some(&limit) = policy.group_context_limits.get(&group_id) {
+                return (limit > 0).then_some(limit);
+            }
+            if policy.group_context_groups.contains(&group_id)
+                && policy.group_context_default_limit > 0
+            {
+                return Some(policy.group_context_default_limit);
+            }
+            return None;
+        }
         if let Some(&limit) = self.group_context_limits.get(&group_id) {
             return (limit > 0).then_some(limit);
         }
@@ -1538,6 +1738,13 @@ impl AppConfig {
             return Some(self.group_context_default_limit);
         }
         None
+    }
+
+    pub fn group_context_max_chars(&self) -> usize {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            return policy.group_context_max_chars;
+        }
+        self.group_context_max_chars
     }
 
     pub fn matching_group_repos(&self, group_id: i64, group_name: Option<&str>) -> Vec<&GroupRepoConfig> {
@@ -1589,6 +1796,9 @@ impl AppConfig {
         if self.has_full_access(user_id) {
             return false;
         }
+        if let Some(policy) = self.hot_dynamic_policy() {
+            return policy.ignored_users.contains(&user_id);
+        }
         self.ignored_users.contains(&user_id)
     }
 
@@ -1598,6 +1808,18 @@ impl AppConfig {
         }
         if self.is_ignored_user(user_id) {
             return false;
+        }
+        if let Some(policy) = self.hot_dynamic_policy() {
+            if is_group {
+                if policy.allowed_groups.is_empty() {
+                    return true;
+                }
+                return group_id.is_some_and(|gid| policy.allowed_groups.contains(&gid));
+            }
+            if policy.allowed_users.is_empty() {
+                return true;
+            }
+            return policy.allowed_users.contains(&user_id);
         }
         if is_group {
             if self.allowed_groups.is_empty() {
@@ -1621,6 +1843,7 @@ mod tests {
         let state_dir = PathBuf::from("/tmp/test-madoka-state");
         let scripts_dir = PathBuf::from("/tmp/test-madoka/scripts");
         AppConfig {
+            config_path: None,
             channel_backend: ChannelKind::QqOneBot,
             model_backend: RuntimeBackend::AgyAcp,
             owner_name: "管理员".to_string(),
@@ -1726,6 +1949,82 @@ mod tests {
         assert_eq!(cfg.group_context_limit(100003), Some(15));
         assert_eq!(cfg.group_context_limit(100002), None);
         assert_eq!(cfg.group_context_limit(100099), None);
+    }
+
+    #[test]
+    fn dynamic_runtime_policy_hot_reloads_from_config_file_and_survives_parse_error() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "madoka-hot-policy-{}-{nanos}.toml",
+            std::process::id()
+        ));
+
+        fs::write(
+            &path,
+            r#"
+banter_groups = [100001]
+banter_prompt_path = "/tmp/banter-v1.md"
+short_bubble_qq = [200002]
+ignored_users = [300001]
+group_context_groups = [100001]
+group_context_default_limit = 12
+group_context_max_chars = 2400
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = test_app_config();
+        cfg.config_path = Some(path.clone());
+
+        assert!(cfg.allows_banter_in_group(100001));
+        assert!(!cfg.allows_banter_in_group(100002));
+        assert_eq!(
+            cfg.banter_prompt_path(),
+            Some(PathBuf::from("/tmp/banter-v1.md"))
+        );
+        assert!(cfg.prefers_short_bubbles(200002));
+        assert!(cfg.is_ignored_user(300001));
+        assert_eq!(cfg.group_context_limit(100001), Some(12));
+        assert_eq!(cfg.group_context_max_chars(), 2400);
+
+        // Edit config on disk -> immediate hot-reload without restarting.
+        fs::write(
+            &path,
+            r#"
+banter_groups = [100001, 100002]
+banter_prompt_path = "/tmp/banter-v2.md"
+short_bubble_qq = [200003]
+ignored_users = []
+group_context_groups = [100002]
+group_context_default_limit = 20
+group_context_max_chars = 4096
+"#,
+        )
+        .unwrap();
+
+        assert!(cfg.allows_banter_in_group(100002));
+        assert_eq!(
+            cfg.banter_prompt_path(),
+            Some(PathBuf::from("/tmp/banter-v2.md"))
+        );
+        assert!(!cfg.prefers_short_bubbles(200002));
+        assert!(cfg.prefers_short_bubbles(200003));
+        assert!(!cfg.is_ignored_user(300001));
+        assert_eq!(cfg.group_context_limit(100002), Some(20));
+        assert_eq!(cfg.group_context_max_chars(), 4096);
+
+        // Broken TOML during mid-edit must keep previous valid policy intact.
+        fs::write(&path, "banter_groups = [100001, broken_toml").unwrap();
+        assert!(cfg.allows_banter_in_group(100002));
+        assert_eq!(
+            cfg.banter_prompt_path(),
+            Some(PathBuf::from("/tmp/banter-v2.md"))
+        );
+
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

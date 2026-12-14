@@ -6930,7 +6930,7 @@ async fn run_ask_core(
                     chat_key,
                     ignore_cursor,
                     limit,
-                    ctx.cfg.group_context_max_chars,
+                    ctx.cfg.group_context_max_chars(),
                     i64::from(event.message_id),
                 );
                 if let Some(block) = format_group_context_block(&snap, !ignore_cursor) {
@@ -6980,8 +6980,9 @@ async fn run_ask_core(
     if event.is_group() {
         if let Some(gid) = event.group_id {
             if ctx.cfg.allows_banter_in_group(gid) {
+                let banter_path = ctx.cfg.banter_prompt_path();
                 model_prompt.push_str(&crate::core::persona::format_group_banter_block(
-                    ctx.cfg.banter_prompt_path.as_deref(),
+                    banter_path.as_deref(),
                 ));
             }
         }

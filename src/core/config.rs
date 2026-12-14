@@ -599,6 +599,10 @@ pub struct FileConfig {
     #[serde(default)]
     pub short_bubble_qq: Vec<i64>,
     #[serde(default)]
+    pub banter_groups: Vec<i64>,
+    #[serde(default)]
+    pub banter_prompt_path: Option<String>,
+    #[serde(default)]
     pub group_context_groups: Vec<i64>,
     #[serde(default = "default_group_context_default_limit")]
     pub group_context_default_limit: usize,
@@ -807,6 +811,8 @@ impl Default for FileConfig {
             owner_qq: Vec::new(),
             full_access_qq: Vec::new(),
             short_bubble_qq: Vec::new(),
+            banter_groups: Vec::new(),
+            banter_prompt_path: None,
             group_context_groups: Vec::new(),
             group_context_default_limit: default_group_context_default_limit(),
             group_context_max_chars: default_group_context_max_chars(),
@@ -866,6 +872,8 @@ pub struct AppConfig {
     pub owner_qq: HashSet<i64>,
     pub full_access_qq: HashSet<i64>,
     pub short_bubble_qq: HashSet<i64>,
+    pub banter_groups: HashSet<i64>,
+    pub banter_prompt_path: Option<PathBuf>,
     pub group_context_groups: HashSet<i64>,
     pub group_context_default_limit: usize,
     pub group_context_max_chars: usize,
@@ -1001,6 +1009,28 @@ impl AppConfig {
                 short_bubble_qq = parsed;
             }
         }
+
+        let mut banter_groups: HashSet<i64> = file_cfg.banter_groups.into_iter().collect();
+        if let Ok(raw) = env::var("MADOKA_BANTER_GROUPS") {
+            let parsed = parse_i64_csv(&raw);
+            if !parsed.is_empty() {
+                banter_groups = parsed;
+            }
+        }
+        let banter_prompt_path = match env::var("MADOKA_BANTER_PROMPT_PATH") {
+            Ok(val) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(expand_tilde(trimmed))
+                }
+            }
+            Err(_) => file_cfg
+                .banter_prompt_path
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| expand_tilde(&s)),
+        };
 
         let mut group_context_groups: HashSet<i64> =
             file_cfg.group_context_groups.into_iter().collect();
@@ -1336,6 +1366,8 @@ impl AppConfig {
             owner_qq,
             full_access_qq,
             short_bubble_qq,
+            banter_groups,
+            banter_prompt_path,
             group_context_groups,
             group_context_default_limit,
             group_context_max_chars,
@@ -1494,6 +1526,10 @@ impl AppConfig {
         self.short_bubble_qq.contains(&user_id)
     }
 
+    pub fn allows_banter_in_group(&self, group_id: i64) -> bool {
+        self.banter_groups.contains(&group_id)
+    }
+
     pub fn group_context_limit(&self, group_id: i64) -> Option<usize> {
         if let Some(&limit) = self.group_context_limits.get(&group_id) {
             return (limit > 0).then_some(limit);
@@ -1624,6 +1660,8 @@ mod tests {
             owner_qq: HashSet::new(),
             full_access_qq: HashSet::new(),
             short_bubble_qq: HashSet::new(),
+            banter_groups: HashSet::new(),
+            banter_prompt_path: None,
             group_context_groups: HashSet::new(),
             group_context_default_limit: default_group_context_default_limit(),
             group_context_max_chars: default_group_context_max_chars(),
@@ -1661,6 +1699,7 @@ mod tests {
         cfg.owner_qq = HashSet::from([200001]);
         cfg.full_access_qq = HashSet::from([200001, 200002]);
         cfg.short_bubble_qq = HashSet::from([200002]);
+        cfg.banter_groups = HashSet::from([100001]);
         cfg.group_context_groups = HashSet::from([100001, 100002, 100003]);
         cfg.group_context_limits = HashMap::from([(100001, 30), (100002, 0)]);
         cfg.ignored_users = HashSet::from([200001, 3000000001]);
@@ -1681,6 +1720,8 @@ mod tests {
         assert!(cfg.is_allowed(true, Some(100001), 123456789));
         assert!(cfg.prefers_short_bubbles(200002));
         assert!(!cfg.prefers_short_bubbles(200001));
+        assert!(cfg.allows_banter_in_group(100001));
+        assert!(!cfg.allows_banter_in_group(100002));
         assert_eq!(cfg.group_context_limit(100001), Some(30));
         assert_eq!(cfg.group_context_limit(100003), Some(15));
         assert_eq!(cfg.group_context_limit(100002), None);

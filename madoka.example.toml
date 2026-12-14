@@ -117,6 +117,11 @@ group_context_groups = [100000001]
 group_context_default_limit = 15
 group_context_max_chars = 3000
 
+# Groups whitelisted for dynamic playful/banter mode context injection
+# (bot autonomously distinguishes serious requests from banter/shitposting)
+banter_groups = []
+# banter_prompt_path = "~/.madoka/BANTER.md"  # Optional hot-reloaded custom prompt override
+
 [group_context_limits]
 # "100000001" = 25
 

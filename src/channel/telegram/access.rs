@@ -333,6 +333,8 @@ mod tests {
             owner_qq: HashSet::new(),
             full_access_qq: HashSet::new(),
             short_bubble_qq: HashSet::new(),
+            banter_groups: HashSet::new(),
+            banter_prompt_path: None,
             group_context_groups: HashSet::new(),
             group_context_default_limit: 15,
             group_context_max_chars: 3000,

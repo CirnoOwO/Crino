@@ -10,6 +10,31 @@ use std::time::SystemTime;
 pub const DEFAULT_SOUL_LIGHT_FALLBACK: &str =
     "请保持自然真诚的口语交流，像平等的朋友一样聊天；多层意思可用 [[split]] 拆成短气泡，需要保持安静时只输出 [[noreply]]。";
 
+/// Default dynamic context prompt injected into whitelisted playful/banter groups.
+/// The model autonomously decides per turn whether the message is serious work or playful banter.
+pub const DEFAULT_GROUP_BANTER_PROMPT: &str = "本群已开启「串子/整活模式」白名单，请先自行判断当前消息属于「正经请求」还是「串子/玩梗请求」：\n\
+- 若是正经请求（查资料、修 bug、写代码、问技术/学业/生活正事、认真倾诉情绪等）：彻底关闭串子，老实靠谱地把问题查清讲明，绝不抖机灵耽误正事；\n\
+- 若是串子/整活请求（起哄玩梗、反串拉踩、抽象拷打、演小剧场、顺着荒诞前提往下接、互怼抖机灵等）：大大方方切到串子模式一起玩——可以一本正经胡说八道、反串锐评、顺着离谱逻辑推演、适度自黑嘴硬或轻度阴阳接梗，节奏短平快、别解释笑点，也别端着客服腔或强行说教；\n\
+- 无论怎么玩梗都守住底线：不搞恶意人身攻击、不泄露隐私、绝不碰敏感键政。";
+
+/// Format the dynamic banter-mode context block for a whitelisted group.
+/// Uses hot-reloaded `custom_prompt_path` when configured and non-empty, otherwise falls back
+/// to `DEFAULT_GROUP_BANTER_PROMPT`.
+pub fn format_group_banter_block(custom_prompt_path: Option<&Path>) -> String {
+    let custom = custom_prompt_path
+        .and_then(load_text_file_cached)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let body = custom.as_deref().unwrap_or(DEFAULT_GROUP_BANTER_PROMPT);
+    if (body.starts_with('[') && body.ends_with(']'))
+        || (body.starts_with('<') && body.ends_with('>'))
+    {
+        format!("{body}\n")
+    } else {
+        format!("[群聊串子模式（白名单动态注入）：\n{body}\n]\n")
+    }
+}
+
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV1A_PRIME: u64 = 0x100000001b3;
 
@@ -569,5 +594,33 @@ mod tests {
         assert!(owner_mem.contains("OWNER_PRIVATE_VAULT"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_group_banter_block_uses_default_and_hot_reloads_custom_file() {
+        let default_block = format_group_banter_block(None);
+        assert!(default_block.contains("群聊串子模式"));
+        assert!(default_block.contains("正经请求"));
+        assert!(default_block.ends_with('\n'));
+
+        let path = std::env::temp_dir().join(format!(
+            "madoka-banter-test-{}-{}.md",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "CUSTOM_BANTER_GUIDANCE").unwrap();
+        let custom_block = format_group_banter_block(Some(&path));
+        assert!(custom_block.contains("CUSTOM_BANTER_GUIDANCE"));
+        assert!(!custom_block.contains("一本正经胡说八道"));
+
+        // Pre-wrapped tag should not be double-wrapped.
+        std::fs::write(&path, "<banter>RAW_TAGGED</banter>\n").unwrap();
+        let raw_block = format_group_banter_block(Some(&path));
+        assert_eq!(raw_block, "<banter>RAW_TAGGED</banter>\n");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -6977,6 +6977,15 @@ async fn run_ask_core(
             "[短气泡特判：当前发言人看长段容易晕字，请狠狠拆成多条很短的口语气泡，用 [[split]] 分隔，每条尽量控制在 15~32 字以内、一条只讲一个小意思，多发几条完全没关系，千万别把好几句话塞进一大段里]\n",
         );
     }
+    if event.is_group() {
+        if let Some(gid) = event.group_id {
+            if ctx.cfg.allows_banter_in_group(gid) {
+                model_prompt.push_str(&crate::core::persona::format_group_banter_block(
+                    ctx.cfg.banter_prompt_path.as_deref(),
+                ));
+            }
+        }
+    }
     let loop_guidance = if event.is_group() && !full_access {
         event
             .group_id

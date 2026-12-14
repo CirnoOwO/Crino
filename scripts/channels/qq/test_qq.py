@@ -599,6 +599,111 @@ class TestQQCli(unittest.TestCase):
         self.assertEqual(got["display_path"], "社团资料/大事记.txt")
         self.assertTrue(os.path.isfile(got["text_path"]))
 
+    def test_cmd_download_sandbox_files_extracts_docs_and_filters_unsafe(self):
+        import io
+        import json
+        parser = qq.build_parser()
+        out_dir = os.path.join(self.tmpdir.name, "dl-sandbox")
+
+        def fake_api_post(endpoint, payload=None):
+            if endpoint == "/get_msg":
+                return {
+                    "data": {
+                        "message_id": 777001,
+                        "message": [
+                            {
+                                "type": "file",
+                                "data": {
+                                    "name": "evil.exe",
+                                    "file_size": 1024,
+                                    "url": "https://example.com/evil.exe",
+                                },
+                            },
+                            {
+                                "type": "file",
+                                "data": {
+                                    "name": "huge.pdf",
+                                    "file_size": 30 * 1024 * 1024,
+                                    "url": "https://example.com/huge.pdf",
+                                },
+                            },
+                            {
+                                "type": "file",
+                                "data": {
+                                    "name": "draft.docx",
+                                    "file_size": 2048,
+                                    "url": "https://example.com/draft.docx",
+                                },
+                            },
+                        ],
+                    }
+                }
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        def fake_stream(opener, req, dest, timeout=60.0, max_bytes=0):
+            with open(dest, "wb") as fw:
+                fw.write(b"fake docx bytes")
+            return 15
+
+        class FakeSandbox:
+            @staticmethod
+            def classify_extension(name):
+                if name.endswith(".docx"):
+                    return True, ".docx", "office"
+                if name.endswith(".pdf"):
+                    return True, ".pdf", "pdf"
+                return False, ".exe", "unsupported"
+
+            @staticmethod
+            def sanitize_stem(name, fallback="document"):
+                return "draft"
+
+            @staticmethod
+            def inspect_and_extract(raw_path, out_d, fname, **kwargs):
+                os.unlink(raw_path)
+                txt_p = os.path.join(out_d, "draft.extracted.txt")
+                with open(txt_p, "w", encoding="utf-8") as fw:
+                    fw.write("paper content\n")
+                return {
+                    "ok": True,
+                    "kind": "docx",
+                    "text_path": txt_p,
+                    "pdf_path": None,
+                    "chars": 13,
+                    "warnings": [],
+                }
+
+        args = parser.parse_args(
+            [
+                "download",
+                "--out",
+                out_dir,
+                "--visual-only",
+                "--sandbox-files",
+                "--max-docs",
+                "5",
+                "--json",
+                "777001",
+            ]
+        )
+        buf = io.StringIO()
+        err = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), \
+             patch.object(qq, "_stream_download_with_limit", side_effect=fake_stream), \
+             patch.object(qq, "_load_doc_sandbox", return_value=FakeSandbox), \
+             patch("sys.stdout", buf), \
+             patch("sys.stderr", err):
+            qq.cmd_download(args)
+
+        got = json.loads(buf.getvalue())
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["type"], "file")
+        self.assertTrue(got[0]["sandboxed"])
+        self.assertEqual(got[0]["file_name"], "draft.docx")
+        self.assertTrue(os.path.isfile(got[0]["text_path"]))
+        self.assertIn("evil.exe", err.getvalue())
+        self.assertIn("huge.pdf", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

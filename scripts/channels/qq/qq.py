@@ -2141,10 +2141,13 @@ def cmd_download(args: argparse.Namespace) -> None:
     max_depth = max(0, int(getattr(args, "depth", 3)))
     images_only = bool(getattr(args, "images_only", False))
     visual_only = bool(getattr(args, "visual_only", False))
+    sandbox_files = bool(getattr(args, "sandbox_files", False))
     delete_raw_video = bool(getattr(args, "delete_raw_video", False))
     max_files = max(0, int(getattr(args, "max_files", 0)))
     max_videos = max(0, int(getattr(args, "max_videos", 0)))
     max_video_bytes = max(0, int(getattr(args, "max_video_bytes", DEFAULT_MAX_VIDEO_BYTES)))
+    max_docs = max(0, int(getattr(args, "max_docs", 0)))
+    max_doc_bytes = max(1, int(getattr(args, "max_doc_bytes", DEFAULT_MAX_GROUP_FILE_BYTES)))
     video_frames = max(1, min(12, int(getattr(args, "video_frames", 9))))
 
     conn = open_cache_db()
@@ -2166,6 +2169,7 @@ def cmd_download(args: argparse.Namespace) -> None:
 
         downloaded: List[Dict[str, Any]] = []
         videos_done = 0
+        docs_done = 0
         # QQ media CDNs (multimedia.nt.qq.com.cn / qpic.cn) are domestic; bypass HTTP(S)_PROXY
         # so large original images/videos are not throttled through an overseas proxy node.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -2175,11 +2179,110 @@ def cmd_download(args: argparse.Namespace) -> None:
             stype = str(seg.get("type") or "")
             if images_only and stype != "image":
                 continue
-            if visual_only and stype not in ("image", "video"):
-                continue
+            if visual_only:
+                allowed_types = ("image", "video", "file") if sandbox_files else ("image", "video")
+                if stype not in allowed_types:
+                    continue
             if stype == "video" and max_videos > 0 and videos_done >= max_videos:
                 continue
             sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+            if stype == "file" and sandbox_files:
+                if max_docs > 0 and docs_done >= max_docs:
+                    continue
+                fname = str(sdata.get("name") or sdata.get("file") or "").strip()
+                fname = os.path.basename(fname) if fname else f"file_{idx}"
+                sandbox = _load_doc_sandbox()
+                supported, ext, _cat = sandbox.classify_extension(fname)
+                if not supported:
+                    sys.stderr.write(
+                        f"跳过不支持安全解析的文件 #{idx} ({fname}，支持 PDF / Office 文档 / 常见纯文本代码 / 常见图片)\n"
+                    )
+                    continue
+                declared_size = 0
+                for size_key in ("file_size", "size"):
+                    raw_sz = sdata.get(size_key)
+                    if raw_sz is not None:
+                        try:
+                            declared_size = max(declared_size, int(raw_sz))
+                        except (TypeError, ValueError):
+                            pass
+                if declared_size > max_doc_bytes:
+                    sys.stderr.write(
+                        f"跳过超限文件 #{idx} ({fname}，{_human_bytes(declared_size)} > {_human_bytes(max_doc_bytes)})\n"
+                    )
+                    continue
+                url = str(sdata.get("url") or "").strip()
+                if not url:
+                    file_ref = sdata.get("file_id") or sdata.get("id") or sdata.get("file")
+                    if file_ref:
+                        try:
+                            fres = api_post("/get_file", {"file": str(file_ref)})
+                            url = str((fres.get("data") or {}).get("url") or "").strip()
+                        except OneBotApiError:
+                            pass
+                if not url or not _is_safe_media_url(url):
+                    sys.stderr.write(f"跳过无有效安全下载链接的文件 #{idx} ({fname})\n")
+                    continue
+                doc_out_dir = os.path.join(out_dir, f"doc_{idx}")
+                os.makedirs(doc_out_dir, mode=0o755, exist_ok=True)
+                safe_stem = sandbox.sanitize_stem(fname)
+                raw_dest = os.path.join(doc_out_dir, f".raw_{safe_stem}_{os.getpid()}{ext}")
+                req = urllib.request.Request(url, headers={"User-Agent": "qqcli/1.0"})
+                try:
+                    written = _stream_download_with_limit(
+                        opener, req, raw_dest, timeout=60.0, max_bytes=max_doc_bytes
+                    )
+                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+                    try:
+                        if os.path.exists(raw_dest):
+                            os.unlink(raw_dest)
+                    except OSError:
+                        pass
+                    sys.stderr.write(f"下载文件 #{idx} ({fname}) 失败: {e}\n")
+                    continue
+                try:
+                    res = sandbox.inspect_and_extract(
+                        raw_dest,
+                        doc_out_dir,
+                        fname,
+                        max_bytes=max_doc_bytes,
+                        keep_pdf_if_safe=True,
+                        delete_raw=True,
+                    )
+                except Exception as e:
+                    sys.stderr.write(f"沙箱解析文件 #{idx} ({fname}) 失败: {e}\n")
+                    continue
+                if res.get("kind") == "image" and res.get("path"):
+                    item = {
+                        "type": "file_image",
+                        "file_name": fname,
+                        "kind": "image",
+                        "path": res["path"],
+                        "bytes": int(res.get("bytes") or 0),
+                        "downloaded_bytes": written,
+                        "sandboxed": True,
+                        "warnings": res.get("warnings") or [],
+                    }
+                else:
+                    item = {
+                        "type": "file",
+                        "file_name": fname,
+                        "kind": str(res.get("kind") or "doc"),
+                        "sandboxed": True,
+                        "path": res.get("text_path") or res.get("pdf_path") or "",
+                        "text_path": res.get("text_path"),
+                        "pdf_path": res.get("pdf_path"),
+                        "chars": int(res.get("chars") or 0),
+                        "pages": res.get("pages"),
+                        "sheets": res.get("sheets"),
+                        "slides": res.get("slides"),
+                        "likely_scanned": bool(res.get("likely_scanned")),
+                        "downloaded_bytes": written,
+                        "warnings": res.get("warnings") or [],
+                    }
+                downloaded.append(item)
+                docs_done += 1
+                continue
             url = str(sdata.get("url") or "").strip()
             if not url and stype == "image" and sdata.get("file"):
                 try:
@@ -2264,6 +2367,26 @@ def cmd_download(args: argparse.Namespace) -> None:
                 f"{item['type']} | {item['frames_path']} "
                 f"(视频时长约{dur:.1f}秒，已自动按时间序抽{sampled}帧拼图，直接 read_file 查看即可)"
             )
+        elif item.get("type") == "file" and item.get("sandboxed"):
+            fname = item.get("file_name") or "文档"
+            meta = f"格式={item.get('kind')}，约{item.get('chars', 0)}字"
+            if item.get("pages") is not None:
+                meta += f"，共{item['pages']}页"
+            if item.get("text_path"):
+                print(
+                    f"file | {item['text_path']} "
+                    f"(文档「{fname}」隔离沙箱提取文本，{meta}，直接 read_file 查看即可)"
+                )
+            if item.get("pdf_path"):
+                hint = (
+                    "文本极少疑似扫描件，建议直接 read_file 查看此原 PDF"
+                    if item.get("likely_scanned")
+                    else "如需查看图表/排版也可直接 read_file 查看此安全校验后的 PDF"
+                )
+                print(f"pdf | {item['pdf_path']} ({hint})")
+        elif item.get("type") == "file_image" and item.get("path"):
+            fname = item.get("file_name") or "图片文件"
+            print(f"file_image | {item['path']} (文档图片「{fname}」，已通过安全魔数校验，直接 read_file 查看即可)")
         else:
             print(f"{item['type']} | {item['path']}")
 
@@ -2985,11 +3108,14 @@ def build_parser() -> argparse.ArgumentParser:
     pdl.add_argument("--out", help="Output directory (default /tmp/qqcli-media/<message_id>)")
     pdl.add_argument("--depth", type=int, default=3, help="Max nested forward recursion depth (default 3)")
     pdl.add_argument("--images-only", action="store_true", help="Only download image segments")
-    pdl.add_argument("--visual-only", action="store_true", help="Only download image and video segments")
+    pdl.add_argument("--visual-only", action="store_true", help="Only download image and video segments (plus file segments when --sandbox-files is set)")
+    pdl.add_argument("--sandbox-files", action="store_true", help="Download and extract document/file segments inside isolated Docker sandbox (deletes raw binary)")
     pdl.add_argument("--delete-raw-video", action="store_true", help="Delete raw video file immediately after frame slicing")
     pdl.add_argument("--max-files", type=int, default=0, help="Max files to download (0 = unlimited)")
     pdl.add_argument("--max-videos", type=int, default=0, help="Max videos to download and slice (0 = unlimited)")
     pdl.add_argument("--max-video-bytes", type=int, default=DEFAULT_MAX_VIDEO_BYTES, help="Max single video download size in bytes")
+    pdl.add_argument("--max-docs", type=int, default=0, help="Max document/file segments to sandbox-extract (0 = unlimited)")
+    pdl.add_argument("--max-doc-bytes", type=int, default=DEFAULT_MAX_GROUP_FILE_BYTES, help="Max single document/file download size in bytes")
     pdl.add_argument("--video-frames", type=int, default=9, help="Max sampled frames per video grid (1..12, default 9)")
     pdl.add_argument("--json", action="store_true")
     pdl.set_defaults(func=cmd_download)

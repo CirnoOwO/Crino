@@ -40,7 +40,7 @@ MAX_VIDEO_DOWNLOAD_BYTES = 50 * 1024 * 1024
 MAX_DOWNLOAD_IMAGES = 4
 MAX_DOWNLOAD_VIDEOS = 2
 MAX_GROUP_FILE_BYTES = 20 * 1024 * 1024
-MAX_GROUP_FILES_PER_TURN = 3
+MAX_GROUP_FILES_PER_TURN = 5
 MAX_FORWARD_DEPTH = 3
 MAX_REACTIONS_PER_TURN = 3
 MAX_ESCALATIONS_PER_TURN = 1
@@ -495,6 +495,9 @@ def handle_download(
     os.chmod(dl_root, 0o755)
     os.chmod(out_dir, 0o755)
 
+    used_docs = _load_gfile_turn_count(media_dir)
+    rem_docs = max(0, MAX_GROUP_FILES_PER_TURN - used_docs)
+
     dl_args: List[str] = [
         "download",
         "--out",
@@ -504,17 +507,27 @@ def handle_download(
         "--visual-only",
         "--delete-raw-video",
         "--max-files",
-        str(MAX_DOWNLOAD_IMAGES),
+        str(MAX_DOWNLOAD_IMAGES + rem_docs),
         "--max-videos",
         str(MAX_DOWNLOAD_VIDEOS),
         "--max-video-bytes",
         str(MAX_VIDEO_DOWNLOAD_BYTES),
         "--json",
     ]
+    if rem_docs > 0:
+        dl_args.extend(
+            [
+                "--sandbox-files",
+                "--max-docs",
+                str(rem_docs),
+                "--max-doc-bytes",
+                str(MAX_GROUP_FILE_BYTES),
+            ]
+        )
     if scope_type == "group" and from_essence:
         dl_args.extend(["--group", str(scope_id)])
     dl_args.append(str(args.message_id))
-    proc = _run_qqcli(dl_args)
+    proc = _run_qqcli(dl_args, timeout=90)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip() or f"下载消息 #{args.message_id} 媒体失败"
         sys.stderr.write(f"{err}\n")
@@ -527,12 +540,75 @@ def handle_download(
         return 1
 
     kept: List[Dict[str, Any]] = []
+    visual_kept = 0
+    docs_extracted = 0
     out_dir_real = os.path.realpath(out_dir)
     for item in items:
         if not isinstance(item, dict):
             continue
         path = str(item.get("path") or "")
         stype = str(item.get("type") or "")
+        if stype == "file" and item.get("sandboxed"):
+            if docs_extracted >= rem_docs:
+                continue
+            text_path = str(item.get("text_path") or "")
+            pdf_path = str(item.get("pdf_path") or "")
+            valid_text = ""
+            valid_pdf = ""
+            if text_path and os.path.isfile(text_path):
+                rt = os.path.realpath(text_path)
+                if rt.startswith(out_dir_real + os.sep) and 0 < os.path.getsize(rt) <= MAX_GROUP_FILE_BYTES:
+                    os.chmod(rt, 0o444)
+                    valid_text = rt
+            if pdf_path and os.path.isfile(pdf_path):
+                rp = os.path.realpath(pdf_path)
+                if rp.startswith(out_dir_real + os.sep) and 0 < os.path.getsize(rp) <= MAX_GROUP_FILE_BYTES:
+                    os.chmod(rp, 0o444)
+                    valid_pdf = rp
+            if not valid_text and not valid_pdf:
+                continue
+            kept.append(
+                {
+                    "type": "file",
+                    "file_name": str(item.get("file_name") or "文档"),
+                    "kind": str(item.get("kind") or "doc"),
+                    "text_path": valid_text or None,
+                    "pdf_path": valid_pdf or None,
+                    "path": valid_text or valid_pdf,
+                    "chars": _to_int(item.get("chars")),
+                    "pages": item.get("pages"),
+                    "likely_scanned": bool(item.get("likely_scanned")),
+                    "warnings": item.get("warnings") or [],
+                }
+            )
+            docs_extracted += 1
+            continue
+
+        if stype == "file_image" and item.get("sandboxed"):
+            if docs_extracted >= rem_docs or not path or not os.path.isfile(path):
+                continue
+            real_path = os.path.realpath(path)
+            if not real_path.startswith(out_dir_real + os.sep):
+                continue
+            fsize = os.path.getsize(real_path)
+            if fsize <= 0 or fsize > MAX_GROUP_FILE_BYTES:
+                try:
+                    os.unlink(real_path)
+                except OSError:
+                    pass
+                continue
+            os.chmod(real_path, 0o444)
+            kept.append(
+                {
+                    "type": "file_image",
+                    "file_name": str(item.get("file_name") or "图片文件"),
+                    "path": real_path,
+                    "bytes": fsize,
+                }
+            )
+            docs_extracted += 1
+            continue
+
         if stype == "video":
             frames_path = str(item.get("frames_path") or "")
             # Defensively remove raw video if it somehow still exists
@@ -548,7 +624,7 @@ def handle_download(
             if not real_frames.startswith(out_dir_real + os.sep) or not frames_path.lower().endswith(".png"):
                 continue
             fsize = os.path.getsize(frames_path)
-            if fsize <= 0 or fsize > MAX_IMAGE_BYTES or len(kept) >= MAX_DOWNLOAD_IMAGES:
+            if fsize <= 0 or fsize > MAX_IMAGE_BYTES or visual_kept >= MAX_DOWNLOAD_IMAGES:
                 try:
                     os.unlink(frames_path)
                 except OSError:
@@ -565,6 +641,7 @@ def handle_download(
                     "duration_secs": float(item.get("duration_secs") or 0.0),
                 }
             )
+            visual_kept += 1
             continue
 
         is_img = stype == "image" or path.lower().endswith(IMAGE_EXTS)
@@ -574,7 +651,7 @@ def handle_download(
         if not real_path.startswith(out_dir_real + os.sep):
             continue
         size = os.path.getsize(path)
-        if not is_img or size <= 0 or size > MAX_IMAGE_BYTES or len(kept) >= MAX_DOWNLOAD_IMAGES:
+        if not is_img or size <= 0 or size > MAX_IMAGE_BYTES or visual_kept >= MAX_DOWNLOAD_IMAGES:
             try:
                 os.unlink(path)
             except OSError:
@@ -590,15 +667,50 @@ def handle_download(
                 entry["animated"] = True
                 entry["frames_path"] = frames_path
         kept.append(entry)
+        visual_kept += 1
+
+    if docs_extracted > 0:
+        _save_gfile_turn_count(media_dir, used_docs + docs_extracted)
 
     if args.json:
         print(json.dumps(kept, ensure_ascii=False, indent=2))
         return 0
     if not kept:
-        print(f"消息 #{args.message_id} 中没有可查看的图片或视频切片（支持 <=35MB 图片及 3 级以内转发/直发视频切片）。")
+        stderr_hint = (proc.stderr or "").strip()
+        if stderr_hint:
+            print(f"消息 #{args.message_id} 未提取到可查看的媒体或文档（{stderr_hint}）。")
+        elif rem_docs == 0:
+            print(
+                f"消息 #{args.message_id} 中没有可查看的图片或视频切片；且本轮文档沙箱额度已达上限（最多 {MAX_GROUP_FILES_PER_TURN} 个文档），请分轮查看。"
+            )
+        else:
+            print(
+                f"消息 #{args.message_id} 中没有可查看的图片、视频切片或安全文档（支持 <=35MB 图片、3 级以内视频切片及 <=20MB 常见文档）。"
+            )
         return 0
     for item in kept:
-        if item.get("type") == "video_frames" and item.get("frames_path"):
+        if item.get("type") == "file":
+            fname = str(item.get("file_name") or "文档")
+            if item.get("text_path"):
+                meta = f"格式={item.get('kind')}，提取约{item.get('chars', 0)}字"
+                if item.get("pages") is not None:
+                    meta += f"，共{item['pages']}页"
+                print(
+                    f"{item['text_path']} (文档「{fname}」隔离沙箱提取文本，{meta}，本轮结束后自动删除，请调用 read_file 查看)"
+                )
+            if item.get("pdf_path"):
+                hint = (
+                    "文本极少疑似扫描件，建议直接调用 read_file 查看此安全校验后的 PDF"
+                    if item.get("likely_scanned")
+                    else "如需查看图表/排版也可直接调用 read_file 查看此安全校验后的 PDF"
+                )
+                print(f"{item['pdf_path']} ({hint})")
+        elif item.get("type") == "file_image":
+            fname = str(item.get("file_name") or "图片文件")
+            print(
+                f"{item['path']} (文档图片「{fname}」，已通过安全魔数校验，本轮结束后自动删除，请调用 read_file 查看)"
+            )
+        elif item.get("type") == "video_frames" and item.get("frames_path"):
             dur = float(item.get("duration_secs") or 0.0)
             sampled = _to_int(item.get("sampled_frames"))
             print(

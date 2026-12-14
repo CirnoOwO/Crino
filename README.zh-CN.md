@@ -1,0 +1,229 @@
+# Madoka
+
+[English](README.md) | **简体中文**
+
+一个以隐私隔离为先、采用三层解耦架构的 AI 聊天 Agent 编排框架（Rust + Python）。
+
+Madoka 将即时通讯渠道（**QQ OneBot v11 / Kovi** 与 **Telegram Bot API**，支持单通道或同进程双通道并行）与可插拔的模型/Agent 运行时（**Antigravity CLI / ACP**、原生 **Claude API**、原生 **OpenAI / 兼容 HTTP API**）解耦桥接，内置严格的管理员/访客纵深沙箱、输入态感知防抖合并、并发意图路由、离线容器化文档解析，以及开源源码与个人人设/记忆的彻底隔离。
+
+## 核心特性
+
+- **清晰的三层解耦架构**（详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
+  - **消费 / 渠道层**（`src/channel/`、`scripts/channels/`）：基于 `ChannelAdapter` trait 扩展 IM 渠道，内置 `qq_onebot`、`telegram` 及同进程双通道 `both` 模式；Telegram 渠道默认开启全拒绝白名单审核制（`allow_all = false`）。
+  - **核心编排层**（`src/core/`、`scripts/core/`）：可移植配置加载、带 `O(1)` 二级索引的会话状态注册表、基于 `(len, mtime)` 缓存热重载的人设与记忆注入、字节偏移增量压缩扫描、跨渠道统一回复/表情包切分器、`/a` 指令系统、按群分桶防循环保护、规则化审群与访客沙箱。
+  - **模型 / Agent 运行时层**（`src/runtime/`、`scripts/runtime/`）：基于 `AgentRuntime` trait 支持 `agy_acp`（Antigravity CLI / ACP）、`claude_api`（Anthropic Messages API）与 `openai_api`（OpenAI 及兼容 Chat Completions API），并配备连接池 HTTP 并发意图路由器。
+- **严格的隐私隔离**：
+  - 个人人设（`SOUL.md`、`SOUL_LIGHT.md`）、记忆、表情包与自主生活数据全部独立存放在 **`~/.madoka`**，永不进入本代码仓库。
+  - 个人自定义技能独立存放在 **`~/.agents/skills`**，与开源代码完全分离。
+  - 所有本地运行配置与状态目录（`madoka.toml`、`kovi.conf.toml`、`kovi.plugin.toml`、`data/`、`guest_home/`、`bin/`、`target/`）均已加入 `.gitignore`。
+- **纵深防御访客沙箱**：
+  - 非管理员访客运行在隔离的 `empty_cwd` + `guest_home` 环境中，叠加正则收敛的工具白名单、`PreToolUse` 拦截钩子（`guest-pretool-guard.py`）、防 SSRF 的 `webscope`、作用域限定的 `qqscope` / `reposcope` / `biliscope`，以及无网 `--network=none` 的 Docker 文档解析沙箱（`docker/doc-sandbox/`）。
+- **自然拟人的聊天体验**：
+  - 支持输入态感知消息防抖合并（对方连续打字时不提前截断）。
+  - 支持多气泡输出（`[[split]]`）、表情包解析发送（`[sticker:ID]`）、静默不回复（`[[noreply]]`）以及合并转发递归展开与动图/视频抽帧查看。
+  - 支持并发意图路由（`interrupt` / `fork_side` / `fork_takeover` / `queue` / `steer`），任务执行中途来新消息也能自然响应。
+- **安全平滑自升级生命周期**：
+  - `scripts/core/reincarnate.sh` 提供编译、配置自检（`--check`）、优雅排空在途对话、原子切换二进制、失败自动回滚与重启后自动续接机制。
+
+## 目录结构
+
+```text
+madoka/
+├── src/
+│   ├── main.rs                 # 程序入口与渠道分发
+│   ├── channel/                # 第一层：消费 / IM 渠道适配
+│   │   ├── mod.rs              # ChannelKind (qq_onebot / telegram / both)、ChannelAdapter trait
+│   │   ├── qq/                 # QQ OneBot v11 适配器与合并转发解析器
+│   │   └── telegram/           # Telegram Bot API 长轮询适配器与默认拒绝白名单审核
+│   ├── core/                   # 第二层：核心编排
+│   │   ├── config.rs           # 可移植配置与 ~/.madoka 自动发现
+│   │   ├── persona.rs          # stat 缓存人设/记忆加载与 transcript 增量压缩扫描
+│   │   ├── state.rs            # O(1) 索引持久化会话状态管理
+│   │   ├── reply.rs            # 跨平台 [[noreply]] / [[split]] / [sticker:ID] / UTF-8 分片
+│   │   ├── commands.rs         # /a 聊天指令解析器
+│   │   ├── group_join.rs       # 规则化延迟审群队列
+│   │   └── loop_guard.rs       # 按群分桶防机器人死循环熔断器
+│   └── runtime/                # 第三层：模型 / Agent 运行时
+│       ├── mod.rs              # RuntimeBackend、AgentRuntime trait、build_runtime() 工厂
+│       ├── http_client.rs      # 共享 rustls 连接池 reqwest 客户端（支持代理与长连接）
+│       ├── agy.rs              # Antigravity CLI (ACP) 运行时
+│       ├── llm_http.rs         # 原生 OpenAI API 与 Claude (Anthropic Messages) API 运行时
+│       └── router.rs           # 并发轮次意图路由器（agy_cli / openai_api / claude_api）
+├── scripts/
+│   ├── channels/qq/            # qq.py (qqcli)、qqscope、stickers.py、test_qq.py
+│   ├── channels/telegram/      # tg_access.py（动态白名单热更新命令行）
+│   ├── core/                   # guest-pretool-guard.py、reposcope、webscope、
+│   │                           # biliscope、doc_sandbox.py、madoka-bg、reincarnate.sh
+│   └── runtime/                # agy-net-recover.py
+├── docker/doc-sandbox/         # 离线隔离文档解析容器
+├── examples/                   # 通用 SOUL.md / SOUL_LIGHT.md / people.md 模板
+├── docs/ARCHITECTURE.md        # 详细架构设计与扩展指南
+├── madoka.example.toml         # 主配置文件模板
+├── kovi.conf.example.toml      # OneBot v11 连接配置模板
+└── kovi.plugin.example.toml    # Kovi 插件权限模板
+```
+
+## 快速开始（冷启动）
+
+### 环境准备
+
+- **Rust**（edition 2024，`cargo` 与 `rustc`）
+- **Python 3.10+**（用于可选的 QQ / 沙箱辅助脚本）
+- **至少一个 IM 渠道**：
+  - **QQ（`qq_onebot`）**：OneBot v11 服务端（如 NapCat / LLOneBot / Lagrange）
+  - **Telegram（`telegram`）**：通过 `@BotFather` 创建的 Bot Token（可通过 `channel_backend = "both"` 或 `[telegram] enabled = true` 与 QQ 并行）
+- **至少一个模型 / Agent 运行时**：
+  - **Antigravity CLI（`agy_acp`）**：安装 `agy` 至 `~/.local/bin/agy`（或在 `madoka.toml` 中指定 `agy_bin`）
+  - **Claude API（`claude_api`）**：Anthropic API Key（`[claude].api_key` 或 `ANTHROPIC_API_KEY`）
+  - **OpenAI / 兼容 API（`openai_api`）**：API Key（`[openai].api_key` 或 `OPENAI_API_KEY`）及可选自定义 `api_base`
+- **Docker**（可选，推荐用于安全解析访客发送的 PDF / Office / 压缩包附件）
+
+### 1. 初始化私有个人目录（`~/.madoka`）
+
+```bash
+mkdir -p ~/.madoka/memory ~/.madoka/stickers ~/.agents/skills
+chmod 700 ~/.madoka
+
+cp examples/SOUL.example.md ~/.madoka/SOUL.md
+cp examples/SOUL_LIGHT.example.md ~/.madoka/SOUL_LIGHT.md
+cp examples/memory/people.example.md ~/.madoka/memory/people.md
+```
+
+按需编辑 `~/.madoka/SOUL.md` 和 `~/.madoka/SOUL_LIGHT.md` 自定义你的 Agent 人设。
+
+### 2. 创建本地运行配置与沙箱目录
+
+```bash
+cp madoka.example.toml madoka.toml
+cp kovi.conf.example.toml kovi.conf.toml
+cp kovi.plugin.example.toml kovi.plugin.toml
+
+mkdir -p empty_cwd data guest_home/.gemini/config
+chmod 555 empty_cwd
+```
+
+编辑 `madoka.toml`（填写 `owner_qq`、`owner_cwd`、`agy_bin` 等）与 `kovi.conf.toml`（填写 OneBot 服务端的 `host`、`port`、`access_token` 和 `main_admin`）。
+
+在 `guest_home/.gemini/config/hooks.json` 中注册访客 `PreToolUse` 守卫钩子（将 `/path/to/madoka` 替换为你的实际仓库路径）：
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/madoka/scripts/core/guest-pretool-guard.py"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### 3. （可选）构建离线文档解析沙箱镜像
+
+```bash
+docker build -t madoka-doc-sandbox:latest docker/doc-sandbox
+```
+
+### 4. 测试验证与启动
+
+```bash
+# 运行 Rust 单元测试
+cargo test
+
+# 运行辅助脚本自检
+python3 scripts/channels/qq/test_qq.py
+python3 scripts/channels/qq/qqscope --self-test
+python3 scripts/channels/telegram/tg_access.py --self-test
+python3 scripts/core/webscope --self-test
+python3 scripts/core/biliscope --self-test
+python3 scripts/core/doc_sandbox.py --self-test
+
+# 编译 release 二进制并校验配置
+cargo build --release
+./target/release/madoka --check
+
+# 启动 Madoka
+./target/release/madoka
+```
+
+### 5. 可选：接入 Telegram Bot 或直连 Claude / OpenAI API
+
+接入 **Telegram Bot**（可独立运行，也可与 QQ 同进程双通道并行）：
+
+1. 在 Telegram 找 `@BotFather` 执行 `/newbot` 获取 Bot Token（`<数字>:<密钥>`）。
+2. 获取自己的 Telegram 数字用户 ID（例如通过 `@userinfobot`）。
+3. 在 `madoka.toml` 中配置 `[telegram]`（或使用环境变量）：
+
+```toml
+# 仅跑 Telegram：channel_backend = "telegram"
+# QQ + Telegram 并行：channel_backend = "both"（或保持 qq_onebot 并将 enabled 设为 true）
+[telegram]
+enabled = true
+allow_all = false              # 默认拒绝模式：未加白用户与群聊需管理员审核通过
+bot_token = "123456789:AAH..." # 或设置环境变量 TELEGRAM_BOT_TOKEN
+owner_ids = [123456789]        # 你的 Telegram 数字用户 ID
+notify_owner_on_qq = true      # 同时配置了 QQ 时，新白名单申请会同步通知 owner_qq
+debounce_ms = 1500
+```
+
+管理员可在 Telegram 中直接发送 `/pending`、`/whitelist`、`/allow <ID>`、`/deny <ID>`、`/revoke <ID>` 实时审核，也可通过 `scripts/channels/telegram/tg_access.py` 从命令行热更新（无需重启）。
+
+将第三层切换为 **Claude API** 或 **OpenAI / 兼容 API**：
+
+```toml
+model_backend = "claude_api"   # 可选 "claude_api" / "openai_api" / "agy_acp"
+
+[claude]
+api_key = ""                   # 或设置环境变量 ANTHROPIC_API_KEY
+model = "claude-sonnet-4-20250514"
+
+[openai]
+api_base = "https://api.openai.com/v1" # 支持任意 OpenAI 兼容网关
+api_key = ""                           # 或设置环境变量 OPENAI_API_KEY
+model = "gpt-4o-mini"
+```
+
+任意渠道与运行时组合启动前均可通过 `./target/release/madoka --check` 校验。
+
+## 聊天指令（`/a`）
+
+私聊直接发送，群聊需 `@机器人` 搭配指令：
+
+| 指令 | 说明 |
+|---|---|
+| `/a` 或 `/a help` | 查看可用指令列表 |
+| `/a ls` | 列出当前聊天最近的会话 |
+| `/a new [内容]` | 开启新会话（可选附带首条消息） |
+| `/a <编号或ID>` | 切换到指定历史会话 |
+| `/a status` | 查看当前运行状态与活跃会话 |
+| `/a jobs` / `/a bg` | 查看独立后台作业列表（`madoka-bg`） |
+| `/a stop [内容]` | 中断正在进行的回复（可选立即开始新提问） |
+| `/a fork <内容>` | 不打断主任务，开一条并行旁支回复 |
+| `/a takeover <内容>` | 派生新分支并将其提升为当前主会话 |
+| `/a queue <内容>` | 将追问排入队列，待当前轮次完成后执行 |
+| `/a model` / `/a model switch <模型名>` | 查看或切换当前会话使用的模型 |
+
+## 环境变量覆盖
+
+| 变量名 | 用途 | 默认值 |
+|---|---|---|
+| `MADOKA_HOME` | 私有个人人设/记忆/表情包目录 | `~/.madoka` |
+| `MADOKA_ROOT` | 解析 `scripts/` 所用的仓库根目录 | 自动根据工作目录或二进制位置探测 |
+| `MADOKA_SCRIPTS_DIR` | 覆盖脚本目录路径 | `<MADOKA_ROOT>/scripts` |
+| `MADOKA_STATE_DIR` | 运行时状态与定时任务目录 | `~/.local/state/madoka` |
+| `MADOKA_CONFIG` | 显式指定 `madoka.toml` 路径 | 依次查找 `./madoka.toml`、`~/.madoka/madoka.toml` |
+| `MADOKA_CHANNEL_BACKEND` | 覆盖 `channel_backend`（`qq_onebot` / `telegram` / `both`） | 读取 `madoka.toml` |
+| `MADOKA_MODEL_BACKEND` | 覆盖 `model_backend`（`agy_acp` / `openai_api` / `claude_api`） | 读取 `madoka.toml` |
+| `TELEGRAM_BOT_TOKEN` | `@BotFather` 颁发的 Telegram Bot Token | 读取 `[telegram].bot_token` |
+| `OPENAI_API_KEY` / `OPENAI_API_BASE` | OpenAI / 兼容运行时密钥与接口地址 | 读取 `[openai]` |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_API_BASE` | Claude Messages API 密钥与接口地址 | 读取 `[claude]` |
+
+## 开源协议
+
+MIT — 详见 [LICENSE](LICENSE)。

@@ -1,5 +1,7 @@
 # Madoka
 
+**English** | [简体中文](README.zh-CN.md)
+
 A privacy-first, three-layer AI chat agent orchestration framework written in Rust and Python.
 
 Madoka bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API**, standalone or concurrently in one process) with pluggable agent/LLM runtimes (**Antigravity CLI / ACP**, native **Claude API**, and native **OpenAI / OpenAI-compatible HTTP API**), featuring strict owner-vs-guest sandboxing, typing-aware message debouncing, concurrent turn routing, containerized document extraction, and clean separation between open-source code and personal persona/memory data.
@@ -49,6 +51,7 @@ madoka/
 │       └── router.rs           # Concurrent turn intent router (agy_cli / openai_api / claude_api)
 ├── scripts/
 │   ├── channels/qq/            # qq.py (qqcli), qqscope, stickers.py, test_qq.py
+│   ├── channels/telegram/      # tg_access.py (dynamic whitelist CLI)
 │   ├── core/                   # guest-pretool-guard.py, reposcope, webscope,
 │   │                           # biliscope, doc_sandbox.py, madoka-bg, reincarnate.sh
 │   └── runtime/                # agy-net-recover.py
@@ -136,6 +139,7 @@ cargo test
 # Run helper script self-tests
 python3 scripts/channels/qq/test_qq.py
 python3 scripts/channels/qq/qqscope --self-test
+python3 scripts/channels/telegram/tg_access.py --self-test
 python3 scripts/core/webscope --self-test
 python3 scripts/core/biliscope --self-test
 python3 scripts/core/doc_sandbox.py --self-test

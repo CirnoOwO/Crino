@@ -1392,6 +1392,8 @@ impl TempMediaDir {
         let seq = MEDIA_TURN_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = PathBuf::from(format!("/tmp/madoka-media/turn-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(root.join("dl"))?;
+        std::fs::create_dir_all(root.join("work"))?;
+        std::fs::create_dir_all(root.join("out"))?;
         Ok(Self { root })
     }
 
@@ -2029,6 +2031,76 @@ fn resolve_sticker_base64_in_dir(stickers_dir: &Path, sticker_id: &str) -> Optio
 }
 
 const MAX_LOCAL_IMAGE_FILE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_GUEST_IMAGE_FILE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_GUEST_REPLY_IMAGES: usize = 2;
+
+#[derive(Debug, Clone)]
+struct LocalImagePolicy {
+    enabled: bool,
+    allowed_roots: Vec<PathBuf>,
+    fresh_only_roots: Vec<PathBuf>,
+    min_mtime: Option<std::time::SystemTime>,
+    max_images_per_reply: Option<usize>,
+    max_file_bytes: usize,
+}
+
+impl LocalImagePolicy {
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            allowed_roots: Vec::new(),
+            fresh_only_roots: Vec::new(),
+            min_mtime: None,
+            max_images_per_reply: Some(0),
+            max_file_bytes: MAX_GUEST_IMAGE_FILE_BYTES,
+        }
+    }
+
+    fn owner_default() -> Self {
+        Self {
+            enabled: true,
+            allowed_roots: allowed_local_image_roots(),
+            fresh_only_roots: Vec::new(),
+            min_mtime: None,
+            max_images_per_reply: None,
+            max_file_bytes: MAX_LOCAL_IMAGE_FILE_BYTES,
+        }
+    }
+
+    fn guest_turn(
+        out_dir: PathBuf,
+        guest_brain_dir: Option<PathBuf>,
+        turn_started_at: std::time::SystemTime,
+    ) -> Self {
+        let min_mtime = turn_started_at
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or(turn_started_at);
+        Self {
+            enabled: true,
+            allowed_roots: vec![out_dir],
+            fresh_only_roots: guest_brain_dir.into_iter().collect(),
+            min_mtime: Some(min_mtime),
+            max_images_per_reply: Some(MAX_GUEST_REPLY_IMAGES),
+            max_file_bytes: MAX_GUEST_IMAGE_FILE_BYTES,
+        }
+    }
+}
+
+fn has_valid_image_magic(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return true;
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return true;
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return true;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return true;
+    }
+    false
+}
 
 fn allowed_local_image_roots() -> Vec<PathBuf> {
     if let Some(ctx) = CTX.get() {
@@ -2052,7 +2124,21 @@ fn is_allowed_image_ext(path: &Path) -> bool {
         })
 }
 
-fn resolve_local_image_base64_in_roots(path_str: &str, allowed_roots: &[&Path]) -> Option<String> {
+fn path_has_hidden_component(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.starts_with('.'))
+    })
+}
+
+fn resolve_local_image_base64_with_policy(
+    path_str: &str,
+    policy: &LocalImagePolicy,
+) -> Option<String> {
+    if !policy.enabled {
+        return None;
+    }
     let trimmed = path_str.trim();
     if !trimmed.starts_with('/') || trimmed.contains('\n') || trimmed.contains('\r') {
         return None;
@@ -2062,21 +2148,47 @@ fn resolve_local_image_base64_in_roots(path_str: &str, allowed_roots: &[&Path]) 
         eprintln!("[madoka] rejected non-image local path: {}", canon_file.display());
         return None;
     }
-    let allowed = allowed_roots.iter().any(|root| {
+    let meta = std::fs::metadata(&canon_file).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() as usize > policy.max_file_bytes {
+        eprintln!("[madoka] rejected local image size={} for {}", meta.len(), canon_file.display());
+        return None;
+    }
+
+    let in_allowed_root = policy.allowed_roots.iter().any(|root| {
         std::fs::canonicalize(root)
             .map(|canon_root| canon_file.starts_with(&canon_root))
             .unwrap_or(false)
     });
-    if !allowed {
-        eprintln!("[madoka] rejected local image outside allowed roots: {}", canon_file.display());
-        return None;
-    }
-    let meta = std::fs::metadata(&canon_file).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_LOCAL_IMAGE_FILE_BYTES {
-        eprintln!("[madoka] rejected local image size={} for {}", meta.len(), canon_file.display());
+
+    let in_fresh_root = if in_allowed_root {
+        false
+    } else {
+        policy.fresh_only_roots.iter().any(|root| {
+            let Ok(canon_root) = std::fs::canonicalize(root) else {
+                return false;
+            };
+            let Ok(rel) = canon_file.strip_prefix(&canon_root) else {
+                return false;
+            };
+            if path_has_hidden_component(rel) {
+                return false;
+            }
+            match (policy.min_mtime, meta.modified().ok()) {
+                (Some(min_t), Some(mtime)) => mtime >= min_t,
+                _ => false,
+            }
+        })
+    };
+
+    if !in_allowed_root && !in_fresh_root {
+        eprintln!("[madoka] rejected local image outside allowed policy: {}", canon_file.display());
         return None;
     }
     let bytes = std::fs::read(&canon_file).ok()?;
+    if !has_valid_image_magic(&bytes) {
+        eprintln!("[madoka] rejected local image with invalid magic header: {}", canon_file.display());
+        return None;
+    }
     Some(format!("base64://{}", base64_encode(&bytes)))
 }
 
@@ -2181,8 +2293,26 @@ fn push_sticker_segment(msg: &mut Message, stickers_dir: &Path, sticker_id: &str
     }
 }
 
-fn push_local_image_segment(msg: &mut Message, path_str: &str, allowed_roots: &[&Path]) {
-    if let Some(b64_uri) = resolve_local_image_base64_in_roots(path_str, allowed_roots) {
+fn push_local_image_segment_with_policy(
+    msg: &mut Message,
+    path_str: &str,
+    policy: &LocalImagePolicy,
+    remaining_images: &mut Option<usize>,
+) {
+    if !policy.enabled {
+        eprintln!("[madoka] local image tag ignored (disabled): {path_str}");
+        return;
+    }
+    if let Some(rem) = remaining_images.as_mut() {
+        if *rem == 0 {
+            eprintln!("[madoka] local image quota exceeded, skipping: {path_str}");
+            return;
+        }
+    }
+    if let Some(b64_uri) = resolve_local_image_base64_with_policy(path_str, policy) {
+        if let Some(rem) = remaining_images.as_mut() {
+            *rem = rem.saturating_sub(1);
+        }
         msg.push(Segment {
             kind: "image".to_string(),
             data: serde_json::json!({
@@ -2351,12 +2481,12 @@ fn strip_light_markdown(text: &str) -> String {
     kept_lines.join("\n")
 }
 
-fn build_qq_message_with_options(
+fn build_qq_message_with_policy(
     text: &str,
     is_group: bool,
     stickers_dir: &Path,
-    allow_local_image: bool,
-    allowed_image_roots: &[&Path],
+    policy: &LocalImagePolicy,
+    remaining_images: &mut Option<usize>,
 ) -> Message {
     let parts = parse_at_parts(text);
     let has_media = parts
@@ -2425,16 +2555,32 @@ fn build_qq_message_with_options(
                 push_sticker_segment(&mut msg, stickers_dir, sid);
             }
             MsgPart::Image(path_str) => {
-                if allow_local_image {
-                    push_local_image_segment(&mut msg, path_str, allowed_image_roots);
-                } else {
-                    eprintln!("[madoka] local image tag ignored in non-full-access context: {path_str}");
-                }
+                push_local_image_segment_with_policy(&mut msg, path_str, policy, remaining_images);
             }
             MsgPart::Poke(_) => {}
         }
     }
     msg
+}
+
+#[cfg(test)]
+fn build_qq_message_with_options(
+    text: &str,
+    is_group: bool,
+    stickers_dir: &Path,
+    allow_local_image: bool,
+    allowed_image_roots: &[&Path],
+) -> Message {
+    let policy = LocalImagePolicy {
+        enabled: allow_local_image,
+        allowed_roots: allowed_image_roots.iter().map(|p| p.to_path_buf()).collect(),
+        fresh_only_roots: Vec::new(),
+        min_mtime: None,
+        max_images_per_reply: None,
+        max_file_bytes: MAX_LOCAL_IMAGE_FILE_BYTES,
+    };
+    let mut rem = None;
+    build_qq_message_with_policy(text, is_group, stickers_dir, &policy, &mut rem)
 }
 
 #[cfg(test)]
@@ -2444,9 +2590,13 @@ fn build_qq_message_with_stickers_dir(text: &str, is_group: bool, stickers_dir: 
 
 fn build_qq_message_ex(text: &str, is_group: bool, allow_local_image: bool) -> Message {
     let dir = stickers_dir_path();
-    let root_bufs = allowed_local_image_roots();
-    let roots: Vec<&Path> = root_bufs.iter().map(PathBuf::as_path).collect();
-    build_qq_message_with_options(text, is_group, &dir, allow_local_image, &roots)
+    let policy = if allow_local_image {
+        LocalImagePolicy::owner_default()
+    } else {
+        LocalImagePolicy::disabled()
+    };
+    let mut rem = policy.max_images_per_reply;
+    build_qq_message_with_policy(text, is_group, &dir, &policy, &mut rem)
 }
 
 fn build_qq_message(text: &str, is_group: bool) -> Message {
@@ -2962,7 +3112,7 @@ async fn send_reply_bubbles(
     bot: &RuntimeBot,
     event: &MsgEvent,
     text: &str,
-    allow_local_image: bool,
+    image_policy: &LocalImagePolicy,
     quote_target: Option<i32>,
     short_mode: bool,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -2973,6 +3123,8 @@ async fn send_reply_bubbles(
     }
     let is_group = event.is_group();
     let is_temp_session = temp_session_group_id(event).is_some();
+    let stickers_dir = stickers_dir_path();
+    let mut remaining_images = image_policy.max_images_per_reply;
     let poke_scope = if let Some(gid) = event.group_id.filter(|_| is_group) {
         PokeScope::Group {
             group_id: gid,
@@ -3009,7 +3161,13 @@ async fn send_reply_bubbles(
             }
         }
         for chunk in split_chunks(bubble, 3500) {
-            let msg = build_qq_message_ex(&chunk, is_group, allow_local_image);
+            let msg = build_qq_message_with_policy(
+                &chunk,
+                is_group,
+                &stickers_dir,
+                image_policy,
+                &mut remaining_images,
+            );
             if is_message_empty(&msg) {
                 continue;
             }
@@ -6654,24 +6812,30 @@ async fn run_ask_core(
     let qqscope_bin = ctx.cfg.qqscope_bin();
     let webscope_bin = ctx.cfg.webscope_bin();
     let biliscope_bin = ctx.cfg.biliscope_bin();
+    let htmlscope_bin = ctx.cfg.htmlscope_bin();
     let reposcope_bin = ctx.cfg.reposcope_bin();
     let progress_bin = ctx.cfg.progress_bin();
     let qqscope_disp = qqscope_bin.display();
     let webscope_disp = webscope_bin.display();
     let biliscope_disp = biliscope_bin.display();
+    let htmlscope_disp = htmlscope_bin.display();
     let reposcope_disp = reposcope_bin.display();
     let progress_disp = progress_bin.display();
     let owner_name = &ctx.cfg.owner_name;
+    let turn_started_at = std::time::SystemTime::now();
     if let (Some(scope), Some(guard)) = (guest_scope, media_guard.as_ref()) {
         let scope_arg = scope.as_arg();
         let dir_disp = guard.path().display();
+        let img_gen_hint = format!(
+            "当前会话制图与发图工具（仅限按需制作并回复到当前会话，严禁滥发或跨会话发送，单轮最多发2张图，单张<=10MB）：\n  1) 原生AI绘图（适合插画/写实/创意画面）：调用 invoke_subagent(TypeName=\"image-generator\", ...)，拿到生成的图片路径后直接在回复的独立气泡写 [image:<绝对路径>] 即可发回当前会话；\n  2) 断网隔离HTML渲染成图（适合卡片/海报/数据图/信息图/代码图/对比图/日程表等需要精准中文排版的图）：先用 write_file 在 {dir_disp}/work/<名称>.html 编写自包含单文件 HTML（完全离线断网渲染，容器内置思源黑体 \"Noto Sans CJK SC\"、思源宋体 \"Noto Serif CJK SC\"、\"DejaVu Sans Mono\" 与 Emoji 字体，禁止外链字体或网络图片；遵循去AI味审美：颜色字体统一用 :root 变量、禁用烂大街紫蓝渐变/卡片套卡片/emoji当图标/乱撒装饰小圆点、中文标题手动<br>断句、大字紧字距小字宽字距、留白>=35%、突出唯一焦点与适度不对称），再运行 {htmlscope_disp} --media-dir {dir_disp} render --file {dir_disp}/work/<名称>.html [--width 1080] [--height 0] [--scale 2] [--name <名称>]（height=0自动贴合内容高度，单轮最多渲染4次），可先 read_file 检查 {dir_disp}/out/<名称>.png 排版无溢出后，用 [image:{dir_disp}/out/<名称>.png] 单独发一个气泡回当前会话"
+        );
         if scope.is_group() {
             model_prompt.push_str(&format!(
-                "[本轮可用的当前群工具（仅限当前群，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h] [--expand-reply] [--expand-forward] | search \"<关键词>\" [--sender QQ] [--limit N] [--context N] [--sync] | members [--query 关键词] | essence [-q 关键词] [--sender QQ] [--operator QQ] [--limit N] [--offset N] [--order desc|asc]（查看或检索本群精华消息） | files [-q 关键词] [--folder \"<文件夹名或folder_id>\"] [--all-folders] [--limit N]（只读查看或检索本群群文件列表与子文件夹） | file-get <file_id> [--folder \"<folder_id>\"]（下载并经由断网隔离容器沙箱安全校验/提取本群<=20MB常见文档或<=20MB/20分钟常见音频：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，请优先传 files 返回的 file_id，单轮与download共最多5个文件且音频最多2个，原危险二进制即删、对话结束后所有临时文件自动清空，后用 read_file 查看或直接收听） | msg <消息ID> | forward <消息ID> [--depth 3]（展开本群最多3层嵌套合并转发） | download <消息ID>（下载本群历史/精华图片、3级以内转发/直发视频切片、<=20MB消息文档附件及<=20MB/20分钟常见音频附件——经断网隔离容器沙箱校验，文档提取纯文本、音频可直接用 read_file 收听，单轮最多2个音频，原视频与危险二进制即删、对话结束全清） | react <消息ID> <表情或QQ表情ID> [--unset]（主动给本群消息贴或取消表情回应，支持单个Unicode emoji如 ㊗️ 👍 ✨ 或QQ表情ID如 76，单轮最多3次） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；提交时会自动检测{owner_name}是否在当前群——在群里会提示你直接在回复中用 [at:...] 喊他，不在当前群则自动私聊递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结或直接听正片内容时使用，audio 支持下载<=20分钟视频音频后用 read_file 直接收听，单轮最多2个视频）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank]\n"
+                "[本轮可用的当前群工具（仅限当前群，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h] [--expand-reply] [--expand-forward] | search \"<关键词>\" [--sender QQ] [--limit N] [--context N] [--sync] | members [--query 关键词] | essence [-q 关键词] [--sender QQ] [--operator QQ] [--limit N] [--offset N] [--order desc|asc]（查看或检索本群精华消息） | files [-q 关键词] [--folder \"<文件夹名或folder_id>\"] [--all-folders] [--limit N]（只读查看或检索本群群文件列表与子文件夹） | file-get <file_id> [--folder \"<folder_id>\"]（下载并经由断网隔离容器沙箱安全校验/提取本群<=20MB常见文档或<=20MB/20分钟常见音频：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，请优先传 files 返回的 file_id，单轮与download共最多5个文件且音频最多2个，原危险二进制即删、对话结束后所有临时文件自动清空，后用 read_file 查看或直接收听） | msg <消息ID> | forward <消息ID> [--depth 3]（展开本群最多3层嵌套合并转发） | download <消息ID>（下载本群历史/精华图片、3级以内转发/直发视频切片、<=20MB消息文档附件及<=20MB/20分钟常见音频附件——经断网隔离容器沙箱校验，文档提取纯文本、音频可直接用 read_file 收听，单轮最多2个音频，原视频与危险二进制即删、对话结束全清） | react <消息ID> <表情或QQ表情ID> [--unset]（主动给本群消息贴或取消表情回应，支持单个Unicode emoji如 ㊗️ 👍 ✨ 或QQ表情ID如 76，单轮最多3次） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；提交时会自动检测{owner_name}是否在当前群——在群里会提示你直接在回复中用 [at:...] 喊他，不在当前群则自动私聊递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结或直接听正片内容时使用，audio 支持下载<=20分钟视频音频后用 read_file 直接收听，单轮最多2个视频）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank\n{img_gen_hint}]\n"
             ));
         } else {
             model_prompt.push_str(&format!(
-                "[本轮可用的当前私聊只读查询工具（仅限当前私聊，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h] [--expand-reply] [--expand-forward] | search \"<关键词>\" [--limit N] [--context N] [--sync] | msg <消息ID> | forward <消息ID> [--depth 3]（展开当前私聊最多3层嵌套合并转发） | download <消息ID>（下载当前私聊历史图片、3级以内转发/直发视频切片、<=20MB常见文档及<=20MB/20分钟常见音频附件：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，经断网隔离容器沙箱校验，文档提取纯文本、音频可直接用 read_file 收听，单轮最多5个文件且音频最多2个，原视频与危险二进制即删、对话结束全清） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；私聊里确认提交会自动私聊给{owner_name}递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结或直接听正片内容时使用，audio 支持下载<=20分钟视频音频后用 read_file 直接收听，单轮最多2个视频）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank]\n"
+                "[本轮可用的当前私聊只读查询工具（仅限当前私聊，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h] [--expand-reply] [--expand-forward] | search \"<关键词>\" [--limit N] [--context N] [--sync] | msg <消息ID> | forward <消息ID> [--depth 3]（展开当前私聊最多3层嵌套合并转发） | download <消息ID>（下载当前私聊历史图片、3级以内转发/直发视频切片、<=20MB常见文档及<=20MB/20分钟常见音频附件：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，经断网隔离容器沙箱校验，文档提取纯文本、音频可直接用 read_file 收听，单轮最多5个文件且音频最多2个，原视频与危险二进制即删、对话结束全清） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；私聊里确认提交会自动私聊给{owner_name}递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结或直接听正片内容时使用，audio 支持下载<=20分钟视频音频后用 read_file 直接收听，单轮最多2个视频）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank\n{img_gen_hint}]\n"
             ));
         }
     }
@@ -6858,7 +7022,6 @@ async fn run_ask_core(
             cancel_rx.clone(),
         )
         .await;
-    drop(media_guard);
 
     if let Some(handle) = hb_handle {
         handle.abort();
@@ -6963,11 +7126,22 @@ async fn run_ask_core(
                             loop_guidance.fast_botlike_count
                         );
                     }
+                    let reply_image_policy = if full_access {
+                        LocalImagePolicy::owner_default()
+                    } else if let Some(guard) = media_guard.as_ref() {
+                        LocalImagePolicy::guest_turn(
+                            guard.path().join("out"),
+                            ctx.cfg.guest_brain_dir(),
+                            turn_started_at,
+                        )
+                    } else {
+                        LocalImagePolicy::disabled()
+                    };
                     send_reply_bubbles(
                         &bot,
                         &event,
                         &final_text,
-                        full_access,
+                        &reply_image_policy,
                         quote_target,
                         ctx.cfg.prefers_short_bubbles(event.user_id),
                         &mut cancel_rx,
@@ -7598,6 +7772,130 @@ mod tests {
             build_qq_message_with_stickers_dir("[at:200002]来啦 [sticker:happy]", true, &tmp);
         let kinds: Vec<&str> = mixed_group.iter().map(|s| s.kind.as_str()).collect();
         assert_eq!(kinds, vec!["at", "text", "text", "image"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn guest_local_image_policy_restricts_to_current_turn_out_and_fresh_brain_images() {
+        let tmp = std::env::temp_dir().join(format!(
+            "madoka-guest-img-policy-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = tmp.join("turn/out");
+        let incoming_dir = tmp.join("turn/incoming");
+        let brain_dir = tmp.join("guest_brain");
+        let fresh_sub = brain_dir.join("sub-new");
+        let hidden_sub = brain_dir.join("sub-new/.system_generated");
+        let owner_life = tmp.join("owner_life");
+        for d in [&out_dir, &incoming_dir, &fresh_sub, &hidden_sub, &owner_life] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRtest";
+        let jpg_bytes = b"\xff\xd8\xff\xe0testjpg";
+
+        let out_img1 = out_dir.join("card1.png");
+        let out_img2 = out_dir.join("card2.png");
+        let fake_magic = out_dir.join("fake.png");
+        let incoming_img = incoming_dir.join("user.jpg");
+        let brain_fresh = fresh_sub.join("gen.jpg");
+        let brain_hidden = hidden_sub.join("leak.png");
+        let host_img = owner_life.join("private.jpg");
+
+        std::fs::write(&out_img1, png_bytes).unwrap();
+        std::fs::write(&out_img2, png_bytes).unwrap();
+        std::fs::write(&fake_magic, b"NOT_AN_IMAGE_AT_ALL").unwrap();
+        std::fs::write(&incoming_img, jpg_bytes).unwrap();
+        std::fs::write(&brain_fresh, jpg_bytes).unwrap();
+        std::fs::write(&brain_hidden, png_bytes).unwrap();
+        std::fs::write(&host_img, jpg_bytes).unwrap();
+
+        let now = std::time::SystemTime::now();
+        let policy = LocalImagePolicy::guest_turn(out_dir.clone(), Some(brain_dir.clone()), now);
+        let mut rem = policy.max_images_per_reply;
+
+        // 1) out_img1 allowed (quota 2 -> 1)
+        let m1 = build_qq_message_with_policy(
+            &format!("[image:{}]", out_img1.display()),
+            true,
+            &tmp,
+            &policy,
+            &mut rem,
+        );
+        assert_eq!(m1.iter().count(), 1);
+        assert_eq!(rem, Some(1));
+
+        // 2) fresh brain image allowed (quota 1 -> 0)
+        let m2 = build_qq_message_with_policy(
+            &format!("[image:{}]", brain_fresh.display()),
+            true,
+            &tmp,
+            &policy,
+            &mut rem,
+        );
+        assert_eq!(m2.iter().count(), 1);
+        assert_eq!(rem, Some(0));
+
+        // 3) 3rd image rejected by per-reply quota
+        let m3 = build_qq_message_with_policy(
+            &format!("[image:{}]", out_img2.display()),
+            true,
+            &tmp,
+            &policy,
+            &mut rem,
+        );
+        assert!(is_message_empty(&m3));
+
+        // Reset quota to test all security rejections
+        let mut rem2 = policy.max_images_per_reply;
+        assert!(is_message_empty(&build_qq_message_with_policy(
+            &format!("[image:{}]", fake_magic.display()),
+            true,
+            &tmp,
+            &policy,
+            &mut rem2,
+        )));
+        assert!(is_message_empty(&build_qq_message_with_policy(
+            &format!("[image:{}]", incoming_img.display()),
+            true,
+            &tmp,
+            &policy,
+            &mut rem2,
+        )));
+        assert!(is_message_empty(&build_qq_message_with_policy(
+            &format!("[image:{}]", brain_hidden.display()),
+            true,
+            &tmp,
+            &policy,
+            &mut rem2,
+        )));
+        assert!(is_message_empty(&build_qq_message_with_policy(
+            &format!("[image:{}]", host_img.display()),
+            true,
+            &tmp,
+            &policy,
+            &mut rem2,
+        )));
+
+        // Stale brain image (turn started in the future) must be rejected
+        let future_policy = LocalImagePolicy::guest_turn(
+            out_dir,
+            Some(brain_dir),
+            now + Duration::from_secs(60),
+        );
+        let mut rem3 = future_policy.max_images_per_reply;
+        assert!(is_message_empty(&build_qq_message_with_policy(
+            &format!("[image:{}]", brain_fresh.display()),
+            true,
+            &tmp,
+            &future_policy,
+            &mut rem3,
+        )));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -17,7 +17,7 @@ Madoka 将即时通讯渠道（**QQ OneBot v11 / Kovi** 与 **Telegram Bot API**
   - 个人自定义技能独立存放在 **`~/.agents/skills`**，与开源代码完全分离。
   - 所有本地运行配置与状态目录（`madoka.toml`、`kovi.conf.toml`、`kovi.plugin.toml`、`data/`、`guest_home/`、`bin/`、`target/`）均已加入 `.gitignore`。
 - **纵深防御访客沙箱**：
-  - 非管理员访客运行在隔离的 `empty_cwd` + `guest_home` 环境中，叠加正则收敛的工具白名单、`PreToolUse` 拦截钩子（`guest-pretool-guard.py`）、防 SSRF 的 `webscope`、作用域限定的 `qqscope` / `reposcope` / `biliscope`，以及无网 `--network=none` 的 Docker 文档解析沙箱（`docker/doc-sandbox/`）。
+  - 非管理员访客运行在隔离的 `empty_cwd` + `guest_home` 环境中，叠加正则收敛的工具白名单、`PreToolUse` 拦截钩子（`guest-pretool-guard.py`）、防 SSRF 的 `webscope`、作用域限定的 `qqscope` / `reposcope` / `biliscope` / `htmlscope`，以及无网 `--network=none` 的 Docker 文档/音频校验沙箱（`docker/doc-sandbox/`）与 HTML 渲染成图沙箱（`docker/html-sandbox/`）。
 - **自然拟人的聊天体验**：
   - 支持输入态感知消息防抖合并（对方连续打字时不提前截断）。
   - 支持多气泡输出（`[[split]]`）、表情包解析发送（`[sticker:ID]`）、静默不回复（`[[noreply]]`）以及合并转发递归展开与动图/视频抽帧查看。
@@ -52,10 +52,12 @@ madoka/
 ├── scripts/
 │   ├── channels/qq/            # qq.py (qqcli)、qqscope、stickers.py、test_qq.py
 │   ├── channels/telegram/      # tg_access.py（动态白名单热更新命令行）
-│   ├── core/                   # guest-pretool-guard.py、reposcope、webscope、
-│   │                           # biliscope、doc_sandbox.py、madoka-bg、reincarnate.sh
+│   ├── core/                   # guest-pretool-guard.py、reposcope、webscope、biliscope、
+│   │                           # htmlscope、doc_sandbox.py、html_sandbox.py、madoka-bg、reincarnate.sh
 │   └── runtime/                # agy-net-recover.py
-├── docker/doc-sandbox/         # 离线隔离文档解析容器
+├── docker/
+│   ├── doc-sandbox/            # 离线隔离文档与音频校验容器
+│   └── html-sandbox/           # 离线隔离 Chromium HTML 渲染成图容器
 ├── examples/                   # 通用 SOUL.md / SOUL_LIGHT.md / people.md 模板
 ├── docs/ARCHITECTURE.md        # 详细架构设计与扩展指南
 ├── madoka.example.toml         # 主配置文件模板
@@ -124,10 +126,11 @@ chmod 555 empty_cwd
 }
 ```
 
-### 3. （可选）构建离线文档解析沙箱镜像
+### 3. （可选）构建离线隔离沙箱镜像
 
 ```bash
-docker build -t madoka-doc-sandbox:latest docker/doc-sandbox
+docker build -t madoka-doc-sandbox:v1 docker/doc-sandbox
+docker build -t madoka-html-sandbox:v1 docker/html-sandbox
 ```
 
 ### 4. 测试验证与启动
@@ -145,6 +148,8 @@ python3 scripts/core/biliscope --self-test
 python3 scripts/core/extract_media_frames.py --self-test
 python3 scripts/core/secret-guard.py --self-test
 python3 scripts/core/doc_sandbox.py --self-test
+python3 scripts/core/html_sandbox.py --self-test
+python3 scripts/core/htmlscope --self-test
 
 # 编译 release 二进制并校验配置
 cargo build --release

@@ -89,6 +89,7 @@ pub struct RuntimeToolPaths {
     pub reposcope_bin: PathBuf,
     pub webscope_bin: PathBuf,
     pub biliscope_bin: PathBuf,
+    pub htmlscope_bin: PathBuf,
     pub net_recover_bin: PathBuf,
 }
 

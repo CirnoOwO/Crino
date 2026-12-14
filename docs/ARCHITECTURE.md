@@ -18,7 +18,7 @@ flowchart TB
         State["state.rs & reply.rs<br/>O(1)-indexed sessions & shared bubble/sticker formatter"]
         Cmd["commands.rs<br/>/a command parser & dispatch"]
         Guard["loop_guard.rs & group_join.rs<br/>Group-partitioned anti-loop & group moderation"]
-        Sandbox["Guest Read-Only Sandbox<br/>guest-pretool-guard.py + reposcope/webscope/biliscope + Docker doc-sandbox"]
+        Sandbox["Guest Sandbox<br/>guest-pretool-guard.py + reposcope/webscope/biliscope/htmlscope + Docker doc/html sandboxes"]
     end
 
     subgraph L3["3. Model / Agent Runtime Layer (src/runtime/ + scripts/runtime/)"]
@@ -93,7 +93,8 @@ Platform-agnostic and model-agnostic state, security, and persona primitives (op
   - `reposcope`: Scoped, read-only local git repository browser (`status`, `tree`, `ls`, `search`, `read`, `log`, `diff`)
   - `webscope`: SSRF-hardened read-only web fetch/search wrapper (blocks loopback/private/link-local/metadata IPs)
   - `biliscope`: Read-only Bilibili metadata, subtitle, and videoshot storyboard inspector
-  - `doc_sandbox.py` + `docker/doc-sandbox/`: Isolated container (`--network=none`, `--read-only`, `--cap-drop=ALL`, memory/CPU/PID limits) for safely extracting text & page images from untrusted PDF/DOCX/XLSX/PPTX/ZIP/EPUB attachments
+  - `doc_sandbox.py` + `docker/doc-sandbox/`: Isolated container (`--network=none`, `--read-only`, `--cap-drop=ALL`, memory/CPU/PID limits) for safely extracting text & validating audio from untrusted PDF/DOCX/XLSX/PPTX/ZIP/EPUB/audio attachments
+  - `html_sandbox.py` + `htmlscope` + `docker/html-sandbox/`: Isolated offline Chromium container (`--network=none`, `--read-only`, `--cap-drop=ALL`, zero host mounts) for rendering self-contained HTML/CSS/SVG cards into 2x PNGs strictly scoped to the current turn's `work/` and `out/` dirs
   - `madoka-bg`, `madoka-lock`, `madoka-progress`: Cross-platform detached background job runner (`launchd` / `systemd-run` / detached process), POSIX+Windows file lock helper, and long-task progress announcer
   - `extract_media_frames.py`: Cross-platform animated image & video contact-sheet extractor (Pillow / `ffmpeg`+`ffprobe`, paired with optional macOS Swift fast paths)
   - `reincarnate.sh`, `reincarnate-worker.sh`, `secret-guard.py`: Cross-platform (`launchd` / `systemd` / `pidfile`) safe build, leak-check, drain, atomic upgrade, rollback, post-success git commit+push, and auto-resume lifecycle manager
@@ -124,10 +125,10 @@ Decouples the chat orchestrator from any specific AI CLI or LLM protocol:
 When a non-owner user interacts with the bot (in a group or direct message), five independent layers protect the host:
 
 1. **Isolated Working Directory & Home**: Guest turns run with `cwd = empty_cwd` (read-only empty directory) and `HOME = guest_home` (separate from the owner's real `$HOME`).
-2. **Runtime Tool Allowlist (`--settings`)**: Only `read_file`, `search_web`, and explicitly scoped shell wrappers (`qqscope`, `reposcope`, `webscope`, `biliscope`) matching tight regexes are permitted.
-3. **PreToolUse Hook (`guest-pretool-guard.py`)**: Inspects every tool invocation before execution—blocking shell metacharacters, path traversal, unauthorized paths, and sensitive file patterns.
-4. **Scoped Helper Scripts**: Each wrapper enforces its own allowlist (e.g., `qqscope` only accesses the current chat's cached messages; `reposcope` only exposes repositories explicitly bound to that group; `webscope` blocks private/internal IPs).
-5. **Containerized Document Extraction (`docker/doc-sandbox`)**: Untrusted attachments (PDF, Office docs, archives) are parsed inside an ephemeral `--network=none --read-only --cap-drop=ALL` Docker container with strict CPU/RAM/PID caps before any extracted text/images reach the model.
+2. **Runtime Tool Allowlist (`--settings`)**: Only `read_file` (current turn media dir), `search_web`, scoped `write_file`/`edit_file` (current turn `work/` dir for `.html`/`.htm` only), and explicitly scoped shell wrappers (`qqscope`, `reposcope`, `webscope`, `biliscope`, `htmlscope`) matching tight regexes are permitted.
+3. **PreToolUse Hook (`guest-pretool-guard.py`)**: Inspects every tool invocation before execution—blocking shell metacharacters, path traversal, unauthorized paths, non-HTML writes, non-`image-generator` subagents, and sensitive file patterns.
+4. **Scoped Helper Scripts**: Each wrapper enforces its own allowlist (e.g., `qqscope` only accesses the current chat's cached messages; `reposcope` only exposes repositories explicitly bound to that group; `webscope` blocks private/internal IPs; `htmlscope` caps renders per turn and restricts inputs/outputs to `<media_dir>/work/` and `<media_dir>/out/`).
+5. **Containerized Sandboxes (`docker/doc-sandbox` & `docker/html-sandbox`)**: Untrusted attachments (PDF, Office docs, archives, audio) and HTML-to-PNG rendering execute inside ephemeral `--network=none --read-only --cap-drop=ALL` Docker containers with strict CPU/RAM/PID caps and zero host mounts; reply `[image:...]` resolution for guests is strictly limited to the current turn's `out/` dir or freshly generated `image-generator` outputs (max 2 images/reply, `<=10 MiB`, magic-header checked).
 
 ## 5. Privacy Separation Principle
 

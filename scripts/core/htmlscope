@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Scoped HTML-to-PNG sandbox wrapper for madoka guest sessions.
+
+Security invariants:
+1. Enforces `--media-dir` matches `MADOKA_GUEST_MEDIA_DIR` (when set in env).
+2. Input HTML file must live strictly inside `<media_dir>/work/` with `.html`/`.htm` extension.
+3. Output PNG is always written strictly inside `<media_dir>/out/<safe_name>.png`.
+4. Caps total renders per turn (`MAX_RENDERS_PER_TURN = 4`) via `<media_dir>/.html_turn_state.json`.
+5. Actual rendering runs inside the offline read-only Docker container `madoka-html-sandbox:v1`
+   with zero host mounts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Dict, List, Optional
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from html_sandbox import HtmlSandboxError, MAX_HTML_BYTES, render_html_to_png
+
+MAX_RENDERS_PER_TURN = 4
+SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _is_within(candidate: Path, root: Path) -> bool:
+    try:
+        cand_real = candidate.resolve(strict=False)
+        root_real = root.resolve(strict=False)
+        cand_real.relative_to(root_real)
+        return True
+    except Exception:
+        return False
+
+
+def _sanitize_name(raw: str, fallback: str) -> str:
+    stem = Path(raw).stem if raw else ""
+    cleaned = SAFE_NAME_RE.sub("_", stem).strip("._-")[:48]
+    return cleaned or fallback
+
+
+def _state_path(media_dir: Path) -> Path:
+    return media_dir / "work" / ".html_turn_state.json"
+
+
+def _load_turn_count(media_dir: Path) -> int:
+    p = _state_path(media_dir)
+    if not p.is_file():
+        return 0
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return max(0, int(data.get("renders", 0)))
+    except Exception:
+        return 0
+
+
+def _save_turn_count(media_dir: Path, count: int) -> None:
+    p = _state_path(media_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"renders": count}), encoding="utf-8")
+
+
+def handle_render(media_dir: Path, args: argparse.Namespace) -> int:
+    env_dir = (os.environ.get("MADOKA_GUEST_MEDIA_DIR") or "").strip()
+    if env_dir:
+        try:
+            if media_dir.resolve(strict=False) != Path(env_dir).resolve(strict=False):
+                sys.stderr.write("error: --media-dir must match MADOKA_GUEST_MEDIA_DIR\n")
+                return 2
+        except OSError:
+            sys.stderr.write("error: invalid --media-dir\n")
+            return 2
+
+    work_dir = media_dir / "work"
+    out_dir = media_dir / "out"
+    html_path = Path(args.file)
+    if not html_path.is_absolute():
+        html_path = work_dir / html_path
+
+    if not _is_within(html_path, work_dir):
+        sys.stderr.write(f"error: HTML file must be inside {work_dir}\n")
+        return 2
+    if html_path.suffix.lower() not in (".html", ".htm"):
+        sys.stderr.write("error: only .html / .htm input files are allowed\n")
+        return 2
+    if not html_path.is_file():
+        sys.stderr.write(f"error: HTML file not found: {html_path}\n")
+        return 2
+    if html_path.stat().st_size > MAX_HTML_BYTES:
+        sys.stderr.write(f"error: HTML file exceeds {MAX_HTML_BYTES} bytes\n")
+        return 2
+
+    used = _load_turn_count(media_dir)
+    if used >= MAX_RENDERS_PER_TURN:
+        sys.stderr.write(
+            f"error: 本轮 HTML 沙箱渲染已达上限（最多 {MAX_RENDERS_PER_TURN} 次），请直接使用已生成的图片回复\n"
+        )
+        return 2
+
+    html_text = html_path.read_text(encoding="utf-8", errors="replace")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = _sanitize_name(args.name or html_path.stem, f"render_{used + 1}")
+    out_path = out_dir / f"{safe_stem}.png"
+
+    try:
+        info = render_html_to_png(
+            html_text,
+            str(out_path),
+            width=args.width,
+            height=args.height,
+            scale=args.scale,
+            selector=args.selector or "",
+            wait_ms=args.wait_ms,
+        )
+    except HtmlSandboxError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 1
+
+    _save_turn_count(media_dir, used + 1)
+    # Keep path rooted under caller's media_dir prefix (e.g. /tmp/madoka-media/...) for [image:...] clarity
+    display_path = str(out_path)
+    info["path"] = display_path
+    info["renders_used"] = used + 1
+    info["renders_max"] = MAX_RENDERS_PER_TURN
+    print(
+        f"已通过断网隔离沙箱渲染完成：{display_path} "
+        f"({info['width']}x{info['height']} @{info['scale']}x = {info['pixel_width']}x{info['pixel_height']}px, "
+        f"{info['bytes']} 字节, 本轮第 {used + 1}/{MAX_RENDERS_PER_TURN} 次)"
+    )
+    print(f"提示：可先用 read_file 查看 {display_path} 检查中文排版与边界无裁切后，在回复中用 [image:{display_path}] 发到当前会话。")
+    return 0
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="htmlscope-selftest-") as td:
+        media_dir = Path(td)
+        work_dir = media_dir / "work"
+        out_dir = media_dir / "out"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Path traversal outside work/ must fail
+        outside = media_dir / "evil.html"
+        outside.write_text("<h1>no</h1>", encoding="utf-8")
+        ns_bad = argparse.Namespace(file=str(outside), name="bad", width=800, height=0, scale=2, selector="", wait_ms=100)
+        rc_bad = handle_render(media_dir, ns_bad)
+        assert rc_bad == 2, f"expected traversal rejection, got {rc_bad}"
+
+        # Valid HTML inside work/
+        good = work_dir / "demo.html"
+        good.write_text(
+            "<!doctype html><html><body style='width:600px;padding:32px;background:#f7f5ef;color:#111;font-family:Noto Sans CJK SC,sans-serif;'>"
+            "<h2>htmlscope 自检成功</h2><p>隔离渲染输出</p></body></html>",
+            encoding="utf-8",
+        )
+        old_env = os.environ.get("MADOKA_GUEST_MEDIA_DIR")
+        os.environ["MADOKA_GUEST_MEDIA_DIR"] = str(media_dir)
+        try:
+            ns_ok = argparse.Namespace(file=str(good), name="demo_out", width=600, height=0, scale=2, selector="", wait_ms=100)
+            rc_ok = handle_render(media_dir, ns_ok)
+            assert rc_ok == 0, f"expected success, got {rc_ok}"
+            assert (out_dir / "demo_out.png").is_file(), "expected output PNG"
+            assert _load_turn_count(media_dir) == 1
+        finally:
+            if old_env is None:
+                os.environ.pop("MADOKA_GUEST_MEDIA_DIR", None)
+            else:
+                os.environ["MADOKA_GUEST_MEDIA_DIR"] = old_env
+
+    print("HTMLSCOPE_SELF_TEST_PASS")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Scoped HTML-to-PNG sandbox CLI for madoka guest sessions.")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in self-test")
+    parser.add_argument("--media-dir", help="Per-turn ephemeral media directory")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_render = sub.add_parser("render", help="Render an HTML file in <media-dir>/work/ to PNG in <media-dir>/out/")
+    p_render.add_argument("--file", required=True, help="HTML file path inside <media-dir>/work/")
+    p_render.add_argument("--name", default="", help="Optional output filename stem (without .png)")
+    p_render.add_argument("--width", type=int, default=1080, help="Viewport width in CSS px (200..2400)")
+    p_render.add_argument("--height", type=int, default=0, help="Viewport height in CSS px (0=auto, 200..3600)")
+    p_render.add_argument("--scale", type=int, default=2, choices=(1, 2), help="Scale factor (1 or 2)")
+    p_render.add_argument("--selector", default="", help="Optional CSS selector to capture")
+    p_render.add_argument("--wait-ms", type=int, default=300, help="Extra settle delay in ms (0..3000)")
+
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+    if not args.media_dir or args.cmd != "render":
+        parser.error("--media-dir and subcommand 'render' are required")
+    return handle_render(Path(args.media_dir), args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

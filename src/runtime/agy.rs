@@ -828,8 +828,19 @@ impl AgyRunner {
             }
         } else {
             cmd.arg("--disable-slash-commands");
+            let tools = self.cfg.runtime_tool_paths();
+            cmd.env("MADOKA_HTMLSCOPE_BIN", &tools.htmlscope_bin);
+            let turn_start_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            cmd.env("MADOKA_GUEST_TURN_START", turn_start_secs.to_string());
+            if let Some(guest_brain) = self.cfg.guest_brain_dir() {
+                cmd.env("MADOKA_GUEST_BRAIN_DIR", guest_brain);
+            } else {
+                cmd.env_remove("MADOKA_GUEST_BRAIN_DIR");
+            }
             if let Some(dir) = media_dir {
-                let tools = self.cfg.runtime_tool_paths();
                 cmd.arg("--settings")
                     .arg(build_guest_scoped_settings(dir, guest_scope, repo_ids, &tools));
                 cmd.env("MADOKA_GUEST_MEDIA_DIR", dir);
@@ -1287,8 +1298,9 @@ pub fn build_guest_scoped_settings(
         }
     }
 
-    let mut deny = vec!["write_file(*)"];
+    let mut deny: Vec<&str> = Vec::new();
     let mut has_allowed_commands = false;
+    let mut has_scoped_html_work = false;
     if let Some(s) = scope {
         let qqscope_str = tools.qqscope_bin.to_string_lossy();
         let bin_re = escape_regex_literal(&qqscope_str);
@@ -1312,7 +1324,60 @@ pub fn build_guest_scoped_settings(
             "command(regex:^{bili_bin_re} --media-dir {dir_re} (video|audio|search|user|user-videos|hot|rank)( [^\\r\\n;|&`$><\\\\()]*)?$)"
         );
         allow.push(serde_json::Value::String(bili_rule));
+
+        let htmlscope_str = tools.htmlscope_bin.to_string_lossy();
+        let html_bin_re = escape_regex_literal(&htmlscope_str);
+        let html_rule = format!(
+            "command(regex:^{html_bin_re} --media-dir {dir_re} render( [^\\r\\n;|&`$><\\\\()]*)?$)"
+        );
+        allow.push(serde_json::Value::String(html_rule));
+
+        let work_dir = media_dir.join("work");
+        let work_str = work_dir.to_string_lossy();
+        allow.push(serde_json::Value::String(format!("write_file({work_str})")));
+        allow.push(serde_json::Value::String(format!("edit_file({work_str})")));
+        if work_str.starts_with("/tmp/") {
+            allow.push(serde_json::Value::String(format!("write_file(/private{work_str})")));
+            allow.push(serde_json::Value::String(format!("edit_file(/private{work_str})")));
+        }
+        if let Ok(canon_work) = std::fs::canonicalize(&work_dir) {
+            let cw_str = canon_work.to_string_lossy();
+            let w_entry = format!("write_file({cw_str})");
+            if !allow.iter().any(|v| v.as_str() == Some(w_entry.as_str())) {
+                allow.push(serde_json::Value::String(w_entry));
+            }
+            let e_entry = format!("edit_file({cw_str})");
+            if !allow.iter().any(|v| v.as_str() == Some(e_entry.as_str())) {
+                allow.push(serde_json::Value::String(e_entry));
+            }
+        }
         has_allowed_commands = true;
+        has_scoped_html_work = true;
+    }
+    if !has_scoped_html_work {
+        deny.push("write_file(*)");
+        deny.push("edit_file(*)");
+    } else {
+        deny.extend([
+            "write_file(/Users)",
+            "write_file(/etc)",
+            "write_file(/private/etc)",
+            "write_file(/var)",
+            "write_file(/private/var)",
+            "write_file(/Volumes)",
+            "write_file(/opt)",
+            "write_file(/Library)",
+            "write_file(/System)",
+            "edit_file(/Users)",
+            "edit_file(/etc)",
+            "edit_file(/private/etc)",
+            "edit_file(/var)",
+            "edit_file(/private/var)",
+            "edit_file(/Volumes)",
+            "edit_file(/opt)",
+            "edit_file(/Library)",
+            "edit_file(/System)",
+        ]);
     }
     for repo_id in repo_ids {
         let reposcope_str = tools.reposcope_bin.to_string_lossy();
@@ -1606,6 +1671,7 @@ mod tests {
             reposcope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/reposcope"),
             webscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/webscope"),
             biliscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/biliscope"),
+            htmlscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/htmlscope"),
             net_recover_bin: std::path::PathBuf::from("/opt/madoka/scripts/runtime/agy-net-recover.py"),
         }
     }
@@ -1719,7 +1785,11 @@ mod tests {
         assert!(allow.contains(&expected_web_rule), "allow rules were: {allow:?}");
         let expected_bili_rule = "command(regex:^/opt/madoka/scripts/core/biliscope --media-dir /tmp/madoka-media/turn-99 (video|audio|search|user|user-videos|hot|rank)( [^\\r\\n;|&`$><\\\\()]*)?$)";
         assert!(allow.contains(&expected_bili_rule), "allow rules were: {allow:?}");
+        let expected_html_rule = "command(regex:^/opt/madoka/scripts/core/htmlscope --media-dir /tmp/madoka-media/turn-99 render( [^\\r\\n;|&`$><\\\\()]*)?$)";
+        assert!(allow.contains(&expected_html_rule), "allow rules were: {allow:?}");
         assert!(allow.contains(&"read_file(/tmp/madoka-media/turn-99)"));
+        assert!(allow.contains(&"write_file(/tmp/madoka-media/turn-99/work)"));
+        assert!(allow.contains(&"edit_file(/tmp/madoka-media/turn-99/work)"));
         assert!(!allow.iter().any(|s| s.contains("reposcope")));
 
         let deny: Vec<&str> = v["permissions"]["deny"]
@@ -1729,7 +1799,9 @@ mod tests {
             .filter_map(|x| x.as_str())
             .collect();
         assert!(!deny.contains(&"command(*)"));
-        assert!(deny.contains(&"write_file(*)"));
+        assert!(!deny.contains(&"write_file(*)"));
+        assert!(deny.contains(&"write_file(/Users)"));
+        assert!(deny.contains(&"edit_file(/Users)"));
         assert!(deny.contains(&"mcp(*)"));
         assert!(deny.contains(&"execute_url(*)"));
         assert!(deny.contains(&"download_url(*)"));
@@ -1763,7 +1835,7 @@ mod tests {
             .iter()
             .filter_map(|x| x.as_str())
             .collect();
-        assert!(deny.contains(&"write_file(*)"));
+        assert!(deny.contains(&"write_file(/Users)"));
         assert!(deny.contains(&"read_file(/Users)"));
     }
 

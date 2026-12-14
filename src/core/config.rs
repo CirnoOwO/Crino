@@ -1421,6 +1421,10 @@ impl AppConfig {
         self.scripts_dir.join("core/biliscope")
     }
 
+    pub fn htmlscope_bin(&self) -> PathBuf {
+        self.scripts_dir.join("core/htmlscope")
+    }
+
     pub fn progress_bin(&self) -> PathBuf {
         self.scripts_dir.join("core/madoka-progress")
     }
@@ -1461,12 +1465,19 @@ impl AppConfig {
         ]
     }
 
+    pub fn guest_brain_dir(&self) -> Option<PathBuf> {
+        self.guest_home
+            .as_ref()
+            .map(|h| h.join(".gemini/antigravity-cli/brain"))
+    }
+
     pub fn runtime_tool_paths(&self) -> RuntimeToolPaths {
         RuntimeToolPaths {
             qqscope_bin: self.qqscope_bin(),
             reposcope_bin: self.reposcope_bin(),
             webscope_bin: self.webscope_bin(),
             biliscope_bin: self.biliscope_bin(),
+            htmlscope_bin: self.htmlscope_bin(),
             net_recover_bin: self.agy_net_recover_bin(),
         }
     }

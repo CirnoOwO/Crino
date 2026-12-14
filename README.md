@@ -17,7 +17,7 @@ Madoka bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API*
   - Personal skills live in **`~/.agents/skills`** — never inside this git repository.
   - All local configs and runtime state (`madoka.toml`, `kovi.conf.toml`, `kovi.plugin.toml`, `data/`, `guest_home/`, `bin/`, `target/`) are gitignored.
 - **Defense-in-Depth Guest Sandbox**:
-  - Guests run inside an isolated `empty_cwd` + `guest_home` with regex-restricted tool allowlists, a `PreToolUse` guard hook (`guest-pretool-guard.py`), SSRF-hardened `webscope`, scoped `qqscope` / `reposcope` / `biliscope`, and an offline `--network=none` Docker document sandbox (`docker/doc-sandbox/`).
+  - Guests run inside an isolated `empty_cwd` + `guest_home` with regex-restricted tool allowlists, a `PreToolUse` guard hook (`guest-pretool-guard.py`), SSRF-hardened `webscope`, scoped `qqscope` / `reposcope` / `biliscope` / `htmlscope`, and offline `--network=none` Docker sandboxes for document/audio verification (`docker/doc-sandbox/`) and HTML-to-PNG rendering (`docker/html-sandbox/`).
 - **Natural Chat UX**:
   - Typing-aware message coalescing (waits while the user is still typing instead of splitting multi-bubble messages).
   - Multi-bubble output (`[[split]]`), sticker resolution (`[sticker:ID]`), silent ignore (`[[noreply]]`), and recursive merged-forward / GIF / video storyboard inspection.
@@ -52,10 +52,12 @@ madoka/
 ├── scripts/
 │   ├── channels/qq/            # qq.py (qqcli), qqscope, stickers.py, test_qq.py
 │   ├── channels/telegram/      # tg_access.py (dynamic whitelist CLI)
-│   ├── core/                   # guest-pretool-guard.py, reposcope, webscope,
-│   │                           # biliscope, doc_sandbox.py, madoka-bg, reincarnate.sh
+│   ├── core/                   # guest-pretool-guard.py, reposcope, webscope, biliscope,
+│   │                           # htmlscope, doc_sandbox.py, html_sandbox.py, madoka-bg, reincarnate.sh
 │   └── runtime/                # agy-net-recover.py
-├── docker/doc-sandbox/         # Isolated offline document extraction container
+├── docker/
+│   ├── doc-sandbox/            # Isolated offline document/audio validation container
+│   └── html-sandbox/           # Isolated offline Chromium HTML-to-PNG rendering container
 ├── examples/                   # Generic SOUL.md / SOUL_LIGHT.md / people.md starters
 ├── docs/ARCHITECTURE.md        # Detailed architecture & extension guide
 ├── madoka.example.toml         # Main configuration template
@@ -124,10 +126,11 @@ Register the guest `PreToolUse` hook inside `guest_home/.gemini/config/hooks.jso
 }
 ```
 
-### 3. (Optional) Build the Offline Document Sandbox Image
+### 3. (Optional) Build the Offline Sandbox Images
 
 ```bash
-docker build -t madoka-doc-sandbox:latest docker/doc-sandbox
+docker build -t madoka-doc-sandbox:v1 docker/doc-sandbox
+docker build -t madoka-html-sandbox:v1 docker/html-sandbox
 ```
 
 ### 4. Verify & Run
@@ -145,6 +148,8 @@ python3 scripts/core/biliscope --self-test
 python3 scripts/core/extract_media_frames.py --self-test
 python3 scripts/core/secret-guard.py --self-test
 python3 scripts/core/doc_sandbox.py --self-test
+python3 scripts/core/html_sandbox.py --self-test
+python3 scripts/core/htmlscope --self-test
 
 # Build release binary and validate configuration
 cargo build --release

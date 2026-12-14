@@ -142,6 +142,8 @@ python3 scripts/channels/qq/qqscope --self-test
 python3 scripts/channels/telegram/tg_access.py --self-test
 python3 scripts/core/webscope --self-test
 python3 scripts/core/biliscope --self-test
+python3 scripts/core/extract_media_frames.py --self-test
+python3 scripts/core/secret-guard.py --self-test
 python3 scripts/core/doc_sandbox.py --self-test
 
 # 编译 release 二进制并校验配置
@@ -170,9 +172,20 @@ bot_token = "123456789:AAH..." # 或设置环境变量 TELEGRAM_BOT_TOKEN
 owner_ids = [123456789]        # 你的 Telegram 数字用户 ID
 notify_owner_on_qq = true      # 同时配置了 QQ 时，新白名单申请会同步通知 owner_qq
 debounce_ms = 1500
+streaming = true               # 随 token 输出实时编辑消息（支持 agy / OpenAI / Claude）
+stream_edit_interval_ms = 700
 ```
 
 管理员可在 Telegram 中直接发送 `/pending`、`/whitelist`、`/allow <ID>`、`/deny <ID>`、`/revoke <ID>` 实时审核，也可通过 `scripts/channels/telegram/tg_access.py` 从命令行热更新（无需重启）。
+
+### 跨平台支持（Linux / macOS / Windows）
+
+所有辅助脚本与服务编排均已移除对 macOS 专属工具的硬依赖，可跨平台运行：
+
+- **安全升级与回滚（`scripts/core/reincarnate.sh`）**：自动识别 `launchd`（macOS）、`systemd` 用户/系统服务（Linux，`MADOKA_SYSTEMD_UNIT=madoka.service`），或自动回退到通用 `pidfile` 管理（`madoka.pid`，适用于精简 Linux / BSD / WSL / 容器），不强依赖 `jq` 或 BSD `stat`/`lsof`。
+- **独立后台作业（`scripts/core/madoka-bg`）**：自动选择 `launchd`（macOS）、`systemd-run --user`（Linux）或分离式子进程（通用 POSIX / Windows）。
+- **媒体抽帧与表情包（`scripts/core/extract_media_frames.py`、`scripts/channels/qq/stickers.py`）**：在 macOS 上优先使用原生 Swift/`sips`，在 Linux 和 Windows 上自动回退到跨平台 Pillow / `ffmpeg`+`ffprobe` / ImageMagick。
+- **文件锁与 Docker 沙箱（`scripts/core/madoka-lock`、`scripts/core/doc_sandbox.py`）**：同时支持 POSIX `fcntl.flock` 与 Windows `msvcrt.locking`，并自动探测 Colima、OrbStack、Rancher Desktop、Docker Desktop、Linux rootless/root `/var/run/docker.sock` 以及 Windows 命名管道。
 
 将第三层切换为 **Claude API** 或 **OpenAI / 兼容 API**：
 

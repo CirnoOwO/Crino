@@ -695,14 +695,8 @@ if [ "$RESTART_OK" -eq 1 ]; then
   if [ "$ACTION" = "rollback" ]; then
     send_notify "退回上一条时间线啦，这边没事的"
   else
-    SUCCESS_MSG="我回来了
+    send_notify "我回来了
 这一次，会是我期许的轮回吗"
-    if [ -n "$GIT_REPORT" ]; then
-      SUCCESS_MSG="${SUCCESS_MSG}
-
-${GIT_REPORT}"
-    fi
-    send_notify "$SUCCESS_MSG"
   fi
 
   if [ -n "$RESUME_PROMPT" ]; then

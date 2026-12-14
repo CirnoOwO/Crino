@@ -704,6 +704,108 @@ class TestQQCli(unittest.TestCase):
         self.assertIn("evil.exe", err.getvalue())
         self.assertIn("huge.pdf", err.getvalue())
 
+    def test_cmd_download_sandbox_audio_and_max_audios_cap(self):
+        import io
+        import json
+        parser = qq.build_parser()
+        out_dir = os.path.join(self.tmpdir.name, "dl-audio")
+
+        def fake_api_post(endpoint, payload=None):
+            if endpoint == "/get_msg":
+                return {
+                    "data": {
+                        "message_id": 777002,
+                        "message": [
+                            {
+                                "type": "file",
+                                "data": {
+                                    "name": "track1.mp3",
+                                    "file_size": 4096,
+                                    "url": "https://example.com/track1.mp3",
+                                },
+                            },
+                            {
+                                "type": "file",
+                                "data": {
+                                    "name": "track2.m4a",
+                                    "file_size": 4096,
+                                    "url": "https://example.com/track2.m4a",
+                                },
+                            },
+                        ],
+                    }
+                }
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        def fake_stream(opener, req, dest, timeout=60.0, max_bytes=0):
+            with open(dest, "wb") as fw:
+                fw.write(b"ID3\x03\x00\x00\x00\x00\x00\x00fake")
+            return 14
+
+        class FakeAudioSandbox:
+            @staticmethod
+            def classify_extension(name):
+                if name.endswith(".mp3"):
+                    return True, ".mp3", "audio"
+                if name.endswith(".m4a"):
+                    return True, ".m4a", "audio"
+                return False, "", "unsupported"
+
+            @staticmethod
+            def sanitize_stem(name, fallback="document"):
+                return os.path.splitext(name)[0]
+
+            @staticmethod
+            def inspect_and_extract(raw_path, out_d, fname, **kwargs):
+                os.unlink(raw_path)
+                ext = os.path.splitext(fname)[1].lower()
+                audio_p = os.path.join(out_d, os.path.basename(fname))
+                with open(audio_p, "wb") as fw:
+                    fw.write(b"validated audio")
+                return {
+                    "ok": True,
+                    "kind": "audio",
+                    "format": ext.lstrip("."),
+                    "duration_secs": 236.4,
+                    "path": audio_p,
+                    "bytes": 15,
+                    "warnings": [],
+                }
+
+        args = parser.parse_args(
+            [
+                "download",
+                "--out",
+                out_dir,
+                "--visual-only",
+                "--sandbox-files",
+                "--max-docs",
+                "5",
+                "--max-audios",
+                "1",
+                "--json",
+                "777002",
+            ]
+        )
+        buf = io.StringIO()
+        err = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), \
+             patch.object(qq, "_stream_download_with_limit", side_effect=fake_stream), \
+             patch.object(qq, "_load_doc_sandbox", return_value=FakeAudioSandbox), \
+             patch("sys.stdout", buf), \
+             patch("sys.stderr", err):
+            qq.cmd_download(args)
+
+        got = json.loads(buf.getvalue())
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["type"], "file_audio")
+        self.assertTrue(got[0]["sandboxed"])
+        self.assertEqual(got[0]["file_name"], "track1.mp3")
+        self.assertEqual(got[0]["format"], "mp3")
+        self.assertEqual(got[0]["duration_secs"], 236.4)
+        self.assertTrue(os.path.isfile(got[0]["path"]))
+        self.assertIn("track2.m4a", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

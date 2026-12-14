@@ -2148,6 +2148,7 @@ def cmd_download(args: argparse.Namespace) -> None:
     max_video_bytes = max(0, int(getattr(args, "max_video_bytes", DEFAULT_MAX_VIDEO_BYTES)))
     max_docs = max(0, int(getattr(args, "max_docs", 0)))
     max_doc_bytes = max(1, int(getattr(args, "max_doc_bytes", DEFAULT_MAX_GROUP_FILE_BYTES)))
+    max_audios = int(getattr(args, "max_audios", -1))
     video_frames = max(1, min(12, int(getattr(args, "video_frames", 9))))
 
     conn = open_cache_db()
@@ -2170,6 +2171,7 @@ def cmd_download(args: argparse.Namespace) -> None:
         downloaded: List[Dict[str, Any]] = []
         videos_done = 0
         docs_done = 0
+        audios_done = 0
         # QQ media CDNs (multimedia.nt.qq.com.cn / qpic.cn) are domestic; bypass HTTP(S)_PROXY
         # so large original images/videos are not throttled through an overseas proxy node.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -2192,10 +2194,15 @@ def cmd_download(args: argparse.Namespace) -> None:
                 fname = str(sdata.get("name") or sdata.get("file") or "").strip()
                 fname = os.path.basename(fname) if fname else f"file_{idx}"
                 sandbox = _load_doc_sandbox()
-                supported, ext, _cat = sandbox.classify_extension(fname)
+                supported, ext, cat = sandbox.classify_extension(fname)
                 if not supported:
                     sys.stderr.write(
-                        f"跳过不支持安全解析的文件 #{idx} ({fname}，支持 PDF / Office 文档 / 常见纯文本代码 / 常见图片)\n"
+                        f"跳过不支持安全解析的文件 #{idx} ({fname}，支持 PDF / Office 文档 / 常见纯文本代码 / 常见图片 / 常见音频)\n"
+                    )
+                    continue
+                if cat == "audio" and max_audios >= 0 and audios_done >= max_audios:
+                    sys.stderr.write(
+                        f"跳过超出本轮音频上限的附件 #{idx} ({fname}，最多 {max_audios} 个音频)\n"
                     )
                     continue
                 declared_size = 0
@@ -2263,6 +2270,20 @@ def cmd_download(args: argparse.Namespace) -> None:
                         "sandboxed": True,
                         "warnings": res.get("warnings") or [],
                     }
+                elif res.get("kind") == "audio" and res.get("path"):
+                    item = {
+                        "type": "file_audio",
+                        "file_name": fname,
+                        "kind": "audio",
+                        "format": str(res.get("format") or ext.lstrip(".")),
+                        "duration_secs": res.get("duration_secs"),
+                        "path": res["path"],
+                        "bytes": int(res.get("bytes") or 0),
+                        "downloaded_bytes": written,
+                        "sandboxed": True,
+                        "warnings": res.get("warnings") or [],
+                    }
+                    audios_done += 1
                 else:
                     item = {
                         "type": "file",
@@ -2387,6 +2408,14 @@ def cmd_download(args: argparse.Namespace) -> None:
         elif item.get("type") == "file_image" and item.get("path"):
             fname = item.get("file_name") or "图片文件"
             print(f"file_image | {item['path']} (文档图片「{fname}」，已通过安全魔数校验，直接 read_file 查看即可)")
+        elif item.get("type") == "file_audio" and item.get("path"):
+            fname = item.get("file_name") or "音频文件"
+            fmt = item.get("format") or "audio"
+            dur = item.get("duration_secs")
+            dur_str = f"，时长约{_fmt_audio_duration(dur)}" if dur else ""
+            print(
+                f"file_audio | {item['path']} (音频文件「{fname}」，格式={fmt}{dur_str}，已通过隔离沙箱安全校验，直接 read_file 收听即可)"
+            )
         else:
             print(f"{item['type']} | {item['path']}")
 
@@ -2407,6 +2436,20 @@ def _human_bytes(n: int) -> str:
             return f"{int(val)} B" if unit == "B" else f"{val:.2f} {unit}"
         val /= 1024.0
     return f"{n} B"
+
+
+def _fmt_audio_duration(secs: Any) -> str:
+    try:
+        val = float(secs)
+    except (TypeError, ValueError):
+        return ""
+    if val <= 0:
+        return ""
+    total = int(round(val))
+    mins, rem = divmod(total, 60)
+    if mins > 0:
+        return f"{mins}分{rem:02d}秒"
+    return f"{val:.1f}秒"
 
 
 def _normalize_group_file(
@@ -2722,7 +2765,7 @@ def cmd_file_get(args: argparse.Namespace) -> None:
         )
     if use_sandbox and not matched["supported"]:
         raise ValueError(
-            f"群文件 {fname} 格式（{matched['ext'] or '无扩展名'}）不在安全可读白名单内（支持 PDF / Office 文档 docx·xlsx·pptx·doc·rtf·odt·epub / 常见文本与代码 / 常见图片）"
+            f"群文件 {fname} 格式（{matched['ext'] or '无扩展名'}）不在安全可读白名单内（支持 PDF / Office 文档 docx·xlsx·pptx·doc·rtf·odt·epub / 常见文本与代码 / 常见图片 / 常见音频 mp3·m4a·wav·ogg·flac·aac·opus）"
         )
 
     url_res = api_post(
@@ -2771,6 +2814,14 @@ def cmd_file_get(args: argparse.Namespace) -> None:
             return
         if res.get("kind") == "image" and res.get("path"):
             print(f"{res['path']} (群文件图片，已通过魔数安全校验，对话结束后自动删除，请用 read_file 查看)")
+            return
+        if res.get("kind") == "audio" and res.get("path"):
+            fmt = res.get("format") or "audio"
+            dur = _fmt_audio_duration(res.get("duration_secs"))
+            dur_part = f"，时长约{dur}" if dur else ""
+            print(
+                f"{res['path']} (群文件音频「{matched['display_path']}」，格式={fmt}{dur_part}，已通过隔离沙箱安全校验，对话结束后自动删除，请用 read_file 直接收听)"
+            )
             return
         if res.get("text_path"):
             meta = f"格式={res.get('kind')}，约{res.get('chars', 0)}字"
@@ -3116,6 +3167,7 @@ def build_parser() -> argparse.ArgumentParser:
     pdl.add_argument("--max-video-bytes", type=int, default=DEFAULT_MAX_VIDEO_BYTES, help="Max single video download size in bytes")
     pdl.add_argument("--max-docs", type=int, default=0, help="Max document/file segments to sandbox-extract (0 = unlimited)")
     pdl.add_argument("--max-doc-bytes", type=int, default=DEFAULT_MAX_GROUP_FILE_BYTES, help="Max single document/file download size in bytes")
+    pdl.add_argument("--max-audios", type=int, default=-1, help="Max sandboxed audio file segments to download (-1 = unlimited, 0 = disallow)")
     pdl.add_argument("--video-frames", type=int, default=9, help="Max sampled frames per video grid (1..12, default 9)")
     pdl.add_argument("--json", action="store_true")
     pdl.set_defaults(func=cmd_download)

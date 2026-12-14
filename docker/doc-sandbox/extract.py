@@ -24,6 +24,7 @@ import defusedxml.ElementTree as SafeET
 from charset_normalizer import from_bytes as charset_from_bytes
 
 MAX_INPUT_BYTES = 20 * 1024 * 1024  # 20 MiB hard cap
+MAX_AUDIO_DURATION_SECS = 1200.0  # 20 minutes hard cap
 MAX_OUTPUT_CHARS = 300_000
 MAX_PDF_PAGES = 200
 MAX_ZIP_ENTRIES = 2000
@@ -42,6 +43,7 @@ TEXT_EXTS = {
 }
 OOXML_EXTS = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac", ".opus"}
 
 EXEC_MAGICS = (
     b"\x7fELF",            # Linux ELF
@@ -504,6 +506,335 @@ def _validate_image(data: bytes, ext: str) -> Dict[str, Any]:
     }
 
 
+_MP3_BITRATES_V1_L3 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+_MP3_BITRATES_V2_L3 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+_MP3_BITRATES_V1_L2 = (0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0)
+_MP3_BITRATES_V1_L1 = (0, 32, 64, 96, 128, 160, 192, 224, 256, 320, 352, 384, 416, 448, 0, 0)
+_MP3_BITRATES_V2_L1 = (0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0)
+_MP3_SAMPLERATES = {
+    3: (44100, 48000, 32000),  # MPEG 1
+    2: (22050, 24000, 16000),  # MPEG 2
+    0: (11025, 12000, 8000),   # MPEG 2.5
+}
+_ADTS_SAMPLERATES = (
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350
+)
+
+
+def _skip_id3v2(data: bytes) -> int:
+    if len(data) < 10 or data[:3] != b"ID3":
+        return 0
+    if data[3] == 0xFF or data[4] == 0xFF:
+        return 0
+    b6, b7, b8, b9 = data[6], data[7], data[8], data[9]
+    if (b6 | b7 | b8 | b9) & 0x80:
+        return 0
+    tag_size = (b6 << 21) | (b7 << 14) | (b8 << 7) | b9
+    footer = 10 if (data[5] & 0x10) else 0
+    return min(len(data), 10 + tag_size + footer)
+
+
+def _parse_mp3_frame_header(data: bytes, pos: int) -> Tuple[int, int, int, int, int, int] | None:
+    if pos + 4 > len(data):
+        return None
+    b0, b1, b2, b3 = data[pos], data[pos + 1], data[pos + 2], data[pos + 3]
+    if b0 != 0xFF or (b1 & 0xE0) != 0xE0:
+        return None
+    ver = (b1 >> 3) & 0x03
+    layer = (b1 >> 1) & 0x03
+    br_idx = (b2 >> 4) & 0x0F
+    sr_idx = (b2 >> 2) & 0x03
+    pad = (b2 >> 1) & 0x01
+    ch_mode = (b3 >> 6) & 0x03
+    if ver == 1 or layer == 0 or br_idx in (0, 15) or sr_idx == 3:
+        return None
+    sr = _MP3_SAMPLERATES[ver][sr_idx]
+    if ver == 3:
+        if layer == 1:
+            kbps = _MP3_BITRATES_V1_L3[br_idx]
+            spf = 1152
+            fsize = (144000 * kbps) // sr + pad
+        elif layer == 2:
+            kbps = _MP3_BITRATES_V1_L2[br_idx]
+            spf = 1152
+            fsize = (144000 * kbps) // sr + pad
+        else:
+            kbps = _MP3_BITRATES_V1_L1[br_idx]
+            spf = 384
+            fsize = ((12000 * kbps) // sr + pad) * 4
+    else:
+        if layer == 1:
+            kbps = _MP3_BITRATES_V2_L3[br_idx]
+            spf = 576
+            fsize = (72000 * kbps) // sr + pad
+        elif layer == 2:
+            kbps = _MP3_BITRATES_V2_L3[br_idx]
+            spf = 1152
+            fsize = (144000 * kbps) // sr + pad
+        else:
+            kbps = _MP3_BITRATES_V2_L1[br_idx]
+            spf = 384
+            fsize = ((12000 * kbps) // sr + pad) * 4
+    if kbps <= 0 or fsize < 24:
+        return None
+    return ver, layer, kbps, sr, spf, fsize + (ch_mode * 0)
+
+
+def _validate_mp3(data: bytes) -> Tuple[str, float | None]:
+    has_id3 = data.startswith(b"ID3")
+    start = _skip_id3v2(data) if has_id3 else 0
+    scan_end = min(len(data) - 4, start + 16384)
+    found_pos = -1
+    found_hdr = None
+    pos = start
+    while pos <= scan_end:
+        if data[pos] == 0xFF and (data[pos + 1] & 0xE0) == 0xE0:
+            hdr = _parse_mp3_frame_header(data, pos)
+            if hdr is not None:
+                _, _, _, _, _, fsize = hdr
+                nxt = pos + fsize
+                if nxt + 4 <= len(data):
+                    if _parse_mp3_frame_header(data, nxt) is not None:
+                        found_pos = pos
+                        found_hdr = hdr
+                        break
+                elif has_id3 or pos == start:
+                    found_pos = pos
+                    found_hdr = hdr
+                    break
+        pos += 1
+    if found_hdr is None:
+        raise ValueError("音频校验失败：未检测到有效的 MP3 帧头")
+
+    ver, layer, kbps, sr, spf, fsize = found_hdr
+    ch_mode = (data[found_pos + 3] >> 6) & 0x03
+    duration: float | None = None
+
+    # Check Xing / Info VBR header
+    if layer == 1:
+        if ver == 3:
+            side_info = 17 if ch_mode == 3 else 32
+        else:
+            side_info = 9 if ch_mode == 3 else 17
+        xing_off = found_pos + 4 + side_info
+        if xing_off + 12 <= len(data) and data[xing_off : xing_off + 4] in (b"Xing", b"Info"):
+            flags = int.from_bytes(data[xing_off + 4 : xing_off + 8], "big")
+            if flags & 0x1:
+                frames = int.from_bytes(data[xing_off + 8 : xing_off + 12], "big")
+                if frames > 0:
+                    duration = (frames * spf) / float(sr)
+        elif found_pos + 36 + 18 <= len(data) and data[found_pos + 36 : found_pos + 40] == b"VBRI":
+            frames = int.from_bytes(data[found_pos + 50 : found_pos + 54], "big")
+            if frames > 0:
+                duration = (frames * spf) / float(sr)
+
+    if duration is None:
+        audio_bytes = max(0, len(data) - found_pos)
+        if len(data) >= 128 and data[-128:-125] == b"TAG":
+            audio_bytes = max(0, audio_bytes - 128)
+        if audio_bytes > 0 and kbps > 0:
+            duration = (audio_bytes * 8.0) / (kbps * 1000.0)
+    return "mp3", duration
+
+
+def _validate_wav(data: bytes) -> Tuple[str, float | None]:
+    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("音频校验失败：不是有效的 WAV 文件")
+    byte_rate = 0
+    data_size = 0
+    pos = 12
+    chunks = 0
+    while pos + 8 <= len(data) and chunks < 128:
+        chunks += 1
+        cid = data[pos : pos + 4]
+        csize = int.from_bytes(data[pos + 4 : pos + 8], "little")
+        payload_start = pos + 8
+        if cid == b"fmt " and csize >= 16 and payload_start + 16 <= len(data):
+            byte_rate = int.from_bytes(data[payload_start + 8 : payload_start + 12], "little")
+        elif cid == b"data":
+            data_size = csize
+        step = csize + (csize & 1)
+        if step < 0:
+            break
+        pos = payload_start + step
+    if byte_rate <= 0:
+        raise ValueError("音频校验失败：WAV 缺少有效的 fmt 头信息")
+    duration = (data_size / float(byte_rate)) if data_size > 0 else None
+    return "wav", duration
+
+
+def _validate_flac(data: bytes) -> Tuple[str, float | None]:
+    if len(data) < 42 or data[:4] != b"fLaC":
+        raise ValueError("音频校验失败：不是有效的 FLAC 文件")
+    block_type = data[4] & 0x7F
+    block_len = int.from_bytes(data[5:8], "big")
+    if block_type != 0 or block_len < 34 or 8 + 18 > len(data):
+        raise ValueError("音频校验失败：FLAC 缺少 STREAMINFO 元数据块")
+    raw_info = data[8 + 10 : 8 + 18]
+    val = int.from_bytes(raw_info, "big")
+    sample_rate = (val >> 44) & 0xFFFFF
+    total_samples = val & 0xFFFFFFFFF
+    if sample_rate <= 0:
+        raise ValueError("音频校验失败：FLAC 采样率无效")
+    duration = (total_samples / float(sample_rate)) if total_samples > 0 else None
+    return "flac", duration
+
+
+def _validate_ogg(data: bytes, ext: str) -> Tuple[str, float | None]:
+    if len(data) < 36 or data[:4] != b"OggS":
+        raise ValueError(f"音频校验失败：不是有效的 Ogg/Opus 文件（{ext}）")
+    seg_count = data[26]
+    body_start = 27 + seg_count
+    if body_start + 8 > len(data):
+        raise ValueError("音频校验失败：Ogg 头部不完整")
+    header_payload = data[body_start : body_start + 64]
+    sample_rate = 0
+    pre_skip = 0
+    detected = "ogg"
+    if header_payload.startswith(b"OpusHead") and len(header_payload) >= 16:
+        detected = "opus"
+        sample_rate = 48000
+        pre_skip = int.from_bytes(header_payload[10:12], "little")
+    elif header_payload.startswith(b"\x01vorbis") and len(header_payload) >= 16:
+        detected = "ogg"
+        sample_rate = int.from_bytes(header_payload[12:16], "little")
+    elif header_payload.startswith(b"\x7fFLAC"):
+        detected = "ogg"
+    else:
+        raise ValueError("音频校验失败：Ogg 容器内不是受支持的 Vorbis/Opus/FLAC 音频流")
+
+    duration: float | None = None
+    if sample_rate > 0:
+        tail_start = max(0, len(data) - 65536)
+        last_page = data.rfind(b"OggS", tail_start)
+        if last_page >= 0 and last_page + 14 <= len(data):
+            granule = int.from_bytes(data[last_page + 6 : last_page + 14], "little", signed=True)
+            if granule > pre_skip:
+                duration = (granule - pre_skip) / float(sample_rate)
+    return detected, duration
+
+
+def _parse_mvhd_duration(data: bytes, start: int, end: int, depth: int = 0) -> float | None:
+    if depth > 4:
+        return None
+    pos = start
+    boxes = 0
+    while pos + 8 <= end and boxes < 256:
+        boxes += 1
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        btype = data[pos + 4 : pos + 8]
+        hdr_len = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            size = int.from_bytes(data[pos + 8 : pos + 16], "big")
+            hdr_len = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr_len or pos + size > end:
+            break
+        body_start = pos + hdr_len
+        body_end = pos + size
+        if btype == b"mvhd" and body_start + 20 <= body_end:
+            version = data[body_start]
+            if version == 0 and body_start + 20 <= body_end:
+                timescale = int.from_bytes(data[body_start + 12 : body_start + 16], "big")
+                dur = int.from_bytes(data[body_start + 16 : body_start + 20], "big")
+                if timescale > 0 and dur > 0:
+                    return dur / float(timescale)
+            elif version == 1 and body_start + 32 <= body_end:
+                timescale = int.from_bytes(data[body_start + 20 : body_start + 24], "big")
+                dur = int.from_bytes(data[body_start + 24 : body_start + 32], "big")
+                if timescale > 0 and dur > 0:
+                    return dur / float(timescale)
+        elif btype == b"moov":
+            found = _parse_mvhd_duration(data, body_start, body_end, depth + 1)
+            if found is not None:
+                return found
+        pos = body_end
+    return None
+
+
+def _validate_m4a(data: bytes) -> Tuple[str, float | None]:
+    if len(data) < 16 or data[4:8] != b"ftyp":
+        raise ValueError("音频校验失败：不是有效的 M4A/MP4 音频容器")
+    duration = _parse_mvhd_duration(data, 0, len(data))
+    return "m4a", duration
+
+
+def _validate_aac(data: bytes) -> Tuple[str, float | None]:
+    start = _skip_id3v2(data) if data.startswith(b"ID3") else 0
+    if start + 7 > len(data):
+        raise ValueError("音频校验失败：AAC 文件过短")
+    if data[start : start + 4] == b"ADIF":
+        return "aac", None
+    if data[start] != 0xFF or (data[start + 1] & 0xF6) != 0xF0:
+        raise ValueError("音频校验失败：不是有效的 AAC (ADTS/ADIF) 音频流")
+    sr_idx = (data[start + 2] >> 2) & 0x0F
+    if sr_idx >= len(_ADTS_SAMPLERATES):
+        raise ValueError("音频校验失败：AAC 采样率索引无效")
+    sr = _ADTS_SAMPLERATES[sr_idx]
+    pos = start
+    frames = 0
+    while pos + 7 <= len(data) and frames < 200000:
+        if data[pos] != 0xFF or (data[pos + 1] & 0xF6) != 0xF0:
+            break
+        flen = (
+            ((data[pos + 3] & 0x03) << 11)
+            | (data[pos + 4] << 3)
+            | ((data[pos + 5] >> 5) & 0x07)
+        )
+        if flen < 7 or pos + flen > len(data):
+            break
+        frames += 1
+        pos += flen
+    if frames == 0:
+        raise ValueError("音频校验失败：未解析到完整的 AAC 帧")
+    duration = (frames * 1024.0) / float(sr)
+    return "aac", duration
+
+
+def _validate_audio(data: bytes, ext: str) -> Dict[str, Any]:
+    for magic in EXEC_MAGICS:
+        if data.startswith(magic):
+            raise ValueError("文件头为可执行程序或压缩归档，已拒绝作为音频读取")
+    head_stripped = data[:64].lstrip().lower()
+    if head_stripped.startswith((b"%pdf-", b"pk\x03\x04", b"pk\x05\x06", b"<!doctype", b"<html", b"<script")):
+        raise ValueError("文件头与音频格式不符，已拒绝读取")
+
+    if ext == ".mp3":
+        detected, duration = _validate_mp3(data)
+    elif ext == ".wav":
+        detected, duration = _validate_wav(data)
+    elif ext == ".flac":
+        detected, duration = _validate_flac(data)
+    elif ext in (".ogg", ".opus"):
+        detected, duration = _validate_ogg(data, ext)
+    elif ext == ".m4a":
+        detected, duration = _validate_m4a(data)
+    elif ext == ".aac":
+        detected, duration = _validate_aac(data)
+    else:
+        raise ValueError(f"不支持的音频格式: {ext}")
+
+    if duration is not None and duration > MAX_AUDIO_DURATION_SECS:
+        mins = int(MAX_AUDIO_DURATION_SECS // 60)
+        raise ValueError(
+            f"音频时长约 {duration / 60.0:.1f} 分钟，超过单次安全收听上限（{mins} 分钟）"
+        )
+
+    return {
+        "ok": True,
+        "kind": "audio",
+        "format": detected,
+        "duration_secs": round(duration, 1) if duration is not None else None,
+        "warnings": [],
+        "truncated": False,
+        "chars": 0,
+        "text": "",
+    }
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="Sandboxed document extractor")
     p.add_argument("--ext", required=True, help="Lowercase extension including dot, e.g. .pdf")
@@ -537,6 +868,8 @@ def main() -> int:
             result = _extract_text(data, ext)
         elif ext in IMAGE_EXTS:
             result = _validate_image(data, ext)
+        elif ext in AUDIO_EXTS:
+            result = _validate_audio(data, ext)
         else:
             raise ValueError(f"不支持的文件格式: {ext or '(无扩展名)'}")
 

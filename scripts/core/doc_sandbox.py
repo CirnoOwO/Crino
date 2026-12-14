@@ -57,7 +57,8 @@ TEXT_EXTS = {
     ".r", ".m", ".swift", ".kt", ".rb", ".php", ".lua", ".vue", ".svelte",
 }
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
-SUPPORTED_EXTS = PDF_EXTS | OFFICE_EXTS | TEXT_EXTS | IMAGE_EXTS
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac", ".opus"}
+SUPPORTED_EXTS = PDF_EXTS | OFFICE_EXTS | TEXT_EXTS | IMAGE_EXTS | AUDIO_EXTS
 
 EXEC_MAGICS = (
     b"\x7fELF",
@@ -91,6 +92,8 @@ def classify_extension(filename: str) -> Tuple[bool, str, str]:
         return True, ext, "text"
     if ext in IMAGE_EXTS:
         return True, ext, "image"
+    if ext in AUDIO_EXTS:
+        return True, ext, "audio"
     return False, ext, "unsupported"
 
 
@@ -142,6 +145,33 @@ def _preflight_magic_check(path: str, ext: str, category: str) -> None:
         )
         if not ok:
             raise SandboxError(f"图片魔数校验失败（声明扩展名 {ext}）")
+    elif category == "audio":
+        for magic in EXEC_MAGICS:
+            if head.startswith(magic):
+                raise SandboxError("文件头为可执行程序或压缩归档，已拒绝作为音频读取")
+        if ext == ".wav":
+            ok = len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+        elif ext == ".flac":
+            ok = head.startswith(b"fLaC")
+        elif ext in (".ogg", ".opus"):
+            ok = head.startswith(b"OggS")
+        elif ext == ".m4a":
+            ok = len(head) >= 12 and head[4:8] == b"ftyp"
+        elif ext == ".aac":
+            ok = (
+                head.startswith((b"ID3", b"ADIF"))
+                or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xF6) == 0xF0)
+            )
+        elif ext == ".mp3":
+            ok = (
+                head.startswith(b"ID3")
+                or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+                or head.startswith(b"\x00\x00")
+            )
+        else:
+            ok = False
+        if not ok:
+            raise SandboxError(f"音频魔数校验失败（声明扩展名 {ext}）")
     elif category == "text":
         for magic in EXEC_MAGICS:
             if head.startswith(magic):
@@ -281,7 +311,7 @@ def inspect_and_extract(
         if delete_raw:
             _safe_unlink(raw_path)
         raise SandboxError(
-            f"不支持安全解析的文件格式：{ext or '(无扩展名)'}（支持 PDF / Office 文档 docx·xlsx·pptx·doc·rtf·odt·epub / 常见纯文本与代码 / 常见图片）"
+            f"不支持安全解析的文件格式：{ext or '(无扩展名)'}（支持 PDF / Office 文档 docx·xlsx·pptx·doc·rtf·odt·epub / 常见纯文本与代码 / 常见图片 / 常见音频 mp3·m4a·wav·ogg·flac·aac·opus）"
         )
 
     try:
@@ -310,6 +340,23 @@ def inspect_and_extract(
             "format": str(result.get("format") or ext.lstrip(".")),
             "path": final_img,
             "bytes": os.path.getsize(final_img),
+            "warnings": warnings,
+        }
+
+    if category == "audio":
+        final_audio = os.path.join(out_dir, f"{safe_stem}{ext}")
+        if os.path.realpath(raw_path) != os.path.realpath(final_audio):
+            shutil.move(raw_path, final_audio) if delete_raw else shutil.copy2(raw_path, final_audio)
+        if not os.path.realpath(final_audio).startswith(out_dir_real + os.sep):
+            raise SandboxError("输出路径越界")
+        os.chmod(final_audio, 0o444)
+        return {
+            "ok": True,
+            "kind": "audio",
+            "format": str(result.get("format") or ext.lstrip(".")),
+            "duration_secs": result.get("duration_secs"),
+            "path": final_audio,
+            "bytes": os.path.getsize(final_audio),
             "warnings": warnings,
         }
 
@@ -379,6 +426,8 @@ def run_self_test() -> int:
     assert classify_extension("大事记.docx") == (True, ".docx", "office")
     assert classify_extension("notes.md") == (True, ".md", "text")
     assert classify_extension("pic.png") == (True, ".png", "image")
+    assert classify_extension("song.MP3") == (True, ".mp3", "audio")
+    assert classify_extension("voice.m4a") == (True, ".m4a", "audio")
     for bad in ("setup.exe", "run.sh", "pkg.dmg", "archive.zip", "movie.mp4", "noext"):
         ok, _, _ = classify_extension(bad)
         assert not ok, f"Expected {bad} to be rejected"
@@ -416,6 +465,58 @@ def run_self_test() -> int:
         except SandboxError as e:
             assert "路径穿越" in str(e)
             assert not os.path.exists(evil_docx)
+
+        # 5. Fake executable renamed to .mp3 must be rejected & deleted
+        fake_mp3 = os.path.join(tmp, "fake.mp3")
+        with open(fake_mp3, "wb") as f:
+            f.write(b"\x7fELF\x02\x01\x01\x00fake elf binary")
+        try:
+            inspect_and_extract(fake_mp3, os.path.join(tmp, "out4"), "fake.mp3", delete_raw=True)
+            raise AssertionError("Expected fake ELF .mp3 to be rejected")
+        except SandboxError:
+            assert not os.path.exists(fake_mp3)
+
+        # 6. Valid minimal WAV passes container validation with exact duration
+        import struct
+        sample_rate = 8000
+        num_samples = 8000  # 1.0 sec
+        pcm = b"\x00\x00" * num_samples
+        wav_bytes = (
+            b"RIFF"
+            + struct.pack("<I", 36 + len(pcm))
+            + b"WAVEfmt "
+            + struct.pack("<IHHIIHH", 16, 1, 1, sample_rate, sample_rate * 2, 2, 16)
+            + b"data"
+            + struct.pack("<I", len(pcm))
+            + pcm
+        )
+        ok_wav = os.path.join(tmp, "tone.wav")
+        with open(ok_wav, "wb") as f:
+            f.write(wav_bytes)
+        res_wav = inspect_and_extract(ok_wav, os.path.join(tmp, "out5"), "tone.wav", delete_raw=True)
+        assert res_wav["ok"] and res_wav["kind"] == "audio" and res_wav["format"] == "wav"
+        assert res_wav["duration_secs"] == 1.0
+        assert os.path.isfile(res_wav["path"]) and not os.path.exists(ok_wav)
+
+        # 7. Over-duration WAV (>20 min) must be rejected inside container
+        long_wav_bytes = (
+            b"RIFF"
+            + struct.pack("<I", 36 + 16)
+            + b"WAVEfmt "
+            + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16)
+            + b"data"
+            + struct.pack("<I", 16000 * 1500)  # claims 25 min
+            + (b"\x00" * 16)
+        )
+        long_wav = os.path.join(tmp, "long.wav")
+        with open(long_wav, "wb") as f:
+            f.write(long_wav_bytes)
+        try:
+            inspect_and_extract(long_wav, os.path.join(tmp, "out6"), "long.wav", delete_raw=True)
+            raise AssertionError("Expected over-duration WAV to be rejected")
+        except SandboxError as e:
+            assert "上限" in str(e)
+            assert not os.path.exists(long_wav)
 
         print("doc_sandbox self-test OK")
         return 0
@@ -476,7 +577,9 @@ def main() -> int:
             print(f"EXTRACTED_TEXT: {res['text_path']} ({res.get('chars', 0)} chars)")
         if res.get("pdf_path"):
             print(f"SAFE_PDF: {res['pdf_path']}")
-        if res.get("path"):
+        if res.get("kind") == "audio" and res.get("path"):
+            print(f"SAFE_AUDIO: {res['path']} (format={res.get('format')}, duration={res.get('duration_secs')}s)")
+        elif res.get("path"):
             print(f"SAFE_IMAGE: {res['path']}")
     return 0
 

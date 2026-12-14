@@ -41,6 +41,7 @@ MAX_DOWNLOAD_IMAGES = 4
 MAX_DOWNLOAD_VIDEOS = 2
 MAX_GROUP_FILE_BYTES = 20 * 1024 * 1024
 MAX_GROUP_FILES_PER_TURN = 5
+MAX_AUDIO_FILES_PER_TURN = 2
 MAX_FORWARD_DEPTH = 3
 MAX_REACTIONS_PER_TURN = 3
 MAX_ESCALATIONS_PER_TURN = 1
@@ -497,6 +498,8 @@ def handle_download(
 
     used_docs = _load_gfile_turn_count(media_dir)
     rem_docs = max(0, MAX_GROUP_FILES_PER_TURN - used_docs)
+    used_audios = _load_audio_turn_count(media_dir)
+    rem_audios = max(0, MAX_AUDIO_FILES_PER_TURN - used_audios)
 
     dl_args: List[str] = [
         "download",
@@ -522,6 +525,8 @@ def handle_download(
                 str(rem_docs),
                 "--max-doc-bytes",
                 str(MAX_GROUP_FILE_BYTES),
+                "--max-audios",
+                str(rem_audios),
             ]
         )
     if scope_type == "group" and from_essence:
@@ -542,6 +547,7 @@ def handle_download(
     kept: List[Dict[str, Any]] = []
     visual_kept = 0
     docs_extracted = 0
+    audios_extracted = 0
     out_dir_real = os.path.realpath(out_dir)
     for item in items:
         if not isinstance(item, dict):
@@ -609,6 +615,39 @@ def handle_download(
             docs_extracted += 1
             continue
 
+        if stype == "file_audio" and item.get("sandboxed"):
+            if docs_extracted >= rem_docs or audios_extracted >= rem_audios or not path or not os.path.isfile(path):
+                if path and os.path.isfile(path) and os.path.realpath(path).startswith(out_dir_real + os.sep):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                continue
+            real_path = os.path.realpath(path)
+            if not real_path.startswith(out_dir_real + os.sep):
+                continue
+            fsize = os.path.getsize(real_path)
+            if fsize <= 0 or fsize > MAX_GROUP_FILE_BYTES:
+                try:
+                    os.unlink(real_path)
+                except OSError:
+                    pass
+                continue
+            os.chmod(real_path, 0o444)
+            kept.append(
+                {
+                    "type": "file_audio",
+                    "file_name": str(item.get("file_name") or "音频文件"),
+                    "format": str(item.get("format") or "audio"),
+                    "duration_secs": item.get("duration_secs"),
+                    "path": real_path,
+                    "bytes": fsize,
+                }
+            )
+            docs_extracted += 1
+            audios_extracted += 1
+            continue
+
         if stype == "video":
             frames_path = str(item.get("frames_path") or "")
             # Defensively remove raw video if it somehow still exists
@@ -671,6 +710,8 @@ def handle_download(
 
     if docs_extracted > 0:
         _save_gfile_turn_count(media_dir, used_docs + docs_extracted)
+    if audios_extracted > 0:
+        _save_audio_turn_count(media_dir, used_audios + audios_extracted)
 
     if args.json:
         print(json.dumps(kept, ensure_ascii=False, indent=2))
@@ -685,7 +726,7 @@ def handle_download(
             )
         else:
             print(
-                f"消息 #{args.message_id} 中没有可查看的图片、视频切片或安全文档（支持 <=35MB 图片、3 级以内视频切片及 <=20MB 常见文档）。"
+                f"消息 #{args.message_id} 中没有可查看的图片、视频切片、安全文档或音频（支持 <=35MB 图片、3 级以内视频切片、<=20MB 常见文档及 <=20MB/20分钟 常见音频）。"
             )
         return 0
     for item in kept:
@@ -709,6 +750,14 @@ def handle_download(
             fname = str(item.get("file_name") or "图片文件")
             print(
                 f"{item['path']} (文档图片「{fname}」，已通过安全魔数校验，本轮结束后自动删除，请调用 read_file 查看)"
+            )
+        elif item.get("type") == "file_audio":
+            fname = str(item.get("file_name") or "音频文件")
+            fmt = str(item.get("format") or "audio")
+            dur = _fmt_audio_duration(item.get("duration_secs"))
+            dur_part = f"，时长约{dur}" if dur else ""
+            print(
+                f"{item['path']} (音频文件「{fname}」，格式={fmt}{dur_part}，已通过隔离沙箱安全校验，本轮结束后自动删除，请调用 read_file 直接收听)"
             )
         elif item.get("type") == "video_frames" and item.get("frames_path"):
             dur = float(item.get("duration_secs") or 0.0)
@@ -747,6 +796,46 @@ def _save_gfile_turn_count(media_dir: str, count: int) -> None:
         os.chmod(state_path, 0o600)
     except OSError:
         pass
+
+
+def _audio_state_path(media_dir: str) -> str:
+    dl_root = os.path.join(media_dir, "dl")
+    os.makedirs(dl_root, mode=0o755, exist_ok=True)
+    return os.path.join(dl_root, ".audio_turn_state.json")
+
+
+def _load_audio_turn_count(media_dir: str) -> int:
+    state_path = os.path.join(media_dir, "dl", ".audio_turn_state.json")
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return max(0, _to_int(data.get("count")))
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return 0
+
+
+def _save_audio_turn_count(media_dir: str, count: int) -> None:
+    try:
+        state_path = _audio_state_path(media_dir)
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump({"count": count}, f)
+        os.chmod(state_path, 0o600)
+    except OSError:
+        pass
+
+
+def _fmt_audio_duration(secs: Any) -> str:
+    try:
+        val = float(secs)
+    except (TypeError, ValueError):
+        return ""
+    if val <= 0:
+        return ""
+    total = int(round(val))
+    mins, rem = divmod(total, 60)
+    if mins > 0:
+        return f"{mins}分{rem:02d}秒"
+    return f"{val:.1f}秒"
 
 
 def handle_files(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
@@ -860,6 +949,22 @@ def handle_file_get(
             return 1
         os.chmod(real_p, 0o444)
 
+    if res.get("kind") == "audio":
+        used_audios = _load_audio_turn_count(media_dir)
+        if used_audios >= MAX_AUDIO_FILES_PER_TURN:
+            p_audio = res.get("path")
+            if p_audio and os.path.isfile(str(p_audio)):
+                try:
+                    os.chmod(str(p_audio), 0o644)
+                    os.unlink(str(p_audio))
+                except OSError:
+                    pass
+            sys.stderr.write(
+                f"本轮音频收听次数已达上限（最多 {MAX_AUDIO_FILES_PER_TURN} 个音频），请分轮收听\n"
+            )
+            return 1
+        _save_audio_turn_count(media_dir, used_audios + 1)
+
     _save_gfile_turn_count(media_dir, used + 1)
 
     if args.json:
@@ -870,6 +975,14 @@ def handle_file_get(
     if res.get("kind") == "image" and res.get("path"):
         print(
             f"{res['path']} (群文件「{dpath}」图片，已通过安全魔数校验，本轮结束后自动删除，请调用 read_file 查看)"
+        )
+        return 0
+    if res.get("kind") == "audio" and res.get("path"):
+        fmt = str(res.get("format") or "audio")
+        dur = _fmt_audio_duration(res.get("duration_secs"))
+        dur_part = f"，时长约{dur}" if dur else ""
+        print(
+            f"{res['path']} (群文件「{dpath}」音频，格式={fmt}{dur_part}，已通过隔离沙箱安全校验，本轮结束后自动删除，请调用 read_file 直接收听)"
         )
         return 0
 
@@ -1529,6 +1642,10 @@ def run_self_test() -> int:
 
         _save_gfile_turn_count(gfile_dir, MAX_GROUP_FILES_PER_TURN)
         assert _load_gfile_turn_count(gfile_dir) == MAX_GROUP_FILES_PER_TURN
+        _save_audio_turn_count(gfile_dir, MAX_AUDIO_FILES_PER_TURN)
+        assert _load_audio_turn_count(gfile_dir) == MAX_AUDIO_FILES_PER_TURN
+        assert _fmt_audio_duration(236.4) == "3分56秒"
+        assert _fmt_audio_duration(12.3) == "12.3秒"
         proc_fget_cap = subprocess.run(
             [sys.executable, __file__, "--scope", "group:100001", "--media-dir", gfile_dir, "file-get", "/abc"],
             stdout=subprocess.PIPE,

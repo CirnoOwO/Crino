@@ -307,6 +307,8 @@ mod tests {
             owner_cwd: state_dir.clone(),
             guest_cwd: state_dir.clone(),
             guest_home: None,
+            guest_skills_source_dir: state_dir.join("skills"),
+            guest_allowed_skills: Vec::new(),
             proxy_url: String::new(),
             default_model: None,
             auto_compact_override: None,

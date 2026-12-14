@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Read-only, zero-credential LINUX DO public RSS CLI wrapper for madoka Guest sessions.
+
+Exposes only public preset RSS feeds (`top`, `latest`, `develop`, `resource`, `gossip`,
+`general`, `welfare`) with strict output truncation. Never reads host `.env` or
+User-Api-Key credentials, never writes seen-state files, and never allows arbitrary URLs
+or auth subcommands.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from typing import Dict, List, Sequence
+
+PRESET_FEEDS: Dict[str, tuple[str, str]] = {
+    "top": ("热门话题", "https://linux.do/top.rss"),
+    "latest": ("最新话题", "https://linux.do/latest.rss"),
+    "develop": ("开发调优", "https://linux.do/c/develop/4.rss"),
+    "resource": ("资源荟萃", "https://linux.do/c/resource/14.rss"),
+    "gossip": ("搞七捻三", "https://linux.do/c/gossip/11.rss"),
+    "general": ("综合讨论", "https://linux.do/c/general/1.rss"),
+    "welfare": ("福利羊毛", "https://linux.do/c/welfare/36.rss"),
+}
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+REQUEST_TIMEOUT_SECS = 15
+MAX_LIMIT = 15
+MAX_OUTPUT_CHARS = 8000
+TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _clean_text(raw: str | None, max_len: int = 240) -> str:
+    if not raw:
+        return ""
+    text = TAG_RE.sub(" ", raw)
+    text = html.unescape(text)
+    text = " ".join(text.split())
+    if len(text) > max_len:
+        return text[:max_len] + "…"
+    return text
+
+
+def fetch_rss_items(preset: str, limit: int) -> tuple[str, List[Dict[str, str]]]:
+    label, url = PRESET_FEEDS[preset]
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECS) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            raise RuntimeError("LINUX DO 当前返回 403 访问拦截/挑战，已停止请求，请稍后再试") from e
+        if e.code == 429:
+            raise RuntimeError("LINUX DO 当前触发 429 限流，请稍后再试") from e
+        raise RuntimeError(f"LINUX DO RSS 请求失败: HTTP {e.code}") from e
+    except Exception as e:
+        raise RuntimeError(f"LINUX DO RSS 网络异常: {e}") from e
+
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as e:
+        raise RuntimeError(f"解析 RSS XML 失败: {e}") from e
+
+    ns = {"dc": "http://purl.org/dc/elements/1.1/"}
+    items: List[Dict[str, str]] = []
+    for item in root.findall("./channel/item")[:limit]:
+        title = _clean_text(item.findtext("title"), max_len=160)
+        link = (item.findtext("link") or "").strip()
+        author = _clean_text(item.findtext("dc:creator", namespaces=ns) or item.findtext("author"), max_len=60)
+        category = _clean_text(item.findtext("category"), max_len=40)
+        pub_date = _clean_text(item.findtext("pubDate"), max_len=60)
+        summary = _clean_text(item.findtext("description"), max_len=180)
+        items.append(
+            {
+                "title": title,
+                "link": link,
+                "author": author,
+                "category": category,
+                "pub_date": pub_date,
+                "summary": summary,
+            }
+        )
+    return label, items
+
+
+def handle_feed(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="linuxdoscope feed", add_help=True)
+    p.add_argument("preset", choices=sorted(PRESET_FEEDS.keys()))
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    limit = max(1, min(MAX_LIMIT, args.limit))
+    try:
+        label, items = fetch_rss_items(args.preset, limit)
+    except RuntimeError as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+
+    if args.json:
+        out = json.dumps(
+            {"preset": args.preset, "label": label, "count": len(items), "items": items},
+            ensure_ascii=False,
+            indent=2,
+        )
+    else:
+        lines = [f"LINUX DO · {label}（公开匿名 RSS，共 {len(items)} 条）"]
+        for i, it in enumerate(items, 1):
+            cat = f"[{it['category']}] " if it["category"] else ""
+            author = f" @{it['author']}" if it["author"] else ""
+            lines.append(f"{i:2d}. {cat}{it['title']}{author}")
+            if it["link"]:
+                lines.append(f"    {it['link']}")
+        out = "\n".join(lines)
+
+    if len(out) > MAX_OUTPUT_CHARS:
+        out = out[:MAX_OUTPUT_CHARS] + "\n...（输出已截断）"
+    print(out)
+    return 0
+
+
+def run_self_test() -> int:
+    for forbidden in ("auth-url", "auth-finish", "status", "unseen"):
+        proc = subprocess.run(
+            [sys.executable, __file__, forbidden],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.returncode != 0, f"Expected failure for {forbidden}"
+
+    proc_bad_preset = subprocess.run(
+        [sys.executable, __file__, "feed", "https://127.0.0.1/evil.rss"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc_bad_preset.returncode != 0
+
+    assert _clean_text("<p>Hello &amp; <b>world</b></p>") == "Hello & world"
+    print("LINUXDOSCOPE_SELF_TEST_PASS")
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) == 2 and argv[1] == "--self-test":
+        return run_self_test()
+
+    if len(argv) < 3 or argv[1] != "feed":
+        presets = "|".join(sorted(PRESET_FEEDS.keys()))
+        sys.stderr.write(f"用法: linuxdoscope feed <{presets}> [--limit 10] [--json]\n")
+        return 2
+
+    return handle_feed(list(argv[2:]))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

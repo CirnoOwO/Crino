@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Read-only, account-isolated Xiaohongshu (小红书) CLI wrapper for madoka Guest sessions.
+
+Exposes only public zero-login commands (`info`, `download`) backed by `~/.local/bin/xhs`
+(JoeanAmier/XHS-Downloader). Never loads host cookies or `.env` files, never exposes
+`--cookie`, `--proxy`, or `raw`, always routes domestic direct, and confines downloaded
+images strictly to `<media-dir>/xhs/` under `/tmp/madoka-media/` with per-turn caps.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+from typing import Dict, List, Sequence
+
+
+def _detect_real_home() -> str:
+    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    if env_home:
+        return os.path.expanduser(env_home)
+    if pwd is not None and hasattr(os, "getuid"):
+        try:
+            return pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            pass
+    return os.path.expanduser("~")
+
+
+def _build_portable_path(real_home: str) -> str:
+    parts: List[str] = [os.path.join(real_home, ".local", "bin")]
+    if os.name != "nt":
+        for cand in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
+            if cand not in parts:
+                parts.append(cand)
+    existing = os.environ.get("PATH", "")
+    for seg in existing.split(os.pathsep):
+        if seg and seg not in parts:
+            parts.append(seg)
+    return os.pathsep.join(parts)
+
+
+REAL_HOME = _detect_real_home()
+XHS_BIN = os.environ.get("MADOKA_XHS_BIN", os.path.join(REAL_HOME, ".local", "bin", "xhs"))
+MEDIA_PARENT_REAL = os.path.realpath("/tmp/madoka-media")
+
+MAX_OUTPUT_CHARS = 12000
+MAX_DOWNLOAD_CALLS_PER_TURN = 2
+MAX_IMAGES_PER_CALL = 6
+INFO_TIMEOUT_SECS = 30
+DOWNLOAD_TIMEOUT_SECS = 60
+
+ALLOWED_HOSTS = (
+    "xiaohongshu.com",
+    "rednote.com",
+    "xhslink.com",
+    "xhslink.cn",
+)
+URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:xiaohongshu\.com|rednote\.com|xhslink\.(?:com|cn))/[^\s\"'<>\\^`{|}，。；！？、【】《》]+",
+    re.IGNORECASE,
+)
+INDEX_TOKEN_RE = re.compile(r"^[0-9,\-\s]{1,32}$")
+ALLOWED_MEDIA_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4")
+
+PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
+
+def validate_media_dir(raw_dir: str) -> str:
+    if not raw_dir or not raw_dir.strip():
+        raise ValueError("--media-dir 不能为空")
+    real_dir = os.path.realpath(os.path.abspath(raw_dir))
+    if real_dir == MEDIA_PARENT_REAL or not real_dir.startswith(MEDIA_PARENT_REAL + os.sep):
+        raise ValueError("media-dir 必须位于 /tmp/madoka-media/ 的本轮子目录内")
+    if not os.path.isdir(real_dir):
+        raise ValueError(f"media-dir 不存在或不是目录: {raw_dir}")
+    return raw_dir.rstrip("/")
+
+
+def extract_and_validate_xhs_url(raw_text: str) -> str:
+    text = html.unescape(raw_text or "").replace("\\/", "/").strip()
+    if not text:
+        raise ValueError("缺少小红书链接")
+    if len(text) > 2000:
+        raise ValueError("输入过长")
+    if "\n" in text or "\r" in text or "\x00" in text:
+        text = " ".join(text.replace("\x00", "").split())
+    m = URL_RE.search(text)
+    if not m:
+        raise ValueError("仅支持公开的小红书链接（xiaohongshu.com / rednote.com / xhslink.com）")
+    url = m.group(0)
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not any(
+        host == h or host.endswith("." + h) for h in ALLOWED_HOSTS
+    ):
+        raise ValueError(f"不支持的域名: {host or 'unknown'}")
+    return url
+
+
+def parse_and_cap_index(raw_index: str | None) -> List[int]:
+    if not raw_index or not raw_index.strip():
+        return list(range(1, MAX_IMAGES_PER_CALL + 1))
+    s = raw_index.strip()
+    if not INDEX_TOKEN_RE.match(s):
+        raise ValueError("index 仅支持数字、逗号、空格或区间（如 '1-4' 或 '1 2 3'）")
+    out: List[int] = []
+    for part in re.split(r"[\s,]+", s):
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if lo <= 0 or hi <= 0 or lo > 50 or hi > 50:
+                raise ValueError("图片序号超出合理范围（1~50）")
+            for idx in range(min(lo, hi), max(lo, hi) + 1):
+                if idx not in out:
+                    out.append(idx)
+        else:
+            val = int(part)
+            if val <= 0 or val > 50:
+                raise ValueError("图片序号超出合理范围（1~50）")
+            if val not in out:
+                out.append(val)
+    if not out:
+        return list(range(1, MAX_IMAGES_PER_CALL + 1))
+    return out[:MAX_IMAGES_PER_CALL]
+
+
+def _count_path(media_dir: str) -> str:
+    return os.path.join(media_dir, ".xhs_download_count")
+
+
+def _load_turn_count(media_dir: str) -> int:
+    try:
+        with open(_count_path(media_dir), "r", encoding="utf-8") as f:
+            return max(0, int(f.read().strip() or "0"))
+    except (OSError, ValueError):
+        return 0
+
+
+def _save_turn_count(media_dir: str, count: int) -> None:
+    try:
+        with open(_count_path(media_dir), "w", encoding="utf-8") as f:
+            f.write(str(count))
+    except OSError:
+        pass
+
+
+def _run_xhs(cli_args: List[str], timeout: int) -> subprocess.CompletedProcess:
+    if not os.path.isfile(XHS_BIN):
+        return subprocess.CompletedProcess(
+            args=[XHS_BIN, *cli_args],
+            returncode=127,
+            stdout="",
+            stderr="本机未安装 xhs CLI，暂无法读取小红书笔记",
+        )
+    env = os.environ.copy()
+    env["HOME"] = REAL_HOME
+    env["PATH"] = _build_portable_path(REAL_HOME)
+    # Never inherit or pass any host cookie into guest session requests
+    env["XHS_COOKIE"] = ""
+    for k in PROXY_ENV_KEYS:
+        env.pop(k, None)
+    try:
+        return subprocess.run(
+            [XHS_BIN, *cli_args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            args=[XHS_BIN, *cli_args],
+            returncode=124,
+            stdout="",
+            stderr=f"小红书请求超时（>{timeout}s），请稍后再试",
+        )
+
+
+def _emit_truncated(proc: subprocess.CompletedProcess) -> int:
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        msg = err or out or f"xhs 执行失败 (code={proc.returncode})"
+        sys.stderr.write(msg[:2000] + "\n")
+        return proc.returncode
+    if len(out) > MAX_OUTPUT_CHARS:
+        out = out[:MAX_OUTPUT_CHARS] + "\n...（输出已截断）"
+    if out:
+        sys.stdout.write(out + "\n")
+    return 0
+
+
+def handle_info(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="xhsscope info", add_help=True)
+    p.add_argument("url", nargs="+")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+    try:
+        url = extract_and_validate_xhs_url(" ".join(args.url))
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    cli = ["info", "--cookie", "", "--timeout", "15", "--retry", "2", "--delay", "0.5"]
+    if args.json:
+        cli.append("--json")
+    cli.extend(["--", url])
+    return _emit_truncated(_run_xhs(cli, timeout=INFO_TIMEOUT_SECS))
+
+
+def handle_download(media_dir: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="xhsscope download", add_help=True)
+    p.add_argument("url", nargs="+")
+    p.add_argument("--index", default=None, help="指定下载序号（最多 6 张，如 '1-4' 或 '1 2'）")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    try:
+        url = extract_and_validate_xhs_url(" ".join(args.url))
+        indices = parse_and_cap_index(args.index)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    used = _load_turn_count(media_dir)
+    if used >= MAX_DOWNLOAD_CALLS_PER_TURN:
+        sys.stderr.write(
+            f"本轮小红书媒体下载已达上限（最多 {MAX_DOWNLOAD_CALLS_PER_TURN} 次），可改用 xhsscope info 读取文字信息\n"
+        )
+        return 1
+
+    xhs_root = os.path.join(media_dir, "xhs")
+    sub_dir = os.path.join(xhs_root, f"note-{used + 1}")
+    os.makedirs(sub_dir, mode=0o755, exist_ok=True)
+    os.chmod(xhs_root, 0o755)
+    os.chmod(sub_dir, 0o755)
+
+    idx_str = " ".join(str(i) for i in indices)
+    cli = [
+        "download",
+        "--cookie",
+        "",
+        "--dir",
+        sub_dir,
+        "--index",
+        idx_str,
+        "--format",
+        "JPEG",
+        "--timeout",
+        "15",
+        "--retry",
+        "2",
+        "--delay",
+        "0.5",
+        "--json",
+        "--",
+        url,
+    ]
+    proc = _run_xhs(cli, timeout=DOWNLOAD_TIMEOUT_SECS)
+    if proc.returncode != 0:
+        shutil.rmtree(sub_dir, ignore_errors=True)
+        return _emit_truncated(proc)
+
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        shutil.rmtree(sub_dir, ignore_errors=True)
+        sys.stderr.write("解析小红书下载结果失败\n")
+        return 1
+
+    if isinstance(data, list):
+        data = data[0] if data else {}
+
+    real_sub = os.path.realpath(sub_dir)
+    safe_files: List[str] = []
+    for raw_f in data.get("files") or []:
+        rf = os.path.realpath(str(raw_f))
+        if (
+            rf.startswith(real_sub + os.sep)
+            and os.path.isfile(rf)
+            and rf.lower().endswith(ALLOWED_MEDIA_EXTS)
+        ):
+            try:
+                os.chmod(rf, 0o444)
+            except OSError:
+                pass
+            safe_files.append(rf)
+    safe_files = safe_files[:MAX_IMAGES_PER_CALL]
+    data["files"] = safe_files
+    _save_turn_count(media_dir, used + 1)
+
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"标题: {data.get('title') or '(无标题)'}")
+    print(f"作者: {data.get('author') or '未知'} | 类型: {data.get('type') or '未知'}")
+    st: Dict[str, str] = data.get("stats") or {}
+    print(
+        f"互动: 赞 {st.get('likes', '')} | 藏 {st.get('collects', '')} | 评 {st.get('comments', '')} | 转 {st.get('shares', '')}"
+    )
+    if data.get("desc"):
+        print("\n正文:")
+        print(str(data["desc"])[:3000])
+    print(f"\n已下载文件 ({len(safe_files)}，可调用 read_file 查看):")
+    for fp in safe_files:
+        print(f"  {fp}")
+    return 0
+
+
+def run_self_test() -> int:
+    import tempfile
+
+    os.makedirs(MEDIA_PARENT_REAL, exist_ok=True)
+    good_dir = tempfile.mkdtemp(prefix="selftest-xhs-", dir="/tmp/madoka-media")
+    bad_dir = tempfile.mkdtemp(prefix="other-", dir="/tmp")
+    try:
+        assert validate_media_dir(good_dir) == good_dir.rstrip("/")
+        for bad_path in (bad_dir, "/tmp/madoka-media", REAL_HOME, good_dir + "/../etc"):
+            try:
+                validate_media_dir(bad_path)
+                raise AssertionError(f"Expected ValueError for {bad_path!r}")
+            except ValueError:
+                pass
+
+        # URL validation
+        assert extract_and_validate_xhs_url(
+            "35 分享一篇笔记 https://xhslink.com/a/abc123 快看"
+        ) == "https://xhslink.com/a/abc123"
+        assert (
+            extract_and_validate_xhs_url(
+                "https://www.xiaohongshu.com/discovery/item/123?a=1&amp;b=2"
+            )
+            == "https://www.xiaohongshu.com/discovery/item/123?a=1&b=2"
+        )
+        for bad_u in (
+            "",
+            "http://127.0.0.1/item/1",
+            "https://evil.com/xiaohongshu.com/1",
+            "file:///etc/passwd",
+        ):
+            try:
+                extract_and_validate_xhs_url(bad_u)
+                raise AssertionError(f"Expected ValueError for {bad_u!r}")
+            except ValueError:
+                pass
+
+        assert parse_and_cap_index("1-10") == [1, 2, 3, 4, 5, 6]
+        assert parse_and_cap_index("2 4") == [2, 4]
+
+        # Disallowed subcommands rejected
+        for forbidden in ("raw", "login", "cookie"):
+            proc = subprocess.run(
+                [sys.executable, __file__, "--media-dir", good_dir, forbidden],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert proc.returncode != 0, f"Expected failure for {forbidden}"
+
+        # Per-turn cap enforced
+        _save_turn_count(good_dir, MAX_DOWNLOAD_CALLS_PER_TURN)
+        proc_cap = subprocess.run(
+            [
+                sys.executable,
+                __file__,
+                "--media-dir",
+                good_dir,
+                "download",
+                "https://xhslink.com/a/abc123",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_cap.returncode != 0 and "上限" in proc_cap.stderr
+    finally:
+        shutil.rmtree(good_dir, ignore_errors=True)
+        shutil.rmtree(bad_dir, ignore_errors=True)
+
+    print("XHSSCOPE_SELF_TEST_PASS")
+    return 0
+
+
+def main(argv: Sequence[str]) -> int:
+    if len(argv) == 2 and argv[1] == "--self-test":
+        return run_self_test()
+
+    if len(argv) < 4 or argv[1] != "--media-dir":
+        sys.stderr.write("用法: xhsscope --media-dir <DIR> <info|download> [args...]\n")
+        return 2
+
+    try:
+        media_dir = validate_media_dir(argv[2])
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    subcmd = argv[3]
+    rest = list(argv[4:])
+    if subcmd == "info":
+        return handle_info(rest)
+    if subcmd == "download":
+        return handle_download(media_dir, rest)
+
+    sys.stderr.write(f"不允许的子命令: {subcmd}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

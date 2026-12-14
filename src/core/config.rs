@@ -546,6 +546,10 @@ pub struct FileConfig {
     pub guest_cwd: String,
     #[serde(default)]
     pub guest_home: Option<String>,
+    #[serde(default)]
+    pub guest_skills_source_dir: Option<String>,
+    #[serde(default)]
+    pub guest_allowed_skills: Vec<String>,
     #[serde(default = "default_proxy_url")]
     pub proxy_url: String,
     #[serde(default)]
@@ -786,6 +790,8 @@ impl Default for FileConfig {
             owner_cwd: default_owner_cwd(),
             guest_cwd: default_guest_cwd(),
             guest_home: None,
+            guest_skills_source_dir: None,
+            guest_allowed_skills: Vec::new(),
             proxy_url: default_proxy_url(),
             default_model: None,
             auto_compact_override: None,
@@ -853,6 +859,8 @@ struct DynamicRuntimePolicy {
     short_bubble_qq: HashSet<i64>,
     banter_groups: HashSet<i64>,
     banter_prompt_path: Option<PathBuf>,
+    guest_skills_source_dir: PathBuf,
+    guest_allowed_skills: Vec<String>,
     group_context_groups: HashSet<i64>,
     group_context_default_limit: usize,
     group_context_max_chars: usize,
@@ -905,6 +913,26 @@ impl DynamicRuntimePolicy {
                 .map(expand_tilde),
         };
 
+        let guest_skills_source_dir = env::var("MADOKA_GUEST_SKILLS_SOURCE_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                file_cfg
+                    .guest_skills_source_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| user_home_dir().join(".agents/skills"));
+
+        let guest_allowed_skills = match env::var("MADOKA_GUEST_ALLOWED_SKILLS") {
+            Ok(raw) => parse_skill_csv(&raw),
+            Err(_) => sanitize_skill_names(&file_cfg.guest_allowed_skills),
+        };
+
         let mut group_context_groups: HashSet<i64> =
             file_cfg.group_context_groups.iter().copied().collect();
         if let Ok(raw) = env::var("MADOKA_GROUP_CONTEXT_GROUPS") {
@@ -934,6 +962,8 @@ impl DynamicRuntimePolicy {
             short_bubble_qq,
             banter_groups,
             banter_prompt_path,
+            guest_skills_source_dir,
+            guest_allowed_skills,
             group_context_groups,
             group_context_default_limit,
             group_context_max_chars,
@@ -1021,9 +1051,10 @@ fn load_dynamic_policy_cached(path: &Path) -> Option<Arc<DynamicRuntimePolicy>> 
 
     if previous.is_some() {
         eprintln!(
-            "[config] hot-reloaded dynamic policy from {} (banter_groups={}, ignored_users={}, short_bubble_qq={})",
+            "[config] hot-reloaded dynamic policy from {} (banter_groups={}, guest_allowed_skills={}, ignored_users={}, short_bubble_qq={})",
             path.display(),
             policy.banter_groups.len(),
+            policy.guest_allowed_skills.len(),
             policy.ignored_users.len(),
             policy.short_bubble_qq.len(),
         );
@@ -1058,6 +1089,8 @@ pub struct AppConfig {
     pub owner_cwd: PathBuf,
     pub guest_cwd: PathBuf,
     pub guest_home: Option<PathBuf>,
+    pub guest_skills_source_dir: PathBuf,
+    pub guest_allowed_skills: Vec<String>,
     pub proxy_url: String,
     pub default_model: Option<String>,
     pub auto_compact_override: Option<String>,
@@ -1108,6 +1141,37 @@ fn parse_i64_csv(raw: &str) -> HashSet<i64> {
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse::<i64>().ok())
         .collect()
+}
+
+pub fn is_valid_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn sanitize_skill_names(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if is_valid_skill_name(trimmed) && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn parse_skill_csv(raw: &str) -> Vec<String> {
+    let items: Vec<String> = raw
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    sanitize_skill_names(&items)
 }
 
 fn resolve_config_path() -> PathBuf {
@@ -1218,6 +1282,8 @@ impl AppConfig {
         let short_bubble_qq = dynamic_policy.short_bubble_qq;
         let banter_groups = dynamic_policy.banter_groups;
         let banter_prompt_path = dynamic_policy.banter_prompt_path;
+        let guest_skills_source_dir = dynamic_policy.guest_skills_source_dir;
+        let guest_allowed_skills = dynamic_policy.guest_allowed_skills;
         let group_context_groups = dynamic_policy.group_context_groups;
         let group_context_default_limit = dynamic_policy.group_context_default_limit;
         let group_context_max_chars = dynamic_policy.group_context_max_chars;
@@ -1509,6 +1575,8 @@ impl AppConfig {
             owner_cwd,
             guest_cwd,
             guest_home,
+            guest_skills_source_dir,
+            guest_allowed_skills,
             proxy_url,
             default_model,
             auto_compact_override,
@@ -1627,6 +1695,31 @@ impl AppConfig {
         self.scripts_dir.join("core/htmlscope")
     }
 
+    pub fn xhsscope_bin(&self) -> PathBuf {
+        self.scripts_dir.join("core/xhsscope")
+    }
+
+    pub fn linuxdoscope_bin(&self) -> PathBuf {
+        self.scripts_dir.join("core/linuxdoscope")
+    }
+
+    pub fn guest_skills_staging_dir(&self) -> PathBuf {
+        if let Ok(raw) = env::var("MADOKA_GUEST_SKILLS_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return expand_tilde(trimmed);
+            }
+        }
+        #[cfg(unix)]
+        {
+            PathBuf::from("/tmp/madoka-guest-skills")
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir().join("madoka-guest-skills")
+        }
+    }
+
     pub fn progress_bin(&self) -> PathBuf {
         self.scripts_dir.join("core/madoka-progress")
     }
@@ -1680,6 +1773,9 @@ impl AppConfig {
             webscope_bin: self.webscope_bin(),
             biliscope_bin: self.biliscope_bin(),
             htmlscope_bin: self.htmlscope_bin(),
+            xhsscope_bin: self.xhsscope_bin(),
+            linuxdoscope_bin: self.linuxdoscope_bin(),
+            guest_skills_dir: None,
             net_recover_bin: self.agy_net_recover_bin(),
         }
     }
@@ -1717,6 +1813,20 @@ impl AppConfig {
             return policy.banter_prompt_path.clone();
         }
         self.banter_prompt_path.clone()
+    }
+
+    pub fn guest_skills_source_dir(&self) -> PathBuf {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            return policy.guest_skills_source_dir.clone();
+        }
+        self.guest_skills_source_dir.clone()
+    }
+
+    pub fn guest_allowed_skills(&self) -> Vec<String> {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            return policy.guest_allowed_skills.clone();
+        }
+        self.guest_allowed_skills.clone()
     }
 
     pub fn group_context_limit(&self, group_id: i64) -> Option<usize> {
@@ -1856,6 +1966,8 @@ mod tests {
             owner_cwd: PathBuf::from("/tmp/workspace"),
             guest_cwd: PathBuf::from("/tmp/workspace/empty_cwd"),
             guest_home: None,
+            guest_skills_source_dir: PathBuf::from("/tmp/test-madoka-skills"),
+            guest_allowed_skills: Vec::new(),
             proxy_url: String::new(),
             default_model: None,
             auto_compact_override: None,
@@ -1967,6 +2079,8 @@ mod tests {
             r#"
 banter_groups = [100001]
 banter_prompt_path = "/tmp/banter-v1.md"
+guest_skills_source_dir = "/tmp/skills-v1"
+guest_allowed_skills = ["chuanzi-banter", "../escape", "bilibili", "bilibili"]
 short_bubble_qq = [200002]
 ignored_users = [300001]
 group_context_groups = [100001]
@@ -1985,6 +2099,11 @@ group_context_max_chars = 2400
             cfg.banter_prompt_path(),
             Some(PathBuf::from("/tmp/banter-v1.md"))
         );
+        assert_eq!(cfg.guest_skills_source_dir(), PathBuf::from("/tmp/skills-v1"));
+        assert_eq!(
+            cfg.guest_allowed_skills(),
+            vec!["chuanzi-banter".to_string(), "bilibili".to_string()]
+        );
         assert!(cfg.prefers_short_bubbles(200002));
         assert!(cfg.is_ignored_user(300001));
         assert_eq!(cfg.group_context_limit(100001), Some(12));
@@ -1996,6 +2115,8 @@ group_context_max_chars = 2400
             r#"
 banter_groups = [100001, 100002]
 banter_prompt_path = "/tmp/banter-v2.md"
+guest_skills_source_dir = "/tmp/skills-v2"
+guest_allowed_skills = ["xiaohongshu", "linuxdo"]
 short_bubble_qq = [200003]
 ignored_users = []
 group_context_groups = [100002]
@@ -2010,6 +2131,11 @@ group_context_max_chars = 4096
             cfg.banter_prompt_path(),
             Some(PathBuf::from("/tmp/banter-v2.md"))
         );
+        assert_eq!(cfg.guest_skills_source_dir(), PathBuf::from("/tmp/skills-v2"));
+        assert_eq!(
+            cfg.guest_allowed_skills(),
+            vec!["xiaohongshu".to_string(), "linuxdo".to_string()]
+        );
         assert!(!cfg.prefers_short_bubbles(200002));
         assert!(cfg.prefers_short_bubbles(200003));
         assert!(!cfg.is_ignored_user(300001));
@@ -2022,6 +2148,11 @@ group_context_max_chars = 4096
         assert_eq!(
             cfg.banter_prompt_path(),
             Some(PathBuf::from("/tmp/banter-v2.md"))
+        );
+        assert_eq!(cfg.guest_skills_source_dir(), PathBuf::from("/tmp/skills-v2"));
+        assert_eq!(
+            cfg.guest_allowed_skills(),
+            vec!["xiaohongshu".to_string(), "linuxdo".to_string()]
         );
 
         let _ = fs::remove_file(&path);

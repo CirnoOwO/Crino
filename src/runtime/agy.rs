@@ -1,4 +1,4 @@
-use crate::core::config::AppConfig;
+use crate::core::config::{is_valid_skill_name, AppConfig};
 use crate::core::persona::{
     compose_prompt, latest_compaction_step_in_file, load_memory_block, load_text_file_cached,
 };
@@ -458,6 +458,21 @@ impl AgyRunner {
     pub fn new(cfg: AppConfig) -> Self {
         if let Some(ref guest_home) = cfg.guest_home {
             let _ = ensure_guest_keychain_link(guest_home);
+            let source_dir = cfg.guest_skills_source_dir();
+            let staging_dir = cfg.guest_skills_staging_dir();
+            let allowed = cfg.guest_allowed_skills();
+            match sync_guest_skills_dir(&source_dir, &staging_dir, guest_home, &allowed) {
+                Ok(synced) => {
+                    eprintln!(
+                        "[agy] synced guest skills ({}): {:?}",
+                        synced.len(),
+                        synced
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[agy] guest skills sync failed: {err}");
+                }
+            }
         }
         Self { cfg }
     }
@@ -828,8 +843,30 @@ impl AgyRunner {
             }
         } else {
             cmd.arg("--disable-slash-commands");
-            let tools = self.cfg.runtime_tool_paths();
+            let mut tools = self.cfg.runtime_tool_paths();
+            let staging_dir = self.cfg.guest_skills_staging_dir();
+            let synced_skills = if let Some(ref guest_home) = self.cfg.guest_home {
+                let source_dir = self.cfg.guest_skills_source_dir();
+                let allowed = self.cfg.guest_allowed_skills();
+                match sync_guest_skills_dir(&source_dir, &staging_dir, guest_home, &allowed) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("[agy] guest skills sync failed before turn: {err}");
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            if !synced_skills.is_empty() {
+                tools.guest_skills_dir = Some(staging_dir.clone());
+                cmd.env("MADOKA_GUEST_SKILLS_DIR", &staging_dir);
+            } else {
+                cmd.env_remove("MADOKA_GUEST_SKILLS_DIR");
+            }
             cmd.env("MADOKA_HTMLSCOPE_BIN", &tools.htmlscope_bin);
+            cmd.env("MADOKA_XHSSCOPE_BIN", &tools.xhsscope_bin);
+            cmd.env("MADOKA_LINUXDOSCOPE_BIN", &tools.linuxdoscope_bin);
             let turn_start_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -844,6 +881,9 @@ impl AgyRunner {
                 cmd.arg("--settings")
                     .arg(build_guest_scoped_settings(dir, guest_scope, repo_ids, &tools));
                 cmd.env("MADOKA_GUEST_MEDIA_DIR", dir);
+            } else if let Some(ref skills_dir) = tools.guest_skills_dir {
+                cmd.arg("--settings")
+                    .arg(build_guest_skills_only_settings(skills_dir));
             } else if let Some(ref guest_home) = self.cfg.guest_home {
                 let settings_path = guest_home.join(".gemini/antigravity-cli/settings.json");
                 cmd.arg("--settings").arg(settings_path);
@@ -1276,6 +1316,57 @@ pub fn build_guest_media_settings(media_dir: &Path, tools: &RuntimeToolPaths) ->
     build_guest_scoped_settings(media_dir, None, &[], tools)
 }
 
+fn push_read_file_dir_rules(allow: &mut Vec<serde_json::Value>, dir: &Path) {
+    let dir_str = dir.to_string_lossy();
+    if dir_str.is_empty() {
+        return;
+    }
+    let mut push_unique = |entry: String| {
+        if !allow.iter().any(|v| v.as_str() == Some(entry.as_str())) {
+            allow.push(serde_json::Value::String(entry));
+        }
+    };
+    push_unique(format!("read_file({dir_str})"));
+    if dir_str.starts_with("/tmp/") || dir_str == "/tmp" {
+        push_unique(format!("read_file(/private{dir_str})"));
+    }
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        let c_str = canon.to_string_lossy();
+        push_unique(format!("read_file({c_str})"));
+    }
+}
+
+pub fn build_guest_skills_only_settings(skills_dir: &Path) -> String {
+    let mut allow = vec![serde_json::Value::String("read_url(*)".to_string())];
+    push_read_file_dir_rules(&mut allow, skills_dir);
+    let deny = vec![
+        "write_file(*)",
+        "edit_file(*)",
+        "command(*)",
+        "execute_url(*)",
+        "download_url(*)",
+        "mcp(*)",
+        "read_file(/Users)",
+        "read_file(/etc)",
+        "read_file(/private/etc)",
+        "read_file(/var)",
+        "read_file(/private/var)",
+        "read_file(/Volumes)",
+        "read_file(/opt)",
+        "read_file(/Library)",
+        "read_file(/System)",
+    ];
+    serde_json::json!({
+        "agentMode": "",
+        "toolPermission": "request-review",
+        "permissions": {
+            "allow": allow,
+            "deny": deny
+        }
+    })
+    .to_string()
+}
+
 pub fn build_guest_scoped_settings(
     media_dir: &Path,
     scope: Option<GuestScope>,
@@ -1283,19 +1374,10 @@ pub fn build_guest_scoped_settings(
     tools: &RuntimeToolPaths,
 ) -> String {
     let dir_str = media_dir.to_string_lossy();
-    let mut allow = vec![
-        serde_json::Value::String("read_url(*)".to_string()),
-        serde_json::Value::String(format!("read_file({dir_str})")),
-    ];
-    if dir_str.starts_with("/tmp/") || dir_str == "/tmp" {
-        allow.push(serde_json::Value::String(format!("read_file(/private{dir_str})")));
-    }
-    if let Ok(canon) = std::fs::canonicalize(media_dir) {
-        let c_str = canon.to_string_lossy();
-        let entry = format!("read_file({c_str})");
-        if !allow.iter().any(|v| v.as_str() == Some(entry.as_str())) {
-            allow.push(serde_json::Value::String(entry));
-        }
+    let mut allow = vec![serde_json::Value::String("read_url(*)".to_string())];
+    push_read_file_dir_rules(&mut allow, media_dir);
+    if let Some(ref skills_dir) = tools.guest_skills_dir {
+        push_read_file_dir_rules(&mut allow, skills_dir);
     }
 
     let mut deny: Vec<&str> = Vec::new();
@@ -1321,7 +1403,7 @@ pub fn build_guest_scoped_settings(
         let biliscope_str = tools.biliscope_bin.to_string_lossy();
         let bili_bin_re = escape_regex_literal(&biliscope_str);
         let bili_rule = format!(
-            "command(regex:^{bili_bin_re} --media-dir {dir_re} (video|audio|search|user|user-videos|hot|rank)( [^\\r\\n;|&`$><\\\\()]*)?$)"
+            "command(regex:^{bili_bin_re} --media-dir {dir_re} (video|frames|audio|search|user|user-videos|hot|rank)( [^\\r\\n;|&`$><\\\\()]*)?$)"
         );
         allow.push(serde_json::Value::String(bili_rule));
 
@@ -1331,6 +1413,20 @@ pub fn build_guest_scoped_settings(
             "command(regex:^{html_bin_re} --media-dir {dir_re} render( [^\\r\\n;|&`$><\\\\()]*)?$)"
         );
         allow.push(serde_json::Value::String(html_rule));
+
+        let xhsscope_str = tools.xhsscope_bin.to_string_lossy();
+        let xhs_bin_re = escape_regex_literal(&xhsscope_str);
+        let xhs_rule = format!(
+            "command(regex:^{xhs_bin_re} --media-dir {dir_re} (info|download)( [^\\r\\n;|&`$><\\\\()]*)?$)"
+        );
+        allow.push(serde_json::Value::String(xhs_rule));
+
+        let linuxdoscope_str = tools.linuxdoscope_bin.to_string_lossy();
+        let linuxdo_bin_re = escape_regex_literal(&linuxdoscope_str);
+        let linuxdo_rule = format!(
+            "command(regex:^{linuxdo_bin_re} feed (top|latest|develop|resource|gossip|general|welfare)( [^\\r\\n;|&`$><\\\\()]*)?$)"
+        );
+        allow.push(serde_json::Value::String(linuxdo_rule));
 
         let work_dir = media_dir.join("work");
         let work_str = work_dir.to_string_lossy();
@@ -1456,6 +1552,226 @@ fn ensure_guest_keychain_link_from(real_home: &Path, guest_home: &Path) -> std::
 
     std::fs::create_dir_all(&lib_dir)?;
     std::os::unix::fs::symlink(&src, &dst)
+}
+
+const MAX_GUEST_SKILL_FILE_BYTES: u64 = 512 * 1024;
+
+fn guest_skills_sync_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn write_file_atomic_if_changed(dst: &Path, bytes: &[u8], read_only: bool) -> std::io::Result<()> {
+    if let Ok(existing) = std::fs::read(dst) {
+        if existing == bytes {
+            return Ok(());
+        }
+    }
+    let parent = dst.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "destination has no parent")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+    std::fs::write(&tmp_path, bytes)?;
+    #[cfg(unix)]
+    if read_only {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o444));
+    }
+    #[cfg(not(unix))]
+    let _ = read_only;
+    if let Err(err) = std::fs::rename(&tmp_path, dst) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn read_safe_skill_file(skill_root_canon: &Path, candidate: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(candidate).ok()?;
+    if !meta.is_file() || meta.len() > MAX_GUEST_SKILL_FILE_BYTES {
+        return None;
+    }
+    let canon = std::fs::canonicalize(candidate).ok()?;
+    if !canon.starts_with(skill_root_canon) {
+        return None;
+    }
+    std::fs::read(&canon).ok()
+}
+
+/// Safely materialize whitelisted guest skills into `staging_dir` (outside `/Users`)
+/// and write `<guest_home>/.gemini/config/skills.json` with `include_only`.
+///
+/// Security invariants:
+/// - Only skills listed in `allowed_skills` with valid `[A-Za-z0-9][A-Za-z0-9_-]*` names are synced.
+/// - Prefers `GUEST_SKILL.md` over `SKILL.md` so guest instructions never leak host paths/credentials.
+/// - Copies only `SKILL.md` and optional non-hidden `.md`/`.txt` regular files inside `references/`.
+/// - Never copies `.env`, `scripts/`, hidden files, or symlinks escaping the skill directory.
+/// - Removes stale skill directories whenever removed from the whitelist (hot-reload safe).
+pub fn sync_guest_skills_dir(
+    source_dir: &Path,
+    staging_dir: &Path,
+    guest_home: &Path,
+    allowed_skills: &[String],
+) -> std::io::Result<Vec<String>> {
+    let _guard = guest_skills_sync_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    std::fs::create_dir_all(staging_dir)?;
+
+    let mut seen = HashSet::new();
+    let mut synced = Vec::new();
+
+    for raw_name in allowed_skills {
+        let name = raw_name.trim();
+        if !is_valid_skill_name(name) || !seen.insert(name.to_string()) {
+            continue;
+        }
+        let skill_src = source_dir.join(name);
+        if !skill_src.is_dir() {
+            continue;
+        }
+        let Ok(skill_src_canon) = std::fs::canonicalize(&skill_src) else {
+            continue;
+        };
+
+        let guest_md = skill_src_canon.join("GUEST_SKILL.md");
+        let default_md = skill_src_canon.join("SKILL.md");
+        let skill_bytes = read_safe_skill_file(&skill_src_canon, &guest_md)
+            .or_else(|| read_safe_skill_file(&skill_src_canon, &default_md));
+        let Some(skill_bytes) = skill_bytes else {
+            continue;
+        };
+
+        let dst_skill_dir = staging_dir.join(name);
+        std::fs::create_dir_all(&dst_skill_dir)?;
+        write_file_atomic_if_changed(&dst_skill_dir.join("SKILL.md"), &skill_bytes, true)?;
+
+        // Sync optional safe references/*.md|*.txt files (non-hidden regular files only).
+        let src_refs = skill_src_canon.join("references");
+        let dst_refs = dst_skill_dir.join("references");
+        let mut active_ref_names = HashSet::new();
+        if src_refs.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&src_refs) {
+                for entry in entries.flatten() {
+                    let fname_os = entry.file_name();
+                    let Some(fname) = fname_os.to_str() else {
+                        continue;
+                    };
+                    if fname.starts_with('.') {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let lower = fname.to_ascii_lowercase();
+                    if !(lower.ends_with(".md") || lower.ends_with(".txt")) {
+                        continue;
+                    }
+                    let Ok(sym_meta) = std::fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                        continue;
+                    }
+                    let Some(ref_bytes) = read_safe_skill_file(&skill_src_canon, &path) else {
+                        continue;
+                    };
+                    std::fs::create_dir_all(&dst_refs)?;
+                    write_file_atomic_if_changed(&dst_refs.join(fname), &ref_bytes, true)?;
+                    active_ref_names.insert(fname.to_string());
+                }
+            }
+        }
+        if dst_refs.exists() {
+            if active_ref_names.is_empty() {
+                let _ = std::fs::remove_dir_all(&dst_refs);
+            } else if let Ok(entries) = std::fs::read_dir(&dst_refs) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let keep = fname
+                        .to_str()
+                        .is_some_and(|s| active_ref_names.contains(s));
+                    if !keep {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            let _ = std::fs::remove_dir_all(&p);
+                        } else {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Remove any unexpected files/dirs inside dst_skill_dir.
+        if let Ok(entries) = std::fs::read_dir(&dst_skill_dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let keep = fname
+                    .to_str()
+                    .is_some_and(|s| s == "SKILL.md" || (s == "references" && !active_ref_names.is_empty()));
+                if !keep {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+
+        synced.push(name.to_string());
+    }
+
+    // Remove stale skill entries from staging_dir that are no longer whitelisted.
+    let active_set: HashSet<&str> = synced.iter().map(String::as_str).collect();
+    if let Ok(entries) = std::fs::read_dir(staging_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let keep = fname
+                .to_str()
+                .is_some_and(|s| active_set.contains(s));
+            if !keep {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
+    // Write <guest_home>/.gemini/config/skills.json cleanly.
+    let config_dir = guest_home.join(".gemini").join("config");
+    std::fs::create_dir_all(&config_dir)?;
+    let skills_json_path = config_dir.join("skills.json");
+    let manifest = if synced.is_empty() {
+        serde_json::json!({ "entries": [] })
+    } else {
+        serde_json::json!({
+            "entries": [
+                {
+                    "path": staging_dir.to_string_lossy(),
+                    "include_only": synced
+                }
+            ]
+        })
+    };
+    let mut rendered = serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{\"entries\":[]}".to_string());
+    rendered.push('\n');
+    write_file_atomic_if_changed(&skills_json_path, rendered.as_bytes(), false)?;
+
+    Ok(synced)
 }
 
 fn latest_compaction_step(
@@ -1672,6 +1988,9 @@ mod tests {
             webscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/webscope"),
             biliscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/biliscope"),
             htmlscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/htmlscope"),
+            xhsscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/xhsscope"),
+            linuxdoscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/linuxdoscope"),
+            guest_skills_dir: None,
             net_recover_bin: std::path::PathBuf::from("/opt/madoka/scripts/runtime/agy-net-recover.py"),
         }
     }
@@ -1783,10 +2102,14 @@ mod tests {
         assert!(allow.contains(&expected_rule), "allow rules were: {allow:?}");
         let expected_web_rule = "command(regex:^/opt/madoka/scripts/core/webscope (fetch|head)( [^\\r\\n;|&`$><\\\\()]*)?$)";
         assert!(allow.contains(&expected_web_rule), "allow rules were: {allow:?}");
-        let expected_bili_rule = "command(regex:^/opt/madoka/scripts/core/biliscope --media-dir /tmp/madoka-media/turn-99 (video|audio|search|user|user-videos|hot|rank)( [^\\r\\n;|&`$><\\\\()]*)?$)";
+        let expected_bili_rule = "command(regex:^/opt/madoka/scripts/core/biliscope --media-dir /tmp/madoka-media/turn-99 (video|frames|audio|search|user|user-videos|hot|rank)( [^\\r\\n;|&`$><\\\\()]*)?$)";
         assert!(allow.contains(&expected_bili_rule), "allow rules were: {allow:?}");
         let expected_html_rule = "command(regex:^/opt/madoka/scripts/core/htmlscope --media-dir /tmp/madoka-media/turn-99 render( [^\\r\\n;|&`$><\\\\()]*)?$)";
         assert!(allow.contains(&expected_html_rule), "allow rules were: {allow:?}");
+        let expected_xhs_rule = "command(regex:^/opt/madoka/scripts/core/xhsscope --media-dir /tmp/madoka-media/turn-99 (info|download)( [^\\r\\n;|&`$><\\\\()]*)?$)";
+        assert!(allow.contains(&expected_xhs_rule), "allow rules were: {allow:?}");
+        let expected_linuxdo_rule = "command(regex:^/opt/madoka/scripts/core/linuxdoscope feed (top|latest|develop|resource|gossip|general|welfare)( [^\\r\\n;|&`$><\\\\()]*)?$)";
+        assert!(allow.contains(&expected_linuxdo_rule), "allow rules were: {allow:?}");
         assert!(allow.contains(&"read_file(/tmp/madoka-media/turn-99)"));
         assert!(allow.contains(&"write_file(/tmp/madoka-media/turn-99/work)"));
         assert!(allow.contains(&"edit_file(/tmp/madoka-media/turn-99/work)"));
@@ -2186,5 +2509,144 @@ sleep 20"#,
                 StreamChunk::Delta("查到了".into()),
             ]
         );
+    }
+
+    #[test]
+    fn sync_guest_skills_dir_materializes_sanitized_subset_and_cleans_stale() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "madoka-guest-skills-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let src = root.join("src_skills");
+        let staging = root.join("staging");
+        let guest_home = root.join("guest_home");
+
+        // Skill A: has both GUEST_SKILL.md and SKILL.md + sensitive .env + scripts + safe references.
+        let skill_a = src.join("demo-service");
+        std::fs::create_dir_all(skill_a.join("scripts")).unwrap();
+        std::fs::create_dir_all(skill_a.join("references")).unwrap();
+        std::fs::write(skill_a.join("SKILL.md"), "owner version with /Users/secret").unwrap();
+        std::fs::write(skill_a.join("GUEST_SKILL.md"), "guest sanitized version").unwrap();
+        std::fs::write(skill_a.join(".env"), "API_KEY=secret").unwrap();
+        std::fs::write(skill_a.join("scripts/run.py"), "print('host')").unwrap();
+        std::fs::write(skill_a.join("references/guide.md"), "safe reference").unwrap();
+        std::fs::write(skill_a.join("references/.secret.md"), "hidden").unwrap();
+        std::fs::write(skill_a.join("references/leak.env"), "SECRET=1").unwrap();
+
+        // Skill B: only SKILL.md.
+        let skill_b = src.join("chuanzi-banter");
+        std::fs::create_dir_all(&skill_b).unwrap();
+        std::fs::write(skill_b.join("SKILL.md"), "banter guide").unwrap();
+
+        // Skill C: sensitive owner-only skill (not whitelisted).
+        let skill_c = src.join("bitwarden");
+        std::fs::create_dir_all(&skill_c).unwrap();
+        std::fs::write(skill_c.join("SKILL.md"), "vault").unwrap();
+
+        let synced = sync_guest_skills_dir(
+            &src,
+            &staging,
+            &guest_home,
+            &[
+                "demo-service".to_string(),
+                "chuanzi-banter".to_string(),
+                "../escape".to_string(),
+                "missing-skill".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            synced,
+            vec!["demo-service".to_string(), "chuanzi-banter".to_string()]
+        );
+
+        // Prefers GUEST_SKILL.md and strips .env / scripts / hidden / non-md refs.
+        assert_eq!(
+            std::fs::read_to_string(staging.join("demo-service/SKILL.md")).unwrap(),
+            "guest sanitized version"
+        );
+        assert!(!staging.join("demo-service/.env").exists());
+        assert!(!staging.join("demo-service/scripts").exists());
+        assert_eq!(
+            std::fs::read_to_string(staging.join("demo-service/references/guide.md")).unwrap(),
+            "safe reference"
+        );
+        assert!(!staging.join("demo-service/references/.secret.md").exists());
+        assert!(!staging.join("demo-service/references/leak.env").exists());
+        assert!(!staging.join("bitwarden").exists());
+        assert_eq!(
+            std::fs::read_to_string(staging.join("chuanzi-banter/SKILL.md")).unwrap(),
+            "banter guide"
+        );
+
+        // Manifest points to staging dir with include_only.
+        let manifest_raw =
+            std::fs::read_to_string(guest_home.join(".gemini/config/skills.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest["entries"][0]["path"], staging.to_string_lossy().as_ref());
+        assert_eq!(
+            manifest["entries"][0]["include_only"],
+            serde_json::json!(["demo-service", "chuanzi-banter"])
+        );
+
+        // Hot-reload removal cleans stale directory and updates skills.json.
+        let synced2 = sync_guest_skills_dir(
+            &src,
+            &staging,
+            &guest_home,
+            &["chuanzi-banter".to_string()],
+        )
+        .unwrap();
+        assert_eq!(synced2, vec!["chuanzi-banter".to_string()]);
+        assert!(!staging.join("demo-service").exists());
+        assert!(staging.join("chuanzi-banter/SKILL.md").is_file());
+
+        // Empty whitelist empties staging and writes entries: [].
+        let synced3 = sync_guest_skills_dir(&src, &staging, &guest_home, &[]).unwrap();
+        assert!(synced3.is_empty());
+        assert!(!staging.join("chuanzi-banter").exists());
+        let manifest_empty: Value = serde_json::from_str(
+            &std::fs::read_to_string(guest_home.join(".gemini/config/skills.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest_empty["entries"], serde_json::json!([]));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guest_scoped_settings_allow_guest_skills_dir_and_content_scopes_while_denying_users() {
+        let mut tools = test_tools();
+        tools.guest_skills_dir = Some(std::path::PathBuf::from("/tmp/madoka-guest-skills"));
+        let json_str = build_guest_scoped_settings(
+            Path::new("/tmp/madoka-media/turn-99"),
+            Some(GuestScope::Group(100001)),
+            &[],
+            &tools,
+        );
+        let v: Value = serde_json::from_str(&json_str).unwrap();
+        let allow: Vec<&str> = v["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        let deny: Vec<&str> = v["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+
+        assert!(allow.contains(&"read_file(/tmp/madoka-guest-skills)"));
+        assert!(allow.contains(&"read_file(/private/tmp/madoka-guest-skills)"));
+        assert!(allow.iter().any(|r| r.contains("biliscope") && r.contains("frames")));
+        assert!(allow.iter().any(|r| r.contains("xhsscope") && r.contains("(info|download)")));
+        assert!(allow.iter().any(|r| r.contains("linuxdoscope") && r.contains("feed")));
+        assert!(deny.contains(&"read_file(/Users)"));
     }
 }

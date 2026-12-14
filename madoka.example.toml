@@ -51,6 +51,14 @@ guest_cwd = "./empty_cwd"
 # Dedicated HOME directory for guest ACP sessions (hooks + isolated auth/cache)
 guest_home = "./guest_home"
 
+# Guest-mode Skill Whitelist (hot-reloaded on every guest turn):
+# Only whitelisted skills are safely materialized into an isolated staging dir
+# outside the user's home directory, preferring `GUEST_SKILL.md` over `SKILL.md`,
+# stripping `.env`, `scripts/`, and hidden files, and exposing them via
+# `<guest_home>/.gemini/config/skills.json` (`include_only`).
+# guest_skills_source_dir = "~/.agents/skills"
+guest_allowed_skills = []
+
 # Optional HTTP/SOCKS proxy for outbound runtime traffic (leave empty to disable)
 proxy_url = ""
 

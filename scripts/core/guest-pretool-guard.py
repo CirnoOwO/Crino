@@ -28,6 +28,10 @@ REPOSCOPE_BIN = os.environ.get("MADOKA_REPOSCOPE_BIN", str(_SCRIPTS_ROOT / "core
 WEBSCOPE_BIN = os.environ.get("MADOKA_WEBSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "webscope"))
 BILISCOPE_BIN = os.environ.get("MADOKA_BILISCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "biliscope"))
 HTMLSCOPE_BIN = os.environ.get("MADOKA_HTMLSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "htmlscope"))
+XHSSCOPE_BIN = os.environ.get("MADOKA_XHSSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "xhsscope"))
+LINUXDOSCOPE_BIN = os.environ.get("MADOKA_LINUXDOSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "linuxdoscope"))
+
+ALLOWED_SKILL_DOC_EXTS = {".md", ".txt"}
 
 SCOPED_HTML_WRITE_TOOLS = {
     "write_file",
@@ -123,7 +127,7 @@ def _is_allowed_command(
             + re.escape(BILISCOPE_BIN)
             + r" --media-dir "
             + re.escape(media_dir)
-            + r" (video|audio|search|user|user-videos|hot|rank)( [^\r\n;|&`$><\\()]*)?$"
+            + r" (video|frames|audio|search|user|user-videos|hot|rank)( [^\r\n;|&`$><\\()]*)?$"
         )
         if re.match(bili_pat, cmd):
             return True
@@ -136,6 +140,24 @@ def _is_allowed_command(
             + r" render( [^\r\n;|&`$><\\()]*)?$"
         )
         if re.match(html_pat, cmd):
+            return True
+
+        xhs_pat = (
+            r"^"
+            + re.escape(XHSSCOPE_BIN)
+            + r" --media-dir "
+            + re.escape(media_dir)
+            + r" (info|download)( [^\r\n;|&`$><\\()]*)?$"
+        )
+        if re.match(xhs_pat, cmd):
+            return True
+
+        linuxdo_pat = (
+            r"^"
+            + re.escape(LINUXDOSCOPE_BIN)
+            + r" feed (top|latest|develop|resource|gossip|general|welfare)( [^\r\n;|&`$><\\()]*)?$"
+        )
+        if re.match(linuxdo_pat, cmd):
             return True
 
     for repo_id in repo_ids:
@@ -167,7 +189,9 @@ def _available_tools_hint(scope: str, media_dir: str, repo_ids: List[str]) -> st
     if scope and media_dir:
         parts.append("本轮的 qqscope 命令（只读查询含 essence/files/file-get/forward/download，群聊支持 react，遇到合理且未提过的能力/权限诉求可用 escalate 查重并提报管理员审核）")
         parts.append(f"{WEBSCOPE_BIN} fetch <公网URL>（只读网页/公众号抓取）")
-        parts.append(f"{BILISCOPE_BIN} --media-dir {media_dir} <video|audio|search|user|user-videos|hot|rank>（B站只读查询与音频收听）")
+        parts.append(f"{BILISCOPE_BIN} --media-dir {media_dir} <video|frames|audio|search|user|user-videos|hot|rank>（B站只读查询、雪碧图抽帧看画面与音频收听）")
+        parts.append(f"{XHSSCOPE_BIN} --media-dir {media_dir} <info|download> <小红书链接>（小红书零登录直连读正文与无水印图）")
+        parts.append(f"{LINUXDOSCOPE_BIN} feed <top|latest|develop|resource|gossip|general|welfare>（LINUX DO 公开只读 RSS）")
         parts.append(f"{HTMLSCOPE_BIN} --media-dir {media_dir} render --file {media_dir}/work/<名称>.html（断网沙箱将HTML渲染成PNG）")
         parts.append("invoke_subagent(TypeName='image-generator')（原生生图）")
     if repo_ids:
@@ -204,6 +228,24 @@ def _is_fresh_guest_brain_image(path: str, brain_dir: str, turn_start_raw: str) 
         return False
 
 
+def _is_allowed_guest_skill_doc(path: str, skills_dir: str) -> bool:
+    if not path or not skills_dir:
+        return False
+    if not _is_path_within(path, skills_dir):
+        return False
+    try:
+        real_path = Path(os.path.realpath(os.path.abspath(path)))
+        real_root = Path(os.path.realpath(os.path.abspath(skills_dir)))
+        rel = real_path.relative_to(real_root)
+    except Exception:
+        return False
+    if not rel.parts or any(part.startswith(".") for part in rel.parts):
+        return False
+    if real_path.suffix.lower() not in ALLOWED_SKILL_DOC_EXTS:
+        return False
+    return real_path.is_file()
+
+
 def _is_allowed_html_work_path(path: str, media_dir: str) -> bool:
     if not path or not media_dir:
         return False
@@ -222,6 +264,7 @@ def evaluate_tool_call(
     media_dir = (env_map.get("MADOKA_GUEST_MEDIA_DIR") or "").strip()
     scope = (env_map.get("MADOKA_GUEST_SCOPE") or "").strip()
     guest_brain_dir = (env_map.get("MADOKA_GUEST_BRAIN_DIR") or "").strip()
+    guest_skills_dir = (env_map.get("MADOKA_GUEST_SKILLS_DIR") or "").strip()
     turn_start_raw = (env_map.get("MADOKA_GUEST_TURN_START") or "").strip()
     repo_ids = [
         r.strip()
@@ -247,6 +290,8 @@ def evaluate_tool_call(
             or ""
         ).strip()
         if media_dir and _is_path_within(path, media_dir):
+            return "allow", None
+        if _is_allowed_guest_skill_doc(path, guest_skills_dir):
             return "allow", None
         if _is_fresh_guest_brain_image(path, guest_brain_dir, turn_start_raw):
             return "allow", None

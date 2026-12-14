@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Read-only, account-isolated Bilibili CLI wrapper for madoka Guest sessions.
 
-Exposes only public read-only commands (`video`, `audio`, `search`, `user`,
-`user-videos`, `hot`, `rank`) backed by `~/.local/bin/bili`. Never exposes
-account-mutating (`like`, `coin`, `triple`, `dynamic-post`, `unfollow`) or
+Exposes only public read-only commands (`video`, `frames`, `audio`, `search`, `user`,
+`user-videos`, `hot`, `rank`) backed by `~/.local/bin/bili` and `~/.local/bin/bili-frames`.
+Never exposes account-mutating (`like`, `coin`, `triple`, `dynamic-post`, `unfollow`) or
 personal-data (`whoami`, `status`, `history`, `favorites`, `feed`, `login`)
-commands, and confines `audio` downloads strictly to the turn's ephemeral
+commands, and confines `audio` / `frames` downloads strictly to the turn's ephemeral
 `--media-dir` under `/tmp/madoka-media/` with duration, size, and per-turn caps.
 """
 
@@ -54,6 +54,11 @@ def _build_portable_path(real_home: str) -> str:
 
 REAL_HOME = _detect_real_home()
 BILI_BIN = os.environ.get("MADOKA_BILI_BIN") or shutil.which("bili") or os.path.join(REAL_HOME, ".local", "bin", "bili")
+BILI_FRAMES_BIN = (
+    os.environ.get("MADOKA_BILI_FRAMES_BIN")
+    or shutil.which("bili-frames")
+    or os.path.join(REAL_HOME, ".local", "bin", "bili-frames")
+)
 _DEFAULT_MEDIA_ROOT = (
     os.path.join(tempfile.gettempdir(), "madoka-media")
     if os.name == "nt"
@@ -65,11 +70,14 @@ BVID_RE = re.compile(r"^BV[0-9A-Za-z]{6,20}$")
 AVID_RE = re.compile(r"^av[0-9]{1,15}$", re.IGNORECASE)
 ALLOWED_BILI_HOSTS = ("bilibili.com", "b23.tv")
 AUDIO_EXTS = (".m4a", ".mp3", ".wav", ".aac", ".opus", ".ogg", ".flac")
+TIME_SPEC_RE = re.compile(r"^[0-9:.]{1,16}$")
 
 MAX_OUTPUT_CHARS = 18000
 MAX_AUDIO_DURATION_SECS = 1200  # 20 minutes
 MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 25 MiB
 MAX_AUDIO_DOWNLOADS_PER_TURN = 2
+MAX_FRAMES_CALLS_PER_TURN = 3
+MAX_FRAMES_COUNT = 16
 CMD_TIMEOUT_SECS = 45
 AUDIO_TIMEOUT_SECS = 90
 
@@ -332,6 +340,146 @@ def handle_audio(media_dir: str, argv: Sequence[str]) -> int:
     return 0
 
 
+def _frames_count_path(media_dir: str) -> str:
+    return os.path.join(media_dir, ".bili_frames_count")
+
+
+def _load_frames_turn_count(media_dir: str) -> int:
+    try:
+        with open(_frames_count_path(media_dir), "r", encoding="utf-8") as f:
+            return max(0, int(f.read().strip() or "0"))
+    except (OSError, ValueError):
+        return 0
+
+
+def _save_frames_turn_count(media_dir: str, count: int) -> None:
+    try:
+        with open(_frames_count_path(media_dir), "w", encoding="utf-8") as f:
+            f.write(str(count))
+    except OSError:
+        pass
+
+
+def handle_frames(media_dir: str, argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="biliscope frames", add_help=True)
+    p.add_argument("target")
+    p.add_argument("-n", "--count", type=int, default=12)
+    p.add_argument("--cols", type=int, default=4)
+    p.add_argument("-p", "--page", type=int, default=1)
+    p.add_argument("--start", default=None)
+    p.add_argument("--end", default=None)
+    p.add_argument("--cover", action="store_true")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    try:
+        target = validate_video_target(args.target)
+    except ValueError as e:
+        sys.stderr.write(f"{e}\n")
+        return 2
+
+    if args.start and not TIME_SPEC_RE.match(args.start.strip()):
+        sys.stderr.write("非法 --start 时间格式（仅支持秒数或 MM:SS / HH:MM:SS）\n")
+        return 2
+    if args.end and not TIME_SPEC_RE.match(args.end.strip()):
+        sys.stderr.write("非法 --end 时间格式（仅支持秒数或 MM:SS / HH:MM:SS）\n")
+        return 2
+
+    used = _load_frames_turn_count(media_dir)
+    if used >= MAX_FRAMES_CALLS_PER_TURN:
+        sys.stderr.write(
+            f"本轮 B 站抽帧已达上限（最多 {MAX_FRAMES_CALLS_PER_TURN} 次），可结合已有截图或文字信息回答\n"
+        )
+        return 1
+
+    if not os.path.isfile(BILI_FRAMES_BIN):
+        sys.stderr.write("本机未安装 bili-frames，暂无法免登录抽取视频关键帧\n")
+        return 127
+
+    frames_root = os.path.join(media_dir, "bili-frames")
+    os.makedirs(frames_root, mode=0o755, exist_ok=True)
+    os.chmod(frames_root, 0o755)
+    out_path = os.path.join(frames_root, f"grid-{used + 1}.jpg")
+
+    count = max(1, min(MAX_FRAMES_COUNT, args.count))
+    cols = max(1, min(4, args.cols))
+    page = max(1, min(200, args.page))
+
+    cli: List[str] = [
+        BILI_FRAMES_BIN,
+        target,
+        "-n",
+        str(count),
+        "--cols",
+        str(cols),
+        "-p",
+        str(page),
+        "-o",
+        out_path,
+    ]
+    if args.start:
+        cli.extend(["--start", args.start.strip()])
+    if args.end:
+        cli.extend(["--end", args.end.strip()])
+    if args.cover:
+        cli.append("--cover")
+
+    try:
+        proc = subprocess.run(
+            cli,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=CMD_TIMEOUT_SECS,
+            env=_clean_env(),
+        )
+    except subprocess.TimeoutExpired:
+        sys.stderr.write(f"B 站抽帧超时（>{CMD_TIMEOUT_SECS}s），请稍后再试\n")
+        return 124
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or "B 站抽帧失败"
+        sys.stderr.write(err[:2000] + "\n")
+        return proc.returncode
+
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        sys.stderr.write("解析 B 站抽帧输出失败\n")
+        return 1
+
+    real_root = os.path.realpath(frames_root)
+    result_path = str(data.get("output_path") or out_path)
+    if os.path.isfile(result_path) and os.path.realpath(result_path).startswith(real_root + os.sep):
+        try:
+            os.chmod(result_path, 0o444)
+        except OSError:
+            pass
+    cover_path = data.get("cover_path")
+    if cover_path and os.path.isfile(cover_path) and os.path.realpath(cover_path).startswith(real_root + os.sep):
+        try:
+            os.chmod(cover_path, 0o444)
+        except OSError:
+            pass
+    else:
+        data["cover_path"] = None
+
+    _save_frames_turn_count(media_dir, used + 1)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    title = data.get("title") or ""
+    owner = data.get("owner") or ""
+    duration = data.get("duration") or ""
+    picked = data.get("picked_count") or 0
+    print(f"标题: {title} | UP主: {owner} | 时长: {duration} | 抽帧数: {picked}")
+    print(f"拼图路径（请调用 read_file 查看画面）: {result_path}")
+    if data.get("cover_path"):
+        print(f"封面路径: {data['cover_path']}")
+    return 0
+
+
 def handle_search(argv: Sequence[str]) -> int:
     p = argparse.ArgumentParser(prog="biliscope search", add_help=True)
     p.add_argument("keyword")
@@ -513,7 +661,7 @@ def main(argv: Sequence[str]) -> int:
 
     if len(argv) < 4 or argv[1] != "--media-dir":
         sys.stderr.write(
-            "用法: biliscope --media-dir <DIR> <video|audio|search|user|user-videos|hot|rank> [args...]\n"
+            "用法: biliscope --media-dir <DIR> <video|frames|audio|search|user|user-videos|hot|rank> [args...]\n"
         )
         return 2
 
@@ -528,6 +676,8 @@ def main(argv: Sequence[str]) -> int:
 
     if subcmd == "video":
         return handle_video(rest)
+    if subcmd == "frames":
+        return handle_frames(media_dir, rest)
     if subcmd == "audio":
         return handle_audio(media_dir, rest)
     if subcmd == "search":

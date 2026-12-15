@@ -15,10 +15,12 @@ Hard security enforcement remains in agy's --settings permissions allow/deny.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -39,6 +41,8 @@ SCOPED_HTML_WRITE_TOOLS = {
 }
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+DEFAULT_IMAGE_GEN_COOLDOWN_SECS = 600
+RECIPIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
 ALWAYS_ALLOWED_TOOLS = {
     "search_web",
@@ -246,6 +250,134 @@ def _is_allowed_guest_skill_doc(path: str, skills_dir: str) -> bool:
     return real_path.is_file()
 
 
+def _parse_cooldown_secs(env_map: Dict[str, str]) -> int:
+    raw = (env_map.get("MADOKA_GUEST_IMAGE_COOLDOWN_SECS") or "").strip()
+    if not raw:
+        return DEFAULT_IMAGE_GEN_COOLDOWN_SECS
+    try:
+        val = int(raw)
+    except ValueError:
+        return DEFAULT_IMAGE_GEN_COOLDOWN_SECS
+    return max(0, val)
+
+
+def _rate_limit_file(env_map: Dict[str, str]) -> Optional[Path]:
+    raw = (env_map.get("MADOKA_GUEST_IMAGE_RATE_FILE") or "").strip()
+    if raw:
+        return Path(raw)
+    return Path("/tmp/madoka-guest-image-rate-limit.json")
+
+
+def _format_duration_cn(secs: float) -> str:
+    total = max(1, int(round(secs)))
+    mins, rem = divmod(total, 60)
+    if mins > 0 and rem > 0:
+        return f"{mins}分{rem}秒"
+    if mins > 0:
+        return f"{mins}分钟"
+    return f"{rem}秒"
+
+
+def _check_or_consume_image_quota(
+    scope: str,
+    cooldown_secs: int,
+    rate_file: Optional[Path],
+    consume: bool,
+    now: Optional[float] = None,
+) -> Tuple[bool, float]:
+    if cooldown_secs <= 0 or not scope or rate_file is None:
+        return True, 0.0
+
+    ts_now = time.time() if now is None else float(now)
+    try:
+        rate_file.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return True, 0.0
+
+    lock_path = rate_file.with_name(rate_file.name + ".lock")
+    try:
+        with open(lock_path, "a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            try:
+                scopes: Dict[str, float] = {}
+                if rate_file.is_file():
+                    try:
+                        loaded = json.loads(rate_file.read_text(encoding="utf-8"))
+                        raw_scopes = loaded.get("scopes") if isinstance(loaded, dict) else None
+                        if isinstance(raw_scopes, dict):
+                            for k, v in raw_scopes.items():
+                                if isinstance(k, str) and isinstance(v, (int, float)):
+                                    scopes[k] = float(v)
+                    except Exception:
+                        scopes = {}
+
+                last_ts = scopes.get(scope)
+                if last_ts is not None:
+                    elapsed = ts_now - last_ts
+                    if 0 <= elapsed < cooldown_secs:
+                        return False, float(cooldown_secs) - elapsed
+
+                if consume:
+                    prune_before = ts_now - max(float(cooldown_secs) * 2.0, 3600.0)
+                    cleaned = {
+                        k: v for k, v in scopes.items() if v >= prune_before and v <= ts_now + 60.0
+                    }
+                    cleaned[scope] = ts_now
+                    payload = json.dumps({"scopes": cleaned}, ensure_ascii=False, indent=2) + "\n"
+                    tmp_path = rate_file.with_name(f"{rate_file.name}.tmp.{os.getpid()}")
+                    tmp_path.write_text(payload, encoding="utf-8")
+                    os.replace(tmp_path, rate_file)
+                return True, 0.0
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return True, 0.0
+
+
+def _validate_generate_image_args(
+    args: Dict[str, Any],
+    media_dir: str,
+    guest_brain_dir: str,
+    turn_start_raw: str,
+) -> Optional[str]:
+    image_name = str(args.get("ImageName") or args.get("image_name") or "").strip()
+    if image_name and ("/" in image_name or "\\" in image_name or ".." in image_name):
+        return f"ImageName 不允许包含路径分隔符或相对穿越片段（{image_name}）"
+
+    raw_paths = args.get("ImagePaths")
+    if raw_paths is None:
+        raw_paths = args.get("image_paths")
+    if raw_paths is None:
+        return None
+
+    paths: List[str] = []
+    if isinstance(raw_paths, str):
+        stripped = raw_paths.strip()
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    paths = [str(p).strip() for p in parsed if str(p).strip()]
+                else:
+                    paths = [stripped]
+            except Exception:
+                paths = [stripped]
+        elif stripped:
+            paths = [stripped]
+    elif isinstance(raw_paths, (list, tuple)):
+        paths = [str(p).strip() for p in raw_paths if str(p).strip()]
+    else:
+        return "ImagePaths 参数格式无效"
+
+    for p in paths:
+        if media_dir and _is_path_within(p, media_dir):
+            continue
+        if _is_fresh_guest_brain_image(p, guest_brain_dir, turn_start_raw):
+            continue
+        return f"参考图路径不在本轮允许目录内（{p}）"
+    return None
+
+
 def _is_allowed_html_work_path(path: str, media_dir: str) -> bool:
     if not path or not media_dir:
         return False
@@ -259,6 +391,7 @@ def _is_allowed_html_work_path(path: str, media_dir: str) -> bool:
 def evaluate_tool_call(
     payload: Dict[str, Any],
     env: Optional[Dict[str, str]] = None,
+    now: Optional[float] = None,
 ) -> Tuple[str, Optional[str]]:
     env_map = env if env is not None else os.environ
     media_dir = (env_map.get("MADOKA_GUEST_MEDIA_DIR") or "").strip()
@@ -266,6 +399,8 @@ def evaluate_tool_call(
     guest_brain_dir = (env_map.get("MADOKA_GUEST_BRAIN_DIR") or "").strip()
     guest_skills_dir = (env_map.get("MADOKA_GUEST_SKILLS_DIR") or "").strip()
     turn_start_raw = (env_map.get("MADOKA_GUEST_TURN_START") or "").strip()
+    cooldown_secs = _parse_cooldown_secs(env_map)
+    rate_file = _rate_limit_file(env_map)
     repo_ids = [
         r.strip()
         for r in (env_map.get("MADOKA_GUEST_REPOS") or "").split(",")
@@ -326,12 +461,61 @@ def evaluate_tool_call(
         type_name = str(args.get("TypeName") or "").strip()
         workspace = str(args.get("Workspace") or "").strip()
         if scope and media_dir and type_name == "image-generator" and workspace in ("", "inherit"):
+            allowed, remaining = _check_or_consume_image_quota(
+                scope, cooldown_secs, rate_file, consume=False, now=now
+            )
+            if not allowed:
+                cd_desc = _format_duration_cn(cooldown_secs)
+                rem_desc = _format_duration_cn(remaining)
+                return (
+                    "deny",
+                    f"原生 AI 绘图限流冷却中：同一群/私聊每 {cd_desc} 仅限生成 1 张图，当前还需等待约 {rem_desc}。"
+                    f"请用自然温和的口语告诉对方刚画过图还在冷却中、过几分钟再来找你画，不要重复调用或发起 escalate 审批"
+                    f"（如只是排版卡片/海报可改用 htmlscope 渲染）。",
+                )
             return "allow", None
         hint = _available_tools_hint(scope, media_dir, repo_ids)
         return (
             "deny",
             f"当前为访客隔离会话，invoke_subagent 仅允许调用 image-generator 生成图片（禁止调用其他子代理或派生工作区）。"
             f"请按需改用 image-generator 或允许的工具（{hint}）。",
+        )
+
+    if name == "generate_image":
+        if not (scope and media_dir):
+            hint = _available_tools_hint(scope, media_dir, repo_ids)
+            return (
+                "deny",
+                f"当前访客会话未启用生图隔离上下文，禁止调用 generate_image（可用：{hint}）。",
+            )
+        arg_err = _validate_generate_image_args(args, media_dir, guest_brain_dir, turn_start_raw)
+        if arg_err:
+            return (
+                "deny",
+                f"当前为访客隔离会话，generate_image 参数被拒绝：{arg_err}。"
+                f"仅允许引用本轮媒体目录（{media_dir}）内的参考图，禁止访问宿主机其他路径。",
+            )
+        allowed, remaining = _check_or_consume_image_quota(
+            scope, cooldown_secs, rate_file, consume=True, now=now
+        )
+        if not allowed:
+            cd_desc = _format_duration_cn(cooldown_secs)
+            rem_desc = _format_duration_cn(remaining)
+            return (
+                "deny",
+                f"原生 AI 绘图限流冷却中：同一群/私聊每 {cd_desc} 仅限生成 1 张图，当前还需等待约 {rem_desc}。"
+                f"请直接把冷却提示回报给父代理并自然告知群友过几分钟再试，切勿重复重试。",
+            )
+        return "allow", None
+
+    if name == "send_message":
+        recipient = str(args.get("Recipient") or args.get("recipient") or "").strip()
+        if scope and media_dir and RECIPIENT_ID_RE.match(recipient):
+            return "allow", None
+        hint = _available_tools_hint(scope, media_dir, repo_ids)
+        return (
+            "deny",
+            f"当前为访客隔离会话，send_message 仅允许在有效生图子代理会话内向合法父会话 ID 回传结果（可用：{hint}）。",
         )
 
     if name == "run_command":

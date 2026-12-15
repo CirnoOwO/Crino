@@ -6839,8 +6839,24 @@ async fn run_ask_core(
     if let (Some(scope), Some(guard)) = (guest_scope, media_guard.as_ref()) {
         let scope_arg = scope.as_arg();
         let dir_disp = guard.path().display();
+        let img_cooldown_secs = ctx.cfg.guest_image_gen_cooldown_secs();
+        let img_cooldown_note = if img_cooldown_secs > 0 {
+            if img_cooldown_secs % 60 == 0 {
+                format!(
+                    "（同一群/私聊每{}分钟限出1张，单轮最多1张；若触发限流冷却请自然婉拒群友稍后再试，勿重复调用或提报审批）",
+                    img_cooldown_secs / 60
+                )
+            } else {
+                format!(
+                    "（同一群/私聊每{}秒限出1张，单轮最多1张；若触发限流冷却请自然婉拒群友稍后再试，勿重复调用或提报审批）",
+                    img_cooldown_secs
+                )
+            }
+        } else {
+            String::new()
+        };
         let img_gen_hint = format!(
-            "当前会话制图与发图工具（仅限按需制作并回复到当前会话，严禁滥发或跨会话发送，单轮最多发2张图，单张<=10MB）：\n  1) 原生AI绘图（适合插画/写实/创意画面）：调用 invoke_subagent(TypeName=\"image-generator\", ...)，拿到生成的图片路径后直接在回复的独立气泡写 [image:<绝对路径>] 即可发回当前会话；\n  2) 断网隔离HTML渲染成图（适合卡片/海报/数据图/信息图/代码图/对比图/日程表等需要精准中文排版的图）：先用 write_file 在 {dir_disp}/work/<名称>.html 编写自包含单文件 HTML（完全离线断网渲染，容器内置思源黑体 \"Noto Sans CJK SC\"、思源宋体 \"Noto Serif CJK SC\"、\"DejaVu Sans Mono\" 与 Emoji 字体，禁止外链字体或网络图片；遵循去AI味审美：颜色字体统一用 :root 变量、禁用烂大街紫蓝渐变/卡片套卡片/emoji当图标/乱撒装饰小圆点、中文标题手动<br>断句、大字紧字距小字宽字距、留白>=35%、突出唯一焦点与适度不对称），再运行 {htmlscope_disp} --media-dir {dir_disp} render --file {dir_disp}/work/<名称>.html [--width 1080] [--height 0] [--scale 2] [--name <名称>]（height=0自动贴合内容高度，单轮最多渲染4次），可先 read_file 检查 {dir_disp}/out/<名称>.png 排版无溢出后，用 [image:{dir_disp}/out/<名称>.png] 单独发一个气泡回当前会话"
+            "当前会话制图与发图工具（仅限按需制作并回复到当前会话，严禁滥发或跨会话发送，单轮最多发2张图，单张<=10MB）：\n  1) 原生AI绘图（适合插画/写实/创意画面）{img_cooldown_note}：调用 invoke_subagent(TypeName=\"image-generator\", ...)，拿到生成的图片路径后直接在回复的独立气泡写 [image:<绝对路径>] 即可发回当前会话；\n  2) 断网隔离HTML渲染成图（适合卡片/海报/数据图/信息图/代码图/对比图/日程表等需要精准中文排版的图）：先用 write_file 在 {dir_disp}/work/<名称>.html 编写自包含单文件 HTML（完全离线断网渲染，容器内置思源黑体 \"Noto Sans CJK SC\"、思源宋体 \"Noto Serif CJK SC\"、\"DejaVu Sans Mono\" 与 Emoji 字体，禁止外链字体或网络图片；遵循去AI味审美：颜色字体统一用 :root 变量、禁用烂大街紫蓝渐变/卡片套卡片/emoji当图标/乱撒装饰小圆点、中文标题手动<br>断句、大字紧字距小字宽字距、留白>=35%、突出唯一焦点与适度不对称），再运行 {htmlscope_disp} --media-dir {dir_disp} render --file {dir_disp}/work/<名称>.html [--width 1080] [--height 0] [--scale 2] [--name <名称>]（height=0自动贴合内容高度，单轮最多渲染4次），可先 read_file 检查 {dir_disp}/out/<名称>.png 排版无溢出后，用 [image:{dir_disp}/out/<名称>.png] 单独发一个气泡回当前会话"
         );
         if scope.is_group() {
             model_prompt.push_str(&format!(

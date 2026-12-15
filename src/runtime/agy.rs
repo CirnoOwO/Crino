@@ -867,6 +867,14 @@ impl AgyRunner {
             cmd.env("MADOKA_HTMLSCOPE_BIN", &tools.htmlscope_bin);
             cmd.env("MADOKA_XHSSCOPE_BIN", &tools.xhsscope_bin);
             cmd.env("MADOKA_LINUXDOSCOPE_BIN", &tools.linuxdoscope_bin);
+            cmd.env(
+                "MADOKA_GUEST_IMAGE_COOLDOWN_SECS",
+                self.cfg.guest_image_gen_cooldown_secs().to_string(),
+            );
+            cmd.env(
+                "MADOKA_GUEST_IMAGE_RATE_FILE",
+                self.cfg.guest_image_rate_limit_path(),
+            );
             let turn_start_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())

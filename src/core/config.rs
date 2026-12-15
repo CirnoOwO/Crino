@@ -550,6 +550,8 @@ pub struct FileConfig {
     pub guest_skills_source_dir: Option<String>,
     #[serde(default)]
     pub guest_allowed_skills: Vec<String>,
+    #[serde(default = "default_guest_image_gen_cooldown_secs")]
+    pub guest_image_gen_cooldown_secs: u64,
     #[serde(default = "default_proxy_url")]
     pub proxy_url: String,
     #[serde(default)]
@@ -686,6 +688,10 @@ fn default_heartbeat_secs() -> u64 {
     300
 }
 
+fn default_guest_image_gen_cooldown_secs() -> u64 {
+    600
+}
+
 fn default_state_path() -> String {
     detect_project_root()
         .join("data/state.json")
@@ -792,6 +798,7 @@ impl Default for FileConfig {
             guest_home: None,
             guest_skills_source_dir: None,
             guest_allowed_skills: Vec::new(),
+            guest_image_gen_cooldown_secs: default_guest_image_gen_cooldown_secs(),
             proxy_url: default_proxy_url(),
             default_model: None,
             auto_compact_override: None,
@@ -861,6 +868,7 @@ struct DynamicRuntimePolicy {
     banter_prompt_path: Option<PathBuf>,
     guest_skills_source_dir: PathBuf,
     guest_allowed_skills: Vec<String>,
+    guest_image_gen_cooldown_secs: u64,
     group_context_groups: HashSet<i64>,
     group_context_default_limit: usize,
     group_context_max_chars: usize,
@@ -932,6 +940,10 @@ impl DynamicRuntimePolicy {
             Ok(raw) => parse_skill_csv(&raw),
             Err(_) => sanitize_skill_names(&file_cfg.guest_allowed_skills),
         };
+        let guest_image_gen_cooldown_secs = env::var("MADOKA_GUEST_IMAGE_GEN_COOLDOWN_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(file_cfg.guest_image_gen_cooldown_secs);
 
         let mut group_context_groups: HashSet<i64> =
             file_cfg.group_context_groups.iter().copied().collect();
@@ -964,6 +976,7 @@ impl DynamicRuntimePolicy {
             banter_prompt_path,
             guest_skills_source_dir,
             guest_allowed_skills,
+            guest_image_gen_cooldown_secs,
             group_context_groups,
             group_context_default_limit,
             group_context_max_chars,
@@ -1091,6 +1104,7 @@ pub struct AppConfig {
     pub guest_home: Option<PathBuf>,
     pub guest_skills_source_dir: PathBuf,
     pub guest_allowed_skills: Vec<String>,
+    pub guest_image_gen_cooldown_secs: u64,
     pub proxy_url: String,
     pub default_model: Option<String>,
     pub auto_compact_override: Option<String>,
@@ -1284,6 +1298,7 @@ impl AppConfig {
         let banter_prompt_path = dynamic_policy.banter_prompt_path;
         let guest_skills_source_dir = dynamic_policy.guest_skills_source_dir;
         let guest_allowed_skills = dynamic_policy.guest_allowed_skills;
+        let guest_image_gen_cooldown_secs = dynamic_policy.guest_image_gen_cooldown_secs;
         let group_context_groups = dynamic_policy.group_context_groups;
         let group_context_default_limit = dynamic_policy.group_context_default_limit;
         let group_context_max_chars = dynamic_policy.group_context_max_chars;
@@ -1577,6 +1592,7 @@ impl AppConfig {
             guest_home,
             guest_skills_source_dir,
             guest_allowed_skills,
+            guest_image_gen_cooldown_secs,
             proxy_url,
             default_model,
             auto_compact_override,
@@ -1720,6 +1736,14 @@ impl AppConfig {
         }
     }
 
+    pub fn guest_image_rate_limit_path(&self) -> PathBuf {
+        self.state_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("guest_image_rate_limit.json"))
+            .unwrap_or_else(|| self.state_dir.join("guest_image_rate_limit.json"))
+    }
+
     pub fn progress_bin(&self) -> PathBuf {
         self.scripts_dir.join("core/madoka-progress")
     }
@@ -1827,6 +1851,13 @@ impl AppConfig {
             return policy.guest_allowed_skills.clone();
         }
         self.guest_allowed_skills.clone()
+    }
+
+    pub fn guest_image_gen_cooldown_secs(&self) -> u64 {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            return policy.guest_image_gen_cooldown_secs;
+        }
+        self.guest_image_gen_cooldown_secs
     }
 
     pub fn group_context_limit(&self, group_id: i64) -> Option<usize> {
@@ -1968,6 +1999,7 @@ mod tests {
             guest_home: None,
             guest_skills_source_dir: PathBuf::from("/tmp/test-madoka-skills"),
             guest_allowed_skills: Vec::new(),
+            guest_image_gen_cooldown_secs: default_guest_image_gen_cooldown_secs(),
             proxy_url: String::new(),
             default_model: None,
             auto_compact_override: None,
@@ -2081,6 +2113,7 @@ banter_groups = [100001]
 banter_prompt_path = "/tmp/banter-v1.md"
 guest_skills_source_dir = "/tmp/skills-v1"
 guest_allowed_skills = ["chuanzi-banter", "../escape", "bilibili", "bilibili"]
+guest_image_gen_cooldown_secs = 600
 short_bubble_qq = [200002]
 ignored_users = [300001]
 group_context_groups = [100001]
@@ -2104,6 +2137,7 @@ group_context_max_chars = 2400
             cfg.guest_allowed_skills(),
             vec!["chuanzi-banter".to_string(), "bilibili".to_string()]
         );
+        assert_eq!(cfg.guest_image_gen_cooldown_secs(), 600);
         assert!(cfg.prefers_short_bubbles(200002));
         assert!(cfg.is_ignored_user(300001));
         assert_eq!(cfg.group_context_limit(100001), Some(12));
@@ -2117,6 +2151,7 @@ banter_groups = [100001, 100002]
 banter_prompt_path = "/tmp/banter-v2.md"
 guest_skills_source_dir = "/tmp/skills-v2"
 guest_allowed_skills = ["xiaohongshu", "linuxdo"]
+guest_image_gen_cooldown_secs = 900
 short_bubble_qq = [200003]
 ignored_users = []
 group_context_groups = [100002]
@@ -2136,6 +2171,7 @@ group_context_max_chars = 4096
             cfg.guest_allowed_skills(),
             vec!["xiaohongshu".to_string(), "linuxdo".to_string()]
         );
+        assert_eq!(cfg.guest_image_gen_cooldown_secs(), 900);
         assert!(!cfg.prefers_short_bubbles(200002));
         assert!(cfg.prefers_short_bubbles(200003));
         assert!(!cfg.is_ignored_user(300001));
@@ -2154,6 +2190,7 @@ group_context_max_chars = 4096
             cfg.guest_allowed_skills(),
             vec!["xiaohongshu".to_string(), "linuxdo".to_string()]
         );
+        assert_eq!(cfg.guest_image_gen_cooldown_secs(), 900);
 
         let _ = fs::remove_file(&path);
     }

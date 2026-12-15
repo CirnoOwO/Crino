@@ -59,6 +59,9 @@ guest_home = "./guest_home"
 # guest_skills_source_dir = "~/.agents/skills"
 guest_allowed_skills = []
 
+# Per-group/per-DM cooldown (seconds) for guest native AI image generation (0 = disabled; hot-reloaded)
+guest_image_gen_cooldown_secs = 600
+
 # Optional HTTP/SOCKS proxy for outbound runtime traffic (leave empty to disable)
 proxy_url = ""
 

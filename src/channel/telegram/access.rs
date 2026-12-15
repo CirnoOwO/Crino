@@ -309,6 +309,7 @@ mod tests {
             guest_home: None,
             guest_skills_source_dir: state_dir.join("skills"),
             guest_allowed_skills: Vec::new(),
+            guest_image_gen_cooldown_secs: 600,
             proxy_url: String::new(),
             default_model: None,
             auto_compact_override: None,

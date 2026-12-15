@@ -58,6 +58,8 @@ DEFAULT_MAX_GROUP_FILE_BYTES = 20 * 1024 * 1024  # 20 MiB
 MAX_GROUP_FOLDERS_SCAN = 40
 MAX_FORWARD_MEDIA_NODES = 80
 DEFAULT_MAX_VIDEO_BYTES = 50 * 1024 * 1024
+DEFAULT_MAX_VIDEO_AUDIO_SECS = 600
+DEFAULT_MAX_VIDEO_AUDIO_BYTES = 20 * 1024 * 1024
 TOKEN_PATTERN = re.compile(
     r"\[at:(\d+|all)\]|\[CQ:at,qq=(\d+|all)\]|\[sticker:([a-zA-Z0-9_-]{1,48})\]"
 )
@@ -2012,7 +2014,13 @@ def _maybe_extract_anim_frames(image_path: str, max_frames: int = 6) -> Optional
     return None
 
 
-def _maybe_extract_video_frames(video_path: str, max_frames: int = 9) -> Optional[Dict[str, Any]]:
+def _maybe_extract_video_frames(
+    video_path: str,
+    max_frames: int = 9,
+    audio_out: Optional[str] = None,
+    max_audio_secs: float = DEFAULT_MAX_VIDEO_AUDIO_SECS,
+    max_audio_bytes: int = DEFAULT_MAX_VIDEO_AUDIO_BYTES,
+) -> Optional[Dict[str, Any]]:
     p = Path(video_path)
     grid_path = str(p.with_name(f"{p.stem}_video_frames.png"))
     clamped = max(1, min(12, int(max_frames)))
@@ -2022,12 +2030,23 @@ def _maybe_extract_video_frames(video_path: str, max_frames: int = 9) -> Optiona
         cmd = [sys.executable, MEDIA_FRAMES_PY, "video", video_path, grid_path, str(clamped)]
     else:
         return None
+    if audio_out:
+        cmd.extend(
+            [
+                "--audio-out",
+                audio_out,
+                "--max-audio-secs",
+                str(max(0.0, float(max_audio_secs))),
+                "--max-audio-bytes",
+                str(max(0, int(max_audio_bytes))),
+            ]
+        )
     try:
         res = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=25.0,
+            timeout=35.0 if audio_out else 25.0,
         )
         if res.returncode != 0 or not res.stdout.strip():
             return None
@@ -2174,6 +2193,9 @@ def cmd_download(args: argparse.Namespace) -> None:
     max_docs = max(0, int(getattr(args, "max_docs", 0)))
     max_doc_bytes = max(1, int(getattr(args, "max_doc_bytes", DEFAULT_MAX_GROUP_FILE_BYTES)))
     max_audios = int(getattr(args, "max_audios", -1))
+    extract_video_audio = bool(getattr(args, "extract_video_audio", False))
+    max_video_audio_secs = max(0.0, float(getattr(args, "max_video_audio_secs", DEFAULT_MAX_VIDEO_AUDIO_SECS)))
+    max_video_audio_bytes = max(0, int(getattr(args, "max_video_audio_bytes", DEFAULT_MAX_VIDEO_AUDIO_BYTES)))
     video_frames = max(1, min(12, int(getattr(args, "video_frames", 9))))
 
     conn = open_cache_db()
@@ -2370,7 +2392,20 @@ def cmd_download(args: argparse.Namespace) -> None:
                     item["sampled_frames"] = len(anim.get("sampled_indices") or [])
                     item["frames_path"] = str(anim["grid_path"])
             elif stype == "video":
-                vinfo = _maybe_extract_video_frames(dest, max_frames=video_frames)
+                want_audio = extract_video_audio and (max_audios < 0 or audios_done < max_audios)
+                raw_audio_out: Optional[str] = None
+                if want_audio:
+                    vp = Path(dest)
+                    raw_audio_out = str(vp.with_name(f".raw_{vp.stem[:48]}_video_audio_{os.getpid()}.m4a"))
+                    vinfo = _maybe_extract_video_frames(
+                        dest,
+                        max_frames=video_frames,
+                        audio_out=raw_audio_out,
+                        max_audio_secs=max_video_audio_secs,
+                        max_audio_bytes=max_video_audio_bytes,
+                    )
+                else:
+                    vinfo = _maybe_extract_video_frames(dest, max_frames=video_frames)
                 if vinfo:
                     item["video_sliced"] = True
                     item["frames_path"] = str(vinfo["grid_path"])
@@ -2378,6 +2413,40 @@ def cmd_download(args: argparse.Namespace) -> None:
                     item["duration_secs"] = float(vinfo.get("duration_secs") or 0.0)
                     item["width"] = int(vinfo.get("width") or 0)
                     item["height"] = int(vinfo.get("height") or 0)
+                    item["has_audio"] = bool(vinfo.get("has_audio"))
+                    if vinfo.get("audio_skipped_reason"):
+                        item["audio_skipped_reason"] = str(vinfo["audio_skipped_reason"])
+                    extracted_audio = str(vinfo.get("audio_path") or "")
+                    if want_audio and extracted_audio and os.path.isfile(extracted_audio):
+                        try:
+                            sandbox = _load_doc_sandbox()
+                            audio_display_name = f"{Path(dest).stem[:48]}_video_audio.m4a"
+                            ares = sandbox.inspect_and_extract(
+                                extracted_audio,
+                                out_dir,
+                                audio_display_name,
+                                max_bytes=max_video_audio_bytes,
+                                delete_raw=True,
+                            )
+                            if ares.get("kind") == "audio" and ares.get("path"):
+                                item["audio_path"] = str(ares["path"])
+                                item["audio_format"] = str(ares.get("format") or "m4a")
+                                item["audio_duration_secs"] = (
+                                    ares.get("duration_secs")
+                                    if ares.get("duration_secs") is not None
+                                    else vinfo.get("audio_duration_secs")
+                                )
+                                item["audio_bytes"] = int(ares.get("bytes") or 0)
+                                item["audio_sandboxed"] = True
+                                audios_done += 1
+                        except Exception as e:
+                            item["audio_skipped_reason"] = f"sandbox_failed: {e}"
+                            sys.stderr.write(f"视频 #{idx} 音轨沙箱校验失败: {e}\n")
+                if raw_audio_out and os.path.exists(raw_audio_out):
+                    try:
+                        os.unlink(raw_audio_out)
+                    except OSError:
+                        pass
                 if delete_raw_video:
                     try:
                         if os.path.exists(dest):
@@ -2413,6 +2482,14 @@ def cmd_download(args: argparse.Namespace) -> None:
                 f"{item['type']} | {item['frames_path']} "
                 f"(视频时长约{dur:.1f}秒，已自动按时间序抽{sampled}帧拼图，直接 read_file 查看即可)"
             )
+            if item.get("audio_path"):
+                afmt = item.get("audio_format") or "m4a"
+                adur = item.get("audio_duration_secs")
+                adur_str = f"，时长约{_fmt_audio_duration(adur)}" if adur else ""
+                print(
+                    f"video_audio | {item['audio_path']} "
+                    f"(视频音轨，格式={afmt}{adur_str}，已通过隔离沙箱安全校验，直接 read_file 收听即可)"
+                )
         elif item.get("type") == "file" and item.get("sandboxed"):
             fname = item.get("file_name") or "文档"
             meta = f"格式={item.get('kind')}，约{item.get('chars', 0)}字"
@@ -3193,6 +3270,9 @@ def build_parser() -> argparse.ArgumentParser:
     pdl.add_argument("--max-docs", type=int, default=0, help="Max document/file segments to sandbox-extract (0 = unlimited)")
     pdl.add_argument("--max-doc-bytes", type=int, default=DEFAULT_MAX_GROUP_FILE_BYTES, help="Max single document/file download size in bytes")
     pdl.add_argument("--max-audios", type=int, default=-1, help="Max sandboxed audio file segments to download (-1 = unlimited, 0 = disallow)")
+    pdl.add_argument("--extract-video-audio", action="store_true", help="Also extract and sandbox-validate an M4A audio track for short videos")
+    pdl.add_argument("--max-video-audio-secs", type=float, default=DEFAULT_MAX_VIDEO_AUDIO_SECS, help="Max video duration in seconds for audio track extraction (default 600)")
+    pdl.add_argument("--max-video-audio-bytes", type=int, default=DEFAULT_MAX_VIDEO_AUDIO_BYTES, help="Max extracted video audio size in bytes (default 20 MiB)")
     pdl.add_argument("--video-frames", type=int, default=9, help="Max sampled frames per video grid (1..12, default 9)")
     pdl.add_argument("--json", action="store_true")
     pdl.set_defaults(func=cmd_download)

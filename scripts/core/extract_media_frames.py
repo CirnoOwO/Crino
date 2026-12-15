@@ -250,7 +250,119 @@ def _probe_video(ffprobe_bin: str, video_path: str) -> Optional[Tuple[float, int
     return duration, width, height
 
 
-def extract_video(input_path: str, output_path: str, max_frames: int = 9) -> Dict[str, Any]:
+def _probe_has_audio(ffprobe_bin: str, video_path: str) -> bool:
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "default=nokey=1:noprint_wrappers=1",
+                video_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8.0,
+        )
+        return res.returncode == 0 and bool((res.stdout or "").strip())
+    except Exception:
+        return False
+
+
+def _extract_video_audio_ffmpeg(
+    ff_bin: str,
+    fp_bin: str,
+    video_path: str,
+    duration: float,
+    audio_out: Optional[str],
+    max_audio_secs: float,
+    max_audio_bytes: int,
+) -> Dict[str, Any]:
+    has_audio = _probe_has_audio(fp_bin, video_path)
+    out: Dict[str, Any] = {
+        "has_audio": has_audio,
+        "audio_path": None,
+        "audio_duration_secs": None,
+        "audio_bytes": None,
+        "audio_skipped_reason": None,
+    }
+    if not has_audio or not audio_out:
+        return out
+    if max_audio_secs > 0 and duration > max_audio_secs:
+        out["audio_skipped_reason"] = "duration_exceeded"
+        return out
+    try:
+        Path(audio_out).parent.mkdir(parents=True, exist_ok=True)
+        if os.path.exists(audio_out):
+            os.unlink(audio_out)
+        cmd = [
+            ff_bin,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            video_path,
+            "-vn",
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-movflags",
+            "+faststart",
+            audio_out,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25.0)
+        if res.returncode != 0 or not os.path.isfile(audio_out):
+            if os.path.exists(audio_out):
+                os.unlink(audio_out)
+            out["audio_skipped_reason"] = "export_failed"
+            return out
+        fsize = os.path.getsize(audio_out)
+        if fsize <= 0:
+            os.unlink(audio_out)
+            out["audio_skipped_reason"] = "empty_audio"
+            return out
+        if max_audio_bytes > 0 and fsize > max_audio_bytes:
+            os.unlink(audio_out)
+            out["audio_skipped_reason"] = "size_exceeded"
+            return out
+        out["audio_path"] = audio_out
+        out["audio_duration_secs"] = round(duration, 2) if duration > 0 else None
+        out["audio_bytes"] = fsize
+        return out
+    except subprocess.TimeoutExpired:
+        try:
+            if os.path.exists(audio_out):
+                os.unlink(audio_out)
+        except OSError:
+            pass
+        out["audio_skipped_reason"] = "export_timeout"
+        return out
+    except Exception:
+        try:
+            if os.path.exists(audio_out):
+                os.unlink(audio_out)
+        except OSError:
+            pass
+        out["audio_skipped_reason"] = "export_failed"
+        return out
+
+
+def extract_video(
+    input_path: str,
+    output_path: str,
+    max_frames: int = 9,
+    audio_out: Optional[str] = None,
+    max_audio_secs: float = 600.0,
+    max_audio_bytes: int = 20 * 1024 * 1024,
+) -> Dict[str, Any]:
     def err_payload(msg: str) -> Dict[str, Any]:
         return {
             "ok": False,
@@ -260,6 +372,11 @@ def extract_video(input_path: str, output_path: str, max_frames: int = 9) -> Dic
             "sampled_frames": 0,
             "timestamps": [],
             "grid_path": None,
+            "has_audio": False,
+            "audio_path": None,
+            "audio_duration_secs": None,
+            "audio_bytes": None,
+            "audio_skipped_reason": None,
             "error": msg,
         }
 
@@ -357,6 +474,16 @@ def extract_video(input_path: str, output_path: str, max_frames: int = 9) -> Dic
         if not composed:
             return err_payload("Failed to stitch video contact sheet")
 
+        audio_info = _extract_video_audio_ffmpeg(
+            ff_bin,
+            fp_bin,
+            input_path,
+            duration,
+            audio_out=audio_out,
+            max_audio_secs=max_audio_secs,
+            max_audio_bytes=max_audio_bytes,
+        )
+
         return {
             "ok": True,
             "duration_secs": round(duration, 2),
@@ -365,6 +492,11 @@ def extract_video(input_path: str, output_path: str, max_frames: int = 9) -> Dic
             "sampled_frames": len(extracted),
             "timestamps": [round(t, 2) for t, _ in extracted],
             "grid_path": output_path,
+            "has_audio": audio_info["has_audio"],
+            "audio_path": audio_info["audio_path"],
+            "audio_duration_secs": audio_info["audio_duration_secs"],
+            "audio_bytes": audio_info["audio_bytes"],
+            "audio_skipped_reason": audio_info["audio_skipped_reason"],
             "error": None,
         }
 
@@ -414,8 +546,35 @@ def main() -> int:
         payload = extract_anim(inp, out, max_f)
         print(json.dumps(payload, ensure_ascii=False))
         return 0
-    max_f = int(sys.argv[4]) if len(sys.argv) >= 5 else 9
-    payload = extract_video(inp, out, max_f)
+    max_f = 9
+    audio_out: Optional[str] = None
+    max_audio_secs = 600.0
+    max_audio_bytes = 20 * 1024 * 1024
+    idx = 4
+    if idx < len(sys.argv) and not sys.argv[idx].startswith("--"):
+        max_f = int(sys.argv[idx])
+        idx += 1
+    while idx < len(sys.argv):
+        flag = sys.argv[idx]
+        if flag == "--audio-out" and idx + 1 < len(sys.argv):
+            audio_out = sys.argv[idx + 1]
+            idx += 2
+        elif flag == "--max-audio-secs" and idx + 1 < len(sys.argv):
+            max_audio_secs = max(0.0, float(sys.argv[idx + 1]))
+            idx += 2
+        elif flag == "--max-audio-bytes" and idx + 1 < len(sys.argv):
+            max_audio_bytes = max(0, int(sys.argv[idx + 1]))
+            idx += 2
+        else:
+            idx += 1
+    payload = extract_video(
+        inp,
+        out,
+        max_f,
+        audio_out=audio_out,
+        max_audio_secs=max_audio_secs,
+        max_audio_bytes=max_audio_bytes,
+    )
     print(json.dumps(payload, ensure_ascii=False))
     return 0 if payload.get("ok") else 1
 

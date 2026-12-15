@@ -13,6 +13,11 @@ struct OutputPayload: Encodable {
     let sampled_frames: Int
     let timestamps: [Double]
     let grid_path: String?
+    let has_audio: Bool
+    let audio_path: String?
+    let audio_duration_secs: Double?
+    let audio_bytes: Int?
+    let audio_skipped_reason: String?
     let error: String?
 }
 
@@ -34,6 +39,11 @@ func fail(_ msg: String) -> Never {
         sampled_frames: 0,
         timestamps: [],
         grid_path: nil,
+        has_audio: false,
+        audio_path: nil,
+        audio_duration_secs: nil,
+        audio_bytes: nil,
+        audio_skipped_reason: nil,
         error: msg
     ), exitCode: 1)
 }
@@ -103,14 +113,125 @@ func computeSampleTimes(duration: Double, maxFrames: Int) -> [Double] {
     return out
 }
 
+func extractAudioTrack(
+    asset: AVURLAsset,
+    durationSecs: Double,
+    audioOutPath: String?,
+    maxAudioSecs: Double,
+    maxAudioBytes: Int
+) -> (hasAudio: Bool, path: String?, durationSecs: Double?, bytes: Int?, skippedReason: String?) {
+    let audioTracks = asset.tracks(withMediaType: .audio)
+    if audioTracks.isEmpty {
+        return (false, nil, nil, nil, nil)
+    }
+    guard let outPath = audioOutPath, !outPath.isEmpty else {
+        return (true, nil, nil, nil, nil)
+    }
+    if maxAudioSecs > 0 && durationSecs > maxAudioSecs {
+        return (true, nil, nil, nil, "duration_exceeded")
+    }
+
+    let fm = FileManager.default
+    let outURL = URL(fileURLWithPath: outPath)
+    let parentDir = outURL.deletingLastPathComponent()
+    try? fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+    if fm.fileExists(atPath: outPath) {
+        try? fm.removeItem(atPath: outPath)
+    }
+
+    // Build an audio-only composition so weird metadata/subtitle tracks do not break M4A export.
+    var exportAsset: AVAsset = asset
+    let comp = AVMutableComposition()
+    if let srcTrack = audioTracks.first,
+       let dstTrack = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+        let trackDur = CMTimeCompare(srcTrack.timeRange.duration, .zero) > 0 ? srcTrack.timeRange.duration : asset.duration
+        let range = CMTimeRange(start: .zero, duration: trackDur)
+        if (try? dstTrack.insertTimeRange(range, of: srcTrack, at: .zero)) != nil {
+            exportAsset = comp
+        }
+    }
+
+    guard let exporter = AVAssetExportSession(asset: exportAsset, presetName: AVAssetExportPresetAppleM4A) else {
+        return (true, nil, nil, nil, "exporter_unavailable")
+    }
+    exporter.outputURL = outURL
+    exporter.outputFileType = .m4a
+    exporter.shouldOptimizeForNetworkUse = true
+    if maxAudioBytes > 0 {
+        exporter.fileLengthLimit = Int64(maxAudioBytes)
+    }
+
+    let sem = DispatchSemaphore(value: 0)
+    exporter.exportAsynchronously {
+        sem.signal()
+    }
+    let waitResult = sem.wait(timeout: .now() + 20.0)
+    if waitResult == .timedOut {
+        exporter.cancelExport()
+        try? fm.removeItem(atPath: outPath)
+        return (true, nil, nil, nil, "export_timeout")
+    }
+
+    guard exporter.status == .completed else {
+        try? fm.removeItem(atPath: outPath)
+        let reason = exporter.error?.localizedDescription ?? "status_\(exporter.status.rawValue)"
+        return (true, nil, nil, nil, "export_failed: \(reason)")
+    }
+
+    guard let attrs = try? fm.attributesOfItem(atPath: outPath),
+          let fileSize = (attrs[.size] as? NSNumber)?.intValue,
+          fileSize > 0 else {
+        try? fm.removeItem(atPath: outPath)
+        return (true, nil, nil, nil, "empty_audio")
+    }
+
+    if maxAudioBytes > 0 && fileSize > maxAudioBytes {
+        try? fm.removeItem(atPath: outPath)
+        return (true, nil, nil, nil, "size_exceeded")
+    }
+
+    let exportedAsset = AVURLAsset(url: outURL)
+    let exportedDur = CMTimeGetSeconds(exportedAsset.duration)
+    let finalDur = (exportedDur.isFinite && exportedDur > 0) ? exportedDur : durationSecs
+    return (true, outPath, round(finalDur * 100.0) / 100.0, fileSize, nil)
+}
+
 let args = CommandLine.arguments
 if args.count < 3 {
-    fail("Usage: madoka-video-frames <input_video> <output_png> [max_frames]")
+    fail("Usage: madoka-video-frames <input_video> <output_png> [max_frames] [--audio-out <path.m4a>] [--max-audio-secs <secs>] [--max-audio-bytes <bytes>]")
 }
 
 let inputPath = args[1]
 let outputPath = args[2]
-let rawMaxFrames = args.count >= 4 ? (Int(args[3]) ?? 9) : 9
+var rawMaxFrames = 9
+var audioOutPath: String? = nil
+var maxAudioSecs: Double = 600.0
+var maxAudioBytes: Int = 20 * 1024 * 1024
+
+var argIdx = 3
+if argIdx < args.count && !args[argIdx].hasPrefix("--") {
+    rawMaxFrames = Int(args[argIdx]) ?? 9
+    argIdx += 1
+}
+while argIdx < args.count {
+    let flag = args[argIdx]
+    if flag == "--audio-out", argIdx + 1 < args.count {
+        audioOutPath = args[argIdx + 1]
+        argIdx += 2
+    } else if flag == "--max-audio-secs", argIdx + 1 < args.count {
+        if let v = Double(args[argIdx + 1]), v.isFinite && v >= 0 {
+            maxAudioSecs = v
+        }
+        argIdx += 2
+    } else if flag == "--max-audio-bytes", argIdx + 1 < args.count {
+        if let v = Int(args[argIdx + 1]), v >= 0 {
+            maxAudioBytes = v
+        }
+        argIdx += 2
+    } else {
+        argIdx += 1
+    }
+}
 let maxFrames = min(12, max(1, rawMaxFrames))
 
 let inputURL = URL(fileURLWithPath: inputPath)
@@ -254,6 +375,14 @@ if !CGImageDestinationFinalize(dest) {
     fail("Failed to write PNG")
 }
 
+let audioResult = extractAudioTrack(
+    asset: asset,
+    durationSecs: durationSecs,
+    audioOutPath: audioOutPath,
+    maxAudioSecs: maxAudioSecs,
+    maxAudioBytes: maxAudioBytes
+)
+
 let roundedTs = frames.map { (round($0.0 * 100.0) / 100.0) }
 emit(OutputPayload(
     ok: true,
@@ -263,5 +392,10 @@ emit(OutputPayload(
     sampled_frames: frames.count,
     timestamps: roundedTs,
     grid_path: outputPath,
+    has_audio: audioResult.hasAudio,
+    audio_path: audioResult.path,
+    audio_duration_secs: audioResult.durationSecs,
+    audio_bytes: audioResult.bytes,
+    audio_skipped_reason: audioResult.skippedReason,
     error: nil
 ))

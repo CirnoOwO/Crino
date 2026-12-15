@@ -1319,6 +1319,7 @@ const MAX_TURN_ATTACHMENTS: usize = 8;
 const MAX_TURN_VIDEOS: usize = 2;
 const MAX_TURN_DOCS: usize = 5;
 const MAX_TURN_AUDIOS: usize = 2;
+const MAX_VIDEO_AUDIO_SECS: u64 = 600;
 const MAX_FORWARD_MEDIA_DEPTH: usize = 3;
 const MAX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
 const MAX_DOC_BYTES: u64 = 20 * 1024 * 1024;
@@ -1426,6 +1427,10 @@ enum DownloadedMediaKind {
     VideoFrames {
         sampled: usize,
         duration_secs: f64,
+    },
+    VideoAudio {
+        format: String,
+        duration_secs: Option<f64>,
     },
     SandboxedDoc {
         file_name: String,
@@ -1572,6 +1577,11 @@ async fn download_message_media(
         .arg(MAX_DOC_BYTES.to_string())
         .arg("--max-audios")
         .arg(MAX_TURN_AUDIOS.to_string())
+        .arg("--extract-video-audio")
+        .arg("--max-video-audio-secs")
+        .arg(MAX_VIDEO_AUDIO_SECS.to_string())
+        .arg("--max-video-audio-bytes")
+        .arg(MAX_DOC_BYTES.to_string())
         .arg("--max-files")
         .arg(max_count.to_string())
         .arg("--json")
@@ -1808,9 +1818,14 @@ async fn download_message_media(
                 .and_then(|v| v.as_bool())
                 .filter(|&b| b)
                 .and_then(|_| item.get("frames_path").and_then(|v| v.as_str()));
+            let audio_path = item.get("audio_path").and_then(|v| v.as_str());
+            let audio_sandboxed = item
+                .get("audio_sandboxed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             // Defensively remove raw video if it somehow remained inside out_dir
             if let Some(rp) = raw_path {
-                if frames_path != Some(rp) {
+                if frames_path != Some(rp) && audio_path != Some(rp) {
                     if let Ok(canon_raw) = std::fs::canonicalize(rp) {
                         if canon_raw.starts_with(&canon_dir) {
                             let _ = std::fs::remove_file(&canon_raw);
@@ -1818,27 +1833,84 @@ async fn download_message_media(
                     }
                 }
             }
-            let Some(fp) = frames_path else {
-                continue;
-            };
-            if !fp.to_ascii_lowercase().ends_with(".png") {
-                continue;
+            if let Some(fp) = frames_path {
+                if fp.to_ascii_lowercase().ends_with(".png") {
+                    if let Ok(canon_file) = std::fs::canonicalize(fp) {
+                        if canon_file.starts_with(&canon_dir) {
+                            if let Ok(meta) = std::fs::metadata(&canon_file) {
+                                if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_IMAGE_BYTES
+                                {
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::PermissionsExt;
+                                        let _ = std::fs::set_permissions(
+                                            &canon_file,
+                                            std::fs::Permissions::from_mode(0o444),
+                                        );
+                                    }
+                                    let sampled = item
+                                        .get("sampled_frames")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0)
+                                        as usize;
+                                    let duration_secs = item
+                                        .get("duration_secs")
+                                        .and_then(|v| v.as_f64())
+                                        .unwrap_or(0.0);
+                                    media.push(DownloadedMedia {
+                                        path: PathBuf::from(fp),
+                                        kind: DownloadedMediaKind::VideoFrames {
+                                            sampled,
+                                            duration_secs,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            let sampled = item
-                .get("sampled_frames")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let duration_secs = item
-                .get("duration_secs")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            (
-                fp,
-                DownloadedMediaKind::VideoFrames {
-                    sampled,
-                    duration_secs,
-                },
-            )
+            if let Some(ap) = audio_path {
+                if let Ok(canon_audio) = std::fs::canonicalize(ap) {
+                    if canon_audio.starts_with(&canon_dir) {
+                        let valid_audio = audio_sandboxed
+                            && media.len() < max_count
+                            && ap.to_ascii_lowercase().ends_with(".m4a")
+                            && std::fs::metadata(&canon_audio)
+                                .map(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_DOC_BYTES)
+                                .unwrap_or(false);
+                        if valid_audio {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    &canon_audio,
+                                    std::fs::Permissions::from_mode(0o444),
+                                );
+                            }
+                            let format = item
+                                .get("audio_format")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("m4a")
+                                .to_string();
+                            let duration_secs = item
+                                .get("audio_duration_secs")
+                                .and_then(|v| v.as_f64())
+                                .filter(|d| d.is_finite() && *d > 0.0);
+                            media.push(DownloadedMedia {
+                                path: canon_audio,
+                                kind: DownloadedMediaKind::VideoAudio {
+                                    format,
+                                    duration_secs,
+                                },
+                            });
+                        } else {
+                            let _ = std::fs::remove_file(&canon_audio);
+                        }
+                    }
+                }
+            }
+            continue;
         } else {
             continue;
         };
@@ -6400,6 +6472,17 @@ async fn run_ask_core(
                                 format!("引用视频切片(时长约{duration_secs:.1}秒，已按时间序抽{sampled}帧拼图)")
                             }
                             DownloadedMediaKind::VideoFrames { .. } => "引用视频切片拼图".to_string(),
+                            DownloadedMediaKind::VideoAudio {
+                                format,
+                                duration_secs,
+                            } => {
+                                let dur = duration_secs
+                                    .map(format_audio_duration)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| format!("，时长约{s}"))
+                                    .unwrap_or_default();
+                                format!("引用视频音轨({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)")
+                            }
                             DownloadedMediaKind::SandboxedDoc {
                                 file_name,
                                 doc_kind,
@@ -6481,6 +6564,17 @@ async fn run_ask_core(
                             }
                             DownloadedMediaKind::VideoFrames { .. } => {
                                 "当前消息视频切片拼图".to_string()
+                            }
+                            DownloadedMediaKind::VideoAudio {
+                                format,
+                                duration_secs,
+                            } => {
+                                let dur = duration_secs
+                                    .map(format_audio_duration)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| format!("，时长约{s}"))
+                                    .unwrap_or_default();
+                                format!("当前消息视频音轨({format}{dur}，已通过隔离沙箱校验，请调用read_file直接收听)")
                             }
                             DownloadedMediaKind::SandboxedDoc {
                                 file_name,
@@ -6599,7 +6693,7 @@ async fn run_ask_core(
         }
     }
     if !attached_images.is_empty() {
-        model_prompt.push_str("[已附带本轮/引用消息中的图片、视频切片、沙箱文档或音频（动图与3级以内视频已自动抽帧拼图且删原视频；<=20MB常见文档已自动经由断网隔离容器沙箱校验并提取纯文本且删原危险二进制；<=20MB/20分钟常见音频已自动通过隔离沙箱校验，可直接用 read_file 收听；对话结束后所有临时文件自动清理），请先调用 read_file 查看或收听内容后再回答]\n");
+        model_prompt.push_str("[已附带本轮/引用消息中的图片、视频切片、沙箱文档或音频（动图与3级以内视频已自动抽帧拼图且删原视频；<=10分钟/20MB短视频有声时会同步抽取经隔离沙箱校验的音轨；<=20MB常见文档已自动经由断网隔离容器沙箱校验并提取纯文本且删原危险二进制；<=20MB/20分钟常见音频已自动通过隔离沙箱校验，可直接用 read_file 收听；对话结束后所有临时文件自动清理），请先调用 read_file 查看或收听内容后再回答]\n");
         for (label, path) in &attached_images {
             model_prompt.push_str(&format!("- [{label}] {}\n", path.display()));
         }
@@ -6655,11 +6749,11 @@ async fn run_ask_core(
         );
         if scope.is_group() {
             model_prompt.push_str(&format!(
-                "[本轮可用的当前群工具（仅限当前群，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h] [--expand-reply] [--expand-forward] | search \"<关键词>\" [--sender QQ] [--limit N] [--context N] [--sync] | members [--query 关键词] | essence [-q 关键词] [--sender QQ] [--operator QQ] [--limit N] [--offset N] [--order desc|asc]（查看或检索本群精华消息） | files [-q 关键词] [--folder \"<文件夹名或folder_id>\"] [--all-folders] [--limit N]（只读查看或检索本群群文件列表与子文件夹） | file-get <file_id> [--folder \"<folder_id>\"]（下载并经由断网隔离容器沙箱安全校验/提取本群<=20MB常见文档或<=20MB/20分钟常见音频：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，请优先传 files 返回的 file_id，单轮与download共最多5个文件且音频最多2个，原危险二进制即删、对话结束后所有临时文件自动清空，后用 read_file 查看或直接收听） | msg <消息ID> | forward <消息ID> [--depth 3]（展开本群最多3层嵌套合并转发） | download <消息ID>（下载本群历史/精华图片、3级以内转发/直发视频切片、<=20MB消息文档附件及<=20MB/20分钟常见音频附件——经断网隔离容器沙箱校验，文档提取纯文本、音频可直接用 read_file 收听，单轮最多2个音频，原视频与危险二进制即删、对话结束全清） | react <消息ID> <表情或QQ表情ID> [--unset]（主动给本群消息贴或取消表情回应，支持单个Unicode emoji如 ㊗️ 👍 ✨ 或QQ表情ID如 76，单轮最多3次） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；提交时会自动检测{owner_name}是否在当前群——在群里会提示你直接在回复中用 [at:...] 喊他，不在当前群则自动私聊递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询、看画面与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结、免登录雪碧图抽帧看画面或听正片内容时使用，frames 单轮最多3次、audio 支持<=20分钟视频单轮最多2个，生成后用 read_file 查看或收听）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} frames \"<BV号或URL>\" [--count 9] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank\n小红书零登录只读看帖与无水印看图工具（遇到小红书/xhslink分享链接时使用，单轮最多下载2篇、每篇最多6张图，下载后用 read_file 看图）：{xhsscope_disp} --media-dir {dir_disp} info \"<小红书URL或分享文案>\" | {xhsscope_disp} --media-dir {dir_disp} download \"<小红书URL或分享文案>\" [--max-images 4]\nLINUX DO 公开只读 RSS 工具（查看社区热帖/最新帖/开发/资源/灌水/羊毛板块，无需登录）：{linuxdoscope_disp} feed <top|latest|develop|resource|gossip|general|welfare> [--limit 10]\n{img_gen_hint}{guest_skills_hint}]\n"
+                "[本轮可用的当前群工具（仅限当前群，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h] [--expand-reply] [--expand-forward] | search \"<关键词>\" [--sender QQ] [--limit N] [--context N] [--sync] | members [--query 关键词] | essence [-q 关键词] [--sender QQ] [--operator QQ] [--limit N] [--offset N] [--order desc|asc]（查看或检索本群精华消息） | files [-q 关键词] [--folder \"<文件夹名或folder_id>\"] [--all-folders] [--limit N]（只读查看或检索本群群文件列表与子文件夹） | file-get <file_id> [--folder \"<folder_id>\"]（下载并经由断网隔离容器沙箱安全校验/提取本群<=20MB常见文档或<=20MB/20分钟常见音频：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，请优先传 files 返回的 file_id，单轮与download共最多5个文件且音频最多2个，原危险二进制即删、对话结束后所有临时文件自动清空，后用 read_file 查看或直接收听） | msg <消息ID> | forward <消息ID> [--depth 3]（展开本群最多3层嵌套合并转发） | download <消息ID>（下载本群历史/精华图片、3级以内转发/直发视频切片与<=10分钟/20MB短视频音轨、<=20MB消息文档附件及<=20MB/20分钟常见音频附件——经断网隔离容器沙箱校验，文档提取纯文本、视频音轨与音频附件可直接用 read_file 收听，单轮最多2个音频，原视频与危险二进制即删、对话结束全清） | react <消息ID> <表情或QQ表情ID> [--unset]（主动给本群消息贴或取消表情回应，支持单个Unicode emoji如 ㊗️ 👍 ✨ 或QQ表情ID如 76，单轮最多3次） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；提交时会自动检测{owner_name}是否在当前群——在群里会提示你直接在回复中用 [at:...] 喊他，不在当前群则自动私聊递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询、看画面与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结、免登录雪碧图抽帧看画面或听正片内容时使用，frames 单轮最多3次、audio 支持<=20分钟视频单轮最多2个，生成后用 read_file 查看或收听）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} frames \"<BV号或URL>\" [--count 9] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank\n小红书零登录只读看帖与无水印看图工具（遇到小红书/xhslink分享链接时使用，单轮最多下载2篇、每篇最多6张图，下载后用 read_file 看图）：{xhsscope_disp} --media-dir {dir_disp} info \"<小红书URL或分享文案>\" | {xhsscope_disp} --media-dir {dir_disp} download \"<小红书URL或分享文案>\" [--max-images 4]\nLINUX DO 公开只读 RSS 工具（查看社区热帖/最新帖/开发/资源/灌水/羊毛板块，无需登录）：{linuxdoscope_disp} feed <top|latest|develop|resource|gossip|general|welfare> [--limit 10]\n{img_gen_hint}{guest_skills_hint}]\n"
             ));
         } else {
             model_prompt.push_str(&format!(
-                "[本轮可用的当前私聊只读查询工具（仅限当前私聊，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h] [--expand-reply] [--expand-forward] | search \"<关键词>\" [--limit N] [--context N] [--sync] | msg <消息ID> | forward <消息ID> [--depth 3]（展开当前私聊最多3层嵌套合并转发） | download <消息ID>（下载当前私聊历史图片、3级以内转发/直发视频切片、<=20MB常见文档及<=20MB/20分钟常见音频附件：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，经断网隔离容器沙箱校验，文档提取纯文本、音频可直接用 read_file 收听，单轮最多5个文件且音频最多2个，原视频与危险二进制即删、对话结束全清） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；私聊里确认提交会自动私聊给{owner_name}递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询、看画面与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结、免登录雪碧图抽帧看画面或听正片内容时使用，frames 单轮最多3次、audio 支持<=20分钟视频单轮最多2个，生成后用 read_file 查看或收听）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} frames \"<BV号或URL>\" [--count 9] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank\n小红书零登录只读看帖与无水印看图工具（遇到小红书/xhslink分享链接时使用，单轮最多下载2篇、每篇最多6张图，下载后用 read_file 看图）：{xhsscope_disp} --media-dir {dir_disp} info \"<小红书URL或分享文案>\" | {xhsscope_disp} --media-dir {dir_disp} download \"<小红书URL或分享文案>\" [--max-images 4]\nLINUX DO 公开只读 RSS 工具（查看社区热帖/最新帖/开发/资源/灌水/羊毛板块，无需登录）：{linuxdoscope_disp} feed <top|latest|develop|resource|gossip|general|welfare> [--limit 10]\n{img_gen_hint}{guest_skills_hint}]\n"
+                "[本轮可用的当前私聊只读查询工具（仅限当前私聊，禁止跨会话或主动发消息）：\n命令前缀：{qqscope_disp} --scope {scope_arg} --media-dir {dir_disp}\n子命令：history [--limit N] [--since 2h] [--expand-reply] [--expand-forward] | search \"<关键词>\" [--limit N] [--context N] [--sync] | msg <消息ID> | forward <消息ID> [--depth 3]（展开当前私聊最多3层嵌套合并转发） | download <消息ID>（下载当前私聊历史图片、3级以内转发/直发视频切片与<=10分钟/20MB短视频音轨、<=20MB常见文档及<=20MB/20分钟常见音频附件：PDF/docx/xlsx/pptx/doc/rtf/odt/epub/常见纯文本代码/图片/mp3·m4a·wav·ogg·flac·aac·opus，经断网隔离容器沙箱校验，文档提取纯文本、视频音轨与音频附件可直接用 read_file 收听，单轮最多5个文件且音频最多2个，原视频与危险二进制即删、对话结束全清） | escalate --list / escalate --topic \"<短主题>\" --summary \"<诉求与受限原因>\" [--reason \"<补充理由>\"] [--requester \"<提出人>\"] [--msg-id <消息ID>]（遇到真正合理、安全边界内可评估且此前未提过的权限或新能力诉求时使用：先用 --list 查重，不要把玩梗起哄、恶搞或明显越权/索要宿主机隐私的请求往上递；私聊里确认提交会自动私聊给{owner_name}递交审批单）\n公网只读网页抓取工具（支持公众号/网页正文，自动拦截内网地址）：{webscope_disp} fetch \"<http(s)://URL>\" [--raw] [--max-chars 12000] | {webscope_disp} head \"<http(s)://URL>\"\nB站只读查询、看画面与听视频工具（遇到B站BV号或链接想看字幕/评论/AI总结、免登录雪碧图抽帧看画面或听正片内容时使用，frames 单轮最多3次、audio 支持<=20分钟视频单轮最多2个，生成后用 read_file 查看或收听）：{biliscope_disp} --media-dir {dir_disp} video \"<BV号或URL>\" [--subtitle] [--comments] [--ai] | {biliscope_disp} --media-dir {dir_disp} frames \"<BV号或URL>\" [--count 9] | {biliscope_disp} --media-dir {dir_disp} audio \"<BV号或URL>\" | {biliscope_disp} --media-dir {dir_disp} search \"<关键词>\" [--type video|user] | user \"<UID或昵称>\" | user-videos \"<UID或昵称>\" | hot | rank\n小红书零登录只读看帖与无水印看图工具（遇到小红书/xhslink分享链接时使用，单轮最多下载2篇、每篇最多6张图，下载后用 read_file 看图）：{xhsscope_disp} --media-dir {dir_disp} info \"<小红书URL或分享文案>\" | {xhsscope_disp} --media-dir {dir_disp} download \"<小红书URL或分享文案>\" [--max-images 4]\nLINUX DO 公开只读 RSS 工具（查看社区热帖/最新帖/开发/资源/灌水/羊毛板块，无需登录）：{linuxdoscope_disp} feed <top|latest|develop|resource|gossip|general|welfare> [--limit 10]\n{img_gen_hint}{guest_skills_hint}]\n"
             ));
         }
     }

@@ -461,6 +461,111 @@ class TestQQCli(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(out_dir, "1_bad.mp4")))
         self.assertFalse(os.path.exists(os.path.join(out_dir, "2_ignored.zip")))
 
+    def test_cmd_download_extracts_sandboxed_video_audio_with_cap(self):
+        import io
+        import json
+        out_dir = os.path.join(self.tmpdir.name, "dl_video_audio_out")
+
+        def fake_api_post(endpoint, payload):
+            self.assertEqual(endpoint, "/get_msg")
+            return {
+                "status": "ok",
+                "retcode": 0,
+                "data": {
+                    "message": [
+                        {"type": "video", "data": {"file": "clip1.mp4", "url": "https://example.com/clip1.mp4"}},
+                        {"type": "video", "data": {"file": "clip2.mp4", "url": "https://example.com/clip2.mp4"}},
+                    ]
+                },
+            }
+
+        def fake_stream(_opener, _req, dest, timeout=60.0, max_bytes=0):
+            with open(dest, "wb") as f:
+                f.write(b"\x00\x00\x00\x18ftypmp42fakevideo")
+            return 24
+
+        def fake_slice(video_path, max_frames=9, audio_out=None, max_audio_secs=600, max_audio_bytes=20971520):
+            grid = os.path.join(os.path.dirname(video_path), f"{os.path.splitext(os.path.basename(video_path))[0]}_video_frames.png")
+            with open(grid, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\nFAKEPNG")
+            res = {
+                "ok": True,
+                "duration_secs": 16.2,
+                "width": 720,
+                "height": 1280,
+                "sampled_frames": 9,
+                "timestamps": [0.5, 8.0, 15.5],
+                "grid_path": grid,
+                "has_audio": True,
+                "audio_path": None,
+                "audio_duration_secs": None,
+                "audio_bytes": None,
+                "audio_skipped_reason": None,
+            }
+            if audio_out:
+                with open(audio_out, "wb") as f:
+                    f.write(b"\x00\x00\x00\x14ftypM4A \x00\x00\x00\x00M4A ")
+                res["audio_path"] = audio_out
+                res["audio_duration_secs"] = 16.2
+                res["audio_bytes"] = 20
+            return res
+
+        class FakeSandbox:
+            def inspect_and_extract(self, raw_path, target_dir, display_name, max_bytes=0, delete_raw=True):
+                final_path = os.path.join(target_dir, display_name)
+                with open(raw_path, "rb") as src, open(final_path, "wb") as dst:
+                    data = src.read()
+                    dst.write(data)
+                if delete_raw and os.path.exists(raw_path):
+                    os.unlink(raw_path)
+                return {
+                    "ok": True,
+                    "kind": "audio",
+                    "format": "m4a",
+                    "duration_secs": 16.2,
+                    "path": final_path,
+                    "bytes": len(data),
+                }
+
+        parser = qq.build_parser()
+        args = parser.parse_args(
+            [
+                "download",
+                "--out",
+                out_dir,
+                "--visual-only",
+                "--delete-raw-video",
+                "--extract-video-audio",
+                "--max-videos",
+                "2",
+                "--max-audios",
+                "1",
+                "--json",
+                "54321",
+            ]
+        )
+        buf = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), \
+             patch.object(qq, "get_cache_db_path", return_value=self.db_path), \
+             patch.object(qq, "_stream_download_with_limit", side_effect=fake_stream), \
+             patch.object(qq, "_maybe_extract_video_frames", side_effect=fake_slice), \
+             patch.object(qq, "_load_doc_sandbox", return_value=FakeSandbox()), \
+             patch("sys.stdout", buf):
+            qq.cmd_download(args)
+
+        items = json.loads(buf.getvalue())
+        self.assertEqual(len(items), 2)
+        self.assertTrue(items[0]["video_sliced"])
+        self.assertTrue(items[0]["audio_sandboxed"])
+        self.assertTrue(items[0]["audio_path"].endswith("_video_audio.m4a"))
+        self.assertTrue(os.path.isfile(items[0]["audio_path"]))
+        self.assertEqual(items[0]["audio_format"], "m4a")
+        # Second video exceeds --max-audios 1, so frames exist but no audio extracted
+        self.assertTrue(items[1]["video_sliced"])
+        self.assertNotIn("audio_path", items[1])
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "0_clip1.mp4")))
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "1_clip2.mp4")))
+
     def test_group_files_search_and_sandbox_get_enforces_limits(self):
         import io
         import json

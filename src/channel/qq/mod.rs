@@ -2605,23 +2605,6 @@ fn build_qq_message(text: &str, is_group: bool) -> Message {
 
 const MAX_REPLY_BUBBLES: usize = 6;
 const MAX_SHORT_REPLY_BUBBLES: usize = 16;
-const SHORT_BUBBLE_TARGET_CHARS: usize = 32;
-const SHORT_BUBBLE_SOFT_MAX_CHARS: usize = 38;
-const SHORT_BUBBLE_MIN_ORPHAN_CHARS: usize = 6;
-
-fn is_cjk_char(ch: char) -> bool {
-    matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF)
-}
-
-fn is_media_only_bubble(s: &str) -> bool {
-    let trimmed = s.trim();
-    (trimmed == "[poke]"
-        || trimmed.starts_with("[poke:")
-        || trimmed.starts_with("[sticker:")
-        || trimmed.starts_with("[image:"))
-        && trimmed.ends_with(']')
-        && trimmed.matches('[').count() == 1
-}
 
 fn is_inside_url(s: &str, byte_idx: usize) -> bool {
     let prefix = &s[..byte_idx];
@@ -2635,201 +2618,13 @@ fn is_inside_url(s: &str, byte_idx: usize) -> bool {
     token.starts_with("http://") || token.starts_with("https://")
 }
 
-fn update_bracket_depth(depth: &mut usize, ch: char) {
-    match ch {
-        '(' | '（' | '[' | '【' | '「' | '『' | '《' => *depth = depth.saturating_add(1),
-        ')' | '）' | ']' | '】' | '」' | '』' | '》' => *depth = depth.saturating_sub(1),
-        _ => {}
-    }
-}
-
-fn split_at_strong_breaks(line: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    let mut chars_since_start = 0usize;
-    let mut iter = line.char_indices().peekable();
-
-    while let Some((idx, ch)) = iter.next() {
-        update_bracket_depth(&mut depth, ch);
-        chars_since_start += 1;
-        if depth > 0 || is_inside_url(line, idx) {
-            continue;
-        }
-
-        let is_sentence_end = matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';');
-        let is_ellipsis = ch == '…' && iter.peek().is_some_and(|&(_, next)| next == '…');
-        if is_sentence_end || is_ellipsis {
-            let mut end = idx + ch.len_utf8();
-            while let Some(&(nidx, nch)) = iter.peek() {
-                if matches!(nch, '。' | '！' | '？' | '!' | '?' | '…' | '~' | '～') {
-                    end = nidx + nch.len_utf8();
-                    iter.next();
-                } else {
-                    break;
-                }
-            }
-            let seg = line[start..end].trim();
-            if !seg.is_empty() {
-                parts.push(seg.to_string());
-            }
-            start = end;
-            chars_since_start = 0;
-            continue;
-        }
-
-        if (ch == ' ' || ch == '\t') && chars_since_start >= 11 {
-            let prev_char = line[start..idx].chars().next_back();
-            let next_char = line[idx + ch.len_utf8()..].trim_start().chars().next();
-            let prev_ok = prev_char.is_some_and(|c| is_cjk_char(c) || matches!(c, '）' | ')' | '」' | '』' | '》' | '~' | '～'));
-            let next_ok = next_char.is_some_and(|c| is_cjk_char(c) || matches!(c, '（' | '(' | '「' | '[' | '1'..='9'));
-            if prev_ok && next_ok {
-                let seg = line[start..idx].trim();
-                if !seg.is_empty() {
-                    parts.push(seg.to_string());
-                }
-                start = idx + ch.len_utf8();
-                chars_since_start = 0;
-            }
-        }
-    }
-
-    let tail = line[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail.to_string());
-    }
-    parts
-}
-
-fn split_long_clause_by_commas(seg: &str) -> Vec<String> {
-    let total_chars = seg.chars().count();
-    if total_chars <= SHORT_BUBBLE_SOFT_MAX_CHARS || is_media_only_bubble(seg) {
-        return vec![seg.to_string()];
-    }
-
-    let mut depth = 0usize;
-    let mut candidates: Vec<(usize, usize)> = Vec::new(); // (byte_end, char_count_left)
-    let mut char_pos = 0usize;
-    let chars: Vec<(usize, char)> = seg.char_indices().collect();
-
-    for (i, &(bidx, ch)) in chars.iter().enumerate() {
-        char_pos += 1;
-        update_bracket_depth(&mut depth, ch);
-        if depth > 0 || is_inside_url(seg, bidx) {
-            continue;
-        }
-        let is_comma = matches!(ch, '，' | ',' | '、');
-        let is_colon = matches!(ch, '：' | ':')
-            && !(i > 0
-                && i + 1 < chars.len()
-                && chars[i - 1].1.is_ascii_digit()
-                && chars[i + 1].1.is_ascii_digit());
-        if (is_comma || is_colon) && char_pos >= 8 && total_chars.saturating_sub(char_pos) >= 6 {
-            candidates.push((bidx + ch.len_utf8(), char_pos));
-        }
-    }
-
-    if candidates.is_empty() {
-        return vec![seg.to_string()];
-    }
-
-    let ideal = if total_chars <= SHORT_BUBBLE_TARGET_CHARS * 2 {
-        total_chars / 2
-    } else {
-        SHORT_BUBBLE_TARGET_CHARS
-    };
-    let (split_byte, _) = *candidates
-        .iter()
-        .min_by_key(|&&(_, left_chars)| left_chars.abs_diff(ideal))
-        .unwrap();
-
-    let left = seg[..split_byte]
-        .trim()
-        .trim_end_matches(['，', ',', '、'])
-        .trim();
-    let right = seg[split_byte..].trim();
-    let mut out = Vec::new();
-    if !left.is_empty() {
-        out.extend(split_long_clause_by_commas(left));
-    }
-    if !right.is_empty() {
-        out.extend(split_long_clause_by_commas(right));
-    }
-    out
-}
-
-fn split_piece_for_short_bubbles(piece: &str) -> Vec<String> {
-    let mut raw_segments = Vec::new();
-    for line in piece.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if is_media_only_bubble(trimmed) || trimmed.chars().count() <= SHORT_BUBBLE_TARGET_CHARS {
-            raw_segments.push(trimmed.to_string());
-            continue;
-        }
-        for strong in split_at_strong_breaks(trimmed) {
-            raw_segments.extend(split_long_clause_by_commas(&strong));
-        }
-    }
-
-    let mut merged: Vec<String> = Vec::new();
-    for seg in raw_segments {
-        if let Some(last) = merged.last_mut() {
-            let seg_len = seg.chars().count();
-            let last_len = last.chars().count();
-            if seg_len < SHORT_BUBBLE_MIN_ORPHAN_CHARS
-                && !is_media_only_bubble(&seg)
-                && !is_media_only_bubble(last)
-                && last_len + seg_len + 1 <= 44
-            {
-                if last.ends_with(['！', '？', '!', '?', '。', '…', '，', ',']) {
-                    last.push_str(&seg);
-                } else {
-                    last.push(' ');
-                    last.push_str(&seg);
-                }
-                continue;
-            }
-        }
-        merged.push(seg);
-    }
-    merged
-}
-
 fn split_reply_bubbles_with_mode(text: &str, short_mode: bool) -> Vec<String> {
-    let mut bubbles: Vec<String> = Vec::new();
-    let mut rest = text;
-    while let Some(pos) = rest.find("[[split]]") {
-        let piece = rest[..pos].trim();
-        if !piece.is_empty() {
-            if short_mode {
-                bubbles.extend(split_piece_for_short_bubbles(piece));
-            } else {
-                bubbles.push(piece.to_string());
-            }
-        }
-        rest = &rest[pos + "[[split]]".len()..];
-    }
-    let tail = rest.trim();
-    if !tail.is_empty() {
-        if short_mode {
-            bubbles.extend(split_piece_for_short_bubbles(tail));
-        } else {
-            bubbles.push(tail.to_string());
-        }
-    }
     let max_bubbles = if short_mode {
         MAX_SHORT_REPLY_BUBBLES
     } else {
         MAX_REPLY_BUBBLES
     };
-    if bubbles.len() > max_bubbles {
-        let overflow = bubbles.split_off(max_bubbles - 1);
-        bubbles.push(overflow.join("\n"));
-    }
-    bubbles
+    crate::core::reply::split_bubbles_capped(text, max_bubbles)
 }
 
 #[cfg(test)]
@@ -8461,17 +8256,29 @@ mod tests {
         assert_eq!(capped.len(), MAX_REPLY_BUBBLES);
         assert_eq!(capped[5], "6\n7\n8");
 
-        let long_for_short_mode = "最推荐先留大半天给红山森林动物园，跟普通动物园完全不一样，动物们状态都超自在，冬天去人还少！\n傍晚顺路去老门东和隔壁的小西湖，老门东亮灯后吃点热乎的牛肉锅贴和鸭血粉丝汤[[split]][sticker:hi]";
-        let short_bubbles = split_reply_bubbles_with_mode(long_for_short_mode, true);
-        assert!(short_bubbles.len() >= 4, "got: {short_bubbles:?}");
-        assert_eq!(short_bubbles.last().map(String::as_str), Some("[sticker:hi]"));
-        for b in &short_bubbles {
-            assert!(b.chars().count() <= 44, "bubble too long: {b}");
-        }
+        // short_mode trusts model-authored [[split]] boundaries without forced mid-sentence breaks
+        let short_with_numbers = "【1. 切肉】肉先冷冻 15 分钟微硬，切一半用[[split]]【6. 出锅】倒回青椒，加 1 勺生抽和一丁点糖，翻匀 30 秒关火[[split]][sticker:hi]";
+        let short_bubbles = split_reply_bubbles_with_mode(short_with_numbers, true);
+        assert_eq!(
+            short_bubbles,
+            vec![
+                "【1. 切肉】肉先冷冻 15 分钟微硬，切一半用",
+                "【6. 出锅】倒回青椒，加 1 勺生抽和一丁点糖，翻匀 30 秒关火",
+                "[sticker:hi]",
+            ]
+        );
 
         let many_short = "1[[split]]2[[split]]3[[split]]4[[split]]5[[split]]6[[split]]7[[split]]8[[split]]9[[split]]10";
         let uncapped_short = split_reply_bubbles_with_mode(many_short, true);
         assert_eq!(uncapped_short.len(), 10);
+
+        let over_short_cap = (1..=18)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("[[split]]");
+        let capped_short = split_reply_bubbles_with_mode(&over_short_cap, true);
+        assert_eq!(capped_short.len(), MAX_SHORT_REPLY_BUBBLES);
+        assert_eq!(capped_short[MAX_SHORT_REPLY_BUBBLES - 1], "16\n17\n18");
     }
 
     #[test]
@@ -9013,8 +8820,6 @@ mod tests {
         assert_eq!(priv_msg.to_human_string(), "戳回去啦");
 
         // Standalone poke bubble is preserved as its own bubble in short_mode
-        assert!(is_media_only_bubble("[poke]"));
-        assert!(is_media_only_bubble("[poke:100000001]"));
         let short_bubbles = split_reply_bubbles_with_mode("戳你一下[[split]][poke:100000001]", true);
         assert_eq!(short_bubbles, vec!["戳你一下", "[poke:100000001]"]);
 

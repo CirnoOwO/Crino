@@ -4,14 +4,14 @@
 
 A privacy-first, three-layer AI chat agent orchestration framework written in Rust and Python.
 
-Madoka bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API**, standalone or concurrently in one process) with pluggable agent/LLM runtimes (**Antigravity CLI / ACP**, native **Claude API**, and native **OpenAI / OpenAI-compatible HTTP API**), featuring strict owner-vs-guest sandboxing, typing-aware message debouncing, concurrent turn routing, containerized document extraction, and clean separation between open-source code and personal persona/memory data.
+Madoka bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API**, standalone or concurrently in one process) with pluggable agent/LLM runtimes (**Antigravity CLI `stream-json`**, **OpenAI Codex App Server**, **Claude Agent ACP**, native **Claude API**, and native **OpenAI / OpenAI-compatible HTTP API**), featuring strict owner-vs-guest sandboxing, typing-aware message debouncing, concurrent turn routing, containerized document extraction, and clean separation between open-source code and personal persona/memory data.
 
 ## Highlights
 
 - **Clean Three-Layer Architecture** ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
   - **Consumer / Channel Layer** (`src/channel/`, `scripts/channels/`): Pluggable IM adapters via `ChannelAdapter` — supports `qq_onebot`, `telegram`, or `both` concurrently in a single process.
   - **Core Orchestration Layer** (`src/core/`, `scripts/core/`): Portable config loading, O(1)-indexed session registry, stat-cached persona/memory injection, incremental transcript compaction scanner, shared reply/sticker formatter, `/a` command system, group-partitioned loop guard, group-join moderation, and guest sandboxing.
-  - **Model / Agent Runtime Layer** (`src/runtime/`, `scripts/runtime/`): Pluggable runtimes via `AgentRuntime` — supports `agy_acp` (Antigravity CLI / ACP), `claude_api` (Anthropic Messages API), and `openai_api` (OpenAI / OpenAI-compatible Chat Completions API), plus a pooled-HTTP concurrent intent router.
+  - **Model / Agent Runtime Layer** (`src/runtime/`, `scripts/runtime/`): Pluggable runtimes via `AgentRuntime` — supports `agy_acp` (Antigravity CLI `stream-json`), `codex_app_server` (OpenAI Codex App Server over stdio JSON-RPC 2.0), `claude_acp` (Claude Agent ACP v1 over stdio JSON-RPC 2.0), `claude_api` (Anthropic Messages API), and `openai_api` (OpenAI / OpenAI-compatible Chat Completions API), plus a concurrent intent router.
 - **Strict Privacy Separation**:
   - Personal persona (`SOUL.md`, `SOUL_LIGHT.md`), memories, stickers, and autonomous life data live in **`~/.madoka`** — never inside this git repository.
   - Personal skills live in **`~/.agents/skills`** — never inside this git repository.
@@ -45,10 +45,13 @@ madoka/
 │   │   └── loop_guard.rs       # Group-partitioned anti-loop protection
 │   └── runtime/                # Layer 3: Model / agent runtimes
 │       ├── mod.rs              # RuntimeBackend, AgentRuntime trait, build_runtime() factory
-│       ├── http_client.rs      # Shared pooled rustls reqwest client (proxy & keep-alive aware)
-│       ├── agy.rs              # Antigravity CLI (ACP) runtime runner
-│       ├── llm_http.rs         # Native OpenAI API & Claude (Anthropic Messages) API runtimes
-│       └── router.rs           # Concurrent turn intent router (agy_cli / openai_api / claude_api)
+│       ├── common/             # Processes, JSON-RPC, guest policy, streaming, media & HTTP clients
+│       ├── endpoint/           # Backend-specific protocols and session handling
+│       │   ├── agy.rs              # Antigravity CLI (stream-json) runtime runner
+│       │   ├── codex_app_server.rs # OpenAI Codex App Server (`codex app-server`) runtime
+│       │   ├── claude_acp.rs       # Claude Agent ACP (`claude-agent-acp` / ACP v1) runtime
+│       │   └── llm_http.rs         # Native OpenAI API & Claude (Anthropic Messages) API runtimes
+│       └── router.rs           # Concurrent turn intent router (agy / codex / claude_acp / HTTP)
 ├── scripts/
 │   ├── channels/qq/            # qq.py (qqcli), qqscope, stickers.py, test_qq.py
 │   ├── channels/telegram/      # tg_access.py (dynamic whitelist CLI)
@@ -76,6 +79,8 @@ madoka/
   - **Telegram (`telegram`)**: A Bot token created via `@BotFather` (can also run alongside QQ via `channel_backend = "both"` or `[telegram] enabled = true`)
 - **At least one Model / Agent Runtime**:
   - **Antigravity CLI (`agy_acp`)**: `agy` installed at `~/.local/bin/agy` (or configured via `agy_bin`)
+  - **OpenAI Codex App Server (`codex_app_server`)**: `codex` CLI installed (`[codex].bin` or `CODEX_BIN`, runs `codex app-server`)
+  - **Claude Agent ACP (`claude_acp`)**: `claude-agent-acp` (or `npx -y @agentclientprotocol/claude-agent-acp`, configured via `[claude_acp]`)
   - **Claude API (`claude_api`)**: Anthropic API key (`[claude].api_key` or `ANTHROPIC_API_KEY`)
   - **OpenAI / Compatible API (`openai_api`)**: API key (`[openai].api_key` or `OPENAI_API_KEY`) and optional custom `api_base`
 - **Docker** (optional, recommended for safe extraction of untrusted PDF/Office/archive attachments)
@@ -192,10 +197,20 @@ All helper scripts and service orchestration work across platforms without macOS
 - **Media & stickers (`scripts/core/extract_media_frames.py`, `scripts/channels/qq/stickers.py`)**: Uses native macOS Swift/`sips` when present, and automatically falls back to cross-platform Pillow / `ffmpeg`+`ffprobe` / ImageMagick on Linux and Windows.
 - **File locking & Docker sandbox (`scripts/core/madoka-lock`, `scripts/core/doc_sandbox.py`)**: Supports both POSIX `fcntl.flock` and Windows `msvcrt.locking`, and auto-detects Docker CLI & sockets across Colima, OrbStack, Rancher Desktop, Docker Desktop, Linux rootless/root `/var/run/docker.sock`, and Windows named pipes.
 
-To switch Layer 3 to **Claude API** or **OpenAI / Compatible API**:
+To switch Layer 3 to **Codex App Server**, **Claude ACP**, **Claude API**, or **OpenAI / Compatible API**:
 
 ```toml
-model_backend = "claude_api"   # or "openai_api" / "agy_acp"
+model_backend = "codex_app_server" # or "claude_acp" / "claude_api" / "openai_api" / "agy_acp"
+
+[codex]
+bin = "codex"
+args = ["app-server"]
+# model = "gpt-5-codex"
+
+[claude_acp]
+bin = "claude-agent-acp"           # or bin = "npx", args = ["-y", "@agentclientprotocol/claude-agent-acp"]
+args = []
+# model = "sonnet"
 
 [claude]
 api_key = ""                   # Or export ANTHROPIC_API_KEY
@@ -237,7 +252,9 @@ In private chats, send commands directly; in group chats, `@mention` the bot alo
 | `MADOKA_STATE_DIR` | Runtime state & scheduled tasks directory | `~/.local/state/madoka` |
 | `MADOKA_CONFIG` | Explicit path to `madoka.toml` | `./madoka.toml` then `~/.madoka/madoka.toml` |
 | `MADOKA_CHANNEL_BACKEND` | Override `channel_backend` (`qq_onebot` / `telegram` / `both`) | From `madoka.toml` |
-| `MADOKA_MODEL_BACKEND` | Override `model_backend` (`agy_acp` / `openai_api` / `claude_api`) | From `madoka.toml` |
+| `MADOKA_MODEL_BACKEND` | Override `model_backend` (`agy_acp` / `codex_app_server` / `claude_acp` / `openai_api` / `claude_api`) | From `madoka.toml` |
+| `CODEX_BIN` / `CODEX_MODEL` | Codex CLI path & default model for `codex_app_server` | `[codex]` |
+| `CLAUDE_ACP_BIN` / `CLAUDE_ACP_MODEL` | Claude ACP binary path & default model for `claude_acp` | `[claude_acp]` |
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot token from `@BotFather` | `[telegram].bot_token` |
 | `OPENAI_API_KEY` / `OPENAI_API_BASE` | OpenAI / compatible runtime credentials & endpoint | `[openai]` |
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_API_BASE` | Claude Messages API credentials & endpoint | `[claude]` |

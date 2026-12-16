@@ -2,13 +2,12 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 /// Fallback light persona reminder used only when a persona exists (SOUL.md or memory)
 /// and no custom `SOUL_LIGHT.md` file is present.
-pub const DEFAULT_SOUL_LIGHT_FALLBACK: &str =
-    "请保持自然真诚的口语交流，像平等的朋友一样聊天；多层意思可用 [[split]] 拆成短气泡，需要保持安静时只输出 [[noreply]]。";
+pub const DEFAULT_SOUL_LIGHT_FALLBACK: &str = "请保持自然真诚的口语交流，像平等的朋友一样聊天；多层意思可用 [[split]] 拆成短气泡，需要保持安静时只输出 [[noreply]]。";
 
 /// Default dynamic context prompt injected into whitelisted playful/banter groups.
 /// The model autonomously decides per turn whether the message is serious work or playful banter.
@@ -57,17 +56,19 @@ impl FileStamp {
 #[derive(Debug, Clone)]
 struct CachedText {
     stamp: FileStamp,
-    content: String,
+    content: Arc<str>,
 }
 
 #[derive(Debug, Clone)]
 struct CachedMemoryBlock {
     stamps: Vec<(PathBuf, FileStamp)>,
-    content: Option<String>,
+    content: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]
 struct CachedTranscriptCursor {
+    #[cfg(unix)]
+    file_id: (u64, u64),
     file_len: u64,
     modified: Option<SystemTime>,
     offset: u64,
@@ -91,7 +92,7 @@ fn transcript_cursor_cache() -> &'static Mutex<HashMap<PathBuf, CachedTranscript
 
 /// Read a UTF-8 text file (such as `SOUL.md` or `SOUL_LIGHT.md`) with `(size, mtime)` caching.
 /// Automatically hot-reloads whenever the file changes on disk.
-pub fn load_text_file_cached(path: &Path) -> Option<String> {
+pub fn load_text_file_cached(path: &Path) -> Option<Arc<str>> {
     let stamp = FileStamp::from_path(path)?;
     {
         let cache = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -101,7 +102,7 @@ pub fn load_text_file_cached(path: &Path) -> Option<String> {
             }
         }
     }
-    let content = std::fs::read_to_string(path).ok()?;
+    let content: Arc<str> = std::fs::read_to_string(path).ok()?.into();
     let mut cache = text_file_cache().lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() > 64 {
         cache.clear();
@@ -137,15 +138,16 @@ pub fn collect_md_files(dir: &Path) -> Vec<PathBuf> {
 /// Load Markdown memory files from `memory_dir` with metadata-validated caching.
 /// Top-level `*.md` files are shared across sessions; `memory_dir/owner/*.md` is loaded
 /// strictly when `include_owner_private` is true (never exposed to guest sessions).
-pub fn load_memory_block(memory_dir: Option<&Path>, include_owner_private: bool) -> Option<String> {
+pub fn load_memory_block(
+    memory_dir: Option<&Path>,
+    include_owner_private: bool,
+) -> Option<Arc<str>> {
     let dir = memory_dir?;
     if !dir.exists() {
         return None;
     }
     if dir.is_file() {
-        return load_text_file_cached(dir)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        return load_text_file_cached(dir).filter(|s| !s.trim().is_empty());
     }
     let mut files = collect_md_files(dir);
     if include_owner_private {
@@ -161,7 +163,9 @@ pub fn load_memory_block(memory_dir: Option<&Path>, include_owner_private: bool)
         .collect();
     let cache_key = (dir.to_path_buf(), include_owner_private);
     {
-        let cache = memory_block_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let cache = memory_block_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.get(&cache_key) {
             if entry.stamps == stamps {
                 return entry.content.clone();
@@ -181,10 +185,12 @@ pub fn load_memory_block(memory_dir: Option<&Path>, include_owner_private: bool)
     let merged = if parts.is_empty() {
         None
     } else {
-        Some(parts.join("\n\n"))
+        Some(Arc::from(parts.join("\n\n")))
     };
 
-    let mut cache = memory_block_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = memory_block_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if cache.len() > 32 {
         cache.clear();
     }
@@ -254,18 +260,26 @@ pub fn extract_latest_compaction_step_from_transcript_text(raw: &str) -> Option<
 /// appended bytes instead of rescanning multi-megabyte transcripts from byte 0.
 pub fn latest_compaction_step_in_file(path: &Path) -> Option<u64> {
     let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let file_id = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
     let file_len = meta.len();
     let modified = meta.modified().ok();
 
-    let (start_offset, mut latest) = {
+    let (mut start_offset, mut latest) = {
         let cache = transcript_cursor_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = cache.get(path) {
+        let entry = cache.get(path);
+        #[cfg(unix)]
+        let entry = entry.filter(|entry| entry.file_id == file_id);
+        if let Some(entry) = entry {
             if entry.file_len == file_len && entry.modified == modified {
                 return entry.latest_step;
             }
-            if file_len >= entry.offset {
+            if file_len > entry.file_len {
                 (entry.offset, entry.latest_step)
             } else {
                 // File was truncated or replaced; rescan from byte 0.
@@ -278,7 +292,8 @@ pub fn latest_compaction_step_in_file(path: &Path) -> Option<u64> {
 
     let mut file = std::fs::File::open(path).ok()?;
     if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
-        let _ = file.seek(SeekFrom::Start(0));
+        file.seek(SeekFrom::Start(0)).ok()?;
+        start_offset = 0;
         latest = None;
     }
 
@@ -317,6 +332,8 @@ pub fn latest_compaction_step_in_file(path: &Path) -> Option<u64> {
     cache.insert(
         path.to_path_buf(),
         CachedTranscriptCursor {
+            #[cfg(unix)]
+            file_id,
             file_len,
             modified,
             offset: consumed,
@@ -324,6 +341,21 @@ pub fn latest_compaction_step_in_file(path: &Path) -> Option<u64> {
         },
     );
     latest
+}
+
+/// Keep this prefix byte-identical for HTTP system messages and full CLI injections.
+pub fn append_persona_prefix(out: &mut String, soul: Option<&str>, memory: Option<&str>) {
+    if let Some(s) = soul {
+        out.push_str("<soul>\n");
+        out.push_str(s);
+        out.push_str("\n</soul>\n\n");
+    }
+    if let Some(m) = memory {
+        out.push_str("<memory>\n");
+        out.push_str(m);
+        out.push_str("\n</memory>\n\n");
+    }
+    out.push_str("以上是你的人设、说话规范与长期记忆，请直接遵守，不要提及设定标签本身。");
 }
 
 /// Compose the final prompt with either full `<soul>` + `<memory>` injection (on new session,
@@ -355,24 +387,11 @@ pub fn compose_prompt(
     if (is_new_session || compacted || hash_changed || due_refresh)
         && (soul_text.is_some() || memory_text.is_some())
     {
-        let est_cap = soul_text.map_or(0, str::len)
-            + memory_text.map_or(0, str::len)
-            + prompt.len()
-            + 160;
+        let est_cap =
+            soul_text.map_or(0, str::len) + memory_text.map_or(0, str::len) + prompt.len() + 160;
         let mut composed = String::with_capacity(est_cap);
-        if let Some(s) = soul_text {
-            composed.push_str("<soul>\n");
-            composed.push_str(s);
-            composed.push_str("\n</soul>\n\n");
-        }
-        if let Some(m) = memory_text {
-            composed.push_str("<memory>\n");
-            composed.push_str(m);
-            composed.push_str("\n</memory>\n\n");
-        }
-        composed.push_str(
-            "以上是你的人设、说话规范与长期记忆，请直接遵守，不要提及设定标签本身。\n\n用户消息：\n",
-        );
+        append_persona_prefix(&mut composed, soul_text, memory_text);
+        composed.push_str("\n\n用户消息：\n");
         composed.push_str(prompt);
         return (composed, Some(current_hash));
     }
@@ -551,7 +570,10 @@ mod tests {
         assert_eq!(latest_compaction_step_in_file(&path), Some(100));
 
         // Append a new checkpoint line -> incremental scan sees 250.
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         writeln!(
             f,
             r#"{{"step_index":250,"type":"CHECKPOINT","content":"c2"}}"#
@@ -559,6 +581,24 @@ mod tests {
         .unwrap();
         drop(f);
         assert_eq!(latest_compaction_step_in_file(&path), Some(250));
+
+        // In-place, same-size rewrite with a new mtime isn't an append.
+        let previous = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, previous.replace("250", "150")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100))
+            .unwrap();
+        assert_eq!(latest_compaction_step_in_file(&path), Some(150));
+        #[cfg(unix)]
+        {
+            let replacement = path.with_extension("replacement");
+            std::fs::write(&replacement, format!("{previous}\n")).unwrap();
+            std::fs::rename(replacement, &path).unwrap();
+            assert_eq!(latest_compaction_step_in_file(&path), Some(250));
+        }
 
         // Truncated/replaced file -> rescans cleanly from 0.
         std::fs::write(
@@ -588,6 +628,10 @@ mod tests {
         let guest_mem = load_memory_block(Some(&base), false).unwrap();
         assert!(guest_mem.contains("PUBLIC_PEOPLE_MEM"));
         assert!(!guest_mem.contains("OWNER_PRIVATE_VAULT"));
+        assert!(Arc::ptr_eq(
+            &guest_mem,
+            &load_memory_block(Some(&base), false).unwrap()
+        ));
 
         let owner_mem = load_memory_block(Some(&base), true).unwrap();
         assert!(owner_mem.contains("PUBLIC_PEOPLE_MEM"));

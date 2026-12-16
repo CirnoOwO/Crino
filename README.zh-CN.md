@@ -4,14 +4,14 @@
 
 一个以隐私隔离为先、采用三层解耦架构的 AI 聊天 Agent 编排框架（Rust + Python）。
 
-Madoka 将即时通讯渠道（**QQ OneBot v11 / Kovi** 与 **Telegram Bot API**，支持单通道或同进程双通道并行）与可插拔的模型/Agent 运行时（**Antigravity CLI / ACP**、原生 **Claude API**、原生 **OpenAI / 兼容 HTTP API**）解耦桥接，内置严格的管理员/访客纵深沙箱、输入态感知防抖合并、并发意图路由、离线容器化文档解析，以及开源源码与个人人设/记忆的彻底隔离。
+Madoka 将即时通讯渠道（**QQ OneBot v11 / Kovi** 与 **Telegram Bot API**，支持单通道或同进程双通道并行）与可插拔的模型/Agent 运行时（**Antigravity CLI `stream-json`**、**OpenAI Codex App Server**、**Claude Agent ACP**、原生 **Claude API**、原生 **OpenAI / 兼容 HTTP API**）解耦桥接，内置严格的管理员/访客纵深沙箱、输入态感知防抖合并、并发意图路由、离线容器化文档解析，以及开源源码与个人人设/记忆的彻底隔离。
 
 ## 核心特性
 
 - **清晰的三层解耦架构**（详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
   - **消费 / 渠道层**（`src/channel/`、`scripts/channels/`）：基于 `ChannelAdapter` trait 扩展 IM 渠道，内置 `qq_onebot`、`telegram` 及同进程双通道 `both` 模式；Telegram 渠道默认开启全拒绝白名单审核制（`allow_all = false`）。
   - **核心编排层**（`src/core/`、`scripts/core/`）：可移植配置加载、带 `O(1)` 二级索引的会话状态注册表、基于 `(len, mtime)` 缓存热重载的人设与记忆注入、字节偏移增量压缩扫描、跨渠道统一回复/表情包切分器、`/a` 指令系统、按群分桶防循环保护、规则化审群与访客沙箱。
-  - **模型 / Agent 运行时层**（`src/runtime/`、`scripts/runtime/`）：基于 `AgentRuntime` trait 支持 `agy_acp`（Antigravity CLI / ACP）、`claude_api`（Anthropic Messages API）与 `openai_api`（OpenAI 及兼容 Chat Completions API），并配备连接池 HTTP 并发意图路由器。
+  - **模型 / Agent 运行时层**（`src/runtime/`、`scripts/runtime/`）：基于 `AgentRuntime` trait 支持 `agy_acp`（Antigravity CLI `stream-json`）、`codex_app_server`（OpenAI Codex App Server，双向 stdio JSON-RPC 2.0）、`claude_acp`（Claude Agent ACP v1，双向 stdio JSON-RPC 2.0）、`claude_api`（Anthropic Messages API）与 `openai_api`（OpenAI 及兼容 Chat Completions API），并配备并发意图路由器。
 - **严格的隐私隔离**：
   - 个人人设（`SOUL.md`、`SOUL_LIGHT.md`）、记忆、表情包与自主生活数据全部独立存放在 **`~/.madoka`**，永不进入本代码仓库。
   - 个人自定义技能独立存放在 **`~/.agents/skills`**，与开源代码完全分离。
@@ -45,10 +45,13 @@ madoka/
 │   │   └── loop_guard.rs       # 按群分桶防机器人死循环熔断器
 │   └── runtime/                # 第三层：模型 / Agent 运行时
 │       ├── mod.rs              # RuntimeBackend、AgentRuntime trait、build_runtime() 工厂
-│       ├── http_client.rs      # 共享 rustls 连接池 reqwest 客户端（支持代理与长连接）
-│       ├── agy.rs              # Antigravity CLI (ACP) 运行时
-│       ├── llm_http.rs         # 原生 OpenAI API 与 Claude (Anthropic Messages) API 运行时
-│       └── router.rs           # 并发轮次意图路由器（agy_cli / openai_api / claude_api）
+│       ├── common/             # 子进程、JSON-RPC、访客审批、流式状态、媒体与 HTTP 客户端
+│       ├── endpoint/           # 各后端的协议与会话逻辑
+│       │   ├── agy.rs              # Antigravity CLI (stream-json) 运行时
+│       │   ├── codex_app_server.rs # OpenAI Codex App Server (`codex app-server`) 运行时
+│       │   ├── claude_acp.rs       # Claude Agent ACP (`claude-agent-acp` / ACP v1) 运行时
+│       │   └── llm_http.rs         # 原生 OpenAI API 与 Claude (Anthropic Messages) API 运行时
+│       └── router.rs           # 并发轮次意图路由器（agy / codex / claude_acp / HTTP）
 ├── scripts/
 │   ├── channels/qq/            # qq.py (qqcli)、qqscope、stickers.py、test_qq.py
 │   ├── channels/telegram/      # tg_access.py（动态白名单热更新命令行）
@@ -76,6 +79,8 @@ madoka/
   - **Telegram（`telegram`）**：通过 `@BotFather` 创建的 Bot Token（可通过 `channel_backend = "both"` 或 `[telegram] enabled = true` 与 QQ 并行）
 - **至少一个模型 / Agent 运行时**：
   - **Antigravity CLI（`agy_acp`）**：安装 `agy` 至 `~/.local/bin/agy`（或在 `madoka.toml` 中指定 `agy_bin`）
+  - **OpenAI Codex App Server（`codex_app_server`）**：安装 `codex` CLI（配置 `[codex].bin` 或 `CODEX_BIN`，自动通过 `codex app-server` 通信）
+  - **Claude Agent ACP（`claude_acp`）**：安装 `claude-agent-acp`（或用 `npx -y @agentclientprotocol/claude-agent-acp`，配置在 `[claude_acp]`）
   - **Claude API（`claude_api`）**：Anthropic API Key（`[claude].api_key` 或 `ANTHROPIC_API_KEY`）
   - **OpenAI / 兼容 API（`openai_api`）**：API Key（`[openai].api_key` 或 `OPENAI_API_KEY`）及可选自定义 `api_base`
 - **Docker**（可选，推荐用于安全解析访客发送的 PDF / Office / 压缩包附件）
@@ -192,10 +197,20 @@ stream_edit_interval_ms = 700
 - **媒体抽帧与表情包（`scripts/core/extract_media_frames.py`、`scripts/channels/qq/stickers.py`）**：在 macOS 上优先使用原生 Swift/`sips`，在 Linux 和 Windows 上自动回退到跨平台 Pillow / `ffmpeg`+`ffprobe` / ImageMagick。
 - **文件锁与 Docker 沙箱（`scripts/core/madoka-lock`、`scripts/core/doc_sandbox.py`）**：同时支持 POSIX `fcntl.flock` 与 Windows `msvcrt.locking`，并自动探测 Colima、OrbStack、Rancher Desktop、Docker Desktop、Linux rootless/root `/var/run/docker.sock` 以及 Windows 命名管道。
 
-将第三层切换为 **Claude API** 或 **OpenAI / 兼容 API**：
+将第三层切换为 **Codex App Server**、**Claude ACP**、**Claude API** 或 **OpenAI / 兼容 API**：
 
 ```toml
-model_backend = "claude_api"   # 可选 "claude_api" / "openai_api" / "agy_acp"
+model_backend = "codex_app_server" # 可选 "codex_app_server" / "claude_acp" / "claude_api" / "openai_api" / "agy_acp"
+
+[codex]
+bin = "codex"
+args = ["app-server"]
+# model = "gpt-5-codex"
+
+[claude_acp]
+bin = "claude-agent-acp"           # 或 bin = "npx", args = ["-y", "@agentclientprotocol/claude-agent-acp"]
+args = []
+# model = "sonnet"
 
 [claude]
 api_key = ""                   # 或设置环境变量 ANTHROPIC_API_KEY
@@ -237,7 +252,9 @@ model = "gpt-4o-mini"
 | `MADOKA_STATE_DIR` | 运行时状态与定时任务目录 | `~/.local/state/madoka` |
 | `MADOKA_CONFIG` | 显式指定 `madoka.toml` 路径 | 依次查找 `./madoka.toml`、`~/.madoka/madoka.toml` |
 | `MADOKA_CHANNEL_BACKEND` | 覆盖 `channel_backend`（`qq_onebot` / `telegram` / `both`） | 读取 `madoka.toml` |
-| `MADOKA_MODEL_BACKEND` | 覆盖 `model_backend`（`agy_acp` / `openai_api` / `claude_api`） | 读取 `madoka.toml` |
+| `MADOKA_MODEL_BACKEND` | 覆盖 `model_backend`（`agy_acp` / `codex_app_server` / `claude_acp` / `openai_api` / `claude_api`） | 读取 `madoka.toml` |
+| `CODEX_BIN` / `CODEX_MODEL` | `codex_app_server` 的 Codex CLI 路径与默认模型 | 读取 `[codex]` |
+| `CLAUDE_ACP_BIN` / `CLAUDE_ACP_MODEL` | `claude_acp` 的 ACP 二进制路径与默认模型 | 读取 `[claude_acp]` |
 | `TELEGRAM_BOT_TOKEN` | `@BotFather` 颁发的 Telegram Bot Token | 读取 `[telegram].bot_token` |
 | `OPENAI_API_KEY` / `OPENAI_API_BASE` | OpenAI / 兼容运行时密钥与接口地址 | 读取 `[openai]` |
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_API_BASE` | Claude Messages API 密钥与接口地址 | 读取 `[claude]` |

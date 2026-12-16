@@ -287,87 +287,14 @@ impl TelegramAccessStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channel::ChannelKind;
-    use crate::core::config::{ClaudeApiConfig, OpenAiApiConfig, TelegramConfig};
-    use crate::runtime::RuntimeBackend;
-
     fn sample_cfg() -> AppConfig {
-        let state_dir = std::env::temp_dir().join("madoka-tg-access-cfg");
-        AppConfig {
-            config_path: None,
-            channel_backend: ChannelKind::Telegram,
-            model_backend: RuntimeBackend::AgyAcp,
-            owner_name: "Owner".to_string(),
-            madoka_home: state_dir.clone(),
-            state_dir: state_dir.clone(),
-            scripts_dir: state_dir.clone(),
-            stickers_dir: state_dir.clone(),
-            life_dir: state_dir.clone(),
-            agy_bin: PathBuf::from("/usr/local/bin/agy"),
-            owner_cwd: state_dir.clone(),
-            guest_cwd: state_dir.clone(),
-            guest_home: None,
-            guest_skills_source_dir: state_dir.join("skills"),
-            guest_allowed_skills: Vec::new(),
-            guest_image_gen_cooldown_secs: 600,
-            proxy_url: String::new(),
-            default_model: None,
-            auto_compact_override: None,
-            owner_mode: "bypass".to_string(),
-            timeout_secs: 0,
-            stream_idle_timeout_secs: 60,
-            heartbeat_secs: 300,
-            state_path: state_dir.join("state.json"),
-            soul_path: None,
-            soul_light_path: None,
-            memory_dir: None,
-            soul_refresh_turns: 0,
-            debounce_text_ms: 2000,
-            debounce_media_ms: 4500,
-            debounce_max_ms: 7000,
-            debounce_typing_extend_ms: 5500,
-            debounce_typing_max_ms: 20000,
-            router_enabled: false,
-            router_backend: "agy".to_string(),
-            router_model: "low".to_string(),
-            router_timeout_secs: 20,
-            router_api_url: None,
-            router_api_key: None,
-            side_model: None,
-            owner_qq: HashSet::new(),
-            full_access_qq: HashSet::new(),
-            short_bubble_qq: HashSet::new(),
-            banter_groups: HashSet::new(),
-            banter_prompt_path: None,
-            group_context_groups: HashSet::new(),
-            group_context_default_limit: 15,
-            group_context_max_chars: 3000,
-            group_context_limits: HashMap::new(),
-            allowed_groups: HashSet::new(),
-            allowed_users: HashSet::new(),
-            ignored_users: HashSet::new(),
-            group_repos: Vec::new(),
-            group_join_schedule_path: state_dir.join("gj.json"),
-            group_join_rules: Vec::new(),
-            openai: OpenAiApiConfig::default(),
-            claude: ClaudeApiConfig::default(),
-            telegram: TelegramConfig {
-                enabled: true,
-                allow_all: false,
-                bot_token: String::new(),
-                api_base: "https://api.telegram.org".to_string(),
-                owner_ids: HashSet::from([1001]),
-                full_access_ids: HashSet::new(),
-                allowed_users: HashSet::from([2002]),
-                allowed_chats: HashSet::from([-1003003]),
-                ignored_users: HashSet::new(),
-                notify_owner_on_qq: true,
-                poll_timeout_secs: 30,
-                debounce_ms: 1500,
-                streaming: true,
-                stream_edit_interval_ms: 700,
-            },
-        }
+        let mut cfg = crate::core::config::test_app_config();
+        cfg.channel_backend = crate::channel::ChannelKind::Telegram;
+        cfg.telegram.enabled = true;
+        cfg.telegram.owner_ids.insert(1001);
+        cfg.telegram.allowed_users.insert(2002);
+        cfg.telegram.allowed_chats.insert(-1003003);
+        cfg
     }
 
     #[test]

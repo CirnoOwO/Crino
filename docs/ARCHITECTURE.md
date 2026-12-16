@@ -22,12 +22,16 @@ flowchart TB
     end
 
     subgraph L3["3. Model / Agent Runtime Layer (src/runtime/ + scripts/runtime/)"]
-        TraitR["AgentRuntime trait<br/>RuntimeBackend / AgentRequest / RunResult"]
-        Agy["AgyRunner (agy_acp)<br/>src/runtime/agy.rs"]
-        OpenAI["OpenAiApiRunner (openai_api)<br/>src/runtime/llm_http.rs"]
-        Claude["ClaudeApiRunner (claude_api)<br/>src/runtime/llm_http.rs"]
-        Router["Concurrent Intent Router<br/>src/runtime/router.rs (pooled HTTP)"]
+        TraitR["AgentRuntime trait<br/>RuntimeBackend / AgentRequest / AgentReply"]
+        Agy["AgyRunner (agy_acp)<br/>src/runtime/endpoint/agy.rs"]
+        Codex["CodexAppServerRunner (codex_app_server)<br/>src/runtime/endpoint/codex_app_server.rs"]
+        ClaudeAcp["ClaudeAcpRunner (claude_acp)<br/>src/runtime/endpoint/claude_acp.rs"]
+        OpenAI["HttpRunner (openai_api)<br/>src/runtime/endpoint/llm_http.rs"]
+        Claude["HttpRunner (claude_api)<br/>src/runtime/endpoint/llm_http.rs"]
+        Router["Concurrent Intent Router<br/>src/runtime/router.rs"]
         Agy -. implements .-> TraitR
+        Codex -. implements .-> TraitR
+        ClaudeAcp -. implements .-> TraitR
         OpenAI -. implements .-> TraitR
         Claude -. implements .-> TraitR
     end
@@ -103,21 +107,24 @@ Platform-agnostic and model-agnostic state, security, and persona primitives (op
 
 Decouples the chat orchestrator from any specific AI CLI or LLM protocol:
 
-- `src/runtime/mod.rs`: Defines `RuntimeBackend` (`agy_acp`, `openai_api`, `claude_api`), `RuntimeToolPaths`, `AgentRequest`, `RunResult`, the `AgentRuntime` trait (`backend()`, `run()`, `list_models()`), and the `build_runtime()` factory.
-- `src/runtime/http_client.rs`: Shared connection-pooled `reqwest` client (using `rustls-tls-webpki-roots`, zero OpenSSL dependency) supporting `proxy_url`, keep-alive, and HTTP/2 multiplexing.
-- `src/runtime/agy.rs`: `AgyRunner` (`agy_acp`), executing Antigravity CLI over stdio JSON-RPC / ACP:
+- `src/runtime/mod.rs`: Defines `RuntimeBackend` (`agy_acp`, `codex_app_server`, `claude_acp`, `openai_api`, `claude_api`), `RuntimeToolPaths`, `AgentRequest`, `AgentReply`, the `AgentRuntime` trait (`backend_kind()`, `ask()`, `list_models()`), and the `build_runtime()` factory.
+- `src/runtime/common/http_client.rs`: Shared connection-pooled `reqwest` client (using `rustls-tls-webpki-roots`, zero OpenSSL dependency) supporting `proxy_url`, keep-alive, and HTTP/2 multiplexing.
+- `src/runtime/common/`: `process.rs` handles child environments and cancellation; `media.rs` collects bounded image attachments. `rpc_stdio.rs` multiplexes responses and reverse requests, `rpc_turn.rs` tracks per-turn deadlines and text, and `guest_policy.rs` evaluates approvals. Protocol-specific events stay in the endpoints.
+- `src/runtime/endpoint/agy.rs`: `AgyRunner` (`agy_acp`), executing Antigravity CLI over `-p --output-format stream-json` (the `agy_acp` configuration name is historical; this is not ACP v1):
   - Supports streaming output, idle-stream detection, automatic network recovery (`scripts/runtime/agy-net-recover.py`), session resumption, and session forking
   - Distinguishes **Owner / Full-Access** sessions (full workspace tools) from **Guest** sessions (isolated `guest_home` + `empty_cwd` + scoped read-only tool allowlist passed via `--settings`)
-- `src/runtime/llm_http.rs`: Native HTTP API runtimes implementing `AgentRuntime`:
-  - `OpenAiApiRunner` (`openai_api`): Calls `/v1/chat/completions` & `/v1/models` on OpenAI or any OpenAI-compatible gateway (DeepSeek, OpenRouter, Ollama, vLLM, etc.).
-  - `ClaudeApiRunner` (`claude_api`): Calls Anthropic `/v1/messages` & `/v1/models` with `x-api-key`, `anthropic-version`, native `system` parameter, strict alternating `user`/`assistant` history normalization, and thinking-block filtering.
+- `src/runtime/endpoint/codex_app_server.rs`: `CodexAppServerRunner` (`codex_app_server`, aliases `codex` / `codex_agent_server`), driving OpenAI `codex app-server` over bidirectional stdio JSON-RPC 2.0 (`initialize`/`initialized`, `thread/start`/`thread/resume`, `turn/start`, `item/agentMessage/delta` streaming, `turn/interrupt`, `model/list`, `localImage` attachments, and protocol-level `requestApproval` gating for guests).
+- `src/runtime/endpoint/claude_acp.rs`: `ClaudeAcpRunner` (`claude_acp`, aliases `claude-agent-acp` / `claude-code-acp`), driving `@agentclientprotocol/claude-agent-acp` (or any ACP v1 stdio agent) over bidirectional JSON-RPC 2.0 (`initialize`, `session/new`/`session/load` with replay suppression, `session/set_mode`/`session/set_model`/`session/set_config_option`, `session/prompt`, `session/update` streaming, `session/cancel`, and protocol-level `session/request_permission` gating for guests).
+- `src/runtime/endpoint/llm_http.rs`: Native HTTP API runtimes implementing `AgentRuntime`:
+  - `HttpRunner` (`openai_api`): Calls `/v1/chat/completions` & `/v1/models` on OpenAI or any OpenAI-compatible gateway (DeepSeek, OpenRouter, Ollama, vLLM, etc.).
+  - `HttpRunner` (`claude_api`): Calls Anthropic `/v1/messages` & `/v1/models` with `x-api-key`, `anthropic-version`, native `system` parameter, strict alternating `user`/`assistant` history normalization, and thinking-block filtering. Opt in with `[claude].prompt_cache = true` for an ephemeral cache breakpoint on the stable system block only. Cache eligibility, write cost, and reuse depend on the provider and model.
   - Both share persistent JSON session history under `<state_dir>/http_sessions/` with sliding window trimming, owner-vs-guest persona/memory isolation, Base64 multimodal image attachments from `media_dir`, instant `cancel_rx` cancellation via `tokio::select!`, and exponential backoff retries on transient `429`/`5xx`/`529` responses.
-- `src/runtime/router.rs`: Lightweight concurrent turn router supporting `agy_cli`, `openai_api`, and `claude_api` over pooled HTTP. When a user sends a new message while an existing turn is still running, the router classifies whether to `interrupt`, `fork_side` (answer in parallel without disrupting the main task), `fork_takeover`, `queue`, or `steer`.
+- `src/runtime/router.rs`: Lightweight concurrent turn router supporting `agy`, `codex_app_server`, `claude_acp`, `openai_api`, and `claude_api`. When a user sends a new message while an existing turn is still running, the router classifies whether to `interrupt`, `fork_side` (answer in parallel without disrupting the main task), `fork_takeover`, or `queue`.
 
 ### Adding Another Model Runtime
 
 1. Add a variant to `RuntimeBackend` in `src/runtime/mod.rs`.
-2. Create `src/runtime/<backend>.rs` implementing `AgentRuntime`.
+2. Create `src/runtime/endpoint/<backend>.rs` implementing `AgentRuntime` and register it in `src/runtime/endpoint/mod.rs`.
 3. Wire it into `build_runtime()` in `src/runtime/mod.rs` and startup validation in `src/main.rs`.
 
 ## 4. Defense-in-Depth Guest Security Model

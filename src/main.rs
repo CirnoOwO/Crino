@@ -11,6 +11,24 @@ use crate::runtime::RuntimeBackend;
 fn validate_runtime(cfg: &AppConfig) -> Result<(), String> {
     match cfg.model_backend {
         RuntimeBackend::AgyAcp => Ok(()),
+        RuntimeBackend::CodexAppServer => {
+            if cfg.codex.bin.trim().is_empty() {
+                return Err(
+                    "model_backend = \"codex_app_server\" requires [codex].bin or CODEX_BIN"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+        RuntimeBackend::ClaudeAcp => {
+            if cfg.claude_acp.bin.trim().is_empty() {
+                return Err(
+                    "model_backend = \"claude_acp\" requires [claude_acp].bin or CLAUDE_ACP_BIN"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
         RuntimeBackend::OpenAiApi => {
             if cfg.openai.api_key.trim().is_empty() {
                 return Err(

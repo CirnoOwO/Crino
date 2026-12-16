@@ -8,14 +8,12 @@ use crate::core::config::{
 };
 use crate::core::group_join::{GroupJoinQueue, ScheduledGroupJoin, now_unix_secs};
 use crate::core::loop_guard::{GroupLoopGuard, LoopDecision, LoopGuidance, strip_at_for_user};
+use crate::core::reply::split_utf8_chunks;
 use crate::core::state::{StateStore, chat_scope_key};
-use crate::runtime::agy::{
-    guest_conversation_has_ephemeral_workspace, is_cancelled, split_chunks, wait_cancelled,
+use crate::runtime::router::{RouteAction, RouteDecision, Router, RouterInput};
+use crate::runtime::{
+    AgentError, AgentRequest, AgentRuntime, GuestScope, build_runtime, is_cancelled, wait_cancelled,
 };
-use crate::runtime::router::{
-    RouteAction, RouteDecision, RouterInput, decide_route, read_transcript_snapshot,
-};
-use crate::runtime::{AgentRequest, AgentRuntime, AgyError, GuestScope, build_runtime};
 use forward::{
     BotForwardFetcher, ForwardRef, data_has_forward_content, extract_forward_ref_from_data,
     extract_xml_attr, is_view_multi_msg_xml, render_forward_refs, render_message_with_forwards,
@@ -914,6 +912,7 @@ fn summarize_group_context_text(event: &MsgEvent, incoming: &IncomingParsed) -> 
 struct AppCtx {
     cfg: AppConfig,
     runner: Arc<dyn AgentRuntime>,
+    router: Router,
     state: Mutex<StateStore>,
     recalls: Arc<RecallTracker>,
     bursts: StdMutex<HashMap<BurstKey, BurstSlot>>,
@@ -2860,7 +2859,7 @@ fn dispatch_event_reply(event: &MsgEvent, msg: Message) {
 
 fn send_reply(event: &MsgEvent, text: &str) {
     let is_group = event.is_group();
-    for chunk in split_chunks(text, 3500) {
+    for chunk in split_utf8_chunks(text, 3500) {
         let msg = build_qq_message(&chunk, is_group);
         if is_message_empty(&msg) {
             continue;
@@ -3027,7 +3026,7 @@ async fn send_reply_bubbles(
                 return;
             }
         }
-        for chunk in split_chunks(bubble, 3500) {
+        for chunk in split_utf8_chunks(bubble, 3500) {
             let msg = build_qq_message_with_policy(
                 &chunk,
                 is_group,
@@ -4742,7 +4741,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             };
             let active_snap = ctx.active_turns.snapshot(&chat_key);
             let extra = match active_snap {
-                Some(ref s) => build_soft_fork_context(&ctx.cfg, s, false),
+                Some(ref s) => build_soft_fork_context(ctx.runner.as_ref(), s, false),
                 None => "[旁支临时回复模式：本次回复作为临时旁支，不会修改主会话记录]".to_string(),
             };
             let side_guard = ctx.active_turns.try_acquire_side_branch(&chat_key);
@@ -4794,7 +4793,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                     _ = wait_cancelled(&mut cancel_rx) => return,
                     g = new_lock.lock_owned() => g,
                 };
-                let extra = build_soft_fork_context(&ctx.cfg, &old_snap, true);
+                let extra = build_soft_fork_context(ctx.runner.as_ref(), &old_snap, true);
                 run_ask_foreground(
                     ctx,
                     bot,
@@ -4819,10 +4818,9 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                     let store = ctx.state.lock().await;
                     store.active_uuid(&chat_key)
                 };
-                let extra = read_transcript_snapshot(
+                let extra = ctx.runner.transcript_snapshot(
                     cur_uuid.as_deref(),
                     has_full_access,
-                    ctx.cfg.guest_home.as_deref(),
                     12,
                     2600,
                 )
@@ -4949,7 +4947,11 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 let store = ctx.state.lock().await;
                 store
                     .model(&chat_key)
-                    .or_else(|| ctx.cfg.default_model.clone())
+                    .or_else(|| {
+                        ctx.cfg
+                            .runtime_model(ctx.cfg.model_backend)
+                            .map(str::to_owned)
+                    })
                     .unwrap_or_else(|| "默认".to_string())
             };
             match ctx.runner.list_models(cancel_rx.clone()).await {
@@ -4961,10 +4963,10 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                         );
                     }
                 }
-                Err(AgyError::Cancelled) => {
+                Err(AgentError::Cancelled) => {
                     eprintln!("[recall] silently interrupted model list: {recall_key:?}");
                 }
-                Err(AgyError::Failed(e)) => {
+                Err(AgentError::Failed(e)) => {
                     if !is_cancelled(&cancel_rx) {
                         send_reply(&event, &format!("当前模型: {cur_model}\n查询模型列表失败: {e}"));
                     }
@@ -5222,7 +5224,7 @@ fn build_interrupt_handoff_note(snap: &ActiveTurnSnapshot, reason: &str) -> Stri
 }
 
 fn build_soft_fork_context(
-    cfg: &AppConfig,
+    runner: &dyn AgentRuntime,
     snap: &ActiveTurnSnapshot,
     is_takeover: bool,
 ) -> String {
@@ -5231,14 +5233,9 @@ fn build_soft_fork_context(
         .latest_progress
         .as_deref()
         .unwrap_or("（暂无阶段进度汇报）");
-    let transcript = read_transcript_snapshot(
-        snap.conversation_id.as_deref(),
-        snap.full_access,
-        cfg.guest_home.as_deref(),
-        12,
-        2400,
-    )
-    .unwrap_or_else(|| "（暂无可读取的实时执行轨迹）".to_string());
+    let transcript = runner
+        .transcript_snapshot(snap.conversation_id.as_deref(), snap.full_access, 12, 2400)
+        .unwrap_or_else(|| "（暂无可读取的实时执行轨迹）".to_string());
 
     if is_takeover {
         format!(
@@ -5650,10 +5647,9 @@ async fn dispatch_coalesced_batch(
 
     let active = active_snap.unwrap();
     let is_same_sender = active.sender_id == event.user_id;
-    let transcript_summary = read_transcript_snapshot(
+    let transcript_summary = ctx.runner.transcript_snapshot(
         active.conversation_id.as_deref(),
         active.full_access,
-        ctx.cfg.guest_home.as_deref(),
         6,
         900,
     );
@@ -5784,7 +5780,7 @@ async fn dispatch_coalesced_batch(
         elapsed_secs: active.started_at.elapsed().as_secs(),
         active_prompt_preview: active.prompt_preview.clone(),
         latest_progress: active.latest_progress.clone(),
-        transcript_summary: transcript_summary.clone(),
+        transcript_summary,
         incoming_prompt: prompt.clone(),
         incoming_quotes_preview,
     };
@@ -5796,7 +5792,7 @@ async fn dispatch_coalesced_batch(
     enum RaceOutcome {
         Recalled,
         LockAcquiredEarly(OwnedMutexGuard<()>),
-        RouterFinished(Result<RouteDecision, AgyError>),
+        RouterFinished(Result<RouteDecision, AgentError>),
     }
 
     // Race the fast router against the active turn finishing:
@@ -5815,7 +5811,7 @@ async fn dispatch_coalesced_batch(
                 None => RaceOutcome::Recalled,
             }
         }
-        res = decide_route(&ctx.cfg, &router_input, router_cancel_rx) => {
+        res = ctx.router.decide(&ctx.cfg, &router_input, router_cancel_rx) => {
             RaceOutcome::RouterFinished(res)
         }
     };
@@ -5871,10 +5867,10 @@ async fn dispatch_coalesced_batch(
             .await;
             drop(recall_guards);
         }
-        RaceOutcome::RouterFinished(Err(AgyError::Cancelled)) => {
+        RaceOutcome::RouterFinished(Err(AgentError::Cancelled)) => {
             drop(recall_guards);
         }
-        RaceOutcome::RouterFinished(Err(AgyError::Failed(err))) => {
+        RaceOutcome::RouterFinished(Err(AgentError::Failed(err))) => {
             eprintln!("[router] decision failed for {chat_key}, falling back to queue: {err}");
             enqueue_and_run_queued(
                 ctx,
@@ -5970,7 +5966,7 @@ async fn dispatch_coalesced_batch(
                             .active_turns
                             .snapshot(&chat_key)
                             .unwrap_or(active);
-                        let extra = build_soft_fork_context(&ctx.cfg, &latest_snap, false);
+                        let extra = build_soft_fork_context(ctx.runner.as_ref(), &latest_snap, false);
                         run_side_branch_turn(
                             ctx,
                             bot,
@@ -6023,7 +6019,7 @@ async fn dispatch_coalesced_batch(
                             }
                             g = new_lock.lock_owned() => g,
                         };
-                        let extra = build_soft_fork_context(&ctx.cfg, &old_snap, true);
+                        let extra = build_soft_fork_context(ctx.runner.as_ref(), &old_snap, true);
                         run_ask_foreground(
                             ctx,
                             bot,
@@ -6234,9 +6230,11 @@ async fn run_ask_core(
         } else {
             store.active_uuid(chat_key)
         };
-        let base_model = store
-            .model(chat_key)
-            .or_else(|| ctx.cfg.default_model.clone());
+        let base_model = store.model(chat_key).or_else(|| {
+            ctx.cfg
+                .runtime_model(ctx.cfg.model_backend)
+                .map(str::to_owned)
+        });
         let model = if is_side_branch {
             ctx.cfg.side_model.clone().or(base_model)
         } else {
@@ -6959,7 +6957,7 @@ async fn run_ask_core(
     match ask_res {
         Ok(reply) => {
             if is_cancelled(&cancel_rx) {
-                eprintln!("[cancel] suppressed reply after agy finished for {chat_key} ({recall_key:?})");
+                eprintln!("[cancel] suppressed reply after runtime finished for {chat_key} ({recall_key:?})");
                 return;
             }
             if let Some(up_to_seq) = group_context_commit {
@@ -7095,15 +7093,15 @@ async fn run_ask_core(
                 }
             }
         }
-        Err(AgyError::Cancelled) => {
-            eprintln!("[cancel] silently interrupted running agy for {chat_key} ({recall_key:?})");
+        Err(AgentError::Cancelled) => {
+            eprintln!("[cancel] silently interrupted running turn for {chat_key} ({recall_key:?})");
             if event.is_group() && !full_access {
                 if let Some(gid) = event.group_id {
                     ctx.loop_guard.record_bot_noreply(gid, event.user_id);
                 }
             }
         }
-        Err(AgyError::Failed(err)) => {
+        Err(AgentError::Failed(err)) => {
             if event.is_group() && !full_access {
                 if let Some(gid) = event.group_id {
                     ctx.loop_guard.record_bot_noreply(gid, event.user_id);
@@ -7273,7 +7271,7 @@ async fn send_proactive_bubbles(
             )))
             .await;
         }
-        for chunk in split_chunks(bubble, 3500) {
+        for chunk in split_utf8_chunks(bubble, 3500) {
             let msg = build_qq_message_ex(&chunk, is_group, !is_group);
             if is_message_empty(&msg) {
                 continue;
@@ -7303,9 +7301,11 @@ async fn handle_wakeup_event(
     let (active_uuid, model, last_soul_hash, turns_since_soul, last_compaction_step) = {
         let store = ctx.state.lock().await;
         let uuid = store.active_uuid(&ev.chat_key);
-        let model = store
-            .model(&ev.chat_key)
-            .or_else(|| ctx.cfg.default_model.clone());
+        let model = store.model(&ev.chat_key).or_else(|| {
+            ctx.cfg
+                .runtime_model(ctx.cfg.model_backend)
+                .map(str::to_owned)
+        });
         let (soul_hash, turns_since_soul, last_compaction_step) =
             store.soul_state(&ev.chat_key, uuid.as_deref());
         (uuid, model, soul_hash, turns_since_soul, last_compaction_step)
@@ -7516,10 +7516,10 @@ async fn run_qq_channel(cfg: AppConfig) {
     }
 
     let mut state = StateStore::load(cfg.state_path.clone());
-    if let Some(ref guest_home) = cfg.guest_home {
+    let runner = build_runtime(cfg.clone()).expect("Failed to initialize agent runtime");
+    if cfg.guest_home.is_some() {
         match state.clear_active_where(|chat_key, uid| {
-            chat_key.starts_with("guest:")
-                && guest_conversation_has_ephemeral_workspace(guest_home, uid)
+            chat_key.starts_with("guest:") && runner.stale_guest_session(uid)
         }) {
             Ok(cleared) if !cleared.is_empty() => {
                 let keys: Vec<&str> = cleared.iter().map(|(k, _)| k.as_str()).collect();
@@ -7536,9 +7536,9 @@ async fn run_qq_channel(cfg: AppConfig) {
         }
     }
     let group_join_queue = GroupJoinQueue::load(cfg.group_join_schedule_path.clone());
-    let runner = build_runtime(cfg.clone()).expect("Failed to initialize agent runtime");
     let ctx = Arc::new(AppCtx {
         runner,
+        router: Router::default(),
         cfg,
         state: Mutex::new(state),
         recalls: Arc::new(RecallTracker::new()),

@@ -14,7 +14,7 @@ use crate::core::reply::{
     TextOrSticker, is_noreply_response, parse_sticker_parts, split_bubbles_capped, split_utf8_chunks,
 };
 use crate::core::state::{StateStore, prefixed_chat_scope_key};
-use crate::runtime::http_client::build_http_client;
+use crate::runtime::build_http_client;
 use crate::runtime::{AgentError, AgentRequest, AgentRuntime, GuestScope, StreamChunk, build_runtime};
 use reqwest::{Client, multipart};
 use serde::Deserialize;
@@ -1322,7 +1322,11 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
             let active = state.active_uuid(&chat_key);
             let model = state
                 .model(&chat_key)
-                .or_else(|| ctx.cfg.default_model.clone())
+                .or_else(|| {
+                    ctx.cfg
+                        .runtime_model(ctx.cfg.model_backend)
+                        .map(str::to_owned)
+                })
                 .unwrap_or_else(|| "default".to_string());
             drop(state);
             let running = ctx.active_cancels.lock().await.contains_key(&chat_key);
@@ -1593,7 +1597,11 @@ async fn run_agent_turn(
         } else {
             state.active_uuid(chat_key)
         };
-        let model = state.model(chat_key).or_else(|| ctx.cfg.default_model.clone());
+        let model = state.model(chat_key).or_else(|| {
+            ctx.cfg
+                .runtime_model(ctx.cfg.model_backend)
+                .map(str::to_owned)
+        });
         let (sh, turns, cp) = state.soul_state(chat_key, uuid.as_deref());
         (uuid, model, sh, turns, cp)
     };
@@ -2184,9 +2192,11 @@ async fn handle_tg_wakeup_event(
     let (active_uuid, model, last_soul_hash, turns_since_soul, last_compaction_step) = {
         let state = ctx.state.lock().await;
         let uuid = state.active_uuid(&ev.chat_key);
-        let model = state
-            .model(&ev.chat_key)
-            .or_else(|| ctx.cfg.default_model.clone());
+        let model = state.model(&ev.chat_key).or_else(|| {
+            ctx.cfg
+                .runtime_model(ctx.cfg.model_backend)
+                .map(str::to_owned)
+        });
         let (sh, turns, cp) = state.soul_state(&ev.chat_key, uuid.as_deref());
         (uuid, model, sh, turns, cp)
     };

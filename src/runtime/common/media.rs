@@ -1,0 +1,92 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const MAX_ATTACHED_IMAGES: usize = 6;
+const MAX_ATTACHED_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+pub fn collect_media_image_paths(media_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(root) = media_dir else {
+        return Vec::new();
+    };
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file()
+                && image_mime_for_path(&path).is_some()
+                && entry
+                    .metadata()
+                    .is_ok_and(|m| (1..=MAX_ATTACHED_IMAGE_BYTES).contains(&m.len()))
+            {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.truncate(MAX_ATTACHED_IMAGES);
+    candidates
+}
+
+/// Shared by ACP and HTTP. Codex accepts local paths without reading the files.
+pub fn inline_images(media_dir: Option<&Path>) -> impl Iterator<Item = (&'static str, String)> {
+    collect_media_image_paths(media_dir)
+        .into_iter()
+        .filter_map(|path| {
+            let mime = image_mime_for_path(&path)?;
+            let bytes = fs::read(path).ok()?;
+            if bytes.is_empty() || bytes.len() as u64 > MAX_ATTACHED_IMAGE_BYTES {
+                return None;
+            }
+            Some((mime, STANDARD.encode(bytes)))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_valid_images_count_toward_the_sorted_limit() {
+        let dir = std::env::temp_dir().join(format!("madoka-media-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("images")).unwrap();
+        fs::write(dir.join("0.png"), []).unwrap();
+        fs::File::create(dir.join("1.jpg"))
+            .unwrap()
+            .set_len(MAX_ATTACHED_IMAGE_BYTES + 1)
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, dir.join("cycle")).unwrap();
+        for i in (0..7).rev() {
+            fs::write(dir.join(format!("images/{i}.PNG")), [i]).unwrap();
+        }
+        let images: Vec<_> = inline_images(Some(&dir)).collect();
+        assert_eq!(images.len(), 6);
+        assert_eq!(images[0], ("image/png", "AA==".into()));
+        assert_eq!(images[5], ("image/png", "BQ==".into()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

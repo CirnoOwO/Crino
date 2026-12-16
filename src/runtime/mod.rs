@@ -1,16 +1,19 @@
 //! Layer 3: Model / Agent Runtime Layer.
 //!
 //! Decouples agent execution backends from the core orchestration layer and IM channels:
-//! - `agy::AgyRunner` (`agy_acp`): Antigravity CLI over stream-json / ACP
-//! - `llm_http::OpenAiApiRunner` (`openai_api`): OpenAI Chat Completions API & compatible endpoints
-//! - `llm_http::ClaudeApiRunner` (`claude_api`): Anthropic Claude Messages API (`/v1/messages`)
+//! - `agy::AgyRunner` (`agy_acp`): Antigravity CLI over stream-json (legacy config name: `agy_acp`)
+//! - `codex_app_server::CodexAppServerRunner` (`codex_app_server`): OpenAI Codex App Server over stdio JSON-RPC 2.0
+//! - `claude_acp::ClaudeAcpRunner` (`claude_acp`): Claude Agent ACP (ACP v1) over stdio JSON-RPC 2.0
+//! - `llm_http::HttpRunner` (`openai_api`): OpenAI Chat Completions API & compatible endpoints
+//! - `llm_http::HttpRunner` (`claude_api`): Anthropic Claude Messages API (`/v1/messages`)
 
-pub mod agy;
-pub mod http_client;
-pub mod llm_http;
+mod common;
+mod endpoint;
 pub mod router;
 
 use crate::core::config::AppConfig;
+pub(crate) use common::{http_client::build_http_client, is_cancelled, wait_cancelled};
+use endpoint::{agy, claude_acp, codex_app_server, llm_http};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -20,8 +23,12 @@ use tokio::sync::{mpsc, watch};
 /// Supported model/agent runtime backends selectable via `model_backend` in `madoka.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeBackend {
-    /// Antigravity CLI (`agy`) over stream-json / ACP.
+    /// Antigravity CLI (`agy`) over stream-json (legacy config name: `agy_acp`).
     AgyAcp,
+    /// OpenAI Codex App Server (`codex app-server`) over stdio JSON-RPC 2.0.
+    CodexAppServer,
+    /// Claude Agent ACP (`claude-agent-acp` / ACP v1) over stdio JSON-RPC 2.0.
+    ClaudeAcp,
     /// OpenAI Chat Completions API (and any OpenAI-compatible HTTP endpoint).
     OpenAiApi,
     /// Anthropic Claude Messages API (`/v1/messages`).
@@ -32,12 +39,16 @@ impl RuntimeBackend {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "agy" | "agy_acp" | "antigravity" => Ok(Self::AgyAcp),
+            "codex" | "codex_app_server" | "codex-app-server" | "codex_agent_server"
+            | "codex-agent-server" | "codex_server" => Ok(Self::CodexAppServer),
+            "claude_acp" | "claude-acp" | "claude_agent_acp" | "claude-agent-acp"
+            | "claude_code_acp" | "claude-code-acp" | "acp" => Ok(Self::ClaudeAcp),
             "openai" | "openai_api" | "openai_http" | "openai_compat" | "http" => {
                 Ok(Self::OpenAiApi)
             }
             "claude" | "claude_api" | "anthropic" | "anthropic_api" => Ok(Self::ClaudeApi),
             other => Err(format!(
-                "unsupported model_backend {other:?}; expected one of: agy_acp, openai_api, claude_api"
+                "unsupported model_backend {other:?}; expected one of: agy_acp, codex_app_server, claude_acp, openai_api, claude_api"
             )),
         }
     }
@@ -45,6 +56,8 @@ impl RuntimeBackend {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AgyAcp => "agy_acp",
+            Self::CodexAppServer => "codex_app_server",
+            Self::ClaudeAcp => "claude_acp",
             Self::OpenAiApi => "openai_api",
             Self::ClaudeApi => "claude_api",
         }
@@ -55,8 +68,18 @@ impl RuntimeBackend {
 pub fn build_runtime(cfg: AppConfig) -> Result<Arc<dyn AgentRuntime>, String> {
     match cfg.model_backend {
         RuntimeBackend::AgyAcp => Ok(Arc::new(agy::AgyRunner::new(cfg))),
-        RuntimeBackend::OpenAiApi => Ok(Arc::new(llm_http::OpenAiApiRunner::new(cfg)?)),
-        RuntimeBackend::ClaudeApi => Ok(Arc::new(llm_http::ClaudeApiRunner::new(cfg)?)),
+        RuntimeBackend::CodexAppServer => {
+            Ok(Arc::new(codex_app_server::CodexAppServerRunner::new(cfg)))
+        }
+        RuntimeBackend::ClaudeAcp => Ok(Arc::new(claude_acp::ClaudeAcpRunner::new(cfg))),
+        RuntimeBackend::OpenAiApi => Ok(Arc::new(llm_http::HttpRunner::new(
+            cfg,
+            llm_http::HttpApi::OpenAi,
+        )?)),
+        RuntimeBackend::ClaudeApi => Ok(Arc::new(llm_http::HttpRunner::new(
+            cfg,
+            llm_http::HttpApi::Claude,
+        )?)),
     }
 }
 
@@ -120,6 +143,7 @@ pub enum StreamChunk {
 }
 
 /// Request envelope passed from the orchestration/channel layer to an `AgentRuntime`.
+#[cfg_attr(test, derive(Default))]
 pub struct AgentRequest<'a> {
     pub is_owner: bool,
     pub prompt: &'a str,
@@ -135,22 +159,78 @@ pub struct AgentRequest<'a> {
     pub stream_tx: Option<mpsc::UnboundedSender<StreamChunk>>,
 }
 
+pub type AgentFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AgentError>> + Send + 'a>>;
+
 /// Backend-agnostic contract for plugging different LLM/Agent runtimes into Madoka.
 pub trait AgentRuntime: Send + Sync {
-    #[allow(dead_code)]
     fn backend_kind(&self) -> RuntimeBackend;
 
-    fn list_models<'a>(
-        &'a self,
-        cancel_rx: watch::Receiver<bool>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, AgentError>> + Send + 'a>>;
+    /// Optional local transcript for routing and soft forks.
+    fn transcript_snapshot(
+        &self,
+        _conversation_id: Option<&str>,
+        _full_access: bool,
+        _max_items: usize,
+        _max_chars: usize,
+    ) -> Option<String> {
+        None
+    }
+
+    fn stale_guest_session(&self, _conversation_id: &str) -> bool {
+        false
+    }
+
+    fn list_models<'a>(&'a self, cancel_rx: watch::Receiver<bool>) -> AgentFuture<'a, String>;
 
     fn ask<'a>(
         &'a self,
         req: AgentRequest<'a>,
         cancel_rx: watch::Receiver<bool>,
-    ) -> Pin<Box<dyn Future<Output = Result<AgentReply, AgentError>> + Send + 'a>>;
+    ) -> AgentFuture<'a, AgentReply>;
 }
 
-pub type AgyReply = AgentReply;
-pub type AgyError = AgentError;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_runtime_backend_aliases() {
+        assert_eq!(
+            RuntimeBackend::parse("agy_acp").unwrap(),
+            RuntimeBackend::AgyAcp
+        );
+        assert_eq!(
+            RuntimeBackend::parse("codex_app_server").unwrap(),
+            RuntimeBackend::CodexAppServer
+        );
+        assert_eq!(
+            RuntimeBackend::parse("codex_agent_server").unwrap(),
+            RuntimeBackend::CodexAppServer
+        );
+        assert_eq!(
+            RuntimeBackend::parse("codex").unwrap(),
+            RuntimeBackend::CodexAppServer
+        );
+        assert_eq!(
+            RuntimeBackend::parse("claude_acp").unwrap(),
+            RuntimeBackend::ClaudeAcp
+        );
+        assert_eq!(
+            RuntimeBackend::parse("claude-agent-acp").unwrap(),
+            RuntimeBackend::ClaudeAcp
+        );
+        assert_eq!(
+            RuntimeBackend::parse("claude_code_acp").unwrap(),
+            RuntimeBackend::ClaudeAcp
+        );
+        assert_eq!(
+            RuntimeBackend::parse("openai_api").unwrap(),
+            RuntimeBackend::OpenAiApi
+        );
+        assert_eq!(
+            RuntimeBackend::parse("claude_api").unwrap(),
+            RuntimeBackend::ClaudeApi
+        );
+        assert!(RuntimeBackend::parse("nonexistent_runtime").is_err());
+    }
+}

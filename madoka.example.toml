@@ -14,7 +14,7 @@
 # Consumer / IM channel adapter. Supported: "qq_onebot", "telegram", "both".
 channel_backend = "qq_onebot"
 
-# Model / Agent runtime backend. Supported: "agy_acp", "openai_api", "claude_api".
+# Model / Agent runtime backend. Supported: "agy_acp", "codex_app_server", "claude_acp", "openai_api", "claude_api".
 model_backend = "agy_acp"
 
 # Display name of the bot owner in system notifications & prompts
@@ -40,7 +40,7 @@ soul_refresh_turns = 20
 state_path = "./data/state.json"
 
 # ---------------------------------------------------------------------------
-# 3. Agent Runtime (Antigravity CLI / ACP)
+# 3. Agent Runtime (Antigravity CLI stream-json; legacy backend name: agy_acp)
 # ---------------------------------------------------------------------------
 agy_bin = "~/.local/bin/agy"
 
@@ -94,7 +94,7 @@ debounce_typing_max_ms = 20000
 # Classifies new messages arriving while an active turn is still running
 # into: interrupt / fork_side / fork_takeover / queue / steer.
 router_enabled = true
-router_backend = "agy"                 # "agy", "openai_api", or "claude_api"
+router_backend = "agy"                 # "agy", "codex_app_server", "claude_acp", "openai_api", or "claude_api"
 router_model = "gemini-2.5-flash"
 router_timeout_secs = 20
 # router_api_url = "https://api.example.com/v1/chat/completions"
@@ -188,13 +188,47 @@ api_base = "https://api.anthropic.com" # Or set ANTHROPIC_API_BASE
 api_key = ""                           # Or set environment variable ANTHROPIC_API_KEY
 model = "claude-sonnet-4-20250514"     # Or set CLAUDE_MODEL / ANTHROPIC_MODEL
 api_version = "2023-06-01"
+prompt_cache = false                   # Opt in to Anthropic ephemeral caching of system persona/memory only
 max_tokens = 4096
 # temperature = 0.7
 max_history_messages = 40
 timeout_secs = 120
 
 # ---------------------------------------------------------------------------
-# 12. Telegram Bot Channel (`channel_backend = "telegram"` or `"both"`, or `enabled = true`)
+# 12. OpenAI Codex App Server Runtime (`model_backend = "codex_app_server"`)
+# ---------------------------------------------------------------------------
+# Drives `codex app-server` over bidirectional stdio JSON-RPC 2.0 (aliases: "codex",
+# "codex_agent_server"). Supports streaming deltas, thread/resume, localImage inputs,
+# model/list, turn/interrupt cancellation, and protocol-level guest approval gating.
+[codex]
+bin = "codex"                          # Or set CODEX_BIN (supports `~/` expansion)
+args = ["app-server"]                  # Subcommand/flags passed to `codex`
+# model = "gpt-5-codex"                # Or set CODEX_MODEL (falls back to default_model)
+owner_approval_policy = "never"        # "never", "on-request", "on-failure", "untrusted"
+owner_sandbox = "danger-full-access"   # "danger-full-access", "workspace-write", "read-only"
+guest_approval_policy = "on-request"   # Route guest tool approvals through Madoka GuestPolicy
+guest_sandbox = "read-only"
+timeout_secs = 0                       # 0 = inherit global timeout_secs
+# idle_timeout_secs = 60               # Inherits stream_idle_timeout_secs if omitted
+
+# ---------------------------------------------------------------------------
+# 13. Claude ACP Runtime (`model_backend = "claude_acp"`)
+# ---------------------------------------------------------------------------
+# Drives `@agentclientprotocol/claude-agent-acp` (or `@zed-industries/claude-code-acp`
+# / any ACP v1 stdio agent) over JSON-RPC 2.0. Supports streaming `session/update`,
+# `session/load`, mode/model switching, inline images, `session/cancel`, and
+# protocol-level `session/request_permission` guest gating.
+[claude_acp]
+bin = "claude-agent-acp"               # Or set CLAUDE_ACP_BIN; or use bin = "npx" with args below
+args = []                              # e.g. ["-y", "@agentclientprotocol/claude-agent-acp"]
+# model = "sonnet"                     # Or set CLAUDE_ACP_MODEL (falls back to default_model)
+owner_mode = "bypassPermissions"       # "bypassPermissions", "acceptEdits", "default", "dontAsk", "plan"
+guest_mode = "default"                 # Route guest tool permissions through Madoka GuestPolicy
+timeout_secs = 0                       # 0 = inherit global timeout_secs
+# idle_timeout_secs = 60               # Inherits stream_idle_timeout_secs if omitted
+
+# ---------------------------------------------------------------------------
+# 14. Telegram Bot Channel (`channel_backend = "telegram"` or `"both"`, or `enabled = true`)
 # ---------------------------------------------------------------------------
 [telegram]
 enabled = false                        # Set true to run Telegram alongside QQ in one process

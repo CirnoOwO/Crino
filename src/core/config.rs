@@ -388,6 +388,9 @@ pub struct ClaudeApiConfig {
     pub model: String,
     #[serde(default = "default_claude_api_version")]
     pub api_version: String,
+    /// Opt in only for endpoints that support Anthropic cache breakpoints.
+    #[serde(default)]
+    pub prompt_cache: bool,
     #[serde(default = "default_llm_max_tokens")]
     pub max_tokens: u32,
     #[serde(default)]
@@ -417,10 +420,117 @@ impl Default for ClaudeApiConfig {
             api_key: String::new(),
             model: default_claude_model(),
             api_version: default_claude_api_version(),
+            prompt_cache: false,
             max_tokens: default_llm_max_tokens(),
             temperature: None,
             max_history_messages: default_llm_max_history_messages(),
             timeout_secs: default_llm_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CodexAppServerConfig {
+    #[serde(default = "default_codex_bin")]
+    pub bin: String,
+    #[serde(default = "default_codex_args")]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_codex_owner_approval_policy")]
+    pub owner_approval_policy: String,
+    #[serde(default = "default_codex_owner_sandbox")]
+    pub owner_sandbox: String,
+    #[serde(default = "default_codex_guest_approval_policy")]
+    pub guest_approval_policy: String,
+    #[serde(default = "default_codex_guest_sandbox")]
+    pub guest_sandbox: String,
+    #[serde(default)]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
+}
+
+fn default_codex_bin() -> String {
+    "codex".to_string()
+}
+
+fn default_codex_args() -> Vec<String> {
+    vec!["app-server".to_string()]
+}
+
+fn default_codex_owner_approval_policy() -> String {
+    "never".to_string()
+}
+
+fn default_codex_owner_sandbox() -> String {
+    "danger-full-access".to_string()
+}
+
+fn default_codex_guest_approval_policy() -> String {
+    "on-request".to_string()
+}
+
+fn default_codex_guest_sandbox() -> String {
+    "read-only".to_string()
+}
+
+impl Default for CodexAppServerConfig {
+    fn default() -> Self {
+        Self {
+            bin: default_codex_bin(),
+            args: default_codex_args(),
+            model: None,
+            owner_approval_policy: default_codex_owner_approval_policy(),
+            owner_sandbox: default_codex_owner_sandbox(),
+            guest_approval_policy: default_codex_guest_approval_policy(),
+            guest_sandbox: default_codex_guest_sandbox(),
+            timeout_secs: 0,
+            idle_timeout_secs: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaudeAcpConfig {
+    #[serde(default = "default_claude_acp_bin")]
+    pub bin: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_claude_acp_owner_mode")]
+    pub owner_mode: String,
+    #[serde(default = "default_claude_acp_guest_mode")]
+    pub guest_mode: String,
+    #[serde(default)]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
+}
+
+fn default_claude_acp_bin() -> String {
+    "claude-agent-acp".to_string()
+}
+
+fn default_claude_acp_owner_mode() -> String {
+    "bypassPermissions".to_string()
+}
+
+fn default_claude_acp_guest_mode() -> String {
+    "default".to_string()
+}
+
+impl Default for ClaudeAcpConfig {
+    fn default() -> Self {
+        Self {
+            bin: default_claude_acp_bin(),
+            args: Vec::new(),
+            model: None,
+            owner_mode: default_claude_acp_owner_mode(),
+            guest_mode: default_claude_acp_guest_mode(),
+            timeout_secs: 0,
+            idle_timeout_secs: None,
         }
     }
 }
@@ -635,6 +745,10 @@ pub struct FileConfig {
     #[serde(default)]
     pub claude: ClaudeApiConfig,
     #[serde(default)]
+    pub codex: CodexAppServerConfig,
+    #[serde(default)]
+    pub claude_acp: ClaudeAcpConfig,
+    #[serde(default)]
     pub telegram: TelegramFileConfig,
 }
 
@@ -840,6 +954,8 @@ impl Default for FileConfig {
             group_join_rules: Vec::new(),
             openai: OpenAiApiConfig::default(),
             claude: ClaudeApiConfig::default(),
+            codex: CodexAppServerConfig::default(),
+            claude_acp: ClaudeAcpConfig::default(),
             telegram: TelegramFileConfig::default(),
         }
     }
@@ -1146,6 +1262,8 @@ pub struct AppConfig {
     pub group_join_rules: Vec<GroupJoinRuleConfig>,
     pub openai: OpenAiApiConfig,
     pub claude: ClaudeApiConfig,
+    pub codex: CodexAppServerConfig,
+    pub claude_acp: ClaudeAcpConfig,
     pub telegram: TelegramConfig,
 }
 
@@ -1207,6 +1325,22 @@ fn resolve_config_path() -> PathBuf {
 }
 
 impl AppConfig {
+    pub fn runtime_model(&self, backend: RuntimeBackend) -> Option<&str> {
+        let global = self.default_model.as_deref();
+        let candidates = match backend {
+            RuntimeBackend::AgyAcp => [global, None],
+            RuntimeBackend::CodexAppServer => [self.codex.model.as_deref(), global],
+            RuntimeBackend::ClaudeAcp => [self.claude_acp.model.as_deref(), global],
+            RuntimeBackend::OpenAiApi => [global, Some(self.openai.model.as_str())],
+            RuntimeBackend::ClaudeApi => [global, Some(self.claude.model.as_str())],
+        };
+        candidates
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+    }
+
     pub fn load() -> Result<Self, String> {
         let cfg_path = resolve_config_path();
         let (config_path, file_cfg) = if cfg_path.exists() {
@@ -1503,6 +1637,40 @@ impl AppConfig {
             }
         }
 
+        let mut codex = file_cfg.codex;
+        if let Ok(v) = env::var("CODEX_BIN") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                codex.bin = trimmed.to_string();
+            }
+        }
+        if codex.bin.starts_with("~/") || codex.bin == "~" {
+            codex.bin = expand_tilde(&codex.bin).to_string_lossy().into_owned();
+        }
+        if let Ok(v) = env::var("CODEX_MODEL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                codex.model = Some(trimmed.to_string());
+            }
+        }
+
+        let mut claude_acp = file_cfg.claude_acp;
+        if let Ok(v) = env::var("CLAUDE_ACP_BIN") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                claude_acp.bin = trimmed.to_string();
+            }
+        }
+        if claude_acp.bin.starts_with("~/") || claude_acp.bin == "~" {
+            claude_acp.bin = expand_tilde(&claude_acp.bin).to_string_lossy().into_owned();
+        }
+        if let Ok(v) = env::var("CLAUDE_ACP_MODEL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                claude_acp.model = Some(trimmed.to_string());
+            }
+        }
+
         let tg_file = file_cfg.telegram;
         let tg_enabled = env::var("MADOKA_TELEGRAM_ENABLED")
             .ok()
@@ -1634,6 +1802,8 @@ impl AppConfig {
             group_join_rules: file_cfg.group_join_rules,
             openai,
             claude,
+            codex,
+            claude_acp,
             telegram,
         })
     }
@@ -1976,89 +2146,92 @@ impl AppConfig {
 }
 
 #[cfg(test)]
+pub(crate) fn test_app_config() -> AppConfig {
+    let madoka_home = PathBuf::from("/tmp/test-madoka-home");
+    let state_dir = PathBuf::from("/tmp/test-madoka-state");
+    let scripts_dir = PathBuf::from("/tmp/test-madoka/scripts");
+    AppConfig {
+        config_path: None,
+        channel_backend: ChannelKind::QqOneBot,
+        model_backend: RuntimeBackend::AgyAcp,
+        owner_name: "管理员".to_string(),
+        madoka_home: madoka_home.clone(),
+        state_dir: state_dir.clone(),
+        scripts_dir,
+        stickers_dir: madoka_home.join("stickers"),
+        life_dir: madoka_home.join("life"),
+        agy_bin: PathBuf::from("/usr/local/bin/agy"),
+        owner_cwd: PathBuf::from("/tmp/workspace"),
+        guest_cwd: PathBuf::from("/tmp/workspace/empty_cwd"),
+        guest_home: None,
+        guest_skills_source_dir: PathBuf::from("/tmp/test-madoka-skills"),
+        guest_allowed_skills: Vec::new(),
+        guest_image_gen_cooldown_secs: default_guest_image_gen_cooldown_secs(),
+        proxy_url: String::new(),
+        default_model: None,
+        auto_compact_override: None,
+        owner_mode: default_owner_mode(),
+        timeout_secs: 0,
+        stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
+        heartbeat_secs: 300,
+        state_path: state_dir.join("state.json"),
+        soul_path: None,
+        soul_light_path: None,
+        memory_dir: None,
+        soul_refresh_turns: 0,
+        debounce_text_ms: 2000,
+        debounce_media_ms: 4500,
+        debounce_max_ms: 7000,
+        debounce_typing_extend_ms: 5500,
+        debounce_typing_max_ms: 20000,
+        router_enabled: true,
+        router_backend: default_router_backend(),
+        router_model: default_router_model(),
+        router_timeout_secs: default_router_timeout_secs(),
+        router_api_url: None,
+        router_api_key: None,
+        side_model: None,
+        owner_qq: HashSet::new(),
+        full_access_qq: HashSet::new(),
+        short_bubble_qq: HashSet::new(),
+        banter_groups: HashSet::new(),
+        banter_prompt_path: None,
+        group_context_groups: HashSet::new(),
+        group_context_default_limit: default_group_context_default_limit(),
+        group_context_max_chars: default_group_context_max_chars(),
+        group_context_limits: HashMap::new(),
+        allowed_groups: HashSet::new(),
+        allowed_users: HashSet::new(),
+        ignored_users: HashSet::new(),
+        group_repos: Vec::new(),
+        group_join_schedule_path: state_dir.join("scheduled_group_requests.json"),
+        group_join_rules: Vec::new(),
+        openai: OpenAiApiConfig::default(),
+        claude: ClaudeApiConfig::default(),
+        codex: CodexAppServerConfig::default(),
+        claude_acp: ClaudeAcpConfig::default(),
+        telegram: TelegramConfig {
+            enabled: false,
+            allow_all: false,
+            bot_token: String::new(),
+            api_base: default_telegram_api_base(),
+            owner_ids: HashSet::new(),
+            full_access_ids: HashSet::new(),
+            allowed_users: HashSet::new(),
+            allowed_chats: HashSet::new(),
+            ignored_users: HashSet::new(),
+            notify_owner_on_qq: true,
+            poll_timeout_secs: default_telegram_poll_timeout_secs(),
+            debounce_ms: default_telegram_debounce_ms(),
+            streaming: default_telegram_streaming(),
+            stream_edit_interval_ms: default_telegram_stream_edit_interval_ms(),
+        },
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_app_config() -> AppConfig {
-        let madoka_home = PathBuf::from("/tmp/test-madoka-home");
-        let state_dir = PathBuf::from("/tmp/test-madoka-state");
-        let scripts_dir = PathBuf::from("/tmp/test-madoka/scripts");
-        AppConfig {
-            config_path: None,
-            channel_backend: ChannelKind::QqOneBot,
-            model_backend: RuntimeBackend::AgyAcp,
-            owner_name: "管理员".to_string(),
-            madoka_home: madoka_home.clone(),
-            state_dir: state_dir.clone(),
-            scripts_dir,
-            stickers_dir: madoka_home.join("stickers"),
-            life_dir: madoka_home.join("life"),
-            agy_bin: PathBuf::from("/usr/local/bin/agy"),
-            owner_cwd: PathBuf::from("/tmp/workspace"),
-            guest_cwd: PathBuf::from("/tmp/workspace/empty_cwd"),
-            guest_home: None,
-            guest_skills_source_dir: PathBuf::from("/tmp/test-madoka-skills"),
-            guest_allowed_skills: Vec::new(),
-            guest_image_gen_cooldown_secs: default_guest_image_gen_cooldown_secs(),
-            proxy_url: String::new(),
-            default_model: None,
-            auto_compact_override: None,
-            owner_mode: default_owner_mode(),
-            timeout_secs: 0,
-            stream_idle_timeout_secs: default_stream_idle_timeout_secs(),
-            heartbeat_secs: 300,
-            state_path: state_dir.join("state.json"),
-            soul_path: None,
-            soul_light_path: None,
-            memory_dir: None,
-            soul_refresh_turns: 0,
-            debounce_text_ms: 2000,
-            debounce_media_ms: 4500,
-            debounce_max_ms: 7000,
-            debounce_typing_extend_ms: 5500,
-            debounce_typing_max_ms: 20000,
-            router_enabled: true,
-            router_backend: default_router_backend(),
-            router_model: default_router_model(),
-            router_timeout_secs: default_router_timeout_secs(),
-            router_api_url: None,
-            router_api_key: None,
-            side_model: None,
-            owner_qq: HashSet::new(),
-            full_access_qq: HashSet::new(),
-            short_bubble_qq: HashSet::new(),
-            banter_groups: HashSet::new(),
-            banter_prompt_path: None,
-            group_context_groups: HashSet::new(),
-            group_context_default_limit: default_group_context_default_limit(),
-            group_context_max_chars: default_group_context_max_chars(),
-            group_context_limits: HashMap::new(),
-            allowed_groups: HashSet::new(),
-            allowed_users: HashSet::new(),
-            ignored_users: HashSet::new(),
-            group_repos: Vec::new(),
-            group_join_schedule_path: state_dir.join("scheduled_group_requests.json"),
-            group_join_rules: Vec::new(),
-            openai: OpenAiApiConfig::default(),
-            claude: ClaudeApiConfig::default(),
-            telegram: TelegramConfig {
-                enabled: false,
-                allow_all: false,
-                bot_token: String::new(),
-                api_base: default_telegram_api_base(),
-                owner_ids: HashSet::new(),
-                full_access_ids: HashSet::new(),
-                allowed_users: HashSet::new(),
-                allowed_chats: HashSet::new(),
-                ignored_users: HashSet::new(),
-                notify_owner_on_qq: true,
-                poll_timeout_secs: default_telegram_poll_timeout_secs(),
-                debounce_ms: default_telegram_debounce_ms(),
-                streaming: default_telegram_streaming(),
-                stream_edit_interval_ms: default_telegram_stream_edit_interval_ms(),
-            },
-        }
-    }
 
     #[test]
     fn full_access_list_grants_only_listed_and_owner() {

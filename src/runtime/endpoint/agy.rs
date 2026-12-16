@@ -399,7 +399,7 @@ impl AgyRunner {
                 // Override guest_home's restrictive default settings.json for this owner-invoked
                 // turn inside a shared group session while still resuming the shared brain dir.
                 cmd.arg("--settings")
-                    .arg(r#"{"agentMode":"","toolPermission":"auto","permissions":{"allow":[],"deny":[]}}"#);
+                    .arg(r#"{"agentMode":"","toolPermission":"always-proceed","permissions":{"allow":[],"deny":[]}}"#);
             }
             match self.cfg.owner_mode.as_str() {
                 "" => {}

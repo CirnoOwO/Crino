@@ -13,7 +13,7 @@ use crate::core::config::AppConfig;
 use crate::core::reply::{
     TextOrSticker, is_noreply_response, parse_sticker_parts, split_bubbles_capped, split_utf8_chunks,
 };
-use crate::core::state::{StateStore, prefixed_chat_scope_key};
+use crate::core::state::{StateStore, is_shared_group_key, prefixed_chat_scope_key};
 use crate::runtime::build_http_client;
 use crate::runtime::{AgentError, AgentRequest, AgentRuntime, GuestScope, StreamChunk, build_runtime};
 use reqwest::{Client, multipart};
@@ -889,7 +889,7 @@ struct TgCtx {
     state: Mutex<StateStore>,
     access: Mutex<TelegramAccessStore>,
     active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
-    pending_bursts: Mutex<HashMap<String, PendingTgBurst>>,
+    pending_bursts: Mutex<HashMap<(String, i64), PendingTgBurst>>,
     bot_id: i64,
     bot_username: Option<String>,
 }
@@ -1349,7 +1349,10 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
             let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
         }
         Command::Stop(maybe_prompt) => {
-            ctx.pending_bursts.lock().await.remove(&chat_key);
+            ctx.pending_bursts
+                .lock()
+                .await
+                .retain(|(k, _), _| k != &chat_key);
             let stopped = {
                 let mut map = ctx.active_cancels.lock().await;
                 if let Some(tx) = map.remove(&chat_key) {
@@ -1402,7 +1405,10 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
             let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
         }
         Command::New(maybe_prompt) => {
-            ctx.pending_bursts.lock().await.remove(&chat_key);
+            ctx.pending_bursts
+                .lock()
+                .await
+                .retain(|(k, _), _| k != &chat_key);
             let mut state = ctx.state.lock().await;
             let _ = state.clear_active(&chat_key);
             drop(state);
@@ -1426,9 +1432,10 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
                 .as_deref()
                 .and_then(|ps| ps.iter().max_by_key(|p| p.file_size.unwrap_or(0)))
                 .map(|p| p.file_id.clone());
+            let burst_key = (chat_key.clone(), sender.id);
             let my_seq = {
                 let mut pending = ctx.pending_bursts.lock().await;
-                if let Some(entry) = pending.get_mut(&chat_key) {
+                if let Some(entry) = pending.get_mut(&burst_key) {
                     entry.seq = entry.seq.saturating_add(1);
                     if !prompt.trim().is_empty() {
                         entry.prompts.push(prompt);
@@ -1439,7 +1446,7 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
                     entry.seq
                 } else {
                     pending.insert(
-                        chat_key.clone(),
+                        burst_key.clone(),
                         PendingTgBurst {
                             seq: 1,
                             first_msg: msg.clone(),
@@ -1455,8 +1462,8 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
             tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
             let ready = {
                 let mut pending = ctx.pending_bursts.lock().await;
-                if pending.get(&chat_key).is_some_and(|e| e.seq == my_seq) {
-                    pending.remove(&chat_key)
+                if pending.get(&burst_key).is_some_and(|e| e.seq == my_seq) {
+                    pending.remove(&burst_key)
                 } else {
                     None
                 }
@@ -1578,6 +1585,11 @@ async fn run_agent_turn(
     };
     let progress_path_for_hb = progress_guard.as_ref().map(|g| g.path().to_path_buf());
 
+    if is_group && full_access {
+        prompt_buf.push_str(
+            "[本轮为管理员在群共享会话中唤起：已放开本轮完整工具权限；注意本会话上下文由全群共享，请勿在群内输出私密凭据或隐私内容]\n",
+        );
+    }
     if !media_note.is_empty() {
         prompt_buf.push_str(&media_note);
     }
@@ -1705,6 +1717,7 @@ async fn run_agent_turn(
         .ask(
             AgentRequest {
                 is_owner: full_access,
+                shared_group: is_group,
                 prompt: &prompt_buf,
                 conversation_id: active_uuid.as_deref(),
                 model: model.as_deref(),
@@ -2206,6 +2219,7 @@ async fn handle_tg_wakeup_event(
         .ask(
             AgentRequest {
                 is_owner: true,
+                shared_group: ev.chat_id < 0 || is_shared_group_key(&ev.chat_key),
                 prompt: &ev.prompt,
                 conversation_id: active_uuid.as_deref(),
                 model: model.as_deref(),

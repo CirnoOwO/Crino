@@ -9,7 +9,9 @@ use crate::core::config::{
 use crate::core::group_join::{GroupJoinQueue, ScheduledGroupJoin, now_unix_secs};
 use crate::core::loop_guard::{GroupLoopGuard, LoopDecision, LoopGuidance, strip_at_for_user};
 use crate::core::reply::split_utf8_chunks;
-use crate::core::state::{StateStore, chat_scope_key};
+use crate::core::state::{
+    StateStore, chat_scope_key, is_shared_group_key, uses_shared_or_guest_storage,
+};
 use crate::runtime::router::{RouteAction, RouteDecision, Router, RouterInput};
 use crate::runtime::{
     AgentError, AgentRequest, AgentRuntime, GuestScope, build_runtime, is_cancelled, wait_cancelled,
@@ -54,7 +56,7 @@ struct ActiveTurnSnapshot {
     turn_id: u64,
     sender_id: i64,
     sender_label: String,
-    full_access: bool,
+    uses_owner_storage: bool,
     conversation_id: Option<String>,
     prompt_preview: String,
     full_prompt: String,
@@ -209,7 +211,7 @@ impl ActiveTurnRegistry {
             turn_id,
             sender_id,
             sender_label,
-            full_access,
+            uses_owner_storage: full_access && !uses_shared_or_guest_storage(chat_key),
             conversation_id,
             prompt_preview,
             full_prompt,
@@ -4439,6 +4441,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     let has_full_access = ctx.cfg.has_full_access(event.user_id);
     let chat_key = chat_scope_key(has_full_access, is_group, event.group_id, event.user_id);
     let role_tag = if has_full_access { "满血" } else { "只读+搜索" };
+    let session_tag = if is_group { "群共享会话" } else { role_tag };
 
     match cmd {
         Command::Help => {
@@ -4462,19 +4465,8 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             }
         }
         Command::Status => {
-            let mut snap = ctx.active_turns.snapshot(&chat_key);
-            let mut bg = ctx.active_turns.background_count(&chat_key);
-            let mut scope_label = "";
-            if snap.is_none() && bg == 0 && is_group && has_full_access {
-                let guest_key = chat_scope_key(false, true, event.group_id, event.user_id);
-                let gsnap = ctx.active_turns.snapshot(&guest_key);
-                let gbg = ctx.active_turns.background_count(&guest_key);
-                if gsnap.is_some() || gbg > 0 {
-                    snap = gsnap;
-                    bg = gbg;
-                    scope_label = "（群友通道）";
-                }
-            }
+            let snap = ctx.active_turns.snapshot(&chat_key);
+            let bg = ctx.active_turns.background_count(&chat_key);
             if is_cancelled(&cancel_rx) {
                 return;
             }
@@ -4506,12 +4498,12 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                         String::new()
                     };
                     format!(
-                        "当前有任务在跑哦{scope_label}（{phase_str}，已耗时 {secs} 秒）\n发起人：{}\n内容：{}{prog}{bg_note}{detached_note}",
+                        "当前有任务在跑哦（{phase_str}，已耗时 {secs} 秒）\n发起人：{}\n内容：{}{prog}{bg_note}{detached_note}",
                         s.sender_label, s.prompt_preview
                     )
                 }
                 None if bg > 0 || detached_jobs > 0 => {
-                    let mut parts = vec![format!("前台现在空闲{scope_label}")];
+                    let mut parts = vec!["前台现在空闲".to_string()];
                     if bg > 0 {
                         parts.push(format!("有 {bg} 个转后台的对话任务还在收尾"));
                     }
@@ -4538,15 +4530,8 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             send_reply(&event, &summary);
         }
         Command::Stop(follow_up) => {
-            let mut target_key = chat_key.clone();
-            let mut current_snap = ctx.active_turns.snapshot(&target_key);
-            if current_snap.is_none() && is_group && has_full_access {
-                let guest_key = chat_scope_key(false, true, event.group_id, event.user_id);
-                if let Some(gsnap) = ctx.active_turns.snapshot(&guest_key) {
-                    target_key = guest_key;
-                    current_snap = Some(gsnap);
-                }
-            }
+            let target_key = chat_key.clone();
+            let current_snap = ctx.active_turns.snapshot(&target_key);
             if is_cancelled(&cancel_rx) {
                 return;
             }
@@ -4820,7 +4805,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 };
                 let extra = ctx.runner.transcript_snapshot(
                     cur_uuid.as_deref(),
-                    has_full_access,
+                    !uses_shared_or_guest_storage(&chat_key),
                     12,
                     2600,
                 )
@@ -4904,7 +4889,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 send_reply(&event, "当前暂无会话记录，直接发 /a <问题> 即可开始。");
                 return;
             }
-            let mut lines = vec![format!("最近会话（{role_tag}）：")];
+            let mut lines = vec![format!("最近会话（{session_tag}）：")];
             for item in items {
                 let mark = if active.as_deref() == Some(item.uuid.as_str()) {
                     "*"
@@ -4995,7 +4980,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 return;
             }
             match res {
-                Ok(()) => send_reply(&event, &format!("已开启新会话上下文（{role_tag}），下一条消息将创建新对话。")),
+                Ok(()) => send_reply(&event, &format!("已开启新会话上下文（{session_tag}），下一条消息将创建新对话。")),
                 Err(e) => send_reply(&event, &format!("重置失败: {e}")),
             }
         }
@@ -5234,7 +5219,12 @@ fn build_soft_fork_context(
         .as_deref()
         .unwrap_or("（暂无阶段进度汇报）");
     let transcript = runner
-        .transcript_snapshot(snap.conversation_id.as_deref(), snap.full_access, 12, 2400)
+        .transcript_snapshot(
+            snap.conversation_id.as_deref(),
+            snap.uses_owner_storage,
+            12,
+            2400,
+        )
         .unwrap_or_else(|| "（暂无可读取的实时执行轨迹）".to_string());
 
     if is_takeover {
@@ -5649,7 +5639,7 @@ async fn dispatch_coalesced_batch(
     let is_same_sender = active.sender_id == event.user_id;
     let transcript_summary = ctx.runner.transcript_snapshot(
         active.conversation_id.as_deref(),
-        active.full_access,
+        active.uses_owner_storage,
         6,
         900,
     );
@@ -6893,6 +6883,11 @@ async fn run_ask_core(
             "[短气泡特判：当前发言人看长段容易晕字，请狠狠拆成多条很短的口语气泡，用 [[split]] 分隔，每条尽量控制在 15~32 字以内、一条只讲一个小意思，多发几条完全没关系，千万别把好几句话塞进一大段里]\n",
         );
     }
+    if event.is_group() && full_access {
+        model_prompt.push_str(
+            "[本轮为管理员在群共享会话中唤起：已放开本轮完整工具权限；注意本会话上下文由全群共享，请勿在群内输出私密凭据或隐私内容]\n",
+        );
+    }
     if event.is_group() {
         if let Some(gid) = event.group_id {
             if ctx.cfg.allows_banter_in_group(gid) {
@@ -6933,6 +6928,7 @@ async fn run_ask_core(
         .ask(
             AgentRequest {
                 is_owner: full_access,
+                shared_group: event.is_group(),
                 prompt: &model_prompt,
                 conversation_id: active_uuid.as_deref(),
                 model: model.as_deref(),
@@ -7350,6 +7346,7 @@ async fn handle_wakeup_event(
         .ask(
             AgentRequest {
                 is_owner: true,
+                shared_group: ev.group_id.is_some() || is_shared_group_key(&ev.chat_key),
                 prompt: &ev.prompt,
                 conversation_id: active_uuid.as_deref(),
                 model: model.as_deref(),
@@ -7519,7 +7516,7 @@ async fn run_qq_channel(cfg: AppConfig) {
     let runner = build_runtime(cfg.clone()).expect("Failed to initialize agent runtime");
     if cfg.guest_home.is_some() {
         match state.clear_active_where(|chat_key, uid| {
-            chat_key.starts_with("guest:") && runner.stale_guest_session(uid)
+            uses_shared_or_guest_storage(chat_key) && runner.stale_guest_session(uid)
         }) {
             Ok(cleared) if !cleared.is_empty() => {
                 let keys: Vec<&str> = cleared.iter().map(|(k, _)| k.as_str()).collect();
@@ -8634,7 +8631,7 @@ mod tests {
             turn_id: 1,
             sender_id: 200001,
             sender_label: "Alice".to_string(),
-            full_access: true,
+            uses_owner_storage: true,
             conversation_id: Some("conv-1".to_string()),
             prompt_preview: "[图片]".to_string(),
             full_prompt: "[图片]".to_string(),

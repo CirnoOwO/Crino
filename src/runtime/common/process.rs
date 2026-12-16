@@ -68,6 +68,7 @@ pub fn apply_runtime_env(cmd: &mut Command, cfg: &AppConfig, req: Option<&AgentR
 
     // Do not inherit turn-scoped values from a parent process.
     for key in [
+        "MADOKA_OWNER_TURN",
         "MADOKA_PROGRESS_FILE",
         "MADOKA_GUEST_MEDIA_DIR",
         "MADOKA_GUEST_SCOPE",
@@ -77,6 +78,7 @@ pub fn apply_runtime_env(cmd: &mut Command, cfg: &AppConfig, req: Option<&AgentR
     }
     let Some(req) = req else { return };
     if req.is_owner {
+        cmd.env("MADOKA_OWNER_TURN", "1");
         if let Some(pf) = req.progress_file {
             cmd.env("MADOKA_PROGRESS_FILE", pf);
         }

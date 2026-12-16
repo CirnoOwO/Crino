@@ -90,7 +90,7 @@ impl AgyRunner {
         Self { cfg }
     }
 
-    fn apply_env(&self, cmd: &mut Command, is_owner: bool) {
+    fn apply_env(&self, cmd: &mut Command, uses_owner_storage: bool) {
         if let Some(ref threshold) = self.cfg.auto_compact_override
             && !threshold.trim().is_empty()
         {
@@ -100,7 +100,7 @@ impl AgyRunner {
         cmd.env_remove("SSH_CONNECTION");
         cmd.env_remove("SSH_CLIENT");
         cmd.env_remove("SSH_TTY");
-        if !is_owner && let Some(ref guest_home) = self.cfg.guest_home {
+        if !uses_owner_storage && let Some(ref guest_home) = self.cfg.guest_home {
             let _ = ensure_guest_keychain_link(guest_home);
             cmd.env("HOME", guest_home);
         }
@@ -156,13 +156,15 @@ impl AgyRunner {
             return Err(AgentError::Cancelled);
         }
 
+        let uses_owner_storage = req.uses_owner_storage();
         let cwd: &Path = resolve_ask_cwd(is_owner, &self.cfg.owner_cwd, &self.cfg.guest_cwd);
 
         let effective_conv_id =
-            conversation_id.filter(|id| is_owner || !self.stale_guest_session(id));
+            conversation_id.filter(|id| uses_owner_storage || !self.stale_guest_session(id));
         let is_new_session = effective_conv_id.is_none();
-        let pre_compaction_step = effective_conv_id
-            .and_then(|cid| latest_compaction_step(cid, is_owner, self.cfg.guest_home.as_deref()));
+        let pre_compaction_step = effective_conv_id.and_then(|cid| {
+            latest_compaction_step(cid, uses_owner_storage, self.cfg.guest_home.as_deref())
+        });
         let compacted = match (pre_compaction_step, last_compaction_step) {
             (Some(cur), Some(prev)) => cur > prev,
             (Some(_), None) => true,
@@ -341,8 +343,11 @@ impl AgyRunner {
             }
         }
 
-        let refined =
-            extract_final_turn_response(&conv_id, is_owner, self.cfg.guest_home.as_deref());
+        let refined = extract_final_turn_response(
+            &conv_id,
+            uses_owner_storage,
+            self.cfg.guest_home.as_deref(),
+        );
         if let (Some(clean), Some(raw)) = (refined.as_deref(), trimmed_resp)
             && clean != raw
         {
@@ -388,7 +393,14 @@ impl AgyRunner {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        let uses_owner_storage = req.uses_owner_storage();
         if is_owner {
+            if !uses_owner_storage && self.cfg.guest_home.is_some() {
+                // Override guest_home's restrictive default settings.json for this owner-invoked
+                // turn inside a shared group session while still resuming the shared brain dir.
+                cmd.arg("--settings")
+                    .arg(r#"{"agentMode":"","toolPermission":"auto","permissions":{"allow":[],"deny":[]}}"#);
+            }
             match self.cfg.owner_mode.as_str() {
                 "" => {}
                 "bypass" | "dangerously-skip-permissions" => {
@@ -461,7 +473,7 @@ impl AgyRunner {
         if let Some(m) = model {
             cmd.arg("--model").arg(sanitize_cli_arg(m).as_ref());
         }
-        self.apply_env(&mut cmd, is_owner);
+        self.apply_env(&mut cmd, uses_owner_storage);
 
         apply_runtime_env(&mut cmd, &self.cfg, Some(req));
         cmd

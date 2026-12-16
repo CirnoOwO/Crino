@@ -354,7 +354,8 @@ impl AgentRuntime for HttpRunner {
                     user = format!("{}\n\n{user}", last.content);
                 }
             }
-            let (system, injected_soul_hash) = build_system_prompt(&self.cfg, req.is_owner);
+            let (system, injected_soul_hash) =
+                build_system_prompt(&self.cfg, req.uses_owner_storage());
             // Apply the window on read as well, e.g. immediately after reducing the limit.
             let request =
                 request.json(&self.payload(&req, history_window(&history, limit), &user, system));

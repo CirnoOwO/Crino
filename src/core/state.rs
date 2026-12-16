@@ -105,11 +105,50 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn strip_channel_prefix(chat_key: &str) -> &str {
+    match chat_key.split_once(':') {
+        Some((prefix, rest))
+            if !matches!(prefix, "owner" | "guest" | "group" | "private") =>
+        {
+            rest
+        }
+        _ => chat_key,
+    }
+}
+
+/// True when `chat_key` identifies a shared group conversation (`group:<id>` or `<ch>:group:<id>`).
+pub fn is_shared_group_key(chat_key: &str) -> bool {
+    strip_channel_prefix(chat_key).starts_with("group:")
+}
+
+/// True when `chat_key` stores conversations in guest/shared storage (`guest:*` or `group:*`,
+/// with or without a channel prefix such as `tg:`).
+pub fn uses_shared_or_guest_storage(chat_key: &str) -> bool {
+    let base = strip_channel_prefix(chat_key);
+    base.starts_with("group:") || base.starts_with("guest:")
+}
+
+fn migrate_legacy_guest_group_key(chat_key: &str) -> Option<String> {
+    if let Some(rest) = chat_key.strip_prefix("guest:group:") {
+        return Some(format!("group:{rest}"));
+    }
+    if let Some((prefix, rest)) = chat_key.split_once(":guest:group:") {
+        if !prefix.is_empty() && !matches!(prefix, "owner" | "guest" | "group" | "private") {
+            return Some(format!("{prefix}:group:{rest}"));
+        }
+    }
+    None
+}
+
+/// Group conversations share one session key (`group:<id>`) across all participants so
+/// everyone in the group stays in the same context while tool privileges are enforced
+/// per-turn by the invoking user. Private chats remain isolated per user (`owner:private:<id>`
+/// vs `guest:private:<id>`).
 pub fn chat_scope_key(is_owner: bool, is_group: bool, group_id: Option<i64>, user_id: i64) -> String {
-    let role = if is_owner { "owner" } else { "guest" };
     if is_group {
-        format!("{role}:group:{}", group_id.unwrap_or(0))
+        format!("group:{}", group_id.unwrap_or(0))
     } else {
+        let role = if is_owner { "owner" } else { "guest" };
         format!("{role}:private:{user_id}")
     }
 }
@@ -133,7 +172,7 @@ pub fn prefixed_chat_scope_key(
 
 impl StateStore {
     pub fn load(path: PathBuf) -> Self {
-        let data = if path.exists() {
+        let mut data = if path.exists() {
             fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| serde_json::from_str::<PersistedState>(&s).ok())
@@ -141,6 +180,28 @@ impl StateStore {
         } else {
             PersistedState::default()
         };
+
+        // Migrate legacy `guest:group:<gid>` (and `<ch>:guest:group:<gid>`) bindings and
+        // non-owner-only sessions into shared `group:<gid>` keys. Never migrate legacy
+        // `owner:group:<gid>` entries so owner-private transcripts remain strictly isolated.
+        let legacy_chat_keys: Vec<(String, String)> = data
+            .chats
+            .keys()
+            .filter_map(|k| migrate_legacy_guest_group_key(k).map(|nk| (k.clone(), nk)))
+            .collect();
+        for (old_key, new_key) in legacy_chat_keys {
+            if let Some(binding) = data.chats.remove(&old_key) {
+                data.chats.entry(new_key).or_insert(binding);
+            }
+        }
+        for s in &mut data.sessions {
+            if !s.owner_only {
+                if let Some(new_key) = migrate_legacy_guest_group_key(&s.chat_key) {
+                    s.chat_key = new_key;
+                }
+            }
+        }
+
         let mut by_chat_uuid = HashMap::with_capacity(data.sessions.len());
         let mut by_short_id = HashMap::with_capacity(data.sessions.len());
         for (idx, s) in data.sessions.iter().enumerate() {
@@ -287,11 +348,12 @@ impl StateStore {
         let sid = self.data.next_short_id.max(1);
         self.data.next_short_id = sid + 1;
         let idx = self.data.sessions.len();
+        let entry_owner_only = is_owner && !is_shared_group_key(chat_key);
         self.data.sessions.push(SessionEntry {
             short_id: sid,
             uuid: uuid.to_string(),
             chat_key: chat_key.to_string(),
-            owner_only: is_owner,
+            owner_only: entry_owner_only,
             model: model.to_string(),
             preview: truncate_preview(prompt_preview, 28),
             updated_at: ts,
@@ -429,13 +491,17 @@ mod tests {
     }
 
     #[test]
-    fn owner_and_guest_sessions_are_isolated() {
+    fn owner_and_guest_private_sessions_are_isolated() {
         let tmp = std::env::temp_dir().join("agy_qq_state_test.json");
         let _ = fs::remove_file(&tmp);
         let mut store = StateStore::load(tmp.clone());
 
-        let owner_key = chat_scope_key(true, true, Some(100), 200001);
-        let guest_key = chat_scope_key(false, true, Some(100), 999999);
+        let owner_key = chat_scope_key(true, false, None, 200001);
+        let guest_key = chat_scope_key(false, false, None, 999999);
+        assert_eq!(owner_key, "owner:private:200001");
+        assert_eq!(guest_key, "guest:private:999999");
+        assert!(!uses_shared_or_guest_storage(&owner_key));
+        assert!(uses_shared_or_guest_storage(&guest_key));
 
         let sid1 = store
             .record_turn(
@@ -454,7 +520,7 @@ mod tests {
                 false,
                 "bbbbbbbb-1111-2222-3333-444444444444",
                 "flash",
-                "群友公开问题",
+                "访客私聊问题",
                 Some("hash-a"),
                 Some(0),
             )
@@ -517,7 +583,9 @@ mod tests {
         );
 
         let cleared = store
-            .clear_active_where(|k, uid| k.starts_with("guest:") && uid.starts_with("bbbbbbbb"))
+            .clear_active_where(|k, uid| {
+                uses_shared_or_guest_storage(k) && uid.starts_with("bbbbbbbb")
+            })
             .unwrap();
         assert_eq!(
             cleared,
@@ -531,6 +599,94 @@ mod tests {
             store.active_uuid(&owner_key).as_deref(),
             Some("aaaaaaaa-1111-2222-3333-444444444444")
         );
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn group_sessions_are_shared_and_migrate_legacy_guest_group_keys_only() {
+        let tmp = std::env::temp_dir().join("agy_qq_state_shared_group_test.json");
+        let _ = fs::remove_file(&tmp);
+
+        let owner_group = chat_scope_key(true, true, Some(100), 200001);
+        let guest_group = chat_scope_key(false, true, Some(100), 999999);
+        assert_eq!(owner_group, "group:100");
+        assert_eq!(guest_group, "group:100");
+        assert!(is_shared_group_key(&owner_group));
+        assert!(uses_shared_or_guest_storage(&owner_group));
+        assert_eq!(
+            prefixed_chat_scope_key("tg", true, true, Some(-10055), 111),
+            "tg:group:-10055"
+        );
+        assert!(is_shared_group_key("tg:group:-10055"));
+        assert!(uses_shared_or_guest_storage("tg:group:-10055"));
+
+        // Seed a legacy state file containing both `guest:group:100` and `owner:group:100`.
+        let legacy = serde_json::json!({
+            "next_short_id": 3,
+            "chats": {
+                "guest:group:100": { "active_uuid": "guest-uuid-100", "model": "flash" },
+                "owner:group:100": { "active_uuid": "owner-legacy-100", "model": "pro" },
+                "tg:guest:group:-10055": { "active_uuid": "tg-guest-uuid", "model": null }
+            },
+            "sessions": [
+                {
+                    "short_id": 1,
+                    "uuid": "guest-uuid-100",
+                    "chat_key": "guest:group:100",
+                    "owner_only": false,
+                    "model": "flash",
+                    "preview": "群友旧聊",
+                    "updated_at": 100
+                },
+                {
+                    "short_id": 2,
+                    "uuid": "owner-legacy-100",
+                    "chat_key": "owner:group:100",
+                    "owner_only": true,
+                    "model": "pro",
+                    "preview": "旧owner隔离群聊",
+                    "updated_at": 200
+                }
+            ]
+        });
+        fs::write(&tmp, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        let mut store = StateStore::load(tmp.clone());
+        // Legacy guest group migrated; legacy owner group NOT exposed to shared group.
+        assert_eq!(store.active_uuid("group:100").as_deref(), Some("guest-uuid-100"));
+        assert_eq!(store.model("group:100").as_deref(), Some("flash"));
+        assert_eq!(store.active_uuid("tg:group:-10055").as_deref(), Some("tg-guest-uuid"));
+        assert_eq!(store.list_for_chat("group:100", false, 10).len(), 1);
+        assert_eq!(store.list_for_chat("group:100", true, 10).len(), 1);
+
+        // Owner starting a new turn in shared group creates a shared (owner_only=false) session
+        // that guests can continue and see in `/a ls`.
+        store.clear_active("group:100").unwrap();
+        let sid_owner = store
+            .record_turn(
+                "group:100",
+                true,
+                "shared-new-uuid",
+                "pro",
+                "管理员开的新群会话",
+                Some("h1"),
+                Some(0),
+            )
+            .unwrap();
+        let sid_guest = store
+            .record_turn(
+                "group:100",
+                false,
+                "shared-new-uuid",
+                "pro",
+                "群友接着聊",
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sid_owner, sid_guest);
+        assert_eq!(store.list_for_chat("group:100", false, 10).len(), 2);
 
         let _ = fs::remove_file(&tmp);
     }

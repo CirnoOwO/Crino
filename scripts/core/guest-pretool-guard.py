@@ -394,6 +394,11 @@ def evaluate_tool_call(
     now: Optional[float] = None,
 ) -> Tuple[str, Optional[str]]:
     env_map = env if env is not None else os.environ
+    # Owner-invoked turns inside a shared group session run under guest_home so
+    # owner and group members resume the same conversation; Rust madoka strips
+    # MADOKA_OWNER_TURN on every non-owner turn and sets it to "1" only for owner turns.
+    if (env_map.get("MADOKA_OWNER_TURN") or "").strip() == "1":
+        return "allow", None
     media_dir = (env_map.get("MADOKA_GUEST_MEDIA_DIR") or "").strip()
     scope = (env_map.get("MADOKA_GUEST_SCOPE") or "").strip()
     guest_brain_dir = (env_map.get("MADOKA_GUEST_BRAIN_DIR") or "").strip()

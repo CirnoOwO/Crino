@@ -38,7 +38,7 @@ pub fn compose_runtime_prompt(
         .soul_light_path
         .as_deref()
         .and_then(load_text_file_cached);
-    let memory_text = load_memory_block(cfg.memory_dir.as_deref(), req.is_owner);
+    let memory_text = load_memory_block(cfg.memory_dir.as_deref(), req.uses_owner_storage());
     compose_prompt(
         req.prompt,
         soul_text.as_deref(),

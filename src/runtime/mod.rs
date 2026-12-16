@@ -145,7 +145,11 @@ pub enum StreamChunk {
 /// Request envelope passed from the orchestration/channel layer to an `AgentRuntime`.
 #[cfg_attr(test, derive(Default))]
 pub struct AgentRequest<'a> {
+    /// Per-turn invoker tool privilege (`true` for owner/full-access users).
     pub is_owner: bool,
+    /// True when this turn belongs to a shared group conversation (all participants share
+    /// the same session storage and public memory; only tool privileges vary per invoker).
+    pub shared_group: bool,
     pub prompt: &'a str,
     pub conversation_id: Option<&'a str>,
     pub model: Option<&'a str>,
@@ -157,6 +161,15 @@ pub struct AgentRequest<'a> {
     pub repo_ids: &'a [&'a str],
     pub progress_file: Option<&'a Path>,
     pub stream_tx: Option<mpsc::UnboundedSender<StreamChunk>>,
+}
+
+impl AgentRequest<'_> {
+    /// Whether this turn uses owner-private storage (`HOME`/brain dir) and loads
+    /// owner-private memory files. Shared group chats always use guest/shared storage and
+    /// public memory so private vault/personal notes never enter a group transcript.
+    pub fn uses_owner_storage(&self) -> bool {
+        self.is_owner && !self.shared_group
+    }
 }
 
 pub type AgentFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AgentError>> + Send + 'a>>;

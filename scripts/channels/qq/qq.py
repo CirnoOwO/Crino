@@ -1833,11 +1833,19 @@ def cmd_search(args: argparse.Namespace) -> None:
         if chat_type is not None and chat_id is not None:
             st = get_sync_state(conn, chat_type, chat_id)
             if args.sync or st is None:
+                sync_need = (
+                    None
+                    if since_ts is not None
+                    else max(
+                        args.limit * 5,
+                        (args.max_pages * DEFAULT_PAGE_SIZE) if args.max_pages > 0 else 5000,
+                    )
+                )
                 sync_info = sync_chat_history(
                     conn,
                     chat_type,
                     chat_id,
-                    need_count=None if since_ts is not None else max(args.limit * 5, 100),
+                    need_count=sync_need,
                     since_ts=since_ts,
                     until_ts=until_ts,
                     page_size=DEFAULT_PAGE_SIZE,

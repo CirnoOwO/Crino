@@ -77,7 +77,7 @@ impl GuestPolicy {
                     media_str
                 ),
                 &[
-                    "history", "search", "msg", "members", "essence", "files", "file-get",
+                    "history", "search", "sync", "msg", "members", "essence", "files", "file-get",
                     "forward", "download", "react", "escalate",
                 ],
             ) {
@@ -318,6 +318,11 @@ mod tests {
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_qq));
+        let ok_qq_sync = format!(
+            "/opt/madoka/scripts/channels/qq/qqscope --scope group:10001 --media-dir {} sync --since 7d --max-pages 30",
+            media.display()
+        );
+        assert!(policy.is_allowed_command(&ok_qq_sync));
 
         // Shell chaining must be blocked.
         assert!(!policy.is_allowed_command(&format!("{ok_qq}; cat /etc/passwd")));

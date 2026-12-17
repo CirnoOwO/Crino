@@ -82,6 +82,17 @@ MAX_AUDIO_FILES_PER_TURN = 2
 MAX_FORWARD_DEPTH = 3
 MAX_REACTIONS_PER_TURN = 3
 MAX_ESCALATIONS_PER_TURN = 1
+MAX_HISTORY_LIMIT = 200
+MAX_HISTORY_PAGES = 50
+MAX_SEARCH_LIMIT = 100
+MAX_SEARCH_PAGES = 50
+MAX_SYNC_LIMIT = 5000
+MAX_SYNC_PAGES = 100
+SYNC_DELAY_SECS = 0.5
+HISTORY_PAGING_HINT_RE = re.compile(
+    r"^(---\s*继续向旧翻页:\s*)qqcli\s+history\s+(?:--group|--user)\s+\d+(.*)$",
+    re.MULTILINE,
+)
 SPECIAL_TAG_RE = re.compile(
     r"\[(?:at|sticker|image|poke|reply|CQ):[^\]]*\]|\[(?:poke|noquote)\]|\[\[(?:split|noreply)\]\]",
     re.IGNORECASE,
@@ -245,7 +256,66 @@ def _fetch_and_verify_msg(
     return data, 0
 
 
-def handle_history(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
+def _rewrite_history_paging_hint(
+    text: str, scope_str: str, media_dir: str, qqscope_bin: Optional[str] = None
+) -> str:
+    if not text or "qqcli history" not in text:
+        return text
+    bin_path = qqscope_bin or os.path.abspath(__file__)
+
+    def _repl(match: re.Match) -> str:
+        prefix, rest = match.group(1), match.group(2)
+        return f"{prefix}{bin_path} --scope {scope_str} --media-dir {media_dir} history{rest}"
+
+    return HISTORY_PAGING_HINT_RE.sub(_repl, text)
+
+
+def _fmt_epoch(ts: Any) -> str:
+    val = _to_int(ts)
+    if val <= 0:
+        return "-"
+    return dt.datetime.fromtimestamp(val).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _filter_scoped_cache_status(
+    raw_payload: Dict[str, Any], scope_type: str, scope_id: int, scope_str: str
+) -> Dict[str, Any]:
+    sessions = raw_payload.get("sessions") or []
+    matched: Optional[Dict[str, Any]] = None
+    for s in sessions:
+        if (
+            isinstance(s, dict)
+            and str(s.get("chat_type") or "") == scope_type
+            and _to_int(s.get("chat_id")) == scope_id
+        ):
+            matched = s
+            break
+    if matched is None:
+        return {
+            "scope": scope_str,
+            "cached_count": 0,
+            "oldest_msg_id": None,
+            "newest_msg_id": None,
+            "oldest_time": None,
+            "newest_time": None,
+            "reached_oldest": False,
+            "last_sync_at": None,
+        }
+    return {
+        "scope": scope_str,
+        "cached_count": _to_int(matched.get("cached_count")),
+        "oldest_msg_id": matched.get("oldest_msg_id"),
+        "newest_msg_id": matched.get("newest_msg_id"),
+        "oldest_time": matched.get("oldest_time"),
+        "newest_time": matched.get("newest_time"),
+        "reached_oldest": bool(matched.get("reached_oldest")),
+        "last_sync_at": matched.get("last_sync_at"),
+    }
+
+
+def handle_history(
+    scope_type: str, scope_id: int, scope_str: str, media_dir: str, argv: Sequence[str]
+) -> int:
     p = argparse.ArgumentParser(prog="qqscope history", add_help=True)
     p.add_argument("--limit", type=int, default=30)
     p.add_argument("--since")
@@ -253,6 +323,7 @@ def handle_history(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
     p.add_argument("--before", type=int)
     p.add_argument("--after", type=int)
     p.add_argument("--order", choices=["asc", "desc"], default="asc")
+    p.add_argument("--max-pages", type=int, default=10)
     p.add_argument("--expand-reply", action="store_true")
     p.add_argument("--expand-forward", action="store_true")
     p.add_argument("--cache-only", action="store_true")
@@ -260,9 +331,19 @@ def handle_history(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
 
-    limit = max(1, min(100, args.limit))
+    limit = max(1, min(MAX_HISTORY_LIMIT, args.limit))
+    max_pages = max(1, min(MAX_HISTORY_PAGES, args.max_pages))
     target_flag = ["--group", str(scope_id)] if scope_type == "group" else ["--user", str(scope_id)]
-    cli_args: List[str] = ["history", *target_flag, "--limit", str(limit), "--max-pages", "5", "--order", args.order]
+    cli_args: List[str] = [
+        "history",
+        *target_flag,
+        "--limit",
+        str(limit),
+        "--max-pages",
+        str(max_pages),
+        "--order",
+        args.order,
+    ]
     if args.since:
         cli_args.extend(["--since", args.since])
     if args.until:
@@ -282,9 +363,15 @@ def handle_history(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
     if args.json:
         cli_args.append("--json")
 
-    proc = _run_qqcli(cli_args)
+    timeout_secs = min(180, max(60, max_pages * 3))
+    proc = _run_qqcli(cli_args, timeout=timeout_secs)
     if proc.stdout:
-        sys.stdout.write(proc.stdout)
+        out_text = (
+            proc.stdout
+            if args.json
+            else _rewrite_history_paging_hint(proc.stdout, scope_str, media_dir)
+        )
+        sys.stdout.write(out_text)
     if proc.stderr:
         sys.stderr.write(proc.stderr)
     return proc.returncode
@@ -299,6 +386,7 @@ def handle_search(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
     p.add_argument("--until")
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--context", type=int, default=0)
+    p.add_argument("--max-pages", type=int, default=10)
     p.add_argument("--regex", action="store_true")
     p.add_argument("--sync", action="store_true")
     p.add_argument("--json", action="store_true")
@@ -312,8 +400,9 @@ def handle_search(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
         sys.stderr.write("参数错误：必须提供搜索关键词\n")
         return 2
 
-    limit = max(1, min(50, args.limit))
+    limit = max(1, min(MAX_SEARCH_LIMIT, args.limit))
     ctx = max(0, min(5, args.context))
+    max_pages = max(1, min(MAX_SEARCH_PAGES, args.max_pages))
     target_flag = ["--group", str(scope_id)] if scope_type == "group" else ["--user", str(scope_id)]
     cli_args: List[str] = [
         "search",
@@ -325,7 +414,7 @@ def handle_search(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
         "--context",
         str(ctx),
         "--max-pages",
-        "5",
+        str(max_pages),
     ]
     if args.sender is not None:
         cli_args.extend(["--sender", str(args.sender)])
@@ -340,12 +429,106 @@ def handle_search(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
     if args.json:
         cli_args.append("--json")
 
-    proc = _run_qqcli(cli_args)
+    timeout_secs = min(180, max(60, max_pages * 3))
+    proc = _run_qqcli(cli_args, timeout=timeout_secs)
     if proc.stdout:
         sys.stdout.write(proc.stdout)
     if proc.stderr:
         sys.stderr.write(proc.stderr)
     return proc.returncode
+
+
+def handle_sync(
+    scope_type: str, scope_id: int, scope_str: str, media_dir: str, argv: Sequence[str]
+) -> int:
+    p = argparse.ArgumentParser(prog="qqscope sync", add_help=True)
+    p.add_argument("--limit", type=int, default=500)
+    p.add_argument("--since")
+    p.add_argument("--max-pages", type=int, default=20)
+    p.add_argument("--status", action="store_true")
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    if args.status:
+        proc = _run_qqcli(["cache", "status", "--json"], timeout=30)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip() or "读取当前会话缓存状态失败"
+            sys.stderr.write(f"{err}\n")
+            return proc.returncode or 1
+        try:
+            raw = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            sys.stderr.write("解析缓存状态失败\n")
+            return 1
+        scoped = _filter_scoped_cache_status(raw, scope_type, scope_id, scope_str)
+        if args.json:
+            print(json.dumps(scoped, ensure_ascii=False, indent=2))
+            return 0
+        if scoped["cached_count"] == 0:
+            print(f"[{scope_str}] 本地暂无已缓存历史消息，可执行 sync 拉取往期记录")
+            return 0
+        print(
+            f"[{scope_str}] 已缓存={scoped['cached_count']}条 | "
+            f"{_fmt_epoch(scoped['oldest_time'])} ~ {_fmt_epoch(scoped['newest_time'])} | "
+            f"oldest_id={scoped['oldest_msg_id']} | newest_id={scoped['newest_msg_id']} | "
+            f"到顶={scoped['reached_oldest']} | 上次同步={_fmt_epoch(scoped['last_sync_at'])}"
+        )
+        return 0
+
+    limit = max(1, min(MAX_SYNC_LIMIT, args.limit))
+    max_pages = max(1, min(MAX_SYNC_PAGES, args.max_pages))
+    target_flag = ["--group", str(scope_id)] if scope_type == "group" else ["--user", str(scope_id)]
+    cli_args: List[str] = [
+        "cache",
+        "sync",
+        *target_flag,
+        "--limit",
+        str(limit),
+        "--max-pages",
+        str(max_pages),
+        "--delay",
+        str(SYNC_DELAY_SECS),
+    ]
+    if args.since:
+        cli_args.extend(["--since", args.since])
+
+    timeout_secs = min(240, max(60, max_pages * 3))
+    proc = _run_qqcli(cli_args, timeout=timeout_secs)
+    if proc.returncode != 0:
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        elif proc.stdout:
+            sys.stderr.write(proc.stdout)
+        return proc.returncode
+
+    if args.json:
+        st_proc = _run_qqcli(["cache", "status", "--json"], timeout=30)
+        scoped_status: Optional[Dict[str, Any]] = None
+        if st_proc.returncode == 0:
+            try:
+                scoped_status = _filter_scoped_cache_status(
+                    json.loads(st_proc.stdout), scope_type, scope_id, scope_str
+                )
+            except json.JSONDecodeError:
+                scoped_status = None
+        print(
+            json.dumps(
+                {
+                    "scope": scope_str,
+                    "output": (proc.stdout or "").strip(),
+                    "status": scoped_status,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return 0
 
 
 def handle_members(scope_type: str, scope_id: int, argv: Sequence[str]) -> int:
@@ -1763,6 +1946,47 @@ def run_self_test() -> int:
 
         _shutil.rmtree(gfile_dir, ignore_errors=True)
 
+    # 8. History paging hint rewrite & scoped sync isolation checks
+    rewritten = _rewrite_history_paging_hint(
+        "[group:100001] 共 30 条\n--- 继续向旧翻页: qqcli history --group 100001 --before 12345 --limit 30 （本次已达 max_pages 上限）\n",
+        "group:100001",
+        "/tmp/madoka-media/turn-test",
+        qqscope_bin="/opt/madoka/scripts/channels/qq/qqscope",
+    )
+    assert "qqcli history" not in rewritten
+    assert "/opt/madoka/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/madoka-media/turn-test history --before 12345 --limit 30" in rewritten
+
+    sample_cache = {
+        "db_path": "/secret/path/qq_cache.db",
+        "total_messages": 9999,
+        "sessions": [
+            {"chat_type": "group", "chat_id": 100001, "cached_count": 420, "oldest_msg_id": 10, "newest_msg_id": 500, "oldest_time": 1700000000, "newest_time": 1700010000, "reached_oldest": 0, "last_sync_at": 1700010005},
+            {"chat_type": "group", "chat_id": 999999, "cached_count": 888, "oldest_msg_id": 1, "newest_msg_id": 900, "oldest_time": 1700000000, "newest_time": 1700010000, "reached_oldest": 1, "last_sync_at": 1700010005},
+        ],
+    }
+    filtered = _filter_scoped_cache_status(sample_cache, "group", 100001, "group:100001")
+    assert filtered["scope"] == "group:100001"
+    assert filtered["cached_count"] == 420
+    assert filtered["reached_oldest"] is False
+    assert "db_path" not in filtered
+    assert "999999" not in json.dumps(filtered)
+
+    proc_sync_all = subprocess.run(
+        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/madoka-media/turn-nonexistent", "sync", "--all-groups"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc_sync_all.returncode != 0
+
+    proc_sync_cross = subprocess.run(
+        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/madoka-media/turn-nonexistent", "sync", "--user", "200002"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc_sync_cross.returncode != 0
+
     print("QQSCOPE_SELF_TEST_PASS")
     return 0
 
@@ -1772,7 +1996,7 @@ def main(argv: Sequence[str]) -> int:
         return run_self_test()
 
     if len(argv) < 6 or argv[1] != "--scope" or argv[3] != "--media-dir":
-        sys.stderr.write("用法: qqscope --scope <group:GID|private:UID> --media-dir <DIR> <history|search|members|essence|files|file-get|msg|forward|download|react|escalate> [args...]\n")
+        sys.stderr.write("用法: qqscope --scope <group:GID|private:UID> --media-dir <DIR> <history|search|sync|members|essence|files|file-get|msg|forward|download|react|escalate> [args...]\n")
         return 2
 
     scope_str = argv[2]
@@ -1787,9 +2011,11 @@ def main(argv: Sequence[str]) -> int:
     rest = list(argv[6:])
 
     if subcmd == "history":
-        return handle_history(scope_type, scope_id, rest)
+        return handle_history(scope_type, scope_id, scope_str, media_dir, rest)
     if subcmd == "search":
         return handle_search(scope_type, scope_id, rest)
+    if subcmd == "sync":
+        return handle_sync(scope_type, scope_id, scope_str, media_dir, rest)
     if subcmd == "members":
         return handle_members(scope_type, scope_id, rest)
     if subcmd == "essence":

@@ -94,7 +94,7 @@ fn guest_scoped_settings_lock_command_regex_to_scope_and_dir() {
         .iter()
         .filter_map(|x| x.as_str())
         .collect();
-    let expected_rule = "command(regex:^/opt/madoka/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/madoka-media/turn-99 (history|search|msg|members|essence|files|file-get|forward|download|react|escalate)( [^\\r\\n;|&`$><\\\\()]*)?$)";
+    let expected_rule = "command(regex:^/opt/madoka/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/madoka-media/turn-99 (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate)( [^\\r\\n;|&`$><\\\\()]*)?$)";
     assert!(
         allow.contains(&expected_rule),
         "allow rules were: {allow:?}"

@@ -140,7 +140,7 @@ pub fn build_guest_scoped_settings(
         let dir_re = escape_regex_literal(&dir_str);
         let scope_arg = s.as_arg();
         let cmd_rule = format!(
-            "command(regex:^{bin_re} --scope {scope_arg} --media-dir {dir_re} (history|search|msg|members|essence|files|file-get|forward|download|react|escalate)( [^\\r\\n;|&`$><\\\\()]*)?$)"
+            "command(regex:^{bin_re} --scope {scope_arg} --media-dir {dir_re} (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate)( [^\\r\\n;|&`$><\\\\()]*)?$)"
         );
         allow.push(serde_json::Value::String(cmd_rule));
 

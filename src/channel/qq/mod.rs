@@ -2397,18 +2397,25 @@ fn push_local_image_segment_with_policy(
     }
 }
 
-fn should_run_auto_recall(full_access: bool, is_group: bool, prompt: &str) -> bool {
-    if !full_access || is_group {
-        return false;
+fn auto_recall_scope(full_access: bool, is_group: bool, prompt: &str) -> Option<&'static str> {
+    if !full_access {
+        return None;
     }
     let trimmed = prompt.trim();
     if trimmed.is_empty() || trimmed.starts_with('/') {
-        return false;
+        return None;
     }
-    trimmed.chars().filter(|c| !c.is_whitespace()).count() >= 4
+    if trimmed.chars().filter(|c| !c.is_whitespace()).count() < 4 {
+        return None;
+    }
+    if is_group {
+        Some("safe-group")
+    } else {
+        Some("owner")
+    }
 }
 
-async fn fetch_auto_recall_snippet(prompt: &str) -> Option<String> {
+async fn fetch_auto_recall_snippet(prompt: &str, scope: &str) -> Option<String> {
     let fts_bin = memory_fts_bin_path();
     if !fts_bin.is_file() {
         return None;
@@ -2421,6 +2428,8 @@ async fn fetch_auto_recall_snippet(prompt: &str) -> Option<String> {
         .arg(&fts_bin)
         .arg("auto")
         .arg(&query)
+        .arg("--scope")
+        .arg(scope)
         .stdin(Stdio::null())
         .output();
     match tokio::time::timeout(Duration::from_millis(AUTO_RECALL_TIMEOUT_MS), fut).await {
@@ -2430,7 +2439,7 @@ async fn fetch_auto_recall_snippet(prompt: &str) -> Option<String> {
                 None
             } else {
                 eprintln!(
-                    "[auto-recall] injected {} chars for owner private turn",
+                    "[auto-recall] injected {} chars (scope={scope})",
                     text.chars().count()
                 );
                 Some(text)
@@ -6872,8 +6881,8 @@ async fn run_ask_core(
             model_prompt.push('\n');
         }
     }
-    if should_run_auto_recall(full_access, event.is_group(), prompt) {
-        if let Some(recalled) = fetch_auto_recall_snippet(prompt).await {
+    if let Some(scope) = auto_recall_scope(full_access, event.is_group(), prompt) {
+        if let Some(recalled) = fetch_auto_recall_snippet(prompt, scope).await {
             model_prompt.push_str(&recalled);
             model_prompt.push('\n');
         }
@@ -6885,7 +6894,7 @@ async fn run_ask_core(
     }
     if event.is_group() && full_access {
         model_prompt.push_str(
-            "[本轮为管理员在群共享会话中唤起：已放开本轮完整工具权限；注意本会话上下文由全群共享，请勿在群内输出私密凭据或隐私内容]\n",
+            "[本轮为管理员在群共享会话中唤起：已放开完整工具权限；(1)若涉及其他群/私聊上下文或身边人近况，请主动用 qqcli history/search 与 life.py recall 获取全部相关上下文，别靠旧印象猜；(2)若本轮出现重要新事实、状态变化或约定，顺手调用 life.py remember 或更新 ~/.madoka/life/memory/ 对应 L2 文件保持跨会话连续性；(3)本会话由全群共享，严禁在群内输出密码、密钥、钱包或私聊隐私]\n",
         );
     }
     if event.is_group() {
@@ -7826,13 +7835,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_recall_gate_isolates_groups_guests_and_commands() {
-        assert!(!should_run_auto_recall(false, false, "上次说的日本乐队演唱会"));
-        assert!(!should_run_auto_recall(true, true, "上次说的日本乐队演唱会"));
-        assert!(!should_run_auto_recall(true, false, "/a status"));
-        assert!(!should_run_auto_recall(true, false, "哈哈"));
-        assert!(!should_run_auto_recall(true, false, "   "));
-        assert!(should_run_auto_recall(true, false, "上次说的日本乐队怎么样了"));
+    fn auto_recall_scope_handles_owner_private_safe_group_and_guests() {
+        assert_eq!(auto_recall_scope(false, false, "上次说的日本乐队演唱会"), None);
+        assert_eq!(auto_recall_scope(false, true, "上次说的日本乐队演唱会"), None);
+        assert_eq!(auto_recall_scope(true, true, "上次说的日本乐队演唱会"), Some("safe-group"));
+        assert_eq!(auto_recall_scope(true, false, "/a status"), None);
+        assert_eq!(auto_recall_scope(true, false, "哈哈"), None);
+        assert_eq!(auto_recall_scope(true, false, "   "), None);
+        assert_eq!(auto_recall_scope(true, false, "上次说的日本乐队怎么样了"), Some("owner"));
     }
 
     #[test]

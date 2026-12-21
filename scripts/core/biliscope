@@ -171,8 +171,19 @@ def _emit_truncated(proc: subprocess.CompletedProcess) -> int:
     return proc.returncode
 
 
+def _dl_root(media_dir: str) -> str:
+    dl_root = os.path.join(media_dir, "dl")
+    if not os.path.isdir(dl_root):
+        os.makedirs(dl_root, mode=0o755, exist_ok=True)
+    return dl_root
+
+
+def _audio_state_path(media_dir: str) -> str:
+    return os.path.join(_dl_root(media_dir), ".bili_audio_state.json")
+
+
 def _load_audio_turn_count(media_dir: str) -> int:
-    state_path = os.path.join(media_dir, ".bili_audio_state.json")
+    state_path = _audio_state_path(media_dir)
     try:
         with open(state_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -182,7 +193,7 @@ def _load_audio_turn_count(media_dir: str) -> int:
 
 
 def _save_audio_turn_count(media_dir: str, count: int) -> None:
-    state_path = os.path.join(media_dir, ".bili_audio_state.json")
+    state_path = _audio_state_path(media_dir)
     try:
         with open(state_path, "w", encoding="utf-8") as f:
             json.dump({"count": count}, f)
@@ -270,8 +281,8 @@ def handle_audio(media_dir: str, argv: Sequence[str]) -> int:
         )
         return 1
 
-    # 2) Download full audio (--no-split) into isolated turn media_dir/bili/
-    bili_root = os.path.join(media_dir, "bili")
+    # 2) Download full audio (--no-split) into isolated turn media_dir/dl/bili/
+    bili_root = os.path.join(_dl_root(media_dir), "bili")
     tmp_sub = os.path.join(bili_root, f"dl-{used + 1}")
     os.makedirs(tmp_sub, mode=0o755, exist_ok=True)
     os.chmod(bili_root, 0o755)
@@ -341,7 +352,7 @@ def handle_audio(media_dir: str, argv: Sequence[str]) -> int:
 
 
 def _frames_count_path(media_dir: str) -> str:
-    return os.path.join(media_dir, ".bili_frames_count")
+    return os.path.join(_dl_root(media_dir), ".bili_frames_count")
 
 
 def _load_frames_turn_count(media_dir: str) -> int:
@@ -396,7 +407,7 @@ def handle_frames(media_dir: str, argv: Sequence[str]) -> int:
         sys.stderr.write("本机未安装 bili-frames，暂无法免登录抽取视频关键帧\n")
         return 127
 
-    frames_root = os.path.join(media_dir, "bili-frames")
+    frames_root = os.path.join(_dl_root(media_dir), "bili-frames")
     os.makedirs(frames_root, mode=0o755, exist_ok=True)
     os.chmod(frames_root, 0o755)
     out_path = os.path.join(frames_root, f"grid-{used + 1}.jpg")
@@ -636,9 +647,17 @@ def run_self_test() -> int:
             )
             assert proc.returncode != 0, f"Expected failure for {forbidden}"
 
-        # 4. Audio per-turn cap enforced
+        # 4. Read-only 0o555 turn root with writable pre-created dl/ subdir (production layout)
+        os.makedirs(os.path.join(good_dir, "dl"), mode=0o755, exist_ok=True)
+        os.chmod(good_dir, 0o555)
+        os.makedirs(os.path.join(_dl_root(good_dir), "bili", "dl-1"), mode=0o755, exist_ok=True)
+        os.makedirs(os.path.join(_dl_root(good_dir), "bili-frames"), mode=0o755, exist_ok=True)
+
+        # 5. Audio & frames per-turn caps enforced even when media_dir itself is 0o555
         _save_audio_turn_count(good_dir, MAX_AUDIO_DOWNLOADS_PER_TURN)
         assert _load_audio_turn_count(good_dir) == MAX_AUDIO_DOWNLOADS_PER_TURN
+        _save_frames_turn_count(good_dir, MAX_FRAMES_CALLS_PER_TURN)
+        assert _load_frames_turn_count(good_dir) == MAX_FRAMES_CALLS_PER_TURN
         proc_cap = subprocess.run(
             [sys.executable, __file__, "--media-dir", good_dir, "audio", "BV19KCEzAEcv"],
             stdout=subprocess.PIPE,
@@ -647,7 +666,19 @@ def run_self_test() -> int:
         )
         assert proc_cap.returncode != 0
         assert "上限" in proc_cap.stderr
+        proc_frames_cap = subprocess.run(
+            [sys.executable, __file__, "--media-dir", good_dir, "frames", "BV19KCEzAEcv"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc_frames_cap.returncode != 0
+        assert "上限" in proc_frames_cap.stderr
     finally:
+        try:
+            os.chmod(good_dir, 0o755)
+        except OSError:
+            pass
         shutil.rmtree(good_dir, ignore_errors=True)
         shutil.rmtree(bad_dir, ignore_errors=True)
 

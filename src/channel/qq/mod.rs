@@ -2985,6 +2985,155 @@ async fn dispatch_poke_action(bot: &RuntimeBot, action: PokeAction) {
     }
 }
 
+const GROUP_FORWARD_SEND_TIMEOUT: Duration = Duration::from_secs(12);
+
+fn bot_login_identity_cache() -> &'static std::sync::Mutex<Option<(i64, String)>> {
+    static CACHE: OnceLock<std::sync::Mutex<Option<(i64, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+async fn resolve_bot_forward_identity(bot: &RuntimeBot, fallback_self_id: i64) -> (i64, String) {
+    if let Some((uid, name)) = bot_login_identity_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        if uid > 0 && !name.is_empty() {
+            return (uid, name);
+        }
+    }
+    if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3), bot.get_login_info()).await {
+        if resp.retcode == 0 {
+            let uid = json_i64(resp.data.get("user_id"))
+                .filter(|&v| v > 0)
+                .unwrap_or(fallback_self_id);
+            let name = resp
+                .data
+                .get("nickname")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("madoka")
+                .to_string();
+            if uid > 0 {
+                *bot_login_identity_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((uid, name.clone()));
+                return (uid, name);
+            }
+        }
+    }
+    (fallback_self_id.max(0), "madoka".to_string())
+}
+
+fn visible_text_chars(messages: &[&Message]) -> usize {
+    messages
+        .iter()
+        .flat_map(|m| m.iter())
+        .filter(|seg| seg.kind == "text")
+        .filter_map(|seg| seg.data.get("text").and_then(|v| v.as_str()))
+        .map(|t| t.chars().count())
+        .sum()
+}
+
+fn should_fold_group_reply(messages: &[&Message], threshold: Option<usize>) -> bool {
+    let Some(limit) = threshold.filter(|&n| n > 0) else {
+        return false;
+    };
+    if messages.is_empty() {
+        return false;
+    }
+    visible_text_chars(messages) >= limit
+}
+
+fn build_group_forward_payload(
+    group_id: i64,
+    self_id: i64,
+    nickname: &str,
+    messages: &[&Message],
+) -> Value {
+    let uin = self_id.to_string();
+    let display_name = {
+        let trimmed = nickname.trim();
+        if trimmed.is_empty() {
+            "madoka"
+        } else {
+            trimmed
+        }
+    };
+    let nodes: Vec<Value> = messages
+        .iter()
+        .filter(|m| !is_message_empty(m))
+        .map(|m| {
+            serde_json::json!({
+                "type": "node",
+                "data": {
+                    "user_id": uin,
+                    "uin": uin,
+                    "nickname": display_name,
+                    "name": display_name,
+                    "content": message_to_onebot_segments(m),
+                }
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "group_id": group_id,
+        "messages": nodes,
+    })
+}
+
+async fn try_send_group_forward_reply(
+    bot: &RuntimeBot,
+    group_id: i64,
+    fallback_self_id: i64,
+    messages: &[&Message],
+    threshold: usize,
+    text_chars: usize,
+) -> bool {
+    let (self_id, nickname) = resolve_bot_forward_identity(bot, fallback_self_id).await;
+    let payload = build_group_forward_payload(group_id, self_id, &nickname, messages);
+    let node_count = payload
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    if node_count == 0 {
+        return false;
+    }
+    match tokio::time::timeout(
+        GROUP_FORWARD_SEND_TIMEOUT,
+        bot.send_api_return("send_group_forward_msg", payload),
+    )
+    .await
+    {
+        Ok(Ok(resp)) if resp.retcode == 0 => {
+            eprintln!(
+                "[forward-reply] ok (group={group_id} nodes={node_count} text_chars={text_chars} threshold={threshold})"
+            );
+            true
+        }
+        Ok(Ok(resp)) => {
+            eprintln!(
+                "[forward-reply] api failed (group={group_id} nodes={node_count}): retcode={} status={}; falling back to normal bubbles",
+                resp.retcode, resp.status
+            );
+            false
+        }
+        Ok(Err(err)) => {
+            eprintln!(
+                "[forward-reply] send error (group={group_id} nodes={node_count}): {err:?}; falling back to normal bubbles"
+            );
+            false
+        }
+        Err(_) => {
+            eprintln!(
+                "[forward-reply] timed out (group={group_id} nodes={node_count}); falling back to normal bubbles"
+            );
+            false
+        }
+    }
+}
+
 async fn send_reply_bubbles(
     bot: &RuntimeBot,
     event: &MsgEvent,
@@ -2992,6 +3141,7 @@ async fn send_reply_bubbles(
     image_policy: &LocalImagePolicy,
     quote_target: Option<i32>,
     short_mode: bool,
+    group_forward_threshold: Option<usize>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) {
     let bubbles = split_reply_bubbles_with_mode(text, short_mode);
@@ -3015,8 +3165,67 @@ async fn send_reply_bubbles(
         PokeScope::Disabled
     };
     let mut seen_poke_targets: HashSet<i64> = HashSet::new();
+    let mut prepared: Vec<(String, Vec<Message>, Vec<PokeAction>)> =
+        Vec::with_capacity(bubbles.len());
+    for bubble in bubbles {
+        let mut msgs = Vec::new();
+        for chunk in split_utf8_chunks(&bubble, 3500) {
+            let msg = build_qq_message_with_policy(
+                &chunk,
+                is_group,
+                &stickers_dir,
+                image_policy,
+                &mut remaining_images,
+            );
+            if !is_message_empty(&msg) {
+                msgs.push(msg);
+            }
+        }
+        let poke_actions =
+            collect_poke_actions_for_bubble(&bubble, poke_scope, &mut seen_poke_targets);
+        prepared.push((bubble, msgs, poke_actions));
+    }
+
+    if is_group {
+        if let (Some(gid), Some(threshold)) = (
+            event.group_id,
+            group_forward_threshold.filter(|&n| n > 0),
+        ) {
+            let flat_msgs: Vec<&Message> = prepared
+                .iter()
+                .flat_map(|(_, msgs, _)| msgs.iter())
+                .collect();
+            if should_fold_group_reply(&flat_msgs, Some(threshold)) {
+                if is_cancelled(cancel_rx) {
+                    return;
+                }
+                let text_chars = visible_text_chars(&flat_msgs);
+                if try_send_group_forward_reply(
+                    bot,
+                    gid,
+                    event.self_id,
+                    &flat_msgs,
+                    threshold,
+                    text_chars,
+                )
+                .await
+                {
+                    for (_, _, poke_actions) in &prepared {
+                        for &action in poke_actions {
+                            if is_cancelled(cancel_rx) {
+                                return;
+                            }
+                            dispatch_poke_action(bot, action).await;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     let mut sent_any = false;
-    for (idx, bubble) in bubbles.iter().enumerate() {
+    for (idx, (bubble, msgs, poke_actions)) in prepared.into_iter().enumerate() {
         if is_cancelled(cancel_rx) {
             return;
         }
@@ -3027,7 +3236,7 @@ async fn send_reply_bubbles(
                     serde_json::json!({ "user_id": event.user_id, "event_type": 1 }),
                 );
             }
-            let pause = Duration::from_millis(bubble_pause_ms_with_mode(bubble, short_mode));
+            let pause = Duration::from_millis(bubble_pause_ms_with_mode(&bubble, short_mode));
             tokio::select! {
                 biased;
                 _ = wait_cancelled(cancel_rx) => return,
@@ -3037,17 +3246,7 @@ async fn send_reply_bubbles(
                 return;
             }
         }
-        for chunk in split_utf8_chunks(bubble, 3500) {
-            let msg = build_qq_message_with_policy(
-                &chunk,
-                is_group,
-                &stickers_dir,
-                image_policy,
-                &mut remaining_images,
-            );
-            if is_message_empty(&msg) {
-                continue;
-            }
+        for msg in msgs {
             if is_group && !sent_any {
                 if let Some(qid) = quote_target {
                     event.reply(prepend_reply_segment(msg, qid));
@@ -3059,7 +3258,6 @@ async fn send_reply_bubbles(
             }
             sent_any = true;
         }
-        let poke_actions = collect_poke_actions_for_bubble(bubble, poke_scope, &mut seen_poke_targets);
         for action in poke_actions {
             if is_cancelled(cancel_rx) {
                 return;
@@ -7068,6 +7266,10 @@ async fn run_ask_core(
                     } else {
                         LocalImagePolicy::disabled()
                     };
+                    let group_forward_threshold = event
+                        .group_id
+                        .filter(|_| event.is_group())
+                        .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
                     send_reply_bubbles(
                         &bot,
                         &event,
@@ -7075,6 +7277,7 @@ async fn run_ask_core(
                         &reply_image_policy,
                         quote_target,
                         ctx.cfg.prefers_short_bubbles(event.user_id),
+                        group_forward_threshold,
                         &mut cancel_rx,
                     )
                     .await;
@@ -7248,6 +7451,7 @@ async fn send_proactive_bubbles(
     target_qq: Option<i64>,
     text: &str,
     short_mode: bool,
+    group_forward_threshold: Option<usize>,
 ) {
     let bubbles = split_reply_bubbles_with_mode(text, short_mode);
     if bubbles.is_empty() {
@@ -7263,7 +7467,42 @@ async fn send_proactive_bubbles(
         (None, None) => PokeScope::Disabled,
     };
     let mut seen_poke_targets: HashSet<i64> = HashSet::new();
-    for (idx, bubble) in bubbles.iter().enumerate() {
+    let mut prepared: Vec<(String, Vec<Message>, Vec<PokeAction>)> =
+        Vec::with_capacity(bubbles.len());
+    for bubble in bubbles {
+        let mut msgs = Vec::new();
+        for chunk in split_utf8_chunks(&bubble, 3500) {
+            let msg = build_qq_message_ex(&chunk, is_group, !is_group);
+            if !is_message_empty(&msg) {
+                msgs.push(msg);
+            }
+        }
+        let poke_actions =
+            collect_poke_actions_for_bubble(&bubble, poke_scope, &mut seen_poke_targets);
+        prepared.push((bubble, msgs, poke_actions));
+    }
+
+    if let (Some(gid), Some(threshold)) =
+        (group_id, group_forward_threshold.filter(|&n| n > 0))
+    {
+        let flat_msgs: Vec<&Message> = prepared
+            .iter()
+            .flat_map(|(_, msgs, _)| msgs.iter())
+            .collect();
+        if should_fold_group_reply(&flat_msgs, Some(threshold)) {
+            let text_chars = visible_text_chars(&flat_msgs);
+            if try_send_group_forward_reply(bot, gid, 0, &flat_msgs, threshold, text_chars).await {
+                for (_, _, poke_actions) in &prepared {
+                    for &action in poke_actions {
+                        dispatch_poke_action(bot, action).await;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    for (idx, (bubble, msgs, poke_actions)) in prepared.into_iter().enumerate() {
         if idx > 0 {
             if let (None, Some(uid)) = (group_id, target_qq) {
                 bot.send_api(
@@ -7272,22 +7511,18 @@ async fn send_proactive_bubbles(
                 );
             }
             tokio::time::sleep(Duration::from_millis(bubble_pause_ms_with_mode(
-                bubble, short_mode,
+                &bubble, short_mode,
             )))
             .await;
         }
-        for chunk in split_utf8_chunks(bubble, 3500) {
-            let msg = build_qq_message_ex(&chunk, is_group, !is_group);
-            if is_message_empty(&msg) {
-                continue;
-            }
+        for msg in msgs {
             if let Some(gid) = group_id {
                 bot.send_group_msg(gid, msg);
             } else if let Some(uid) = target_qq {
                 bot.send_private_msg(uid, msg);
             }
         }
-        for action in collect_poke_actions_for_bubble(bubble, poke_scope, &mut seen_poke_targets) {
+        for action in poke_actions {
             dispatch_poke_action(bot, action).await;
         }
     }
@@ -7407,8 +7642,18 @@ async fn handle_wakeup_event(
                     let short_mode = ev
                         .target_qq
                         .is_some_and(|uid| ctx.cfg.prefers_short_bubbles(uid));
-                    send_proactive_bubbles(&bot, ev.group_id, ev.target_qq, &cleaned, short_mode)
-                        .await;
+                    let group_forward_threshold = ev
+                        .group_id
+                        .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
+                    send_proactive_bubbles(
+                        &bot,
+                        ev.group_id,
+                        ev.target_qq,
+                        &cleaned,
+                        short_mode,
+                        group_forward_threshold,
+                    )
+                    .await;
                 }
             }
             let archived = done_dir.join(format!("{}.json", ev.id));
@@ -7426,8 +7671,18 @@ async fn handle_wakeup_event(
                 let short_mode = ev
                     .target_qq
                     .is_some_and(|uid| ctx.cfg.prefers_short_bubbles(uid));
-                send_proactive_bubbles(&bot, ev.group_id, ev.target_qq, &fallback, short_mode)
-                    .await;
+                let group_forward_threshold = ev
+                    .group_id
+                    .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
+                send_proactive_bubbles(
+                    &bot,
+                    ev.group_id,
+                    ev.target_qq,
+                    &fallback,
+                    short_mode,
+                    group_forward_threshold,
+                )
+                .await;
             }
             let failed = done_dir.join(format!("{}.failed.json", ev.id));
             let _ = std::fs::rename(&proc_path, failed);
@@ -9047,5 +9302,52 @@ mod tests {
             })),
             "[表情:[贴贴]]"
         );
+    }
+
+    #[test]
+    fn group_forward_threshold_counts_visible_text_and_builds_onebot_nodes() {
+        let mut msg1 = Message::new();
+        msg1.push_at("200001");
+        msg1.push_text("你好世界，测试第一条气泡内容"); // 14 chars
+        let mut msg2 = Message::new();
+        msg2.push_text("第二条气泡补充说明"); // 9 chars
+        let mut img_only = Message::new();
+        img_only.push(Segment {
+            kind: "image".to_string(),
+            data: serde_json::json!({ "file": "base64://AAA=" }),
+        });
+
+        let refs = vec![&msg1, &msg2, &img_only];
+        assert_eq!(visible_text_chars(&refs), 23);
+        assert!(!should_fold_group_reply(&refs, None));
+        assert!(!should_fold_group_reply(&refs, Some(0)));
+        assert!(!should_fold_group_reply(&refs, Some(24)));
+        assert!(should_fold_group_reply(&refs, Some(23)));
+        assert!(should_fold_group_reply(&refs, Some(10)));
+
+        // Pure media replies have 0 visible text chars and never fold.
+        assert_eq!(visible_text_chars(&[&img_only]), 0);
+        assert!(!should_fold_group_reply(&[&img_only], Some(1)));
+
+        let empty = Message::new();
+        let payload = build_group_forward_payload(
+            100001,
+            3000000001,
+            "bot",
+            &[&msg1, &empty, &msg2],
+        );
+        assert_eq!(payload["group_id"], 100001);
+        let nodes = payload["messages"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["type"], "node");
+        assert_eq!(nodes[0]["data"]["user_id"], "3000000001");
+        assert_eq!(nodes[0]["data"]["uin"], "3000000001");
+        assert_eq!(nodes[0]["data"]["nickname"], "bot");
+        assert_eq!(nodes[0]["data"]["name"], "bot");
+        let segs0 = nodes[0]["data"]["content"].as_array().unwrap();
+        assert_eq!(segs0.len(), 2);
+        assert_eq!(segs0[0]["type"], "at");
+        assert_eq!(segs0[1]["type"], "text");
+        assert_eq!(segs0[1]["data"]["text"], "你好世界，测试第一条气泡内容");
     }
 }

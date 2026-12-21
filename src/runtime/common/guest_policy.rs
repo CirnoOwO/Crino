@@ -55,12 +55,9 @@ impl GuestPolicy {
             return false;
         }
         // Reject shell metacharacters / chaining / redirection / command substitution.
-        if cmd.chars().any(|c| {
-            matches!(
-                c,
-                '\r' | '\n' | ';' | '|' | '&' | '`' | '$' | '>' | '<' | '\\' | '(' | ')'
-            )
-        }) {
+        // `&` is permitted only inside balanced single or double quotes (e.g. multi-param URLs);
+        // backslashes are forbidden everywhere so quotes cannot be escaped.
+        if has_disallowed_shell_chars(cmd) {
             return false;
         }
 
@@ -215,6 +212,31 @@ impl GuestPolicy {
     }
 }
 
+fn has_disallowed_shell_chars(cmd: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for ch in cmd.chars() {
+        if matches!(
+            ch,
+            '\r' | '\n' | ';' | '|' | '`' | '$' | '>' | '<' | '\\' | '(' | ')'
+        ) {
+            return true;
+        }
+        match quote {
+            None => match ch {
+                '&' => return true,
+                '"' | '\'' => quote = Some(ch),
+                _ => {}
+            },
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+        }
+    }
+    quote.is_some()
+}
+
 fn matches_scoped_prefix(cmd: &str, prefix: &str, allowed_subcommands: &[&str]) -> bool {
     let Some(rest) = cmd.strip_prefix(prefix) else {
         return false;
@@ -323,6 +345,39 @@ mod tests {
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_qq_sync));
+
+        // Quoted multi-parameter URLs containing `&` must be allowed, while unquoted `&`,
+        // unbalanced quotes, backslash escapes, and other metacharacters remain blocked.
+        let ok_xhs_dq = format!(
+            "/opt/madoka/scripts/core/xhsscope --media-dir {} info \"https://www.xiaohongshu.com/discovery/item/123?a=1&xsec_token=abc%3D\"",
+            media.display()
+        );
+        assert!(policy.is_allowed_command(&ok_xhs_dq));
+        let ok_xhs_sq = format!(
+            "/opt/madoka/scripts/core/xhsscope --media-dir {} download 'https://www.xiaohongshu.com/discovery/item/123?a=1&xsec_token=abc%3D'",
+            media.display()
+        );
+        assert!(policy.is_allowed_command(&ok_xhs_sq));
+        assert!(!policy.is_allowed_command(&format!(
+            "/opt/madoka/scripts/core/xhsscope --media-dir {} info https://www.xiaohongshu.com/discovery/item/123?a=1&whoami",
+            media.display()
+        )));
+        assert!(!policy.is_allowed_command(&format!(
+            "/opt/madoka/scripts/core/xhsscope --media-dir {} info \"https://xhslink.com/a\" && whoami",
+            media.display()
+        )));
+        assert!(!policy.is_allowed_command(&format!(
+            "/opt/madoka/scripts/core/xhsscope --media-dir {} info \"https://xhslink.com/a&b",
+            media.display()
+        )));
+        assert!(!policy.is_allowed_command(&format!(
+            "/opt/madoka/scripts/core/xhsscope --media-dir {} info \"https://xhslink.com/a\\\"&whoami\"",
+            media.display()
+        )));
+        assert!(!policy.is_allowed_command(&format!(
+            "/opt/madoka/scripts/core/xhsscope --media-dir {} info \"$(whoami)&b=1\"",
+            media.display()
+        )));
 
         // Shell chaining must be blocked.
         assert!(!policy.is_allowed_command(&format!("{ok_qq}; cat /etc/passwd")));

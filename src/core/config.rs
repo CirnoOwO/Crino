@@ -729,6 +729,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub group_context_limits: HashMap<String, usize>,
     #[serde(default)]
+    pub group_forward_thresholds: HashMap<String, usize>,
+    #[serde(default)]
     pub allowed_groups: Vec<i64>,
     #[serde(default)]
     pub allowed_users: Vec<i64>,
@@ -946,6 +948,7 @@ impl Default for FileConfig {
             group_context_default_limit: default_group_context_default_limit(),
             group_context_max_chars: default_group_context_max_chars(),
             group_context_limits: HashMap::new(),
+            group_forward_thresholds: HashMap::new(),
             allowed_groups: Vec::new(),
             allowed_users: Vec::new(),
             ignored_users: Vec::new(),
@@ -989,6 +992,7 @@ struct DynamicRuntimePolicy {
     group_context_default_limit: usize,
     group_context_max_chars: usize,
     group_context_limits: HashMap<i64, usize>,
+    group_forward_thresholds: HashMap<i64, usize>,
     allowed_groups: HashSet<i64>,
     allowed_users: HashSet<i64>,
     ignored_users: HashSet<i64>,
@@ -1086,6 +1090,14 @@ impl DynamicRuntimePolicy {
             group_context_limits.insert(gid, limit);
         }
 
+        let mut group_forward_thresholds = HashMap::new();
+        for (raw_gid, &threshold) in &file_cfg.group_forward_thresholds {
+            let gid = raw_gid.trim().parse::<i64>().map_err(|_| {
+                format!("invalid group_forward_thresholds group id: {raw_gid:?}")
+            })?;
+            group_forward_thresholds.insert(gid, threshold);
+        }
+
         Ok(Self {
             short_bubble_qq,
             banter_groups,
@@ -1097,6 +1109,7 @@ impl DynamicRuntimePolicy {
             group_context_default_limit,
             group_context_max_chars,
             group_context_limits,
+            group_forward_thresholds,
             allowed_groups: file_cfg.allowed_groups.iter().copied().collect(),
             allowed_users: file_cfg.allowed_users.iter().copied().collect(),
             ignored_users,
@@ -1180,12 +1193,13 @@ fn load_dynamic_policy_cached(path: &Path) -> Option<Arc<DynamicRuntimePolicy>> 
 
     if previous.is_some() {
         eprintln!(
-            "[config] hot-reloaded dynamic policy from {} (banter_groups={}, guest_allowed_skills={}, ignored_users={}, short_bubble_qq={})",
+            "[config] hot-reloaded dynamic policy from {} (banter_groups={}, guest_allowed_skills={}, ignored_users={}, short_bubble_qq={}, group_forward_thresholds={})",
             path.display(),
             policy.banter_groups.len(),
             policy.guest_allowed_skills.len(),
             policy.ignored_users.len(),
             policy.short_bubble_qq.len(),
+            policy.group_forward_thresholds.len(),
         );
     }
 
@@ -1254,6 +1268,7 @@ pub struct AppConfig {
     pub group_context_default_limit: usize,
     pub group_context_max_chars: usize,
     pub group_context_limits: HashMap<i64, usize>,
+    pub group_forward_thresholds: HashMap<i64, usize>,
     pub allowed_groups: HashSet<i64>,
     pub allowed_users: HashSet<i64>,
     pub ignored_users: HashSet<i64>,
@@ -1437,6 +1452,7 @@ impl AppConfig {
         let group_context_default_limit = dynamic_policy.group_context_default_limit;
         let group_context_max_chars = dynamic_policy.group_context_max_chars;
         let group_context_limits = dynamic_policy.group_context_limits;
+        let group_forward_thresholds = dynamic_policy.group_forward_thresholds;
         let allowed_groups = dynamic_policy.allowed_groups;
         let allowed_users = dynamic_policy.allowed_users;
 
@@ -1794,6 +1810,7 @@ impl AppConfig {
             group_context_default_limit,
             group_context_max_chars,
             group_context_limits,
+            group_forward_thresholds,
             allowed_groups,
             allowed_users,
             ignored_users,
@@ -2058,6 +2075,20 @@ impl AppConfig {
         self.group_context_max_chars
     }
 
+    pub fn group_forward_threshold(&self, group_id: i64) -> Option<usize> {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            return policy
+                .group_forward_thresholds
+                .get(&group_id)
+                .copied()
+                .filter(|&threshold| threshold > 0);
+        }
+        self.group_forward_thresholds
+            .get(&group_id)
+            .copied()
+            .filter(|&threshold| threshold > 0)
+    }
+
     pub fn matching_group_repos(&self, group_id: i64, group_name: Option<&str>) -> Vec<&GroupRepoConfig> {
         self.group_repos
             .iter()
@@ -2200,6 +2231,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         group_context_default_limit: default_group_context_default_limit(),
         group_context_max_chars: default_group_context_max_chars(),
         group_context_limits: HashMap::new(),
+        group_forward_thresholds: HashMap::new(),
         allowed_groups: HashSet::new(),
         allowed_users: HashSet::new(),
         ignored_users: HashSet::new(),
@@ -2242,6 +2274,7 @@ mod tests {
         cfg.banter_groups = HashSet::from([100001]);
         cfg.group_context_groups = HashSet::from([100001, 100002, 100003]);
         cfg.group_context_limits = HashMap::from([(100001, 30), (100002, 0)]);
+        cfg.group_forward_thresholds = HashMap::from([(100001, 100), (100002, 0)]);
         cfg.ignored_users = HashSet::from([200001, 3000000001]);
 
         assert!(cfg.is_owner(200001));
@@ -2266,6 +2299,9 @@ mod tests {
         assert_eq!(cfg.group_context_limit(100003), Some(15));
         assert_eq!(cfg.group_context_limit(100002), None);
         assert_eq!(cfg.group_context_limit(100099), None);
+        assert_eq!(cfg.group_forward_threshold(100001), Some(100));
+        assert_eq!(cfg.group_forward_threshold(100002), None);
+        assert_eq!(cfg.group_forward_threshold(100099), None);
     }
 
     #[test]
@@ -2292,6 +2328,10 @@ ignored_users = [300001]
 group_context_groups = [100001]
 group_context_default_limit = 12
 group_context_max_chars = 2400
+
+[group_forward_thresholds]
+"100001" = 100
+"100002" = 0
 "#,
         )
         .unwrap();
@@ -2315,6 +2355,9 @@ group_context_max_chars = 2400
         assert!(cfg.is_ignored_user(300001));
         assert_eq!(cfg.group_context_limit(100001), Some(12));
         assert_eq!(cfg.group_context_max_chars(), 2400);
+        assert_eq!(cfg.group_forward_threshold(100001), Some(100));
+        assert_eq!(cfg.group_forward_threshold(100002), None);
+        assert_eq!(cfg.group_forward_threshold(100099), None);
 
         // Edit config on disk -> immediate hot-reload without restarting.
         fs::write(
@@ -2330,6 +2373,9 @@ ignored_users = []
 group_context_groups = [100002]
 group_context_default_limit = 20
 group_context_max_chars = 4096
+
+[group_forward_thresholds]
+"100002" = 240
 "#,
         )
         .unwrap();
@@ -2345,11 +2391,14 @@ group_context_max_chars = 4096
             vec!["xiaohongshu".to_string(), "linuxdo".to_string()]
         );
         assert_eq!(cfg.guest_image_gen_cooldown_secs(), 900);
+        assert_eq!(cfg.group_forward_threshold(100002), Some(240));
         assert!(!cfg.prefers_short_bubbles(200002));
         assert!(cfg.prefers_short_bubbles(200003));
         assert!(!cfg.is_ignored_user(300001));
         assert_eq!(cfg.group_context_limit(100002), Some(20));
         assert_eq!(cfg.group_context_max_chars(), 4096);
+        assert_eq!(cfg.group_forward_threshold(100001), None);
+        assert_eq!(cfg.group_forward_threshold(100002), Some(240));
 
         // Broken TOML during mid-edit must keep previous valid policy intact.
         fs::write(&path, "banter_groups = [100001, broken_toml").unwrap();
@@ -2364,6 +2413,7 @@ group_context_max_chars = 4096
             vec!["xiaohongshu".to_string(), "linuxdo".to_string()]
         );
         assert_eq!(cfg.guest_image_gen_cooldown_secs(), 900);
+        assert_eq!(cfg.group_forward_threshold(100002), Some(240));
 
         let _ = fs::remove_file(&path);
     }

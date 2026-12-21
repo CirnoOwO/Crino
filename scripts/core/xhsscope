@@ -144,8 +144,15 @@ def parse_and_cap_index(raw_index: str | None) -> List[int]:
     return out[:MAX_IMAGES_PER_CALL]
 
 
+def _dl_root(media_dir: str) -> str:
+    dl_root = os.path.join(media_dir, "dl")
+    if not os.path.isdir(dl_root):
+        os.makedirs(dl_root, mode=0o755, exist_ok=True)
+    return dl_root
+
+
 def _count_path(media_dir: str) -> str:
-    return os.path.join(media_dir, ".xhs_download_count")
+    return os.path.join(_dl_root(media_dir), ".xhs_download_count")
 
 
 def _load_turn_count(media_dir: str) -> int:
@@ -250,7 +257,7 @@ def handle_download(media_dir: str, argv: Sequence[str]) -> int:
         )
         return 1
 
-    xhs_root = os.path.join(media_dir, "xhs")
+    xhs_root = os.path.join(_dl_root(media_dir), "xhs")
     sub_dir = os.path.join(xhs_root, f"note-{used + 1}")
     os.makedirs(sub_dir, mode=0o755, exist_ok=True)
     os.chmod(xhs_root, 0o755)
@@ -379,8 +386,14 @@ def run_self_test() -> int:
             )
             assert proc.returncode != 0, f"Expected failure for {forbidden}"
 
-        # Per-turn cap enforced
+        # Read-only 0o555 turn root with writable pre-created dl/ subdir (production layout)
+        os.makedirs(os.path.join(good_dir, "dl"), mode=0o755, exist_ok=True)
+        os.chmod(good_dir, 0o555)
+        os.makedirs(os.path.join(_dl_root(good_dir), "xhs", "note-1"), mode=0o755, exist_ok=True)
+
+        # Per-turn cap enforced even when media_dir itself is 0o555
         _save_turn_count(good_dir, MAX_DOWNLOAD_CALLS_PER_TURN)
+        assert _load_turn_count(good_dir) == MAX_DOWNLOAD_CALLS_PER_TURN
         proc_cap = subprocess.run(
             [
                 sys.executable,
@@ -396,6 +409,10 @@ def run_self_test() -> int:
         )
         assert proc_cap.returncode != 0 and "上限" in proc_cap.stderr
     finally:
+        try:
+            os.chmod(good_dir, 0o755)
+        except OSError:
+            pass
         shutil.rmtree(good_dir, ignore_errors=True)
         shutil.rmtree(bad_dir, ignore_errors=True)
 

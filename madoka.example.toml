@@ -136,6 +136,13 @@ banter_groups = []
 [group_context_limits]
 # "100000001" = 25
 
+# Per-group long reply auto-fold whitelist (hot-reloaded):
+# Maps group ID -> minimum visible text char count to fold into a QQ merged
+# forward message (`send_group_forward_msg`). Unlisted groups or threshold = 0
+# keep normal plain bubbles.
+[group_forward_thresholds]
+# "100000001" = 100
+
 # ---------------------------------------------------------------------------
 # 8. Read-Only Group Repository Inspection (reposcope)
 # ---------------------------------------------------------------------------

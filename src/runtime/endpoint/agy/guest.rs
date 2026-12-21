@@ -118,6 +118,11 @@ pub fn build_guest_skills_only_settings(skills_dir: &Path) -> String {
     .to_string()
 }
 
+/// Allow `&` only inside balanced single/double quotes (e.g. multi-query URLs like XHS/Bili links).
+/// Backslash and all other shell metacharacters remain forbidden everywhere so quotes cannot be escaped.
+pub(crate) const SAFE_GUEST_CMD_ARGS_RE: &str =
+    r#"( (?:[^\r\n;|&`$><\\()'"]|"[^\r\n;|`$><\\()"]*"|'[^\r\n;|`$><\\()']*')*)?$"#;
+
 pub fn build_guest_scoped_settings(
     media_dir: &Path,
     scope: Option<GuestScope>,
@@ -140,41 +145,41 @@ pub fn build_guest_scoped_settings(
         let dir_re = escape_regex_literal(&dir_str);
         let scope_arg = s.as_arg();
         let cmd_rule = format!(
-            "command(regex:^{bin_re} --scope {scope_arg} --media-dir {dir_re} (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate)( [^\\r\\n;|&`$><\\\\()]*)?$)"
+            "command(regex:^{bin_re} --scope {scope_arg} --media-dir {dir_re} (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate){SAFE_GUEST_CMD_ARGS_RE})"
         );
         allow.push(serde_json::Value::String(cmd_rule));
 
         let webscope_str = tools.webscope_bin.to_string_lossy();
         let web_bin_re = escape_regex_literal(&webscope_str);
         let web_rule =
-            format!("command(regex:^{web_bin_re} (fetch|head)( [^\\r\\n;|&`$><\\\\()]*)?$)");
+            format!("command(regex:^{web_bin_re} (fetch|head){SAFE_GUEST_CMD_ARGS_RE})");
         allow.push(serde_json::Value::String(web_rule));
 
         let biliscope_str = tools.biliscope_bin.to_string_lossy();
         let bili_bin_re = escape_regex_literal(&biliscope_str);
         let bili_rule = format!(
-            "command(regex:^{bili_bin_re} --media-dir {dir_re} (video|frames|audio|search|user|user-videos|hot|rank)( [^\\r\\n;|&`$><\\\\()]*)?$)"
+            "command(regex:^{bili_bin_re} --media-dir {dir_re} (video|frames|audio|search|user|user-videos|hot|rank){SAFE_GUEST_CMD_ARGS_RE})"
         );
         allow.push(serde_json::Value::String(bili_rule));
 
         let htmlscope_str = tools.htmlscope_bin.to_string_lossy();
         let html_bin_re = escape_regex_literal(&htmlscope_str);
         let html_rule = format!(
-            "command(regex:^{html_bin_re} --media-dir {dir_re} render( [^\\r\\n;|&`$><\\\\()]*)?$)"
+            "command(regex:^{html_bin_re} --media-dir {dir_re} render{SAFE_GUEST_CMD_ARGS_RE})"
         );
         allow.push(serde_json::Value::String(html_rule));
 
         let xhsscope_str = tools.xhsscope_bin.to_string_lossy();
         let xhs_bin_re = escape_regex_literal(&xhsscope_str);
         let xhs_rule = format!(
-            "command(regex:^{xhs_bin_re} --media-dir {dir_re} (info|download)( [^\\r\\n;|&`$><\\\\()]*)?$)"
+            "command(regex:^{xhs_bin_re} --media-dir {dir_re} (info|download){SAFE_GUEST_CMD_ARGS_RE})"
         );
         allow.push(serde_json::Value::String(xhs_rule));
 
         let linuxdoscope_str = tools.linuxdoscope_bin.to_string_lossy();
         let linuxdo_bin_re = escape_regex_literal(&linuxdoscope_str);
         let linuxdo_rule = format!(
-            "command(regex:^{linuxdo_bin_re} feed (top|latest|develop|resource|gossip|general|welfare)( [^\\r\\n;|&`$><\\\\()]*)?$)"
+            "command(regex:^{linuxdo_bin_re} feed (top|latest|develop|resource|gossip|general|welfare){SAFE_GUEST_CMD_ARGS_RE})"
         );
         allow.push(serde_json::Value::String(linuxdo_rule));
 
@@ -234,7 +239,7 @@ pub fn build_guest_scoped_settings(
         let repo_bin_re = escape_regex_literal(&reposcope_str);
         let repo_id_re = escape_regex_literal(repo_id);
         let cmd_rule = format!(
-            "command(regex:^{repo_bin_re} --repo {repo_id_re} (find|search|read|tree|log|status)( [^\\r\\n;|&`$><\\\\()]*)?$)"
+            "command(regex:^{repo_bin_re} --repo {repo_id_re} (find|search|read|tree|log|status){SAFE_GUEST_CMD_ARGS_RE})"
         );
         allow.push(serde_json::Value::String(cmd_rule));
         has_allowed_commands = true;

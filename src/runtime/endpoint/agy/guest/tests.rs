@@ -94,34 +94,46 @@ fn guest_scoped_settings_lock_command_regex_to_scope_and_dir() {
         .iter()
         .filter_map(|x| x.as_str())
         .collect();
-    let expected_rule = "command(regex:^/opt/madoka/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/madoka-media/turn-99 (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate)( [^\\r\\n;|&`$><\\\\()]*)?$)";
+    let expected_rule = format!(
+        "command(regex:^/opt/madoka/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/madoka-media/turn-99 (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate){SAFE_GUEST_CMD_ARGS_RE})"
+    );
     assert!(
-        allow.contains(&expected_rule),
+        allow.contains(&expected_rule.as_str()),
         "allow rules were: {allow:?}"
     );
-    let expected_web_rule = "command(regex:^/opt/madoka/scripts/core/webscope (fetch|head)( [^\\r\\n;|&`$><\\\\()]*)?$)";
+    let expected_web_rule = format!(
+        "command(regex:^/opt/madoka/scripts/core/webscope (fetch|head){SAFE_GUEST_CMD_ARGS_RE})"
+    );
     assert!(
-        allow.contains(&expected_web_rule),
+        allow.contains(&expected_web_rule.as_str()),
         "allow rules were: {allow:?}"
     );
-    let expected_bili_rule = "command(regex:^/opt/madoka/scripts/core/biliscope --media-dir /tmp/madoka-media/turn-99 (video|frames|audio|search|user|user-videos|hot|rank)( [^\\r\\n;|&`$><\\\\()]*)?$)";
+    let expected_bili_rule = format!(
+        "command(regex:^/opt/madoka/scripts/core/biliscope --media-dir /tmp/madoka-media/turn-99 (video|frames|audio|search|user|user-videos|hot|rank){SAFE_GUEST_CMD_ARGS_RE})"
+    );
     assert!(
-        allow.contains(&expected_bili_rule),
+        allow.contains(&expected_bili_rule.as_str()),
         "allow rules were: {allow:?}"
     );
-    let expected_html_rule = "command(regex:^/opt/madoka/scripts/core/htmlscope --media-dir /tmp/madoka-media/turn-99 render( [^\\r\\n;|&`$><\\\\()]*)?$)";
+    let expected_html_rule = format!(
+        "command(regex:^/opt/madoka/scripts/core/htmlscope --media-dir /tmp/madoka-media/turn-99 render{SAFE_GUEST_CMD_ARGS_RE})"
+    );
     assert!(
-        allow.contains(&expected_html_rule),
+        allow.contains(&expected_html_rule.as_str()),
         "allow rules were: {allow:?}"
     );
-    let expected_xhs_rule = "command(regex:^/opt/madoka/scripts/core/xhsscope --media-dir /tmp/madoka-media/turn-99 (info|download)( [^\\r\\n;|&`$><\\\\()]*)?$)";
+    let expected_xhs_rule = format!(
+        "command(regex:^/opt/madoka/scripts/core/xhsscope --media-dir /tmp/madoka-media/turn-99 (info|download){SAFE_GUEST_CMD_ARGS_RE})"
+    );
     assert!(
-        allow.contains(&expected_xhs_rule),
+        allow.contains(&expected_xhs_rule.as_str()),
         "allow rules were: {allow:?}"
     );
-    let expected_linuxdo_rule = "command(regex:^/opt/madoka/scripts/core/linuxdoscope feed (top|latest|develop|resource|gossip|general|welfare)( [^\\r\\n;|&`$><\\\\()]*)?$)";
+    let expected_linuxdo_rule = format!(
+        "command(regex:^/opt/madoka/scripts/core/linuxdoscope feed (top|latest|develop|resource|gossip|general|welfare){SAFE_GUEST_CMD_ARGS_RE})"
+    );
     assert!(
-        allow.contains(&expected_linuxdo_rule),
+        allow.contains(&expected_linuxdo_rule.as_str()),
         "allow rules were: {allow:?}"
     );
     assert!(allow.contains(&"read_file(/tmp/madoka-media/turn-99)"));
@@ -161,9 +173,11 @@ fn guest_scoped_settings_include_reposcope_only_for_granted_repos() {
         .iter()
         .filter_map(|x| x.as_str())
         .collect();
-    let expected_repo_rule = "command(regex:^/opt/madoka/scripts/core/reposcope --repo sample-docs (find|search|read|tree|log|status)( [^\\r\\n;|&`$><\\\\()]*)?$)";
+    let expected_repo_rule = format!(
+        "command(regex:^/opt/madoka/scripts/core/reposcope --repo sample-docs (find|search|read|tree|log|status){SAFE_GUEST_CMD_ARGS_RE})"
+    );
     assert!(
-        allow.contains(&expected_repo_rule),
+        allow.contains(&expected_repo_rule.as_str()),
         "allow rules were: {allow:?}"
     );
     let deny: Vec<&str> = v["permissions"]["deny"]

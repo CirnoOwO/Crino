@@ -95,6 +95,11 @@ def _is_path_within(candidate: str, allowed_dir: str) -> bool:
     return cand_real == dir_real or cand_real.startswith(dir_real + os.sep)
 
 
+# Allow `&` only inside balanced single/double quotes (e.g. multi-query URLs like XHS/Bili links).
+# Backslash and all other shell metacharacters remain forbidden everywhere so quotes cannot be escaped.
+_SAFE_ARGS_RE = r'''( (?:[^\r\n;|&`$><\\()'"]|"[^\r\n;|`$><\\()"]*"|'[^\r\n;|`$><\\()']*')*)?$'''
+
+
 def _is_allowed_command(
     cmd: str,
     scope: str,
@@ -113,7 +118,8 @@ def _is_allowed_command(
             + re.escape(scope)
             + r" --media-dir "
             + re.escape(media_dir)
-            + r" (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate)( [^\r\n;|&`$><\\()]*)?$"
+            + r" (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate)"
+            + _SAFE_ARGS_RE
         )
         if re.match(pat, cmd):
             return True
@@ -121,7 +127,8 @@ def _is_allowed_command(
         web_pat = (
             r"^"
             + re.escape(WEBSCOPE_BIN)
-            + r" (fetch|head)( [^\r\n;|&`$><\\()]*)?$"
+            + r" (fetch|head)"
+            + _SAFE_ARGS_RE
         )
         if re.match(web_pat, cmd):
             return True
@@ -131,7 +138,8 @@ def _is_allowed_command(
             + re.escape(BILISCOPE_BIN)
             + r" --media-dir "
             + re.escape(media_dir)
-            + r" (video|frames|audio|search|user|user-videos|hot|rank)( [^\r\n;|&`$><\\()]*)?$"
+            + r" (video|frames|audio|search|user|user-videos|hot|rank)"
+            + _SAFE_ARGS_RE
         )
         if re.match(bili_pat, cmd):
             return True
@@ -141,7 +149,8 @@ def _is_allowed_command(
             + re.escape(HTMLSCOPE_BIN)
             + r" --media-dir "
             + re.escape(media_dir)
-            + r" render( [^\r\n;|&`$><\\()]*)?$"
+            + r" render"
+            + _SAFE_ARGS_RE
         )
         if re.match(html_pat, cmd):
             return True
@@ -151,7 +160,8 @@ def _is_allowed_command(
             + re.escape(XHSSCOPE_BIN)
             + r" --media-dir "
             + re.escape(media_dir)
-            + r" (info|download)( [^\r\n;|&`$><\\()]*)?$"
+            + r" (info|download)"
+            + _SAFE_ARGS_RE
         )
         if re.match(xhs_pat, cmd):
             return True
@@ -159,7 +169,8 @@ def _is_allowed_command(
         linuxdo_pat = (
             r"^"
             + re.escape(LINUXDOSCOPE_BIN)
-            + r" feed (top|latest|develop|resource|gossip|general|welfare)( [^\r\n;|&`$><\\()]*)?$"
+            + r" feed (top|latest|develop|resource|gossip|general|welfare)"
+            + _SAFE_ARGS_RE
         )
         if re.match(linuxdo_pat, cmd):
             return True
@@ -173,7 +184,8 @@ def _is_allowed_command(
             + re.escape(REPOSCOPE_BIN)
             + r" --repo "
             + re.escape(rid)
-            + r" (find|search|read|tree|log|status)( [^\r\n;|&`$><\\()]*)?$"
+            + r" (find|search|read|tree|log|status)"
+            + _SAFE_ARGS_RE
         )
         if re.match(pat, cmd):
             return True

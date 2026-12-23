@@ -517,7 +517,7 @@ mod tests {
         // Normal model: 60s -> 120s -> disabled
         assert_eq!(compute_stream_idle_budget(60, None, 0), 60);
         assert_eq!(
-            compute_stream_idle_budget(60, Some("gemini-4-hydrogen-medium"), 0),
+            compute_stream_idle_budget(60, Some("gemini-helium-medium"), 0),
             60
         );
         assert_eq!(compute_stream_idle_budget(60, None, 1), 120);

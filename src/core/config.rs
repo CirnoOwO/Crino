@@ -875,7 +875,7 @@ fn default_router_backend() -> String {
 }
 
 fn default_router_model() -> String {
-    "gemini-4-hydrogen-low".to_string()
+    "gemini-helium-low".to_string()
 }
 
 fn default_router_timeout_secs() -> u64 {

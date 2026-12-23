@@ -1,0 +1,19 @@
+[Unit]
+Description=Cirno owner private maintenance
+After=docker.service network-online.target
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@HOME@/cirno/maintenance/trusted
+ExecStart=/usr/bin/python3 -E -s -B daemon.py
+Restart=always
+RestartSec=8
+TimeoutStopSec=25
+UMask=0077
+Environment=PYTHONUTF8=1
+
+[Install]
+WantedBy=multi-user.target

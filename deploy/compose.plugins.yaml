@@ -1,7 +1,7 @@
 name: cirno
 services:
   cirno:
-    image: local/cirno:0.2-addons
+    image: local/cirno:0.3-mentions
     container_name: cirno
     network_mode: container:snowluma
     restart: unless-stopped

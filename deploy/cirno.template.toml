@@ -1,6 +1,7 @@
 channel_backend = "qq_onebot"
 model_backend = "codex_app_server"
 owner_private_only = true
+allow_owner_group_mentions = true
 owner_qq = [123456789]
 owner_cwd = "/app/data/workspace"
 guest_cwd = "/app/data/empty"

@@ -1,0 +1,106 @@
+"""Only this small container sees OneBot. No Docker socket or code checkout."""
+import asyncio
+import json
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+
+def allowed_group(path):
+    if path.is_file():
+        group = tomllib.loads(path.read_text()).get("group_id")
+        if type(group) is int and group > 0:
+            return group
+    return None
+
+
+def request(event, owner, bot, now, group=None):
+    if (event.get("post_type") != "message"
+            or event.get("self_id") != bot or event.get("user_id") != owner or owner == bot
+            or event.get("sender", {}).get("user_id") != owner
+            or type(event.get("message_id")) is not int or type(event.get("time")) is not int
+            or not -5 <= now - event["time"] <= 90):
+        return
+    parts = event.get("message")
+    if not isinstance(parts, list) or not parts:
+        return
+    kind = event.get("message_type")
+    if kind == "group":
+        if (not group or type(event.get("group_id")) is not int or event["group_id"] != group
+                or event.get("sub_type") != "normal" or event.get("anonymous") is not None):
+            return
+        ats = [s for s in parts if s.get("type") == "at"]
+        if len(ats) != 1 or str(ats[0].get("data", {}).get("qq")) != str(bot):
+            return
+        parts = [s for s in parts if s.get("type") != "at"]
+    elif kind != "private" or event.get("sub_type") != "friend" or event.get("group_id") is not None:
+        return
+    if any(x.get("type") != "text" for x in parts):
+        return
+    text = "".join(x["data"]["text"] for x in parts).strip()
+    if (text == "/维护" or text.startswith("/维护 ")) and len(text) <= 1800:
+        req = {"id": event["message_id"], "text": text}
+        if kind == "group":
+            req["group_id"] = group
+        return req
+
+
+async def serve(ws, owner, stream, group=None):
+    await ws.send(json.dumps(dict(action="get_login_info", params={}, echo="maint-login")))
+    async with asyncio.timeout(12):
+        while True:
+            obj = json.loads(await ws.recv())
+            if obj.get("echo") == "maint-login" and obj.get("retcode") == 0:
+                bot = obj["data"]["user_id"]
+                if type(bot) is not int or bot <= 0 or bot == owner:
+                    raise ValueError("login")
+                break
+    print(json.dumps({"ready": True, "group_enabled": bool(group)}), flush=True)
+
+    async def outgoing():
+        while line := await stream.readline():
+            reply = json.loads(line)
+            if isinstance(reply, str):
+                action, params, text = "send_private_msg", {"user_id": owner}, reply
+            elif isinstance(reply, dict) and group and reply.get("group_id") == group:
+                action, params, text = "send_group_msg", {"group_id": group}, reply.get("text")
+            else:
+                continue
+            if isinstance(text, str) and 0 < len(text) <= 2000:
+                params["message"] = [dict(type="text", data=dict(text=text))]
+                await ws.send(json.dumps(dict(action=action, params=params, echo="maint-reply")))
+        await ws.close()
+
+    task = asyncio.create_task(outgoing())
+    try:
+        async for line in ws:
+            try:
+                event = json.loads(line)
+                if event.get("echo") == "maint-reply" and event.get("retcode") != 0:
+                    print('{"undelivered":true}', flush=True)
+                req = request(event, owner, bot, time.time(), group)
+                if req:
+                    print(json.dumps(req, ensure_ascii=False), flush=True)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+    finally:
+        task.cancel()
+
+
+async def main():
+    import websockets
+    config = tomllib.loads(Path("/kovi.toml").read_text())
+    owner = config["config"]["main_admin"]
+    if type(owner) is not int or owner <= 0:
+        raise ValueError("admin")
+    headers = {"Authorization": "Bearer " + config["server"]["access_token"]}
+    stream = asyncio.StreamReader()
+    await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stream), sys.stdin)
+    async with websockets.connect("ws://127.0.0.1:3001/", extra_headers=headers,
+                                  max_size=16*1024*1024, open_timeout=8, close_timeout=2) as ws:
+        await serve(ws, owner, stream, allowed_group(Path("/maintenance.toml")))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

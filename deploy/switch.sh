@@ -37,7 +37,7 @@ fi
 dock compose up -d --force-recreate cirno
 for i in 1 2 3 4 5 6 7 8; do
     sleep 2
-    if dock exec cirno python3 /app/health.py && dock logs cirno 2>&1 | grep -q 'owner friend messages only'; then
+    if dock exec cirno python3 /app/health.py && dock logs cirno 2>&1 | grep -Eq 'owner friend messages only|owner-only QQ'; then
         sleep 5
         dock exec cirno python3 /app/health.py
         test "$(dock inspect -f '{{.RestartCount}}' cirno)" = 0

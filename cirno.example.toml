@@ -105,8 +105,9 @@ router_timeout_secs = 20
 # ---------------------------------------------------------------------------
 # Owners: full tool access, admin commands, and approval notifications
 owner_qq = [123456789]
-# Only accept direct QQ friend messages from owners. Blocks groups even for owners.
+# Keep the owner gate. Enable the optional exception for direct group @mentions.
 owner_private_only = true
+allow_owner_group_mentions = false
 
 # Trusted users with full tool access (optional)
 full_access_qq = []

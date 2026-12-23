@@ -45,7 +45,7 @@ sudo docker exec cirno-plugins python3 /runtime/health.py
 ```sh
 mkdir -p ../plugin-image
 cp target/debug/cirno ../plugin-image/
-sudo docker build -t local/cirno:0.2-addons -f deploy/Extensions.Dockerfile ../plugin-image
+sudo docker build -t local/cirno:0.3-mentions -f deploy/Extensions.Dockerfile ../plugin-image
 install -m 600 deploy/compose.plugins.yaml ~/cirno/compose.plugins.yaml
 install -m 600 extensions/activate.sh ~/cirno/plugins.sh
 install -m 600 deploy/switch.sh ~/cirno/switch.sh

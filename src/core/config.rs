@@ -715,6 +715,8 @@ pub struct FileConfig {
     #[serde(default = "default_true")]
     pub owner_private_only: bool,
     #[serde(default)]
+    pub allow_owner_group_mentions: bool,
+    #[serde(default)]
     pub full_access_qq: Vec<i64>,
     #[serde(default)]
     pub short_bubble_qq: Vec<i64>,
@@ -943,6 +945,7 @@ impl Default for FileConfig {
             side_model: None,
             owner_qq: Vec::new(),
             owner_private_only: true,
+            allow_owner_group_mentions: false,
             full_access_qq: Vec::new(),
             short_bubble_qq: Vec::new(),
             banter_groups: Vec::new(),
@@ -1264,6 +1267,7 @@ pub struct AppConfig {
     pub side_model: Option<String>,
     pub owner_qq: HashSet<i64>,
     pub owner_private_only: bool,
+    pub allow_owner_group_mentions: bool,
     pub full_access_qq: HashSet<i64>,
     pub short_bubble_qq: HashSet<i64>,
     pub banter_groups: HashSet<i64>,
@@ -1807,6 +1811,7 @@ impl AppConfig {
             side_model,
             owner_qq,
             owner_private_only: file_cfg.owner_private_only,
+            allow_owner_group_mentions: file_cfg.allow_owner_group_mentions,
             full_access_qq,
             short_bubble_qq,
             banter_groups,
@@ -2152,7 +2157,12 @@ impl AppConfig {
     pub fn is_allowed(&self, is_group: bool, group_id: Option<i64>, user_id: i64) -> bool {
         // An owner normally bypasses every allowlist. Check private mode first.
         if self.owner_private_only {
-            return !is_group && group_id.is_none() && self.is_owner(user_id);
+            return self.is_owner(user_id) && if is_group {
+                // QQ also requires a real OneBot mention before processing the event.
+                self.allow_owner_group_mentions && group_id.is_some_and(|id| id > 0)
+            } else {
+                group_id.is_none()
+            };
         }
         if self.has_full_access(user_id) {
             return true;
@@ -2233,6 +2243,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         side_model: None,
         owner_qq: HashSet::new(),
         owner_private_only: false,
+        allow_owner_group_mentions: false,
         full_access_qq: HashSet::new(),
         short_bubble_qq: HashSet::new(),
         banter_groups: HashSet::new(),
@@ -2287,6 +2298,15 @@ mod tests {
         assert!(!cfg.is_allowed(false, Some(33), 11));
         assert!(!cfg.is_allowed(false, None, 22));
         assert!(!cfg.is_allowed(false, None, 44));
+        assert!(!FileConfig::default().allow_owner_group_mentions);
+        cfg.allow_owner_group_mentions = true;
+        assert!(cfg.is_allowed(true, Some(33), 11));
+        assert!(cfg.is_allowed(false, None, 11));
+        assert!(!cfg.is_allowed(true, None, 11));
+        assert!(!cfg.is_allowed(true, Some(0), 11));
+        assert!(!cfg.is_allowed(true, Some(33), 22));
+        assert!(!cfg.is_allowed(true, Some(33), 44));
+        assert!(!cfg.is_allowed(false, None, 22));
         assert!(FileConfig::default().owner_private_only);
         assert!(toml::from_str::<FileConfig>("owner_qq = [11]").unwrap().owner_private_only);
     }

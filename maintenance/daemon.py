@@ -1,0 +1,111 @@
+"""One job at a time. The listener keeps working across bot restarts."""
+import concurrent.futures
+import fcntl
+from functools import partial
+import json
+import subprocess
+import threading
+import time
+
+from controller import (APP, BASE, DOCKER, HERE, JOURNAL, ROOT, SAFE, STATE, Failure,
+                        command, production, read, recover, run, save)
+
+
+def execute(event, reply):
+    state = read(STATE)
+    group = event.get("group_id")
+    key = f"group:{group}:{event['id']}" if group else event["id"]
+    if key in state["seen"]:
+        return
+    state["seen"] = (state["seen"] + [key])[-256:]
+    save(STATE, state)
+    try:
+        result = command(state, event["text"], reply, group=group)
+    except Exception as exc:
+        if JOURNAL.exists():
+            reply("自动回滚尚未通过检查，维护已锁定，后台将重试。")
+            return
+        state = read(STATE)
+        result = str(exc) if isinstance(exc, Failure) else "处理失败，请检查维护服务"
+        if not state.get("pending"):
+            state["status"] = result + "。未部署。"
+            save(STATE, state)
+    reply(result)
+
+
+def listen(pool, running):
+    policy = APP / "private/maintenance.toml"
+    mount = ["-v", f"{policy}:/maintenance.toml:ro"] if policy.is_file() else []
+    args = [*DOCKER, "run", "--rm", "-i", "--name", "cirno-maint-listener", *SAFE,
+            "--memory", "192m", "--network", "container:snowluma",
+            "-v", f"{APP}/private/kovi.conf.toml:/kovi.toml:ro",
+            *mount, "-v", f"{HERE}/listener.py:/listener.py:ro", "--entrypoint", "python3",
+            BASE, "-B", "-u", "/listener.py"]
+    lock = threading.Lock()
+    with subprocess.Popen(args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        def respond(text, *, group):
+            try:
+                with lock:
+                    payload = {"group_id": group, "text": text[:1800]} if group else text[:1800]
+                    print(json.dumps(payload), file=proc.stdin, flush=True)
+            except (ValueError, OSError):
+                print("reply lost, check status", flush=True)
+
+        for line in proc.stdout:
+            event = json.loads(line)
+            if event.get("ready"):
+                print("OneBot verified, private maintenance online", flush=True)
+                if event.get("group_enabled"):
+                    print("Owner mention maintenance enabled", flush=True)
+                continue
+            if event.get("undelivered"):
+                print("maintenance send not acknowledged", flush=True)
+                continue
+            # Bind this request's destination even if another chat sends a command while it runs.
+            send = partial(respond, group=event.get("group_id"))
+            if not running[0].done():
+                send("正在处理维护任务，请等待结果。其他操作未执行。")
+            elif JOURNAL.exists():
+                send("正在恢复上个版本，暂时锁定维护。")
+                running[0] = pool.submit(restore, send)
+            else:
+                running[0] = pool.submit(execute, event, send)
+                running[0].add_done_callback(lambda _, reply=send: restore(reply) if JOURNAL.exists() else None)
+
+
+def restore(reply):
+    while JOURNAL.exists():
+        try:
+            recover()
+            reply(read(STATE)["status"])
+        except Exception:
+            print("recovery incomplete; retry in 30s", flush=True)
+            time.sleep(30)
+
+
+def main():
+    with (ROOT / "lock").open("a") as lock, concurrent.futures.ThreadPoolExecutor(1) as pool:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for name in ("listener", "model", "build", "python", "smoke"):
+            try:
+                run("rm", "-f", "cirno-maint-" + name, timeout=20)
+            except Failure:
+                pass
+        restore(lambda _: None)
+        state = read(STATE)
+        if state["status"] in ("正在生成修改", "确认已消费，等待部署结果"):
+            state["status"] = "上次任务已中断，请重新提交"
+            save(STATE, state)
+        running = [pool.submit(lambda: None)]
+        while True:
+            try:
+                if running[0].done():
+                    production()
+                listen(pool, running)
+            except Exception as exc:
+                print("listener interrupted", type(exc).__name__, flush=True)
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

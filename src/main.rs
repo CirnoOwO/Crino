@@ -71,6 +71,9 @@ async fn main() {
     let check_only = std::env::args().any(|a| a == "--check");
     let cfg = AppConfig::load().expect("Failed to load cirno config");
     validate_runtime(&cfg).expect("Invalid runtime backend configuration");
+    if cfg.allow_owner_group_mentions && !cfg.owner_private_only {
+        panic!("allow_owner_group_mentions requires owner_private_only = true");
+    }
     if cfg.qq_enabled() && cfg.owner_private_only
         && (cfg.owner_qq.is_empty() || cfg.owner_qq.iter().any(|id| *id <= 0))
     {

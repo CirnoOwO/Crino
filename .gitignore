@@ -63,3 +63,10 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 Thumbs.db
+
+# Private maintenance policy, candidate code and deployment state
+maintenance.toml
+/maintenance/releases/
+/maintenance/target/
+/maintenance/rollback.json
+/maintenance/before-group-*/

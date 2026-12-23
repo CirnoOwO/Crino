@@ -37,14 +37,17 @@ async def run():
         finally:
             peers.discard(ws)
 
-    async def send(mid, text, uid=OWNER, kind="private", subtype="friend"):
+    async def send(mid, text, uid=OWNER, kind="private", subtype="friend", mention=BOT, quote=False):
         msg = [{"type":"text", "data":{"text": text}}]
         o = dict(time=int(time.time()), self_id=BOT, post_type="message", message_type=kind,
                  sub_type=subtype, message_id=mid, user_id=uid, raw_message=text,
                  font=0, sender=dict(user_id=uid, nickname="Tester"), message=msg)
         if kind == "group":
             o["group_id"] = 998877
-            msg.insert(0, {"type":"at", "data":{"qq":str(BOT)}})
+            if mention is not None:
+                msg.insert(0, {"type":"at", "data":{"qq":str(mention)}})
+            if quote:
+                msg.insert(0, {"type":"reply","data":{"id":"505"}})
         for ws in list(peers):
             await ws.send(json.dumps(o,ensure_ascii=False))
 
@@ -55,11 +58,22 @@ async def run():
         return msg if isinstance(msg,str) else "".join(
             x["data"]["text"] for x in msg if x["type"]=="text")
 
+    async def group_reply(timeout=8):
+        action, params = await asyncio.wait_for(replies.get(), timeout)
+        assert action in ("send_group_msg","send_msg") and params.get("group_id")==998877, action
+        msg=params["message"]
+        if isinstance(msg,str):
+            return msg
+        return "".join(x["data"]["text"] for x in msg if x["type"]=="text")
+
     with tempfile.TemporaryDirectory() as td:
         os.chdir(td)
         for sub in ["workspace","empty","state"]:
             Path(sub).mkdir()
         config = Path("/app/cirno.template.toml").read_text().replace("/app/data", td).replace("/app/persona/", "/app/")
+        if "--mentions" in sys.argv and "allow_owner_group_mentions" not in config:
+            config = "allow_owner_group_mentions = true\n" + config
+        mentions = "allow_owner_group_mentions = true" in config
         Path("cirno.toml").write_text(config.replace("123456789",str(OWNER)))
         Path("kovi.plugin.toml").write_bytes(Path("/app/kovi.plugin.toml").read_bytes())
         Path("kovi.conf.toml").write_text("""[config]
@@ -74,6 +88,39 @@ all_in_one=true
 secure=false
 access_token="dummy"
 """.replace("123456789",str(OWNER)))
+        plugin_requests = []
+        if "--plugins" in sys.argv:
+            # A second bot must never consume the live bot's pending reports.
+            target = os.environ["CIRNO_PLUGIN_SOCKET"]
+            os.environ["CIRNO_PLUGIN_SOCKET"] = td + "/test.sock"
+            async def relay(reader, writer):
+                backend = None
+                try:
+                    line = await reader.readline()
+                    req = json.loads(line)
+                    if req.get("poll"):
+                        await asyncio.sleep(20)
+                        writer.write(b"\\x00\\x00\\x00\\x02[]")
+                        await writer.drain()
+                        return
+                    plugin_requests.append(req.get("command"))
+                    if req.get("owner") != str(OWNER) or req.get("command") not in (
+                        "skdstatus", "网易云状态", "电费 历史", "插件", "电费"
+                    ):
+                        return
+                    source, backend = await asyncio.open_unix_connection(target)
+                    backend.write(line)
+                    await backend.drain()
+                    size = await source.readexactly(4)
+                    writer.write(size + await source.readexactly(int.from_bytes(size, "big")))
+                    await writer.drain()
+                    backend.write(await reader.readexactly(1))
+                    await backend.drain()
+                finally:
+                    if backend:
+                        backend.close()
+                    writer.close()
+            proxy = await asyncio.start_unix_server(relay, os.environ["CIRNO_PLUGIN_SOCKET"])
         async with websockets.serve(adapter, "127.0.0.1", 31337, max_size=16*1024*1024):
             proc = await asyncio.create_subprocess_exec("cirno")
             try:
@@ -84,20 +131,37 @@ access_token="dummy"
                 assert peers
                 await asyncio.sleep(.6)
                 await send(1,"/9",OWNER+1)
-                await send(2,"/9",kind="group",subtype="normal")
+                await send(2,"/9",uid=OWNER+1 if mentions else OWNER,kind="group",subtype="normal")
+                for i,who in enumerate((None,"all",BOT+2)):
+                    await send(30+i,"/9",kind="group",subtype="normal",mention=who)
+                await send(33,"@琪露诺 你好",kind="group",subtype="normal",mention=None)
+                await send(34,"/9",kind="group",subtype="normal",mention=None,quote=True)
+                for i,text in enumerate(("/9skdstatus","/skd","网易签到","电费","/9 电费 刷新","插件","/9 jobs")):
+                    await send(40+i,text,kind="group",subtype="normal")
                 await send(3,"/9",subtype="group")
                 await send(4,"/9",BOT)
+                if "--maintenance" in sys.argv:
+                    await send(51,"/维护 修改 示例")
+                    await send(52,"/维护 确认 00000000",kind="group",subtype="normal")
+                    await send(53,"/维护",uid=OWNER+1)
+                    await send(54,"/维护 状态",subtype="group")
                 await asyncio.sleep(1.3)
                 assert replies.empty(), "unexpected reply to blocked event"
                 await send(5,"/9")
                 assert "琪露诺" in await receive()
-                print("PASS owner /9, blocked guest, group @, temporary session, self",flush=True)
+                print("PASS private owner, blocked guests, no mention, all, other @, quote, group plugins, temp, self",flush=True)
+                if mentions:
+                    await send(60,"/9",kind="group",subtype="normal")
+                    group_help=await group_reply()
+                    assert "群聊" in group_help and "电费" not in group_help and "签到" not in group_help
+                    print("PASS owner group direct mention and separate help", flush=True)
                 if "--plugins" in sys.argv:
                     mid = int(time.time()) - 1000
                     await send(mid, "/skd", OWNER+1)
                     await send(mid+1, "网易状态",kind="group",subtype="normal")
                     await asyncio.sleep(1)
                     assert replies.empty()
+                    assert not plugin_requests, "blocked message reached plugins"
                     for i,(cmd,expected) in enumerate([("/9skdstatus","签到记录"),("网易云状态","连接正常"),("/9 电费 历史","电"),("插件","森空岛")]):
                         await send(mid+2+i, cmd)
                         reply = await receive(30)
@@ -109,6 +173,7 @@ access_token="dummy"
                     assert action=="send_private_msg" and params["user_id"]==OWNER
                     image=params["message"][0]
                     assert image["type"]=="image" and image["data"]["file"].startswith("base64://")
+                    assert len(plugin_requests) == 5
                     print("PASS private electricity dashboard",len(image["data"]["file"]))
                 if "--live-model" in sys.argv:
                     await send(6,"你叫什么？只回答你的中文名字。请记住本轮测试数字是37。")
@@ -118,7 +183,19 @@ access_token="dummy"
                     await send(7,"刚刚的测试数字加5是多少？只回答阿拉伯数字。")
                     assert "42" in await receive(155)
                     print("PASS Codex reply and context resume",flush=True)
+                    if mentions:
+                        await send(61,"只回答数字，8乘以9是多少？",kind="group",subtype="normal")
+                        assert "72" in await group_reply(150)
+                        print("PASS group Codex reply",flush=True)
+                        state=json.loads(Path("state.json").read_text())
+                        private=state["chats"][f"owner:private:{OWNER}"]["active_uuid"]
+                        group=state["chats"]["group:998877"]["active_uuid"]
+                        assert private and group and private != group
+                        print("PASS separate private and group sessions",flush=True)
             finally:
+                if "--plugins" in sys.argv:
+                    proxy.close()
+                    await proxy.wait_closed()
                 if proc.returncode is None:
                     proc.terminate()
                     await asyncio.wait_for(proc.wait(), 6)

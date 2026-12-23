@@ -314,7 +314,7 @@ def ask(prompt, *, output=None, timeout=360, web=False):
         "-v", f"{APP}/private/codex/auth.json:/home/node/.codex/auth.json:ro",
         "-v", f"{path}:/schema:ro", "local/cirno-cli:0.180.0", "exec",
         "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--no-read-memories",
-        *(["--effort","low"] if output else []),
+        *(["--effort","low"] if output or web else ["--model","gpt-6.3-astra","--effort","high"]),
         "--no-subagents", "-s", "read-only", "--disable", "shell_tool", "--disable", "unified_exec",
         "--disable", "apps", "--web-search", "live" if web else "disabled", "--output-schema", "/schema", "-",
         stdin=prompt, timeout=timeout)
@@ -697,7 +697,7 @@ def deployment_status(state):
     text = state["status"]
     if publication:
         text += "\n" + publication["message"]
-        if not publication["done"]:
+        if not publication["done"] and "隐私检查拦截" not in publication["message"]:
             text += "\n可发送 /维护 同步 重试。"
     return text
 

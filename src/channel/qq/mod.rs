@@ -4500,12 +4500,14 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             }
         }
         if !incoming.is_at_bot { return; }
-        if guest_chat && incoming.text.trim_start().starts_with("确认部署") { return; }
     }
 
     // Reserved for the independent maintenance listener, even when it is offline.
     // Never submit its requests or one-time confirmation codes to the chat model.
-    if incoming.text.trim_start().starts_with("/维护") {
+    // The listener separately authenticates confirmations, including quoted replies.
+    // Keep them out of normal chat even if quote lookup fails or the listener is offline.
+    let command_text = incoming.text.trim_start();
+    if command_text.starts_with("/维护") || command_text.starts_with("确认部署") {
         return;
     }
 
@@ -4534,6 +4536,10 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         {
             extensions::command(&bot, &event, cmd).await;
         }
+        return;
+    }
+    #[cfg(unix)]
+    if owner && extensions::emoji::handle(&ctx.cfg, &bot, &event, &cancel_rx).await {
         return;
     }
     if !is_group
@@ -7401,6 +7407,14 @@ async fn run_ask_core(
                         &mut cancel_rx,
                     )
                     .await;
+                    #[cfg(unix)]
+                    if !is_backgrounded && !is_side_branch && !loop_guidance.strip_quote_and_at_sender
+                        && !is_cancelled(&cancel_rx)
+                        && let Some(msg) = extensions::emoji::reaction(&event, &final_text, &cancel_rx).await
+                        && !is_cancelled(&cancel_rx)
+                    {
+                        dispatch_event_reply(&event, msg);
+                    }
                     if event.is_group() && !full_access {
                         if let Some(gid) = event.group_id {
                             if is_cancelled(&cancel_rx) {

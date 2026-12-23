@@ -180,6 +180,11 @@ access_token="dummy"
                     await send(83,"同意，要不改成加个开关？",kind="group",subtype="normal",quote=True)
                     # Unclaimed while the maintenance listener is fetching the quote.
                     await send(84,"@琪露诺 同意，能否改成两周？",kind="group",subtype="normal",mention=None,quote=True)
+                    # Deployment codes belong only to the independent listener.
+                    confirm = "确认部署 " + "af" * 5
+                    await send(88,confirm,kind="group",subtype="normal",quote=True)
+                    await send(89,"@琪露诺 "+confirm,kind="group",subtype="normal",mention=None,quote=True)
+                    await send(90,confirm)
                     for mid, txt, at, ref, gid in [
                         (91, "你好",BOT,501,998877), (92,"@琪露诺 你好",None,502,998877),
                         (93,"你好",None,False,998876), (94,"@琪露诺酱 你好",None,False,998876),
@@ -195,6 +200,7 @@ access_token="dummy"
                     assert all(f"998877 {n}" in decisions for n in (75,76,77,83,84))
                     assert not any(k.endswith((" 33"," 78"," 79"," 80"," 81")) for k in decisions)
                     assert not any(k.endswith((" 72"," 73"," 74")) for k in decisions)
+                    assert not any(k.endswith((" 88"," 89"," 90")) for k in decisions)
                     assert sorted(lookups)==[507,508,509], lookups
                     assert not any(k.startswith("998876 ") for k in decisions)
                     print("PASS guest reply gate and cross-group quote rejection",flush=True)

@@ -248,6 +248,66 @@ class Dialogue(unittest.TestCase):
         self.deploy.assert_called_once()
         self.ask.assert_called_once()
 
+    def check_deploy_reply(self,persona=False):
+        self.send("帮我给电费插件加个趋势图")
+        self.send("同意")
+        state=c.read(c.STATE)
+        pending=state["pending"]
+        if persona:
+            pending.update(kind="persona",commit="ab"*20)
+            c.save(c.STATE,state)
+        result=c.describe(state)
+        text="确认部署 "+pending["code"]
+        ref=dict(type="reply",data=dict(id="123"))
+        e=group_message(text)
+        e["message"].insert(0,ref)
+        req=listener.request(e,11,22,105,55,True)
+        self.assertIsNotNone(req)
+        e["message"]=[ref,dict(type="text",data=dict(text="@琪露诺 "+text))]
+        self.assertEqual(listener.request(e,11,22,105,55,True),req)
+        for bad in (dict(group_id=66),dict(user_id=44,sender=dict(user_id=44)),
+                    dict(message=[ref,dict(type="text",data=dict(text=text))])):
+            self.assertIsNone(listener.request(e|bad,11,22,105,55,True))
+        data=dict(message_type="group",group_id=55,message_id=123,time=int(time.time()),
+                  sender=dict(user_id=22),message=[dict(type="text",data=dict(text=result))])
+        quote=listener.checked_quote(data,req,22)
+        self.assertEqual(quote["code"],pending["code"])
+        for change in [dict(group_id=44),dict(sender=dict(user_id=33)),dict(message_id=124),
+                       dict(message=[dict(type="text",data=dict(text=text))])]:
+            self.assertIsNone(listener.checked_quote(data|change,req,22))
+        for i,bad in enumerate([None,dict(plan="old"),quote|dict(code="bad"),quote|dict(time=1),
+                                quote|dict(candidate="old"),quote|dict(persona=not persona)],10):
+            event=req|dict(id=i,quote=bad)
+            daemon.execute(event,self.replies.append,self.router.begin(event))
+            self.deploy.assert_not_called()
+            self.assertNotIn(pending["code"],self.replies[-1])
+        good=req|dict(id=25,quote=quote)
+        wrong=good|dict(id=24,text="确认部署 "+("bb"*5 if pending["code"]!="bb"*5 else "aa"*5))
+        daemon.execute(wrong,self.replies.append,self.router.begin(wrong))
+        self.deploy.assert_not_called()
+        for i in (25,26):
+            event=good|dict(id=i)
+            daemon.execute(event,self.replies.append,self.router.begin(event))
+        self.deploy.assert_called_once()
+        self.ask.assert_called_once()
+
+    def test_quoted_deploy(self):
+        self.check_deploy_reply()
+
+    def test_quoted_persona_deploy(self):
+        self.check_deploy_reply(persona=True)
+
+    def test_model_tiers(self):
+        with patch.object(c,"container",return_value="{}") as cli:
+            for options in [{},dict(output=d.SCHEMA),dict(web=True,output=d.SCHEMA)]:
+                c.ask("test",**options)
+                args=cli.call_args.args
+                self.assertEqual(args[args.index("--effort")+1],"low" if options else "high")
+                if options:
+                    self.assertNotIn("--model",args)
+                else:
+                    self.assertEqual(args[args.index("--model")+1],"gpt-6.3-astra")
+
     def test_amendment(self):
         self.send("给电费加个图表",None)
         self.ask.return_value=dict(intent="revise",plan="电费图表改为两周")

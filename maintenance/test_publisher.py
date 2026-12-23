@@ -11,6 +11,18 @@ import publisher as p
 
 
 class Privacy(unittest.TestCase):
+    def test_block_location_only(self):
+        name = "src/main.rs"
+        old = {name:"first\n"}
+        sentinel = "42"*5
+        with self.assertRaises(p.Blocked) as caught:
+            p.plan(old,old,{name:"first\nsecond\n"+sentinel+"\n"},[])
+        msg = str(caught.exception)
+        self.assertIn("src/main.rs 第 3 行",msg)
+        self.assertNotIn(sentinel,msg)
+        state = dict(status="部署成功",publication=dict(done=False,message=msg))
+        self.assertNotIn("重试",c.deployment_status(state))
+
     def test_private_inputs(self):
         for sample in ["group_id = 100" + "001", "owner_qq = [99]", "u@sample.invalid",
                        "密码：示例", "token = 'example'", "sk-"+"x"*30, 'session_id="x"',

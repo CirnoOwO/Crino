@@ -7,7 +7,7 @@ import time
 import tomllib
 
 import controller as c
-from listener import aliases, consent_note
+from listener import aliases, consent_note, deploy_code
 
 TTL = 60 * 60
 PROGRESS = ("维护状态","维护进度","维护进度怎么样","改得怎么样了","查看维护状态","维护到哪了","查看进度","查看维护进度")
@@ -101,18 +101,28 @@ def route(state, event, notify, decide):
     cancel = False
     note = consent_note(text)
     supplement = None
-    if "reply_id" in event:
+    if "reply_id" in event and text.startswith("确认部署"):
+        quote = event.get("quote") or {}
+        persona = bool(same and pending.get("kind")=="persona")
+        if (not group or not same or quote.get("persona") != persona
+                or quote.get("candidate") != (pending["commit"][:12] if persona else pending["id"])
+                or quote.get("code") != pending["code"] or deploy_code(text) != pending["code"]
+                or not pending["expires"]-1800-2 <= quote.get("time",0) <= min(pending["expires"],time.time()+5)):
+            if decide(True):
+                return "未能核对当前候选或确认码，未部署。可发送「维护状态」后引用最新结果并 @ 我确认。"
+            return
+    elif "reply_id" in event:
         quote = event.get("quote")
         if (not group or not local or not local["ready"] or note is None or not quote
-                or quote["plan"] != local["plan"]
+                or quote.get("plan") != local["plan"]
                 or not local["expires"]-TTL-2 <= quote["time"] <= min(local["expires"],time.time()+5)):
             if decide(True):
                 return "引用的不是当前待确认方案，未开始修改。可发送「维护状态」核对。"
             return
     if text.startswith("确认部署"):
-        m = re.fullmatch(r"确认部署\s*([0-9a-fA-F]{10})",plain)
-        if m and same:
-            action = "/维护 确认 "+m[1].lower()
+        code = deploy_code(text)
+        if code and same:
+            action = "/维护 确认 "+code
         else:
             result = "请在发起任务的会话单独发送「确认部署 一次性确认码」。"
     elif plain in RESUME:

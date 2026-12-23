@@ -55,13 +55,18 @@ def private_literals():
     return [s.strip().casefold() for s in values if s.strip()]
 
 
-def scan(text, denied):
+def scan(text, denied, *, path=None, first=1):
     normalized = unicodedata.normalize("NFKC", text)
     compact = re.sub(r"[\s'\"+._-]", "", normalized.casefold())
-    ok = not (SENSITIVE.search(normalized) or c.CREDENTIAL.search(normalized)
-              or any(unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0" for ch in text)
-              or any(v in normalized.casefold() or (len(v)>=5 and v in compact) for v in denied))
-    require(ok, "隐私检查拦截，请在服务器核查源码")
+    hit = SENSITIVE.search(normalized) or c.CREDENTIAL.search(normalized)
+    if hit or any(unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0" for ch in text) or any(
+            v in normalized.casefold() or (len(v)>=5 and v in compact) for v in denied):
+        # Report coordinates only. Never quote the match or the private deny list.
+        location = ""
+        if path:
+            line = first + normalized.count("\n",0,hit.start()) if hit else None
+            location = "（" + path + (f" 第 {line} 行" if line else "") + "）"
+        raise Blocked("隐私检查拦截"+location+"，请在服务器核查源码")
 
 
 def plugin_patch(name, original, current):
@@ -87,7 +92,7 @@ def plan(initial, old, new, denied):
             prev = plugin_patch(name, initial[name], old[name])
             content = plugin_patch(name, initial[name], new[name])
             if content is not None:
-                scan(content, denied)
+                scan(content, denied, path=path)
         else:
             path, prev, content = name, old[name], new[name]
             # Scan every replacement line, independent of Git's diff heuristics.
@@ -95,7 +100,7 @@ def plan(initial, old, new, denied):
             matcher = difflib.SequenceMatcher(None, prev.splitlines(keepends=True), lines, autojunk=False)
             for op, _, _, start, end in matcher.get_opcodes():
                 if op in ("replace", "insert"):
-                    scan("".join(lines[start:end]), denied)
+                    scan("".join(lines[start:end]), denied, path=path, first=start+1)
         files[path] = (prev, content)
     return files
 

@@ -43,6 +43,11 @@ def consent_note(text):
     return (match[1] or "").strip() if match else None
 
 
+def deploy_code(text):
+    match = re.fullmatch(r"确认部署\s*([0-9a-fA-F]{10})", text.strip().rstrip("。！!？? "))
+    return match[1].lower() if match else None
+
+
 def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺",)):
     if (event.get("post_type") != "message"
             or event.get("self_id") != bot or event.get("user_id") != owner or owner == bot
@@ -80,7 +85,7 @@ def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺
         text = strip_mention(text, names)
         if not text:
             return
-    if quote is not None and consent_note(text) is None:
+    if quote is not None and consent_note(text) is None and not deploy_code(text):
         return
     explicit = text == "/维护" or text.startswith("/维护 ")
     if (explicit or natural and text and not text.startswith("/")) and len(text) <= 1800:
@@ -95,7 +100,7 @@ def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺
 
 
 def checked_quote(data, req, bot):
-    """Get only a verified plan and timestamp. Never classify quoted messages."""
+    """Extract only a verified proposal or candidate reference. Never classify quotes."""
     if (not isinstance(data,dict) or data.get("message_type") != "group"
             or data.get("group_id") != req.get("group_id")
             or data.get("sender",{}).get("user_id") != bot
@@ -106,6 +111,13 @@ def checked_quote(data, req, bot):
     if not isinstance(parts,list) or not all(s.get("type")=="text" for s in parts):
         return None
     text = "".join(s["data"]["text"] for s in parts)
+    if deploy_code(req.get("text","")):
+        header = re.match(r"(候选|人设来源 GitHub main) ([0-9a-f]{12})(?: · |，)",text)
+        footer = re.search(r"\n确认部署 ([0-9a-f]{10})\Z",text.rstrip())
+        if header and footer:
+            return dict(time=data["time"], candidate=header[2], code=footer[1],
+                        persona=header[1]!="候选")
+        return None
     prefix = "我打算这样改：\n"
     # Older proposals had a separate instruction footer. New ones end at the plan.
     plan = text.removeprefix(prefix).partition("\n回复「同意」开始")[0]

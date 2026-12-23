@@ -3579,6 +3579,33 @@ fn notify_owners(ctx: &AppCtx, bot: &RuntimeBot, text: &str) {
     }
 }
 
+// Identity for dialogue only. Group tool permissions stay independent of this label.
+fn speaker_context(cfg: &AppConfig, sender: i64) -> &'static str {
+    if !cfg.owner_private_only {
+        ""
+    } else if sender > 0 && cfg.is_owner(sender) {
+        "[系统核验的本轮发言身份：机器人管理员]\n"
+    } else {
+        "[系统核验的本轮发言身份：普通成员]\n"
+    }
+}
+
+#[test]
+fn speaker_role_is_per_message() {
+    let mut cfg = crate::core::config::test_app_config();
+    cfg.owner_private_only = true;
+    cfg.owner_qq.clear();
+    cfg.owner_qq.insert(11);
+    cfg.full_access_qq.insert(12);
+    assert!(speaker_context(&cfg, 11).contains("机器人管理员"));
+    assert!(!speaker_context(&cfg, 11).contains("11"));
+    assert!(speaker_context(&cfg, 12).contains("普通成员"));
+    assert_eq!(speaker_context(&cfg, 12), speaker_context(&cfg, 13));
+    assert!(speaker_context(&cfg, 11).contains("机器人管理员"));
+    cfg.owner_private_only = false;
+    assert!(speaker_context(&cfg, 11).is_empty());
+}
+
 fn format_user_label(nickname: Option<&str>, user_id: i64) -> String {
     let uid_str = user_id.to_string();
     match nickname.map(str::trim).filter(|s| !s.is_empty() && *s != uid_str) {
@@ -7411,7 +7438,7 @@ async fn run_ask_core(
         }
     }
 
-    let mut model_prompt = String::new();
+    let mut model_prompt = String::from(speaker_context(&ctx.cfg, event.user_id));
     let mut matched_repos = Vec::new();
     let mut public_guest_repos = Vec::new();
     if event.is_group() {
@@ -7432,7 +7459,11 @@ async fn run_ask_core(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             });
-        let sender_label = resolve_user_label(&bot, event.user_id, hint).await;
+        let sender_label = if ctx.cfg.owner_private_only && ctx.cfg.is_owner(event.user_id) {
+            "机器人管理员".to_owned()
+        } else {
+            resolve_user_label(&bot, event.user_id, hint).await
+        };
         model_prompt.push_str(&format!(
             "[群聊 {group_label} | 发言人: {sender_label} | 消息 #{}]\n",
             event.message_id
@@ -7461,6 +7492,7 @@ async fn run_ask_core(
     for (idx, q) in quoted_chain.iter().enumerate() {
         if !q.text.is_empty() {
             let who = match q.sender_id {
+                Some(uid) if ctx.cfg.owner_private_only && ctx.cfg.is_owner(uid) => "机器人管理员".to_owned(),
                 Some(uid) => resolve_user_label(&bot, uid, Some(&q.sender_name)).await,
                 None => q.sender_name.clone(),
             };

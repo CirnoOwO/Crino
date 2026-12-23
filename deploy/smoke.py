@@ -88,6 +88,16 @@ all_in_one=true
 secure=false
 access_token="dummy"
 """.replace("123456789",str(OWNER)))
+        decisions = []
+        if "--dialogue" in sys.argv:
+            os.environ["CIRNO_DECISION_SOCKET"] = td + "/decision.sock"
+            async def decide(reader, writer):
+                key = (await reader.readline()).decode().strip()
+                decisions.append(key)
+                writer.write(b"1" if key.endswith((" 70", " 71")) else b"0")
+                await writer.drain()
+                writer.close()
+            decision_server = await asyncio.start_unix_server(decide, os.environ["CIRNO_DECISION_SOCKET"])
         plugin_requests = []
         if "--plugins" in sys.argv:
             # A second bot must never consume the live bot's pending reports.
@@ -145,7 +155,17 @@ access_token="dummy"
                     await send(52,"/维护 确认 00000000",kind="group",subtype="normal")
                     await send(53,"/维护",uid=OWNER+1)
                     await send(54,"/维护 状态",subtype="group")
+                if "--dialogue" in sys.argv:
+                    await send(70,"给机器人增加一个帮助菜单")
+                    await send(71,"按这个方案开始吧",kind="group",subtype="normal")
+                    await send(72,"请改进机器人",kind="group",subtype="normal",mention=None)
+                    await send(73,"开始吧",uid=OWNER+1,kind="group",subtype="normal")
+                    await send(74,"帮我修改插件",subtype="group")
                 await asyncio.sleep(1.3)
+                if "--dialogue" in sys.argv:
+                    assert "0 70" in decisions and "998877 71" in decisions
+                    assert not any(k.endswith((" 72"," 73"," 74")) for k in decisions)
+                    print("PASS maintenance gate before chat and after owner/mention checks",flush=True)
                 assert replies.empty(), "unexpected reply to blocked event"
                 await send(5,"/9")
                 assert "琪露诺" in await receive()
@@ -196,6 +216,9 @@ access_token="dummy"
                 if "--plugins" in sys.argv:
                     proxy.close()
                     await proxy.wait_closed()
+                if "--dialogue" in sys.argv:
+                    decision_server.close()
+                    await decision_server.wait_closed()
                 if proc.returncode is None:
                     proc.terminate()
                     await asyncio.wait_for(proc.wait(), 6)

@@ -4477,6 +4477,16 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
 
     #[cfg(unix)]
+    if ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1
+        && extensions::maintenance_claimed(&event, &incoming.text).await
+    {
+        return;
+    }
+    if is_cancelled(&cancel_rx) {
+        return;
+    }
+
+    #[cfg(unix)]
     if let Some(cmd) = extensions::route(&incoming.text) {
         if !is_group && event.sub_type == "friend" && event.group_id.is_none()
             && ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1

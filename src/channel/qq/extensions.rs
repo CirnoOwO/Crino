@@ -19,6 +19,27 @@ pub fn route(raw: &str) -> Option<&str> {
     }
 }
 
+/// The independent listener authenticates the OneBot event. This socket can
+/// only ask whether a message was claimed. It cannot submit maintenance jobs.
+pub async fn maintenance_claimed(event: &MsgEvent, text: &str) -> bool {
+    let Some(path) = std::env::var_os("CIRNO_DECISION_SOCKET") else {
+        return false;
+    };
+    let text = text.trim();
+    if text.is_empty() || text.starts_with('/') || text.chars().count() > 1800
+        || !event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "at"))
+    {
+        return false;
+    }
+    let request = format!("{} {}\n", event.group_id.unwrap_or(0), event.message_id);
+    let decision = tokio::time::timeout(Duration::from_secs(42), async move {
+        let mut stream = UnixStream::connect(path).await.ok()?;
+        stream.write_all(request.as_bytes()).await.ok()?;
+        stream.read_u8().await.ok()
+    }).await;
+    matches!(decision, Ok(Some(b'1'))) || text.starts_with("确认部署")
+}
+
 pub fn enabled() -> bool {
     std::env::var_os("CIRNO_PLUGIN_SOCKET").is_some()
 }

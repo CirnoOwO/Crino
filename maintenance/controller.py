@@ -155,17 +155,18 @@ def schema():
                edits=dict(type="array",items=obj(file=string,before=string,after=string)))
 
 
-def ask(prompt):
+def ask(prompt, *, output=None, timeout=360):
     path = ROOT / "schema.json"
-    save(path, schema())
+    save(path, output or schema())
     data = container("model", "-i", *SAFE, "--memory", "1200m",
         "--tmpfs", "/home/node/.codex:rw,nosuid,nodev,size=96m,uid=1000,gid=1000,mode=700",
         "-v", f"{APP}/private/codex/auth.json:/home/node/.codex/auth.json:ro",
         "-v", f"{path}:/schema:ro", "local/cirno-cli:0.180.0", "exec",
         "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--no-read-memories",
+        *(["--effort","low"] if output else []),
         "--no-subagents", "-s", "read-only", "--disable", "shell_tool", "--disable", "unified_exec",
         "--disable", "apps", "--web-search", "disabled", "--output-schema", "/schema", "-",
-        stdin=prompt, timeout=360)
+        stdin=prompt, timeout=timeout)
     return json.loads(data)
 
 
@@ -251,7 +252,7 @@ def verify(tree, rust):
     image = build(tree) if rust else inspect("cirno", "{{.Config.Image}}")
     container("smoke", *OFFLINE, "--memory", "1g", "-e", "RUST_LOG=error",
               "-v", f"{HERE}/smoke.py:/smoke.py:ro", "--entrypoint", "python3", image,
-              "/smoke.py", "--mentions", "--maintenance", log="smoke")
+              "/smoke.py", "--mentions", "--maintenance", "--dialogue", log="smoke")
     return image, run("image", "inspect", "-f", "{{.Id}}", image)
 
 
@@ -355,6 +356,8 @@ def deploy(state):
 
 
 HELP = """琪露诺 · 管理员维护
+直接描述需求，我会先给方案。回复「同意」或提出具体改动即可开工，测试后用「确认部署 确认码」上线。
+也可继续使用以下指令
 /维护 修改 需求描述
 /维护 状态
 /维护 差异 1
@@ -403,10 +406,11 @@ def describe(state):
         return deployment_status(state) + "\n当前版本 " + state["active"]
     p = state["pending"]
     tests = ("Rust 测试及构建、" if p["rust"] else "") + "插件测试、模拟 QQ 权限检查"
+    mention = "请 @ 我并" if p.get("group_id") else ""
     return (f"候选 {p['id']} · {tests}通过\nCodex 摘要\n{p['summary']}\n"
             + "修改文件 " + "、".join(p["changed"])[:500]
-            + f"\n共 {(len(p['diff'])+1099)//1100} 页，发送 /维护 差异 1 查看。"
-            + f"\n部署成功后将自动尝试同步 GitHub，请核对差异和隐私。确认剩余 {max(0,int((p['expires']-time.time()+59)//60))} 分钟，单独发送\n/维护 确认 {p['code']}")
+            + f"\n共 {(len(p['diff'])+1099)//1100} 页，发送「查看差异 1」查看。"
+            + f"\n部署成功后将自动尝试同步 GitHub，请核对差异和隐私。确认剩余 {max(0,int((p['expires']-time.time()+59)//60))} 分钟，{mention}单独发送\n确认部署 {p['code']}")
 
 
 def command(state, text, notify, *, group=None):
@@ -418,12 +422,22 @@ def command(state, text, notify, *, group=None):
         pending = None
     if group and pending and pending.get("group_id") != group:
         return "其他会话有待确认任务，请在原会话中处理。"
+    if state.get("draft") and state["draft"]["expires"] < time.time():
+        state.pop("draft")
+        save(STATE,state)
     if text == "/维护 状态":
+        if state.get("draft") and state["draft"]["group"]==group:
+            return "等待确认方案\n"+state["draft"]["plan"]
         return describe(state)
     if text == "/维护 同步":
         require(not pending, "请先处理待确认的版本")
         return publish_active()
     if text == "/维护 取消":
+        if state.get("draft"):
+            require(state["draft"]["group"]==group, "请在原会话处理方案")
+            state.pop("draft")
+            save(STATE,state)
+            return "已取消方案。"
         require(pending, "没有待确认的候选版本")
         state.pop("pending")
         state["status"] = "已取消，未部署"
@@ -445,6 +459,7 @@ def command(state, text, notify, *, group=None):
         return deployment_status(read(STATE))
     if text.startswith("/维护 修改 "):
         require(not pending, "已有待确认的候选，请先确认或取消")
+        require(not state.get("draft"), "请先在原会话同意或取消维护方案")
         task = text[7:].strip()
         require(task, "请写明要修改的功能")
         state["status"] = "正在生成修改"

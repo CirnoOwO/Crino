@@ -5,22 +5,37 @@ from functools import partial
 import json
 import subprocess
 import threading
+import dialogue
 import time
 
 from controller import (APP, BASE, DOCKER, HERE, JOURNAL, ROOT, SAFE, STATE, Failure,
                         command, production, publish_active, read, recover, run, save)
 
 
-def execute(event, reply):
+def execute(event, reply, decide=None):
     state = read(STATE)
     group = event.get("group_id")
     key = f"group:{group}:{event['id']}" if group else event["id"]
     if key in state["seen"]:
+        if decide:
+            decide(True)
         return
-    state["seen"] = (state["seen"] + [key])[-256:]
-    save(STATE, state)
+
+    def mark():
+        state["seen"] = (state["seen"] + [key])[-256:]
+        save(STATE, state)
+
     try:
-        result = command(state, event["text"], reply, group=group)
+        if event.get("natural"):
+            def reserve(taken):
+                if decide(taken):
+                    mark()
+                    return True
+                return False
+            result = dialogue.route(state,event,reply,reserve)
+        else:
+            mark()
+            result = command(state, event["text"], reply, group=group)
     except Exception as exc:
         if JOURNAL.exists():
             reply("自动回滚尚未通过检查，维护已锁定，后台将重试。")
@@ -30,16 +45,20 @@ def execute(event, reply):
         if not state.get("pending"):
             state["status"] = result + "。未部署。"
             save(STATE, state)
-    reply(result)
+    finally:
+        if decide:
+            decide(False)
+    if result:
+        reply(result)
 
 
-def listen(pool, running):
+def listen(pool, running, decisions):
     policy = APP / "private/maintenance.toml"
     mount = ["-v", f"{policy}:/maintenance.toml:ro"] if policy.is_file() else []
     args = [*DOCKER, "run", "--rm", "-i", "--name", "cirno-maint-listener", *SAFE,
             "--memory", "192m", "--network", "container:snowluma",
             "-v", f"{APP}/private/kovi.conf.toml:/kovi.toml:ro",
-            *mount, "-v", f"{HERE}/listener.py:/listener.py:ro", "--entrypoint", "python3",
+            *(["-e","CIRNO_NATURAL=1"] if decisions else []), *mount, "-v", f"{HERE}/listener.py:/listener.py:ro", "--entrypoint", "python3",
             BASE, "-B", "-u", "/listener.py"]
     lock = threading.Lock()
     with subprocess.Popen(args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
@@ -63,13 +82,23 @@ def listen(pool, running):
                 continue
             # Bind this request's destination even if another chat sends a command while it runs.
             send = partial(respond, group=event.get("group_id"))
-            if not running[0].done():
+            decide = None
+            if event.get("natural"):
+                decide = decisions.begin(event) if decisions else None
+                if not decide:
+                    continue
+            if not running[0].done() or JOURNAL.exists() and decide:
+                if decide:
+                    if not dialogue.CHANGE.search(event["text"]) and not event["text"].startswith("确认部署") and not dialogue.APPROVE.fullmatch(event["text"]):
+                        decide(False)
+                        continue
+                    decide(True)
                 send("正在处理维护任务，请等待结果。其他操作未执行。")
             elif JOURNAL.exists():
                 send("正在恢复上个版本，暂时锁定维护。")
                 running[0] = pool.submit(restore, send)
             else:
-                running[0] = pool.submit(execute, event, send)
+                running[0] = pool.submit(execute, event, send, decide)
                 running[0].add_done_callback(lambda _, reply=send: restore(reply) if JOURNAL.exists() else None)
 
 
@@ -99,12 +128,13 @@ def main():
         ticket = state.get("publication")
         if ticket and not ticket["done"] and not state.get("pending") and ticket["message"] == "GitHub 等待同步":
             publish_active()
+        decisions = dialogue.start()
         running = [pool.submit(lambda: None)]
         while True:
             try:
                 if running[0].done():
                     production()
-                listen(pool, running)
+                listen(pool, running, decisions)
             except Exception as exc:
                 print("listener interrupted", type(exc).__name__, flush=True)
             time.sleep(5)

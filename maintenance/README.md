@@ -2,6 +2,20 @@
 
 默认只接受唯一管理员的 QQ 好友私聊纯文本。可选开通一个维护群。临时会话、转发、引用、过期事件和机器人自己的消息不进入维护流程。不要把账号、令牌或密码写入需求。普通私聊仍是只读会话。
 
+## 直接说需求
+
+启用自然语言维护后，管理员好友私聊可以直接描述想改的功能。在指定维护群里，每一条都必须通过 QQ 的 @ 功能选中机器人，含提出需求、补充、同意和部署。其他群不处理维护需求。示例中的「@琪露诺」代表真正的 QQ 提及。
+
+1. 发「@琪露诺 给电费插件增加近七天用电趋势图」。机器人先复述方案，不改代码。
+2. 发「@琪露诺 同意」开始修改和测试，或直接发「@琪露诺 改成最近两周，还要显示每日用量」按修订后的方案开工。若只是讨论，可以明确说「先不要开始」，或发「取消维护」。方案在原会话 15 分钟内有效。
+3. 可说「维护状态」或「查看差异 1」。测试通过后仍须单独发「确认部署 一次性确认码」。单独说「同意」不会部署。
+
+模型只判断意图和拟订方案，没有部署权限。指定群里未 @、非管理员消息、临时会话、引用和转发不参与判断。常用插件指令直接交给插件。其余符合条件的文字可能先发给只读 Codex 分类，聊天回复可能因此多等几秒。两个入口用只读 Unix 套接字按消息编号协调，不通过该套接字提交命令。
+
+在部署目录的 `private/maintenance.toml` 顶层添加 `natural = true`，保留已有的 `group_id`。先以部署账户创建权限为 700 的 `maintenance/route` 目录。将 `./maintenance/route:/maintenance-route:ro` 挂载给 Cirno 主容器，环境变量 `CIRNO_DECISION_SOCKET` 设置为 `/maintenance-route/decision.sock`。启用前需同时更新 Rust 主程序、维护服务脚本和模拟测试脚本。
+
+## 兼容指令
+
 | 发送内容 | 效果 |
 |---|---|
 | `/维护` | 查看指令 |
@@ -44,7 +58,7 @@ Linux 环境需要 Python 3.11、systemd、Docker Compose、既有 Codex 登录�
 
 ```sh
 cd ~/cirno/maintenance/trusted
-python3 -B -m unittest -v test_maintenance test_publisher
+python3 -B -m unittest -v test_dialogue test_maintenance test_publisher
 systemctl status cirno-maint.service
 sudo docker exec cirno python3 /app/probe.py
 sudo docker exec cirno-plugins python3 /runtime/health.py

@@ -1,6 +1,7 @@
 """Only this small container sees OneBot. No Docker socket or code checkout."""
 import asyncio
 import json
+import os
 import sys
 import time
 import tomllib
@@ -15,7 +16,7 @@ def allowed_group(path):
     return None
 
 
-def request(event, owner, bot, now, group=None):
+def request(event, owner, bot, now, group=None, natural=False):
     if (event.get("post_type") != "message"
             or event.get("self_id") != bot or event.get("user_id") != owner or owner == bot
             or event.get("sender", {}).get("user_id") != owner
@@ -39,8 +40,11 @@ def request(event, owner, bot, now, group=None):
     if any(x.get("type") != "text" for x in parts):
         return
     text = "".join(x["data"]["text"] for x in parts).strip()
-    if (text == "/维护" or text.startswith("/维护 ")) and len(text) <= 1800:
+    explicit = text == "/维护" or text.startswith("/维护 ")
+    if (explicit or natural and text and not text.startswith("/")) and len(text) <= 1800:
         req = {"id": event["message_id"], "text": text}
+        if not explicit:
+            req["natural"] = True
         if kind == "group":
             req["group_id"] = group
         return req
@@ -79,7 +83,7 @@ async def serve(ws, owner, stream, group=None):
                 event = json.loads(line)
                 if event.get("echo") == "maint-reply" and event.get("retcode") != 0:
                     print('{"undelivered":true}', flush=True)
-                req = request(event, owner, bot, time.time(), group)
+                req = request(event, owner, bot, time.time(), group, os.getenv("CIRNO_NATURAL")=="1")
                 if req:
                     print(json.dumps(req, ensure_ascii=False), flush=True)
             except (KeyError, TypeError, ValueError, AttributeError):

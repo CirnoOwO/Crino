@@ -80,12 +80,12 @@ class Redaction(unittest.TestCase):
         self.assertEqual(result,TEXT.replace("old","new"))
         self.assertIn("未应用任何改动",prompts[2])
 
-    def test_retry_limit(self):
-        steps = [read(1,4)]+[edits(edit(c.HIDDEN,"other"))]*3
+    def test_repeated_protected_edits_stall(self):
+        steps = [read(1,4)]+[edits(edit(c.HIDDEN,"other"))]*c.NO_PROGRESS
         with patch.object(c,"research",return_value=""), patch.object(c,"ask",side_effect=steps) as ask, \
-                redirect_stdout(io.StringIO()), self.assertRaises(c.ProtectedEdit):
+                redirect_stdout(io.StringIO()), self.assertRaises(c.Stalled):
             c.generate({PATH:TEXT},"调整提示语")
-        self.assertEqual(ask.call_count,4)
+        self.assertEqual(ask.call_count,len(steps))
 
     def test_qq_samples_do_not_block_safe_neighbors(self):
         text = 'let token = inner.next_token;\nold\nassert_eq!("/skd'+'login example", "demo");\n'

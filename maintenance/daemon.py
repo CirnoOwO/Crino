@@ -9,7 +9,7 @@ import dialogue
 import time
 
 from controller import (APP, BASE, DOCKER, HERE, JOURNAL, ROOT, SAFE, STATE, Failure,
-                        command, production, publish_active, read, recover, run, save)
+                        busy_control, command, production, publish_active, read, recover, run, save)
 
 
 def execute(event, reply, decide=None):
@@ -42,7 +42,7 @@ def execute(event, reply, decide=None):
             return
         state = read(STATE)
         result = str(exc) if isinstance(exc, Failure) else "处理失败，请检查维护服务"
-        if not state.get("pending"):
+        if not state.get("pending") and not state.get("paused"):
             state["status"] = result + "。未部署。"
             save(STATE, state)
     finally:
@@ -50,6 +50,23 @@ def execute(event, reply, decide=None):
             decide(False)
     if result:
         reply(result)
+
+
+def busy_reply(event, decide):
+    text = event["text"].strip().rstrip("。！!？? ")
+    control = text in dialogue.PROGRESS + dialogue.STOP + ("/维护 状态","/维护 取消")
+    if decide:
+        if not (control or dialogue.CHANGE.search(text) or text.startswith("确认部署")
+                or dialogue.APPROVE.fullmatch(text)):
+            decide(False)
+            return None
+        if not decide(True):
+            return None
+    if control:
+        answer = busy_control(text,event.get("group_id"))
+        if answer:
+            return answer
+    return "正在处理维护任务，请等待结果。其他操作未执行。"
 
 
 def listen(pool, running, decisions):
@@ -88,12 +105,9 @@ def listen(pool, running, decisions):
                 if not decide:
                     continue
             if not running[0].done() or JOURNAL.exists() and decide:
-                if decide:
-                    if not dialogue.CHANGE.search(event["text"]) and not event["text"].startswith("确认部署") and not dialogue.APPROVE.fullmatch(event["text"]):
-                        decide(False)
-                        continue
-                    decide(True)
-                send("正在处理维护任务，请等待结果。其他操作未执行。")
+                message = busy_reply(event,decide)
+                if message:
+                    send(message)
             elif JOURNAL.exists():
                 send("正在恢复上个版本，暂时锁定维护。")
                 running[0] = pool.submit(restore, send)

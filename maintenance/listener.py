@@ -107,8 +107,9 @@ def checked_quote(data, req, bot):
         return None
     text = "".join(s["data"]["text"] for s in parts)
     prefix = "我打算这样改：\n"
-    plan, separator, _ = text.removeprefix(prefix).partition("\n回复「同意」")
-    if text.startswith(prefix) and separator and 0 < len(plan) <= 520:
+    # Older proposals had a separate instruction footer. New ones end at the plan.
+    plan = text.removeprefix(prefix).partition("\n回复「同意」开始")[0]
+    if text.startswith(prefix) and 0 < len(plan) <= 520:
         return {"time":data["time"], "plan":plan}
 
 

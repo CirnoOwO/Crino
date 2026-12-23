@@ -9,7 +9,10 @@ import tomllib
 import controller as c
 from listener import aliases, consent_note
 
-TTL = 900
+TTL = 60 * 60
+PROGRESS = ("维护状态","维护进度","维护进度怎么样","改得怎么样了","查看维护状态","维护到哪了","查看进度","查看维护进度")
+STOP = ("取消维护","取消修改","停止维护","取消")
+RESUME = ("继续维护","恢复维护","继续修改")
 SCHEMA = dict(type="object", additionalProperties=False, required=["intent","plan"], properties={
     "intent":dict(type="string", enum=["chat","propose","revise","clarify","status","diff","persona"]),
     "plan":dict(type="string")})
@@ -73,7 +76,7 @@ def route(state, event, notify, decide):
     """decide(True) reserves the message before any persistent change or reply."""
     group, text = event.get("group_id"), event["text"].strip()
     draft = state.get("draft")
-    if draft and draft["expires"] < time.time():
+    if draft and draft["expires"] <= time.time():
         state.pop("draft")
         c.save(c.STATE,state)
         draft = None
@@ -112,10 +115,14 @@ def route(state, event, notify, decide):
             action = "/维护 确认 "+m[1].lower()
         else:
             result = "请在发起任务的会话单独发送「确认部署 一次性确认码」。"
-    elif plain in ("维护状态","维护进度","维护进度怎么样","改得怎么样了","查看维护状态","维护到哪了"):
+    elif plain in RESUME:
+        action = "/维护 继续"
+    elif plain in PROGRESS:
         action = "/维护 状态"
     elif m := re.fullmatch(r"(?:查看|看看|看下|看)?(?:代码)?差异(?:\s*第?\s*([1-9]\d?)\s*页?)?",plain):
         action = "/维护 差异 "+(m[1] or "1")
+    elif state.get("paused") and plain in STOP:
+        action = "/维护 取消"
     elif plain in ("取消维护","取消修改","取消方案","取消部署") or ((local or same) and plain in ("算了","取消","不改了","先不改了","停止维护")):
         if local:
             cancel, result = True, "已取消方案，没有开始修改。"
@@ -136,7 +143,7 @@ def route(state, event, notify, decide):
             result = "人设同步只核对固定文件，不能附加修改。请单独回复「同意」开始核对。"
         else:
             supplement = note_kind(note) if note else None
-            if local["expires"] < time.time():
+            if local["expires"] <= time.time():
                 result = "方案已过期，未开始修改。请重新提出需求。"
             elif supplement=="unavailable":
                 result = "暂时无法判断补充说明，原方案保留，未开工。请稍后重发。"
@@ -160,7 +167,9 @@ def route(state, event, notify, decide):
             if local or CHANGE.search(text):
                 result = "暂时无法判断维护需求，请稍后重试。没有开始修改。"
             intent, plan = "chat", ""
-        if intent=="persona":
+        if state.get("paused") and intent in ("persona","propose","revise","clarify"):
+            result = "已有暂停的任务，请在原会话继续维护或取消维护。"
+        elif intent=="persona":
             import persona
             if not re.search("人设|soul",text,re.I) or not re.search("同步|更新|应用|加载|拉取|换上|启用",text):
                 result = "要同步本仓库的人设，请说「同步 GitHub 上的最新人设」。"
@@ -169,7 +178,7 @@ def route(state, event, notify, decide):
             else:
                 proposal = dict(group=group,task=text,plan=persona.PLAN,ready=True,
                                 kind="persona",expires=int(time.time())+TTL)
-                result = "我打算这样改：\n"+persona.PLAN+"\n回复「同意」开始核对，15 分钟内有效。"
+                result = "我打算这样改：\n"+persona.PLAN
         elif intent in ("status","diff"):
             action = "/维护 状态" if intent=="status" else "/维护 差异 1"
         elif intent in ("propose","clarify","revise"):
@@ -187,14 +196,12 @@ def route(state, event, notify, decide):
                         and not re.search(r"[?？]|暂不|先不|别开始|不要开始|先别|先等等|先讨论|再确认|先确认|不着急|先看看|先给|先看|不要动|别改|别做|不确定|不要做|不要改|先等|等等|只讨论|可否|可以吗|行吗|能否",text)):
                     start = True
                 elif proposal["ready"]:
-                    result = "我打算这样改：\n"+plan+"\n回复「同意」开始修改和测试，或直接告诉我具体改动，我会合并后开工。15 分钟内有效，上线另行确认。"
+                    result = "我打算这样改：\n"+plan
                 else:
                     result = plan+"\n补充后我会先向你确认方案。"
     if action == "/维护 状态" and local:
         result = "等待确认方案\n"+local["plan"]
         action = None
-    if group and result and (proposal or local):
-        result += "\n在群里每条回复都要 @ 我。"
     if not (start or result or action):
         decide(False)
         return

@@ -101,6 +101,28 @@ class Dialogue(unittest.TestCase):
         self.generate.assert_called_once()
         self.deploy.assert_not_called()
 
+    def test_short_plan_and_one_hour(self):
+        with patch.object(time,"time",return_value=1000):
+            self.send("增加趋势图")
+        draft=c.read(c.STATE)["draft"]
+        self.assertEqual(self.replies[-1],"我打算这样改：\n"+draft["plan"])
+        self.assertEqual(draft["expires"],4600)
+        with patch.object(time,"time",return_value=4599):
+            self.send("同意")
+        self.generate.assert_called_once()
+        self.assertEqual(c.read(c.STATE)["pending"]["expires"],4599+1800)
+
+    def test_persona_short_plan_expires(self):
+        import persona
+        self.ask.return_value=dict(intent="persona",plan="")
+        with patch.object(time,"time",return_value=1000):
+            self.send("同步人设",None)
+        self.assertEqual(self.replies[-1],"我打算这样改：\n"+persona.PLAN)
+        with patch.object(time,"time",return_value=4600), patch.object(persona,"prepare") as prepare:
+            self.send("同意",None)
+            prepare.assert_not_called()
+        self.assertNotIn("draft",c.read(c.STATE))
+
     def test_persona_needs_separate_confirmation(self):
         self.ask.return_value=dict(intent="persona",plan="")
         with patch("persona.prepare",return_value="核对完成") as prepare:

@@ -66,8 +66,14 @@ fn check_enabled_channels(cfg: &AppConfig) -> Result<Vec<&'static str>, String> 
     Ok(active)
 }
 
+fn main() {
+    #[cfg(target_os = "linux")]
+    channel::qq::restart::take_handoff();
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     let check_only = std::env::args().any(|a| a == "--check");
     let cfg = AppConfig::load().expect("Failed to load cirno config");
     validate_runtime(&cfg).expect("Invalid runtime backend configuration");

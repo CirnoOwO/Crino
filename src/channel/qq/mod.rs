@@ -1,5 +1,7 @@
 #[cfg(unix)]
 mod extensions;
+#[cfg(target_os = "linux")]
+pub(crate) use extensions::restart;
 mod forward;
 
 use crate::channel::{ChannelAdapter, ChannelKind};
@@ -970,6 +972,8 @@ mod agy_plugin {
                         }
                     });
                     if let Some(ctx) = CTX.get().cloned() {
+                        #[cfg(target_os = "linux")]
+                        restart::on_start(Arc::clone(&ctx), Arc::clone(&bot));
                         if ctx.cfg.owner_private_only {
                             eprintln!("[cirno] owner-only QQ; direct group mentions={}", ctx.cfg.allow_owner_group_mentions);
                             #[cfg(unix)]
@@ -4525,6 +4529,14 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         return;
     }
     if is_cancelled(&cancel_rx) {
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    if (incoming.is_at_bot && incoming.text.trim() == "重启")
+        || (!is_group && restart::private_mention(&incoming.text))
+    {
+        restart::handle(&ctx.cfg, &bot, &event, &cancel_rx).await;
         return;
     }
 

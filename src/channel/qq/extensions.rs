@@ -90,6 +90,344 @@ pub fn enabled() -> bool {
     std::env::var_os("CIRNO_PLUGIN_SOCKET").is_some()
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod restart {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::process::CommandExt;
+
+    const BEFORE: &str = "哼哼，最强的⑨要去冻一冻脑袋啦！等本小姐回来哦！";
+    const AFTER: &str = "锵锵！本小姐满血复活啦！果然琪露诺是最强的！";
+    const HANDOFF: &str = "CIRNO_INTERNAL_QQ_RESTART_V1";
+    type Notice = (&'static str, Value);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct Request {
+        owner: i64,
+        bot: i64,
+        group: Option<i64>,
+        message_id: i32,
+    }
+
+    impl Request {
+        fn allowed(self, cfg: &AppConfig) -> bool {
+            self.owner > 0 && self.bot > 0 && self.owner != self.bot
+                && self.group.is_none_or(|gid| gid > 0)
+                && cfg.owner_qq.len() == 1 && cfg.is_owner(self.owner)
+                && !cfg.is_ignored_user(self.owner)
+                && cfg.is_allowed(self.group.is_some(), self.group, self.owner)
+        }
+
+        fn notice(self, text: &'static str) -> Notice {
+            let message = json!([{"type":"text","data":{"text":text}}]);
+            match self.group {
+                Some(gid) => ("send_group_msg", json!({"group_id":gid,"message":message})),
+                None => ("send_private_msg", json!({"user_id":self.owner,"message":message})),
+            }
+        }
+
+        fn encode(self) -> String {
+            serde_json::to_string(&(std::process::id(), self))
+                .expect("numeric restart request is serializable")
+        }
+    }
+
+    pub(in super::super) fn private_mention(text: &str) -> bool {
+        text.trim().strip_prefix(['@', '＠'])
+            .and_then(|s| s.strip_prefix("琪露诺"))
+            .is_some_and(|tail| tail.trim() == "重启")
+    }
+
+    // Authenticate the original OneBot segments before accepting a privileged command.
+    fn parse(cfg: &AppConfig, raw: &Value) -> Option<Request> {
+        let owner = json_i64(raw.get("user_id"))?;
+        let bot = json_i64(raw.get("self_id"))?;
+        if raw.get("post_type")?.as_str()? != "message"
+            || json_i64(raw.pointer("/sender/user_id")) != Some(owner)
+            || raw.get("anonymous").is_some_and(|v| !v.is_null())
+        {
+            return None;
+        }
+        let group = match (raw.get("message_type")?.as_str()?, raw.get("sub_type")?.as_str()?) {
+            ("private", "friend") if raw.get("group_id").is_none_or(Value::is_null) => None,
+            ("group", "normal") => Some(json_i64(raw.get("group_id"))?),
+            _ => return None,
+        };
+        let request = Request {
+            owner, bot, group,
+            message_id: i32::try_from(json_i64(raw.get("message_id"))?).ok()?,
+        };
+        if !request.allowed(cfg) { return None; }
+
+        let mut at = false;
+        let mut body = String::new();
+        for segment in raw.get("message")?.as_array()? {
+            let data = segment.get("data")?;
+            match segment.get("type")?.as_str()? {
+                "at" if !at && body.trim().is_empty() && json_i64(data.get("qq")) == Some(bot) => {
+                    at = true;
+                }
+                "text" => body.push_str(data.get("text")?.as_str()?),
+                _ => return None,
+            }
+        }
+        if (at && body.trim() == "重启") || (!at && group.is_none() && private_mention(&body)) {
+            Some(request)
+        } else {
+            None
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        Idle,
+        Pending(Request),
+        Returned(Request),
+    }
+
+    // A single lock covers both the outgoing notice and the startup acknowledgement.
+    static PHASE: Mutex<Phase> = Mutex::const_new(Phase::Idle);
+
+    impl Phase {
+        fn decode(raw: &str) -> Self {
+            match serde_json::from_str::<(u32, Request)>(raw) {
+                Ok((pid, request)) if pid == std::process::id() => Self::Pending(request),
+                _ => Self::Idle,
+            }
+        }
+
+        async fn begin<F: Future<Output = bool>>(
+            &self,
+            request: Request,
+            cancel: &watch::Receiver<bool>,
+            send: impl FnOnce(Notice) -> F,
+            replace: impl FnOnce(Request),
+        ) {
+            if matches!(self, Self::Pending(_))
+                || matches!(self, Self::Returned(previous) if *previous == request)
+                || is_cancelled(cancel)
+            {
+                return;
+            }
+            if send(request.notice(BEFORE)).await && !is_cancelled(cancel) {
+                replace(request);
+            }
+        }
+
+        fn finish(&mut self, cfg: &AppConfig, login: Option<i64>) -> Option<Notice> {
+            let Self::Pending(request) = *self else { return None; };
+            *self = Self::Returned(request);
+            (login == Some(request.bot) && request.allowed(cfg))
+                .then(|| request.notice(AFTER))
+        }
+    }
+
+    // Called from synchronous main before Tokio or any other worker is created.
+    pub(crate) fn take_handoff() {
+        let Some(raw) = std::env::var_os(HANDOFF) else { return; };
+        // SAFETY: main is still single-threaded. Never expose this value to child runtimes.
+        unsafe { std::env::remove_var(HANDOFF); }
+        if let Some(raw) = raw.to_str() {
+            *PHASE.try_lock().expect("restart initialization precedes workers") = Phase::decode(raw);
+        }
+    }
+
+    async fn deliver(bot: &RuntimeBot, (api, params): Notice) -> bool {
+        let result = tokio::time::timeout(
+            Duration::from_secs(15), bot.send_api_return(api, params),
+        ).await;
+        let ok = matches!(result, Ok(Ok(resp)) if resp.retcode == 0);
+        if !ok { eprintln!("[restart] QQ notice was not acknowledged"); }
+        ok
+    }
+
+    fn replace_self(request: Request) {
+        // Linux exec keeps the PID and replaces only this process with its own executable.
+        // No shell, service manager, user-supplied executable or persistent marker is used.
+        let error = std::process::Command::new("/proc/self/exe")
+            .args(std::env::args_os().skip(1))
+            .env(HANDOFF, request.encode())
+            .exec();
+        eprintln!("[restart] failed to reload current executable: {error}");
+    }
+
+    pub(in super::super) async fn handle(
+        cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent, cancel: &watch::Receiver<bool>,
+    ) {
+        let Some(request) = parse(cfg, &event.original_json) else { return; };
+        if request.owner != event.user_id || request.bot != event.self_id
+            || request.message_id != event.message_id || request.group != event.group_id
+            || request.group.is_some() != event.is_group()
+            || event.sub_type != if event.is_group() { "normal" } else { "friend" }
+        {
+            return;
+        }
+        let Ok(phase) = PHASE.try_lock() else { return; };
+        phase.begin(request, cancel, |notice| deliver(bot, notice), replace_self).await;
+    }
+
+    async fn wait_for_login(bot: &RuntimeBot) -> Option<i64> {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                if let Ok(Ok(resp)) = tokio::time::timeout(
+                    Duration::from_secs(4), bot.get_login_info(),
+                ).await {
+                    if resp.retcode == 0 {
+                        if let Some(id) = json_i64(resp.data.get("user_id")).filter(|id| *id > 0) {
+                            return id;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }).await.ok()
+    }
+
+    pub(in super::super) fn on_start(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>) {
+        let Ok(mut phase) = PHASE.try_lock() else { return; };
+        if !matches!(*phase, Phase::Pending(_)) { return; }
+        tokio::spawn(async move {
+            let login = wait_for_login(&bot).await;
+            if let Some(notice) = phase.finish(&ctx.cfg, login) {
+                // An uncertain send may already have reached QQ. Do not duplicate it.
+                deliver(&bot, notice).await;
+            } else {
+                eprintln!("[restart] original account or authorization could not be verified");
+            }
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::core::config::test_app_config;
+
+        fn config() -> AppConfig {
+            let mut cfg = test_app_config();
+            cfg.owner_private_only = true;
+            cfg.allow_owner_group_mentions = true;
+            cfg.owner_qq.insert(11);
+            cfg.full_access_qq.insert(22);
+            cfg.allowed_groups.insert(33);
+            cfg
+        }
+
+        fn event(group: Option<i64>, uid: i64) -> Value {
+            let mut raw = json!({
+                "post_type":"message", "self_id":99, "message_id":123,
+                "user_id":uid, "sender":{"user_id":uid,"role":"owner"},
+                "message_type":"private", "sub_type":"friend",
+                "message":[{"type":"at","data":{"qq":"99"}},
+                    {"type":"text","data":{"text":" 重启 "}}]
+            });
+            if let Some(gid) = group {
+                raw["message_type"] = json!("group");
+                raw["sub_type"] = json!("normal");
+                raw["group_id"] = json!(gid);
+            }
+            raw
+        }
+
+        #[tokio::test]
+        async fn owner_only_and_ordered_notices_in_private_setup_and_other_groups() {
+            let cfg = config();
+            let (_tx, rx) = watch::channel(false);
+            for group in [None, Some(33), Some(44)] {
+                let request = parse(&cfg, &event(group, 11)).unwrap();
+                assert_eq!(request.group, group);
+                for uid in [22, 55, 99] {
+                    assert!(parse(&cfg, &event(group, uid)).is_none());
+                }
+                let mut ambiguous = cfg.clone();
+                ambiguous.owner_qq.insert(22);
+                assert!(parse(&ambiguous, &event(group, 11)).is_none());
+
+                let sent = std::cell::Cell::new(false);
+                let flag = &sent;
+                let mut next = Phase::Idle;
+                assert!(next.finish(&cfg, Some(99)).is_none());
+                Phase::Idle.begin(request, &rx, |(api, data)| async move {
+                    assert_eq!(api, if group.is_some() { "send_group_msg" } else { "send_private_msg" });
+                    assert_eq!(data.get("group_id").and_then(Value::as_i64), group);
+                    assert_eq!(data.get("user_id").and_then(Value::as_i64), group.is_none().then_some(11));
+                    assert_eq!(data["message"][0]["data"]["text"],
+                        "哼哼，最强的⑨要去冻一冻脑袋啦！等本小姐回来哦！");
+                    flag.set(true);
+                    true
+                }, |req| {
+                    assert!(sent.get());
+                    next = Phase::decode(&req.encode());
+                }).await;
+                assert_eq!(next, Phase::Pending(request));
+                let (api, data) = next.finish(&cfg, Some(99)).unwrap();
+                assert_eq!(api, if group.is_some() { "send_group_msg" } else { "send_private_msg" });
+                assert_eq!(data.get("group_id").and_then(Value::as_i64), group);
+                assert_eq!(data.get("user_id").and_then(Value::as_i64), group.is_none().then_some(11));
+                assert_eq!(data["message"][0]["data"]["text"],
+                    "锵锵！本小姐满血复活啦！果然琪露诺是最强的！");
+                assert!(next.finish(&cfg, Some(99)).is_none());
+                next.begin(request, &rx, |_| async { panic!("duplicate notice") },
+                    |_| panic!("replayed restart")).await;
+            }
+        }
+
+        #[test]
+        fn rejects_spoofed_or_ambiguous_commands() {
+            let cfg = config();
+            for group in [None, Some(33), Some(44)] {
+                let original = event(group, 11);
+                for (path, value) in [
+                    ("/sender/user_id", json!(22)), ("/post_type", json!("message_sent")),
+                    ("/sub_type", json!("group")), ("/message/0/data/qq", json!("all")),
+                    ("/message/0/data/qq", json!(88)), ("/message/1/data/text", json!("重启一下")),
+                ] {
+                    let mut bad = original.clone();
+                    *bad.pointer_mut(path).unwrap() = value;
+                    assert!(parse(&cfg, &bad).is_none());
+                }
+                let mut bad = original.clone();
+                bad["anonymous"] = json!({"id":1});
+                assert!(parse(&cfg, &bad).is_none());
+                for kind in ["reply", "image", "forward", "at", "file"] {
+                    let mut bad = original.clone();
+                    bad["message"].as_array_mut().unwrap().push(json!({"type":kind,"data":{"qq":99}}));
+                    assert!(parse(&cfg, &bad).is_none());
+                }
+                let mut plain = original.clone();
+                plain["message"] = json!([{"type":"text","data":{"text":"重启"}}]);
+                assert!(parse(&cfg, &plain).is_none());
+                plain["message"][0]["data"]["text"] = json!("@琪露诺 重启");
+                assert_eq!(parse(&cfg, &plain).is_some(), group.is_none());
+            }
+            let mut disabled = cfg.clone();
+            disabled.allow_owner_group_mentions = false;
+            assert!(parse(&disabled, &event(Some(33), 11)).is_none());
+            assert!(parse(&disabled, &event(Some(44), 11)).is_none());
+        }
+
+        #[tokio::test]
+        async fn failures_and_recalls_cannot_produce_success() {
+            let mut cfg = config();
+            let request = parse(&cfg, &event(Some(44), 11)).unwrap();
+            let (tx, rx) = watch::channel(false);
+            Phase::Idle.begin(request, &rx, |_| async { false },
+                |_| panic!("unacknowledged notice")).await;
+            Phase::Idle.begin(request, &rx, |_| async {
+                tx.send(true).unwrap();
+                true
+            }, |_| panic!("recalled request")).await;
+            Phase::Idle.begin(request, &rx, |_| async { panic!("already recalled") },
+                |_| panic!("already recalled")).await;
+            assert!(Phase::Pending(request).finish(&cfg, None).is_none());
+            assert!(Phase::Pending(request).finish(&cfg, Some(88)).is_none());
+            cfg.owner_qq.clear();
+            assert!(Phase::Pending(request).finish(&cfg, Some(99)).is_none());
+            assert_eq!(Phase::decode("invalid"), Phase::Idle);
+            assert_eq!(Phase::decode(&json!([0, request]).to_string()), Phase::Idle);
+        }
+    }
+}
+
 pub(super) mod emoji {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};

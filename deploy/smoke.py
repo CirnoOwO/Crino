@@ -102,7 +102,7 @@ access_token="dummy"
             async def decide(reader, writer):
                 key = (await reader.readline()).decode().strip()
                 decisions.append(key)
-                writer.write(b"1" if key.endswith((" 70", " 71", " 75", " 76", " 77", " 83")) else b"0")
+                writer.write(b"1" if key.endswith((" 70", " 71", " 75", " 76", " 77", " 83", " 103", " 104")) else b"0")
                 await writer.drain()
                 writer.close()
             decision_server = await asyncio.start_unix_server(decide, os.environ["CIRNO_DECISION_SOCKET"])
@@ -185,6 +185,8 @@ access_token="dummy"
                     await send(88,confirm,kind="group",subtype="normal",quote=True)
                     await send(89,"@琪露诺 "+confirm,kind="group",subtype="normal",mention=None,quote=True)
                     await send(90,confirm)
+                    await send(103,"所有人共享，具体数值你建议怎么定？",kind="group",subtype="normal",quote=True)
+                    await send(104,"@琪露诺 就按你这样子修改吧",kind="group",subtype="normal",mention=None,quote=True)
                     for mid, txt, at, ref, gid in [
                         (91, "你好",BOT,501,998877), (92,"@琪露诺 你好",None,502,998877),
                         (93,"你好",None,False,998876), (94,"@琪露诺酱 你好",None,False,998876),
@@ -201,6 +203,7 @@ access_token="dummy"
                     assert not any(k.endswith((" 33"," 78"," 79"," 80"," 81")) for k in decisions)
                     assert not any(k.endswith((" 72"," 73"," 74")) for k in decisions)
                     assert not any(k.endswith((" 88"," 89"," 90")) for k in decisions)
+                    assert all(decisions.count(f"998877 {n}")==1 for n in (103,104))
                     assert sorted(lookups)==[507,508,509], lookups
                     assert not any(k.startswith("998876 ") for k in decisions)
                     print("PASS guest reply gate and cross-group quote rejection",flush=True)

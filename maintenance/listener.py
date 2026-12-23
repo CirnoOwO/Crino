@@ -48,6 +48,11 @@ def deploy_code(text):
     return match[1].lower() if match else None
 
 
+QUESTION_END = "\n补充后我会先向你确认方案。"
+PLAN_PREFIX = "我打算这样改：\n"
+ADVICE_PREFIX = "我建议这样改：\n"
+
+
 def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺",)):
     if (event.get("post_type") != "message"
             or event.get("self_id") != bot or event.get("user_id") != owner or owner == bot
@@ -85,8 +90,11 @@ def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺
         text = strip_mention(text, names)
         if not text:
             return
-    if quote is not None and consent_note(text) is None and not deploy_code(text):
-        return
+    if quote is not None:
+        # Quoted answers must first resolve to the bot's active question or plan.
+        # Do not turn a quoted slash command into an unverified explicit command.
+        if text.startswith("/") or text=="取消" or (text.startswith("确认部署") and not deploy_code(text)):
+            return
     explicit = text == "/维护" or text.startswith("/维护 ")
     if (explicit or natural and text and not text.startswith("/")) and len(text) <= 1800:
         req = {"id": event["message_id"], "text": text}
@@ -118,10 +126,13 @@ def checked_quote(data, req, bot):
             return dict(time=data["time"], candidate=header[2], code=footer[1],
                         persona=header[1]!="候选")
         return None
-    prefix = "我打算这样改：\n"
-    # Older proposals had a separate instruction footer. New ones end at the plan.
-    plan = text.removeprefix(prefix).partition("\n回复「同意」开始")[0]
-    if text.startswith(prefix) and 0 < len(plan) <= 520:
+    if text.endswith(QUESTION_END):
+        plan = text.removesuffix(QUESTION_END)
+    elif text.startswith((PLAN_PREFIX,ADVICE_PREFIX,"等待确认方案\n")):
+        plan = text.split("\n",1)[1].partition("\n回复「同意」开始")[0]
+    else:
+        return None
+    if 0 < len(plan) <= 520:
         return {"time":data["time"], "plan":plan}
 
 
@@ -152,6 +163,12 @@ async def serve(ws, owner, stream, group=None, names=("琪露诺",)):
         await ws.close()
 
     lookups = {}
+    def expired(tag):
+        # Resolve the routing decision even when OneBot never returns get_msg.
+        item = lookups.pop(tag,None)
+        if item:
+            print(json.dumps(item[1] | {"quote":None},ensure_ascii=False),flush=True)
+
     task = asyncio.create_task(outgoing())
     try:
         async for line in ws:
@@ -160,16 +177,16 @@ async def serve(ws, owner, stream, group=None, names=("琪露诺",)):
                 if event.get("echo") == "maint-reply" and event.get("retcode") != 0:
                     print('{"undelivered":true}', flush=True)
                 now = time.time()
-                lookups = {tag:item for tag,item in lookups.items() if item[0] >= now}
                 tag = event.get("echo")
                 if isinstance(tag,str) and tag in lookups:
-                    _, req = lookups.pop(tag)
+                    timer, req = lookups.pop(tag)
+                    timer.cancel()
                     req["quote"] = checked_quote(event.get("data"),req,bot) if event.get("retcode")==0 else None
                 else:
                     req = request(event, owner, bot, now, group, os.getenv("CIRNO_NATURAL")=="1", names)
                     if req and "reply_id" in req:
                         tag = "plan-" + secrets.token_hex(12)
-                        lookups[tag] = (now+5,req)
+                        lookups[tag] = (asyncio.get_running_loop().call_later(5,expired,tag),req)
                         await ws.send(json.dumps(dict(action="get_msg",params=dict(message_id=req["reply_id"]),echo=tag)))
                         continue
                 if req:
@@ -177,6 +194,8 @@ async def serve(ws, owner, stream, group=None, names=("琪露诺",)):
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
     finally:
+        for timer,_ in lookups.values():
+            timer.cancel()
         task.cancel()
 
 

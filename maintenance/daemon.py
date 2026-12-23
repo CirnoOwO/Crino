@@ -57,12 +57,12 @@ def busy_reply(event, decide):
     control = text in dialogue.PROGRESS + dialogue.STOP + ("/维护 状态","/维护 取消")
     if decide:
         if not (control or dialogue.CHANGE.search(text) or text.startswith("确认部署")
-                or dialogue.APPROVE.fullmatch(text)):
+                or dialogue.approved(text)):
             decide(False)
             return None
         if not decide(True):
             return None
-    if control:
+    if control and "reply_id" not in event:
         answer = busy_control(text,event.get("group_id"))
         if answer:
             return answer

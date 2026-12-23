@@ -64,16 +64,18 @@ pub async fn maintenance_claimed(event: &MsgEvent, text: &str) -> bool {
         return false;
     };
     let text = text.trim();
-    let quote_consent = event.is_group() && consent_prefix(text)
-        && event.message.iter().any(|s| s.kind == "reply");
+    // A reply to the current clarification can be ordinary text, including a question.
+    // Only the owner in the designated group can enter this branch.
+    let setup_quote = event.is_group() && event.message.iter().any(|s| s.kind == "reply")
+        && mention_policy().is_some_and(|p| p["group"].as_i64() == event.group_id);
     if text.is_empty() || text.starts_with('/') || text.chars().count() > 1800
         || !event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "at")
-            || (quote_consent && s.kind == "reply"))
+            || (setup_quote && s.kind == "reply"))
     {
         return false;
     }
     let request = format!("{} {}\n", event.group_id.unwrap_or(0), event.message_id);
-    let decision = tokio::time::timeout(Duration::from_secs(42), async move {
+    let decision = tokio::time::timeout(Duration::from_secs(46), async move {
         let mut stream = UnixStream::connect(path).await.ok()?;
         stream.write_all(request.as_bytes()).await.ok()?;
         stream.read_u8().await.ok()
@@ -81,7 +83,7 @@ pub async fn maintenance_claimed(event: &MsgEvent, text: &str) -> bool {
     // OneBot may still be fetching the quoted plan when the decision socket times out.
     // Never give a second answer to a setup-group approval through ordinary chat.
     matches!(decision, Ok(Some(b'1'))) || text.starts_with("确认部署")
-        || (quote_consent && mention_policy().is_some_and(|p| p["group"].as_i64() == event.group_id))
+        || (setup_quote && consent_prefix(text))
 }
 
 pub fn enabled() -> bool {

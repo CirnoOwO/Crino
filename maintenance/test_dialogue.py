@@ -101,6 +101,80 @@ class Dialogue(unittest.TestCase):
         self.generate.assert_called_once()
         self.deploy.assert_not_called()
 
+    def quoted(self,text,body,*,typed=False,sender=22,gid=55,when=None):
+        self.index+=1
+        e=group_message(text)
+        if typed:
+            e["message"]=[dict(type="text",data=dict(text="@琪露诺 "+text))]
+        e["message"].insert(0,dict(type="reply",data=dict(id="123")))
+        req=listener.request(e|dict(message_id=self.index),11,22,105,55,True)
+        data=dict(message_type="group",group_id=gid,message_id=123,time=when or int(time.time()),
+                  sender=dict(user_id=sender),message=[dict(type="text",data=dict(text=body))])
+        req["quote"]=listener.checked_quote(data,req,22)
+        daemon.execute(req,self.replies.append,self.router.begin(req))
+        return self.router.claimed((55,self.index))
+
+    def test_discuss_then_adopt(self):
+        self.ask.return_value=dict(intent="clarify",plan="哪些群使用，额度怎样分配？")
+        original="给机器人增加周限额和五小时限额，你建议怎么做？"
+        self.send(original)
+        question=self.replies[-1]
+        self.quoted("同意",question)
+        self.generate.assert_not_called()
+        details="其他群共享，管理员不限，五小时的数值你帮我建议一下"
+        suggestion="各群共用预算，短期上限建议设为两成，管理员豁免。"
+        self.ask.return_value=dict(intent="suggest",plan=suggestion)
+        self.assertTrue(self.quoted(details,question,typed=True))
+        self.assertEqual(self.ask.call_args.args[1]["task"],original)
+        proposal=self.replies[-1]
+        self.assertIn(suggestion,proposal)
+        self.generate.assert_not_called()
+        self.assertTrue(self.quoted("就按你按你这样子修改吧",proposal))
+        self.generate.assert_called_once()
+        for part in [original,details,suggestion]:
+            self.assertIn(part,self.generate.call_args.args[1])
+        self.assertTrue(self.quoted("按你说的来吧",proposal))
+        self.generate.assert_called_once()
+        self.deploy.assert_not_called()
+
+    def test_discussion_guards(self):
+        self.send("给插件增加帮助")
+        old=self.replies[-1]
+        self.ask.return_value=dict(intent="revise",plan="改为按功能分类。")
+        self.quoted("改成分类展示，你建议如何划分",old)
+        self.generate.assert_not_called()
+        latest=self.replies[-1]
+        saved=c.read(c.STATE)["draft"]
+        for body,extra in [(old,{}),(latest,dict(gid=99)),(latest,dict(sender=99)),
+                           (latest,dict(when=1)),("普通聊天里的建议",{})]:
+            self.quoted("就按你这样子修改吧",body,**extra)
+        self.quoted("补充密码：示例",latest)
+        self.quoted("就按你说的来吗？",latest)
+        self.quoted("就按你这样子修改吧？",latest)
+        self.assertFalse(self.quoted("今天的天气如何", "无关聊天"))
+        self.assertEqual(self.ask.call_count,2)
+        self.assertEqual(c.read(c.STATE)["draft"],saved)
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
+    def test_private_discussion(self):
+        self.ask.return_value=dict(intent="suggest",plan="优先处理管理员请求。")
+        self.send("你建议机器人怎么安排队列？",None)
+        self.assertIn("建议",self.replies[-1])
+        self.send("就按你的建议改吧")
+        self.generate.assert_not_called()
+        self.send("那就按你的建议改吧",None)
+        self.generate.assert_called_once()
+        self.deploy.assert_not_called()
+
+    def test_adoption_language(self):
+        for text in ["就按你这样子修改吧","就按你按你这样子修改吧","按你说的来",
+                     "照这个方案做吧","按你的建议执行","好的，就按这个方案改吧"]:
+            self.assertTrue(d.approved(text),text)
+        for text in ["按你说的来吗","照做？","先不按你说的改","按你的建议改吧，等等",
+                     "按你说的部署","就按你这样子修改吧？","按你的建议改安全吗"]:
+            self.assertFalse(d.approved(text),text)
+
     def test_short_plan_and_one_hour(self):
         with patch.object(time,"time",return_value=1000):
             self.send("增加趋势图")

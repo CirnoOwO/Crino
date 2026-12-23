@@ -9,6 +9,7 @@ services:
     read_only: true
     environment:
       RUST_LOG: error
+      CIRNO_QQ_MEMORY: "1"
       CIRNO_PLUGIN_SOCKET: /ipc/plugins.sock
     healthcheck:
       test: ["CMD", "python3", "/app/health.py"]

@@ -53,6 +53,22 @@ PLAN_PREFIX = "我打算这样改：\n"
 ADVICE_PREFIX = "我建议这样改：\n"
 
 
+def memory_command(text):
+    # Match the local QQ commands before sending any text to intent classification.
+    simple=text.rstrip("。！？!?")
+    if simple in {"开启群共享记忆","打开群共享记忆","开启群记忆","关闭群共享记忆","关闭群记忆",
+                  "群共享记忆状态","群记忆状态","查看群记忆","群记忆","查看群共享记忆",
+                  "查看记忆","查看我的记忆","我的记忆","记忆列表","长期记忆","查看长期记忆","记忆帮助"}:
+        return True
+    if simple.startswith(("删除群记忆","忘记群记忆","删除个人记忆","删除记忆","忘记")):
+        return True
+    for prefix in ("群里记住","记住群约定","请帮我记住","帮我记住","请记住","记住"):
+        if simple.startswith(prefix):
+            rest=simple[len(prefix):]
+            return not (rest.startswith(("了","吗")) or rest.endswith("吗") or text.endswith(("?","？")))
+    return False
+
+
 def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺",)):
     if (event.get("post_type") != "message"
             or event.get("self_id") != bot or event.get("user_id") != owner or owner == bot
@@ -90,6 +106,8 @@ def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺
         text = strip_mention(text, names)
         if not text:
             return
+    if quote is None and memory_command(text):
+        return
     if quote is not None:
         # Quoted answers must first resolve to the bot's active question or plan.
         # Do not turn a quoted slash command into an unverified explicit command.

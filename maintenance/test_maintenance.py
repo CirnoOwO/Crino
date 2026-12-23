@@ -23,6 +23,12 @@ def group_message(text="/维护 状态", mention="22"):
 
 
 class Maintenance(unittest.TestCase):
+    def test_memory_outside_maintenance(self):
+        for text in ["查看记忆", "请记住我的偏好", "删除记忆 #2", "开启群共享记忆！", "查看群记忆", "忘记咖啡"]:
+            self.assertIsNone(listener.request(group_message(text),11,22,105,55,True))
+        for text in ["记住了吗？", "请修改群记忆功能"]:
+            self.assertIsNotNone(listener.request(group_message(text),11,22,105,55,True))
+
     def test_owner_group_gate(self):
         e=group_message()
         self.assertEqual(listener.request(e,11,22,105,55),dict(id=1,group_id=55,text="/维护 状态"))

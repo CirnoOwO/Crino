@@ -43,12 +43,66 @@ def contacts(force=False):
 
 def current(data):
     if not POLICY.exists():
-        return dict(version=1,revision=0,owner=data["owner"],bot=data["bot"],
+        return dict(version=1,revision=0,owner=data["owner"],bot=data["bot"],memory_groups=[],memory_epochs={},
                     plugins={key:dict(friends=[],groups=[]) for key in PLUGINS})
     rules=json.loads(POLICY.read_text())
     if rules["version"]!=1 or rules["owner"]!=data["owner"] or rules["bot"]!=data["bot"]:
         raise Problem(409,"机器人身份已变化，请在服务器核对配置")
+    rules.setdefault("memory_groups",[])
+    rules.setdefault("memory_epochs",{})
     return rules
+
+
+def write_policy(old,groups,**updates):
+    epochs=old["memory_epochs"].copy()
+    revision=old["revision"]+1
+    for group in set(old["memory_groups"]) ^ set(groups):
+        epochs[group]=revision
+    result=dict(old,revision=revision,memory_groups=sorted(set(groups)),memory_epochs=epochs,**updates)
+    tmp=POLICY.with_suffix(".new")
+    with tmp.open("w") as f:
+        json.dump(result,f)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(POLICY)
+    return result
+
+
+def toggle(data,request):
+    # Only update the requesting group. No plugin grants or message text on this channel.
+    group=request["group"]
+    if (request["actor"]!=data["owner"] or request["bot"]!=data["bot"]
+        or type(request["enabled"]) is not bool or group not in {g["id"] for g in data["groups"]}):
+        raise Problem(403,"身份或群聊不匹配")
+    with LOCK:
+        old=current(data)
+        groups=set(old["memory_groups"])
+        if request["enabled"]!=(group in groups):
+            write_policy(old,groups ^ {group})
+
+
+def serve_toggles(sock):
+    while True:
+        conn,_=sock.accept()
+        with conn:
+            conn.settimeout(3)
+            try:
+                with conn.makefile("rb") as stream:
+                    request=json.loads(stream.readline(512))
+                toggle(contacts(True),request)
+                conn.sendall(b"1")
+            except Exception:
+                continue
+
+
+def start_toggles():
+    path=POLICY.parent/"memory.sock"
+    path.unlink(missing_ok=True)
+    sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+    sock.bind(str(path))
+    os.chmod(path,0o600)
+    sock.listen(4)
+    threading.Thread(target=serve_toggles,args=(sock,),daemon=True).start()
 
 
 def apply(data,body):
@@ -71,14 +125,11 @@ def apply(data,body):
                 if not isinstance(values,list) or not all(isinstance(i,str) and i in valid for i in values):
                     raise Problem(400,"仅可勾选当前好友或群聊，请刷新通讯录")
                 clean[key][scope]=sorted(set(values))
-        result=dict(old,plugins=clean,revision=old["revision"]+1)
-        tmp=POLICY.with_suffix(".new")
-        with tmp.open("w") as f:
-            json.dump(result,f)
-            f.flush()
-            os.fsync(f.fileno())
-        tmp.replace(POLICY)
-        return result
+        groups=body.get("memory_groups",old["memory_groups"])
+        valid={g["id"] for g in data["groups"]}
+        if not isinstance(groups,list) or not all(isinstance(g,str) and g in valid for g in groups):
+            raise Problem(400,"共享记忆只可选择当前群聊，请刷新名单")
+        return write_policy(old,groups,plugins=clean)
 
 
 def login(ip,body,config):
@@ -200,5 +251,6 @@ def start(config,cert,key):
 
 if __name__=="__main__":
     os.umask(0o077)
+    start_toggles()
     with start(json.loads(Path("/private/login.json").read_text()),"/private/lan.crt","/private/lan.key") as server:
         server.serve_forever()

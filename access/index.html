@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>插件白名单 · Cirno</title>
+  <title>插件与记忆 · Cirno</title>
   <link rel="stylesheet" href="/ui.css">
   <script src="/app.js" defer></script>
 </head>
@@ -20,12 +20,13 @@
   <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
   <symbol id="exit" viewBox="0 0 24 24"><path d="M11 4H4v16h7m-1-8h11m-4-4 4 4-4 4"/></symbol>
   <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="book" viewBox="0 0 24 24"><path d="M5 3h15v18H5Q3 21 3 19V5Q3 3 5 3ZM3 18q0-2 2-2h15M8 3v7l3-2 3 2V3"/></symbol>
   <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5zM9 12l2 2 4-5"/></symbol>
 </defs></svg>
 <section id="login" hidden>
   <form id="signin" method="post" action="/api/login">
     <span class="mark"><svg><use href="#snow"/></svg></span>
-    <h1>Cirno 管理台</h1><p>登录后管理插件白名单</p>
+    <h1>Cirno 管理台</h1><p>登录后管理插件白名单与群共享记忆</p>
     <label>用户名<input id="user" name="username" autocomplete="username" required maxlength="64"></label>
     <label>密码<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
     <button class="primary">登录</button>
@@ -38,11 +39,12 @@
     <div class="topright"><span id="sync"></span><button id="logout"><svg><use href="#exit"/></svg>退出</button></div>
   </div></header>
   <main class="wrap">
-    <div class="heading"><div><h1>插件白名单</h1><p>为每个插件单独设置可用的好友和群聊</p></div>
+    <div class="heading"><div><h1>插件与记忆</h1><p>管理插件白名单，按群开启共享记忆</p></div>
       <div class="actions"><button id="refresh"><svg><use href="#refreshIcon"/></svg>刷新名单</button><button id="save" class="primary" disabled><svg><use href="#check"/></svg><span>保存更改</span></button></div>
     </div>
     <div id="error" role="alert" hidden></div>
-    <nav id="plugins" aria-label="选择插件"></nav>
+    <nav id="plugins" aria-label="选择功能"></nav>
+    <div id="memoryInfo" class="explain" hidden><svg><use href="#book"/></svg><div><strong>只共享本群约定</strong>开启后，成员 @ 琪露诺说出的群内长期约定可自动保存。本群成员均可查看，只有机器人管理员可删除。私聊和个人记忆始终分开。</div></div>
     <div class="explain"><svg><use href="#shield"/></svg><div><strong>群聊需同时满足两项条件</strong><span>所在群已勾选，且发言人是已勾选好友或管理员。结果仅私发给发言人。</span>
     <div id="example"></div></div></div>
     <div id="lists"></div>

@@ -9,6 +9,7 @@ services:
     read_only: true
     environment:
       RUST_LOG: error
+      CIRNO_QQ_MEMORY: "1"
     healthcheck:
       test: ["CMD", "python3", "/app/health.py"]
       interval: 30s

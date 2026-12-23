@@ -73,6 +73,40 @@ class Access(unittest.TestCase):
             web.apply(self.data,self.body)
         self.assertFalse(web.POLICY.exists())
 
+    def test_memory_policy_upgrade(self):
+        import json
+        legacy=copy.deepcopy(self.body)
+        del legacy["memory_groups"],legacy["memory_epochs"]
+        legacy["plugins"]["power"]["groups"]=["4"]
+        web.POLICY.write_text(json.dumps(legacy))
+        self.assertEqual(web.current(self.data)["memory_groups"],[])
+        self.data["groups"].append(dict(id="5",name="Other"))
+        one=web.apply(self.data,dict(legacy,memory_groups=["5"]))
+        request=dict(group="4",actor="2",bot="1",enabled=True)
+        web.toggle(self.data,request)
+        with self.assertRaises(web.Problem):
+            web.apply(self.data,one)
+        web.toggle(self.data,request)
+        both=web.current(self.data)
+        self.assertEqual(both["memory_groups"],["4","5"])
+        self.assertEqual(both["memory_epochs"],{"5":1,"4":2})
+        self.assertEqual(both["plugins"],legacy["plugins"])
+        web.toggle(self.data,dict(request,enabled=False))
+        off=web.current(self.data)
+        self.assertEqual(off["memory_groups"],["5"])
+        self.assertEqual(off["memory_epochs"],{"5":1,"4":3})
+        self.assertEqual(off["plugins"],legacy["plugins"])
+
+    def test_memory_denied(self):
+        request=dict(group="4",actor="2",bot="1",enabled=True)
+        for bad in [dict(actor="3"),dict(bot="9"),dict(group="7"),dict(enabled=1)]:
+            with self.assertRaises(web.Problem):
+                web.toggle(self.data,request|bad)
+        for value in [["7"],[4],"4",None]:
+            with self.assertRaises(web.Problem):
+                web.apply(self.data,dict(self.body,memory_groups=value))
+        self.assertFalse(web.POLICY.exists())
+
     def test_expired(self):
         with patch("web.socket.socket") as socket:
             stream=socket.return_value.__enter__.return_value.makefile.return_value.__enter__.return_value

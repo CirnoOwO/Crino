@@ -16,6 +16,9 @@ if "--plugins" in sys.argv:
 
 
 async def run():
+    if "--memory" in sys.argv:
+        assert "--live-model" in sys.argv and "--plugins" not in sys.argv
+        os.environ["CIRNO_QQ_MEMORY"]="1"
     peers, replies = set(), asyncio.Queue()
     lookups = []
     async def adapter(ws):
@@ -148,6 +151,44 @@ access_token="dummy"
                 print("OneBot sockets",len(peers),flush=True)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--memory" in sys.argv:
+                    import secrets
+                    value="".join(secrets.choice("橙青茶雪山蓝云森冬柚风梦花枣星夜") for _ in range(6))
+                    def thread():
+                        chats=json.loads(Path("state.json").read_text())["chats"]
+                        return chats[f"owner:private:{OWNER}"]["active_uuid"]
+                    await send(201,"我最喜欢的饮品是"+value+"茶。仅回复收到。")
+                    assert "个人记忆 #1" in await receive(155)
+                    await send(202,"查看记忆")
+                    assert value in await receive()
+                    ids={thread()}
+                    for i in range(2):
+                        if i:
+                            proc.terminate()
+                            await asyncio.wait_for(proc.wait(),6)
+                            await asyncio.sleep(.5)
+                            proc=await asyncio.create_subprocess_exec("cirno")
+                            for _ in range(70):
+                                if len(peers)>=2: break
+                                await asyncio.sleep(.1)
+                            assert peers
+                            await asyncio.sleep(.6)
+                        await send(203+i*2,"/9 new")
+                        assert "新会话" in await receive(10)
+                        await send(204+i*2,"我最喜欢的饮品叫什么？仅回复名称，不知道就说不知道，不要联网。")
+                        assert value in await receive(155)
+                        assert thread() and thread() not in ids
+                        ids.add(thread())
+                        print("PASS fresh memory session",len(ids),"after restart",bool(i),flush=True)
+                    await send(207,"删除记忆 1")
+                    assert "已删除" in await receive()
+                    await send(208,"查看记忆")
+                    assert "空" in await receive()
+                    await send(209,"我最喜欢的饮品叫什么？仅回复名称，不知道就说不知道，不要联网。")
+                    answer=await receive(155)
+                    assert answer and value not in answer and "失败" not in answer
+                    print("PASS memory deletion",flush=True)
+                    return
                 await send(1,"/9",OWNER+1)
                 await send(2,"/9",uid=OWNER+1 if mentions else OWNER,kind="group",subtype="normal")
                 for i,who in enumerate((None,"all",BOT+2)):

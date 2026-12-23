@@ -6,7 +6,7 @@
 
 管理员通过 QQ 好友私聊直接发消息，`/9` 查看指令，`/9 new` 开新会话，`/9 ls` 查看最近会话，`/9 stop` 停止当前回答。也可以用 `/a`。保持 `owner_private_only = true`。其他好友、群临时会话和机器人自己的消息均不触发回复。好友及入群申请、通用定时主动发送也停止，插件报告仍通过私聊送达。
 
-在 `private/cirno.toml` 顶层设置 `allow_owner_group_mentions = true`，允许管理员在群里用 QQ 的 @ 功能选中机器人后提问。部署模板已开启，旧配置缺省关闭。手打昵称、仅引用消息、@ 全体成员或其他人均不触发。群聊与私聊分开保存，群内可用 `/9`、`/9 new` 和 `/9 stop`。签到和电费指令只在管理员好友私聊中执行。SnowLuma 的 `#sl` 独立响应，需在其管理页关闭状态指令。
+在 `private/cirno.toml` 顶层设置 `allow_owner_group_mentions = true`，允许管理员在群里用 QQ 的 @ 功能选中机器人后提问。部署模板已开启，旧配置缺省关闭。仅引用消息、@ 全体成员或其他人均不触发。启用[维护服务](../maintenance/README.md)后，设置群管理员可手打 `@琪露诺`，并可单独开启其他群的成员 @ 聊天。群聊与私聊分开保存，群内可用 `/9`、`/9 new` 和 `/9 stop`。签到和电费指令只在管理员好友私聊中执行。SnowLuma 的 `#sl` 独立响应，需在其管理页关闭状态指令。
 
 如需恢复仅私聊，把 `allow_owner_group_mentions` 改为 `false`，在部署目录执行 `sudo docker compose up -d --no-deps --force-recreate cirno`。保持 `owner_private_only` 开启。
 

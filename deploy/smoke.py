@@ -17,6 +17,7 @@ if "--plugins" in sys.argv:
 
 async def run():
     peers, replies = set(), asyncio.Queue()
+    lookups = []
     async def adapter(ws):
         peers.add(ws)
         try:
@@ -24,6 +25,12 @@ async def run():
                 obj = json.loads(line)
                 action, args = obj["action"], obj["params"]
                 data = {}
+                if action == "get_msg":
+                    mid = int(args["message_id"])
+                    lookups.append(mid)
+                    data = dict(message_type="group",group_id=998876 if mid != 509 else 998877,
+                                message_id=mid,sender=dict(user_id=OWNER+3,nickname="Other"),
+                                message=[dict(type="text",data=dict(text=f"测试数字是{mid}。"))])
                 if action == "get_login_info":
                     data = {"nickname": "Cirno", "user_id": BOT}
                 if action == "set_input_status" and args.get("user_id") == OWNER:
@@ -37,17 +44,17 @@ async def run():
         finally:
             peers.discard(ws)
 
-    async def send(mid, text, uid=OWNER, kind="private", subtype="friend", mention=BOT, quote=False):
+    async def send(mid, text, uid=OWNER, kind="private", subtype="friend", mention=BOT, quote=False, gid=998877):
         msg = [{"type":"text", "data":{"text": text}}]
         o = dict(time=int(time.time()), self_id=BOT, post_type="message", message_type=kind,
                  sub_type=subtype, message_id=mid, user_id=uid, raw_message=text,
                  font=0, sender=dict(user_id=uid, nickname="Tester"), message=msg)
         if kind == "group":
-            o["group_id"] = 998877
+            o["group_id"] = gid
             if mention is not None:
                 msg.insert(0, {"type":"at", "data":{"qq":str(mention)}})
             if quote:
-                msg.insert(0, {"type":"reply","data":{"id":"505"}})
+                msg.insert(0, {"type":"reply","data":{"id":str(505 if quote is True else quote)}})
         for ws in list(peers):
             await ws.send(json.dumps(o,ensure_ascii=False))
 
@@ -58,9 +65,9 @@ async def run():
         return msg if isinstance(msg,str) else "".join(
             x["data"]["text"] for x in msg if x["type"]=="text")
 
-    async def group_reply(timeout=8):
+    async def group_reply(timeout=8,gid=998877):
         action, params = await asyncio.wait_for(replies.get(), timeout)
-        assert action in ("send_group_msg","send_msg") and params.get("group_id")==998877, action
+        assert action in ("send_group_msg","send_msg") and params.get("group_id")==gid, action
         msg=params["message"]
         if isinstance(msg,str):
             return msg
@@ -91,10 +98,11 @@ access_token="dummy"
         decisions = []
         if "--dialogue" in sys.argv:
             os.environ["CIRNO_DECISION_SOCKET"] = td + "/decision.sock"
+            Path("mentions.json").write_text(json.dumps(dict(group=998877,public_mentions=True,aliases=["琪露诺","TestBot"])))
             async def decide(reader, writer):
                 key = (await reader.readline()).decode().strip()
                 decisions.append(key)
-                writer.write(b"1" if key.endswith((" 70", " 71")) else b"0")
+                writer.write(b"1" if key.endswith((" 70", " 71", " 75", " 76", " 77")) else b"0")
                 await writer.drain()
                 writer.close()
             decision_server = await asyncio.start_unix_server(decide, os.environ["CIRNO_DECISION_SOCKET"])
@@ -144,7 +152,7 @@ access_token="dummy"
                 await send(2,"/9",uid=OWNER+1 if mentions else OWNER,kind="group",subtype="normal")
                 for i,who in enumerate((None,"all",BOT+2)):
                     await send(30+i,"/9",kind="group",subtype="normal",mention=who)
-                await send(33,"@琪露诺 你好",kind="group",subtype="normal",mention=None)
+                await send(33,"别人说 @琪露诺 你好",kind="group",subtype="normal",mention=None,gid=998876)
                 await send(34,"/9",kind="group",subtype="normal",mention=None,quote=True)
                 for i,text in enumerate(("/9skdstatus","/skd","网易签到","电费","/9 电费 刷新","插件","/9 jobs")):
                     await send(40+i,text,kind="group",subtype="normal")
@@ -161,10 +169,32 @@ access_token="dummy"
                     await send(72,"请改进机器人",kind="group",subtype="normal",mention=None)
                     await send(73,"开始吧",uid=OWNER+1,kind="group",subtype="normal")
                     await send(74,"帮我修改插件",subtype="group")
-                await asyncio.sleep(1.3)
+                    await send(75,"@琪露诺 帮我改一下菜单",kind="group",subtype="normal",mention=None)
+                    await send(76,"同意",kind="group",subtype="normal",quote=True)
+                    await send(77,"＠TestBot：同意",kind="group",subtype="normal",mention=None,quote=True)
+                    await send(78,"@琪露诺 /9",uid=OWNER+1,kind="group",subtype="normal",mention=None)
+                    await send(79,"@TestBot /9",kind="group",subtype="normal",mention=None,gid=998876)
+                    await send(80,"@琪露诺酱 /9",kind="group",subtype="normal",mention=None)
+                    await send(81,"@琪露诺 /9",kind="group",subtype="normal",mention=BOT+2)
+                    await send(82,"@琪露诺 电费",kind="group",subtype="normal",mention=None)
+                    for mid, txt, at, ref, gid in [
+                        (91, "你好",BOT,501,998877), (92,"@琪露诺 你好",None,502,998877),
+                        (93,"你好",None,False,998876), (94,"@琪露诺酱 你好",None,False,998876),
+                        (95,"你好",None,503,998876), (96,"你好",BOT+2,504,998876),
+                        (97,"@TestBot 你好",None,510,998876), (98,"/维护 状态",BOT,511,998876),
+                        (99,"@琪露诺 电费",None,512,998876), (100,"@琪露诺 /9 stop",None,507,998876),
+                        (101,"/9 new",BOT,508,998876), (102,"@琪露诺 你好",None,509,998876),
+                    ]:
+                        await send(mid,txt,uid=OWNER+1,kind="group",subtype="normal",mention=at,quote=ref,gid=gid)
+                await asyncio.sleep(1.5)
                 if "--dialogue" in sys.argv:
                     assert "0 70" in decisions and "998877 71" in decisions
+                    assert all(f"998877 {n}" in decisions for n in (75,76,77))
+                    assert not any(k.endswith((" 33"," 78"," 79"," 80"," 81")) for k in decisions)
                     assert not any(k.endswith((" 72"," 73"," 74")) for k in decisions)
+                    assert sorted(lookups)==[507,508,509], lookups
+                    assert not any(k.startswith("998876 ") for k in decisions)
+                    print("PASS guest reply gate and cross-group quote rejection",flush=True)
                     print("PASS maintenance gate before chat and after owner/mention checks",flush=True)
                 assert replies.empty(), "unexpected reply to blocked event"
                 await send(5,"/9")
@@ -175,6 +205,11 @@ access_token="dummy"
                     group_help=await group_reply()
                     assert "群聊" in group_help and "电费" not in group_help and "签到" not in group_help
                     print("PASS owner group direct mention and separate help", flush=True)
+                if mentions and "--dialogue" in sys.argv:
+                    for n, label in enumerate(("@琪露诺 /9", "＠TestBot：/9", "@琪露诺\u2005/9")):
+                        await send(85+n,label,kind="group",subtype="normal",mention=None)
+                        assert "群聊" in await group_reply()
+                    print("PASS text aliases, owner and group isolation, quoted consent routing",flush=True)
                 if "--plugins" in sys.argv:
                     mid = int(time.time()) - 1000
                     await send(mid, "/skd", OWNER+1)
@@ -195,6 +230,18 @@ access_token="dummy"
                     assert image["type"]=="image" and image["data"]["file"].startswith("base64://")
                     assert len(plugin_requests) == 5
                     print("PASS private electricity dashboard",len(image["data"]["file"]))
+                if "--guest-model" in sys.argv:
+                    for n,at,prefix,answer in [(111,BOT,"","63"),(112,None,"@琪露诺 ","52")]:
+                        await send(n,prefix+"仅回答数字 "+answer,uid=OWNER+1,kind="group",
+                                   subtype="normal",mention=at,gid=998876)
+                        assert answer in await group_reply(155,998876)
+                        print("PASS real model guest standalone", "direct" if at else "text", flush=True)
+                    for ref, at, prefix in [(515,BOT,""),(516,None,"@琪露诺 ")]:
+                        await send(ref+100,prefix+"只回复这条引用里的测试数字。",uid=OWNER+1,kind="group",
+                                   subtype="normal",mention=at,quote=ref,gid=998876)
+                        actual=await group_reply(155,998876)
+                        assert str(ref) in actual, "missing quoted content"
+                        print("PASS real model guest reply", "direct" if at else "text", flush=True)
                 if "--live-model" in sys.argv:
                     await send(6,"你叫什么？只回答你的中文名字。请记住本轮测试数字是37。")
                     reply = await receive(155)

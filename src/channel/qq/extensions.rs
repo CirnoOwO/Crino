@@ -19,6 +19,28 @@ pub fn route(raw: &str) -> Option<&str> {
     }
 }
 
+/// The maintenance service exposes only the permitted group and text aliases.
+pub fn mention_policy() -> Option<Value> {
+    let path = std::path::PathBuf::from(std::env::var_os("CIRNO_DECISION_SOCKET")?)
+        .with_file_name("mentions.json");
+    let policy: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (policy.get("group")?.as_i64()? > 0).then_some(policy)
+}
+
+pub fn text_mention(policy: &Value, setup: bool, text: &str) -> Option<String> {
+    let rest = text.trim_start().strip_prefix(['@', '＠'])?;
+    policy.get("aliases")?.as_array()?.iter().find_map(|alias| {
+        let name = alias.as_str()?;
+        if name.is_empty() || (!setup && name != "琪露诺") { return None; }
+        let tail = rest.strip_prefix(name)?;
+        let separator = |c: char| c.is_whitespace() || "，,：:".contains(c);
+        if !tail.is_empty() && !tail.starts_with(separator) && !tail.starts_with('/') {
+            return None;
+        }
+        Some(tail.trim_start_matches(separator).to_owned())
+    })
+}
+
 /// The independent listener authenticates the OneBot event. This socket can
 /// only ask whether a message was claimed. It cannot submit maintenance jobs.
 pub async fn maintenance_claimed(event: &MsgEvent, text: &str) -> bool {
@@ -26,8 +48,10 @@ pub async fn maintenance_claimed(event: &MsgEvent, text: &str) -> bool {
         return false;
     };
     let text = text.trim();
+    let quote_consent = event.is_group() && text.trim_end_matches(['!', '！', '。']) == "同意";
     if text.is_empty() || text.starts_with('/') || text.chars().count() > 1800
-        || !event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "at"))
+        || !event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "at")
+            || (quote_consent && s.kind == "reply"))
     {
         return false;
     }

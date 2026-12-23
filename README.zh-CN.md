@@ -1,6 +1,6 @@
 # Cirno · 琪露诺
 
-这个版本使用 Rust 主程序直连 SnowLuma，通过 Codex CLI 回复。默认只接收管理员的 QQ 好友私聊。Docker 模板还允许管理员在群里直接 @ 琪露诺。签到和电费查询仍限管理员好友私聊。直接发消息即可聊天，`/9` 查看帮助，`/9 new` 开启新会话，`/9 stop` 中断回复。原来的 `/a` 指令也能用。
+这个版本使用 Rust 主程序直连 SnowLuma，通过 Codex CLI 回复。默认只接收管理员的 QQ 好友私聊。Docker 模板还允许管理员在群里直接 @ 琪露诺。可配置其他群的普通成员直接 @ 或引用消息再 @，支持 QQ 提及和纯文本 @琪露诺。签到和电费查询仍限管理员好友私聊。直接发消息即可聊天，`/9` 查看帮助，`/9 new` 开启新会话，`/9 stop` 中断回复。原来的 `/a` 指令也能用。
 
 [管理员维护（私聊与指定群）](maintenance/README.md) · [森空岛、网易签到和重庆大学电费指令](extensions/README.md) · [Docker 部署、验证与回退](deploy/README.md) · [完整人设](examples/SOUL.example.md) · [简短人设](examples/SOUL_LIGHT.example.md)
 

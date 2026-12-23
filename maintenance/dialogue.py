@@ -7,6 +7,7 @@ import time
 import tomllib
 
 import controller as c
+from listener import aliases
 
 TTL = 900
 SCHEMA = dict(type="object", additionalProperties=False, required=["intent","plan"], properties={
@@ -64,6 +65,14 @@ def route(state, event, notify, decide):
     result = None
     proposal = None
     cancel = False
+    if "reply_id" in event:
+        quote = event.get("quote")
+        if (not group or not local or not local["ready"] or plain != "同意" or not quote
+                or quote["plan"] != local["plan"]
+                or not local["expires"]-TTL-2 <= quote["time"] <= min(local["expires"],time.time()+5)):
+            if decide(True):
+                return "引用的不是当前待确认方案，未开始修改。可发送「维护状态」核对。"
+            return
     if text.startswith("确认部署"):
         m = re.fullmatch(r"确认部署\s*([0-9a-fA-F]{10})",plain)
         if m and same:
@@ -206,6 +215,8 @@ def start():
 
     path=c.ROOT/"route/decision.sock"
     path.parent.mkdir(exist_ok=True,mode=0o700)
+    c.save(path.with_name("mentions.json"),dict(group=decisions.group, aliases=aliases(policy),
+                                               public_mentions=policy.get("public_mentions") is True))
     path.unlink(missing_ok=True)
     server=socketserver.ThreadingUnixStreamServer(str(path),Handler)
     server.daemon_threads=True

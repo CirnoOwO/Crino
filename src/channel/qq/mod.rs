@@ -1989,13 +1989,21 @@ fn resolve_effective_incoming_text(
     incoming_text.to_string()
 }
 
-async fn fetch_quoted_message(bot: &RuntimeBot, reply_msg_id: i32) -> Option<QuotedMessage> {
+async fn fetch_quoted_message(bot: &RuntimeBot, reply_msg_id: i32, expected_group: Option<i64>) -> Option<QuotedMessage> {
     let resp = tokio::time::timeout(Duration::from_secs(4), bot.get_msg(reply_msg_id))
         .await
         .ok()?
         .ok()?;
     if resp.retcode != 0 {
         return None;
+    }
+    if let Some(gid) = expected_group {
+        if resp.data.get("message_type").and_then(Value::as_str) != Some("group")
+            || json_i64(resp.data.get("group_id")) != Some(gid)
+            || json_i64(resp.data.get("message_id")) != Some(i64::from(reply_msg_id))
+        {
+            return None;
+        }
     }
     let mut quoted = parse_quoted_from_data(&resp.data)?;
     if quoted.msg_id.is_none() {
@@ -4434,33 +4442,65 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         return;
     }
     let is_group = event.is_group();
+    let owner = ctx.cfg.is_owner(event.user_id);
+    let guest_chat = ctx.cfg.owner_private_only && !owner;
     if ctx.cfg.owner_private_only {
         let kind = event.original_json.get("message_type").and_then(Value::as_str);
         let valid = if is_group {
             ctx.cfg.allow_owner_group_mentions && kind == Some("group")
                 && event.original_json.get("post_type").and_then(Value::as_str) == Some("message")
+                && event.group_id.is_some_and(|id| id > 0)
+                && event.sub_type == "normal" && event.user_id > 0
+                && event.original_json.pointer("/sender/user_id").and_then(Value::as_i64) == Some(event.user_id)
+                && event.original_json.get("anonymous").is_none_or(Value::is_null)
         } else {
-            kind == Some("private") && event.sub_type == "friend" && event.group_id.is_none()
+            owner && kind == Some("private") && event.sub_type == "friend" && event.group_id.is_none()
         };
-        if !valid || !ctx.cfg.is_owner(event.user_id) {
+        if !valid {
             return;
         }
     }
     if ctx.cfg.is_ignored_user(event.user_id) {
-        eprintln!(
-            "[ignore] dropped message from ignored user {}",
-            event.user_id
-        );
         return;
     }
-    if !ctx.cfg.is_allowed(is_group, event.group_id, event.user_id) {
+    // Owner-only mode allows one explicit chat exception below. It never reaches maintenance.
+    if !guest_chat && !ctx.cfg.is_allowed(is_group, event.group_id, event.user_id) {
         return;
     }
 
-    let incoming = parse_incoming_segments(&event);
-    // Reject before any quote lookup, context capture, plugin RPC or conversation work.
-    if ctx.cfg.owner_private_only && is_group && !incoming.is_at_bot {
-        return;
+    let mut incoming = parse_incoming_segments(&event);
+    if ctx.cfg.owner_private_only && is_group {
+        let replies = event.message.iter().filter(|s| s.kind == "reply").count();
+        if guest_chat && (replies > 1 || (replies == 1 && incoming.reply_msg_id.is_none())) {
+            return;
+        }
+        #[cfg(not(unix))]
+        if guest_chat { return; }
+        #[cfg(unix)]
+        if guest_chat || !incoming.is_at_bot {
+            let Some(policy) = extensions::mention_policy() else { return; };
+            let setup = policy["group"].as_i64() == event.group_id;
+            if setup {
+                if !owner { return; }
+            } else if policy["public_mentions"].as_bool() != Some(true) {
+                return;
+            }
+            if !incoming.is_at_bot {
+                // QQ may insert an @ to the original author ahead of the typed bot name.
+                let prefix = if !setup && incoming.reply_msg_id.is_some() {
+                    event.message.iter().filter(|s| s.kind == "text")
+                        .filter_map(|s| s.data.get("text").and_then(Value::as_str)).collect::<String>()
+                } else {
+                    incoming.text.clone()
+                };
+                if let Some(body) = extensions::text_mention(&policy, setup, &prefix) {
+                    incoming.text = body;
+                    incoming.is_at_bot = true;
+                }
+            }
+        }
+        if !incoming.is_at_bot { return; }
+        if guest_chat && incoming.text.trim_start().starts_with("确认部署") { return; }
     }
 
     // Reserved for the independent maintenance listener, even when it is offline.
@@ -4477,7 +4517,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
 
     #[cfg(unix)]
-    if ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1
+    if owner && ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1
         && extensions::maintenance_claimed(&event, &incoming.text).await
     {
         return;
@@ -4524,6 +4564,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             return;
         }
     }
+    let quote_scope = if ctx.cfg.owner_private_only && is_group { event.group_id } else { None };
     let mut quoted = if let Some(reply_id) = incoming.reply_msg_id {
         tokio::select! {
             biased;
@@ -4531,11 +4572,12 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 eprintln!("[recall] silently interrupted during quote fetch: {recall_key:?}");
                 return;
             }
-            q = fetch_quoted_message(&bot, reply_id) => q,
+            q = fetch_quoted_message(&bot, reply_id, quote_scope) => q,
         }
     } else {
         None
     };
+    if guest_chat && incoming.reply_msg_id.is_some() && quoted.is_none() { return; }
     let is_reply_to_bot = quoted
         .as_ref()
         .and_then(|q| q.sender_id)
@@ -4559,6 +4601,10 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     );
 
     if ctx.cfg.owner_private_only && is_group {
+        // Guests can ask questions only, never manage sessions or plugins.
+        if guest_chat && !matches!(parsed_cmd.as_ref(), Some(Command::Ask(_))) {
+            return;
+        }
         // Keep management commands and private plugin shortcuts out of groups.
         match parsed_cmd.as_ref() {
             Some(Command::Help) => {
@@ -4691,7 +4737,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                         eprintln!("[recall] silently interrupted during nested quote fetch: {recall_key:?}");
                         return;
                     }
-                    q = fetch_quoted_message(&bot, parent_id) => q,
+                    q = fetch_quoted_message(&bot, parent_id, quote_scope) => q,
                 };
                 let Some(parent_q) = parent else {
                     break;

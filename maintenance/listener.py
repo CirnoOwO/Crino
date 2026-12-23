@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import secrets
 import sys
 import time
 import tomllib
@@ -16,7 +17,26 @@ def allowed_group(path):
     return None
 
 
-def request(event, owner, bot, now, group=None, natural=False):
+def aliases(policy):
+    names = {"琪露诺"}
+    extra = policy.get("text_aliases", [])
+    if isinstance(extra, list):
+        names.update(s for s in extra if isinstance(s, str) and 1 <= len(s) <= 40
+                     and s == s.strip() and not any(x in s for x in ("@", "＠", "\n", "\r")))
+    return sorted(names, key=len, reverse=True)
+
+
+def strip_mention(text, names):
+    if text.startswith(("@", "＠")):
+        for name in names:
+            if text[1:].startswith(name):
+                rest = text[1+len(name):]
+                if not rest or rest[0].isspace() or rest[0] in "，,：:/":
+                    return rest.lstrip().lstrip("，,：:").lstrip()
+    return None
+
+
+def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺",)):
     if (event.get("post_type") != "message"
             or event.get("self_id") != bot or event.get("user_id") != owner or owner == bot
             or event.get("sender", {}).get("user_id") != owner
@@ -27,22 +47,39 @@ def request(event, owner, bot, now, group=None, natural=False):
     if not isinstance(parts, list) or not parts:
         return
     kind = event.get("message_type")
+    quote = None
     if kind == "group":
         if (not group or type(event.get("group_id")) is not int or event["group_id"] != group
                 or event.get("sub_type") != "normal" or event.get("anonymous") is not None):
             return
         ats = [s for s in parts if s.get("type") == "at"]
-        if len(ats) != 1 or str(ats[0].get("data", {}).get("qq")) != str(bot):
+        if ats and (len(ats) != 1 or str(ats[0].get("data", {}).get("qq")) != str(bot)):
             return
-        parts = [s for s in parts if s.get("type") != "at"]
+        replies = [s for s in parts if s.get("type") == "reply"]
+        if replies:
+            if len(replies) != 1 or not natural:
+                return
+            try:
+                quote = int(replies[0]["data"]["id"])
+            except (ValueError, TypeError, KeyError):
+                return
+        parts = [s for s in parts if s.get("type") not in ("at", "reply")]
     elif kind != "private" or event.get("sub_type") != "friend" or event.get("group_id") is not None:
         return
     if any(x.get("type") != "text" for x in parts):
         return
     text = "".join(x["data"]["text"] for x in parts).strip()
+    if kind == "group" and not ats:
+        text = strip_mention(text, names)
+        if not text:
+            return
+    if quote is not None and text.rstrip("!！。") != "同意":
+        return
     explicit = text == "/维护" or text.startswith("/维护 ")
     if (explicit or natural and text and not text.startswith("/")) and len(text) <= 1800:
         req = {"id": event["message_id"], "text": text}
+        if quote is not None:
+            req["reply_id"] = quote
         if not explicit:
             req["natural"] = True
         if kind == "group":
@@ -50,7 +87,25 @@ def request(event, owner, bot, now, group=None, natural=False):
         return req
 
 
-async def serve(ws, owner, stream, group=None):
+def checked_quote(data, req, bot):
+    """Get only a verified plan and timestamp. Never classify quoted messages."""
+    if (not isinstance(data,dict) or data.get("message_type") != "group"
+            or data.get("group_id") != req.get("group_id")
+            or data.get("sender",{}).get("user_id") != bot
+            or str(data.get("message_id")) != str(req["reply_id"])
+            or type(data.get("time")) is not int):
+        return None
+    parts = data.get("message")
+    if not isinstance(parts,list) or not all(s.get("type")=="text" for s in parts):
+        return None
+    text = "".join(s["data"]["text"] for s in parts)
+    prefix = "我打算这样改：\n"
+    plan, separator, _ = text.removeprefix(prefix).partition("\n回复「同意」")
+    if text.startswith(prefix) and separator and 0 < len(plan) <= 520:
+        return {"time":data["time"], "plan":plan}
+
+
+async def serve(ws, owner, stream, group=None, names=("琪露诺",)):
     await ws.send(json.dumps(dict(action="get_login_info", params={}, echo="maint-login")))
     async with asyncio.timeout(12):
         while True:
@@ -76,6 +131,7 @@ async def serve(ws, owner, stream, group=None):
                 await ws.send(json.dumps(dict(action=action, params=params, echo="maint-reply")))
         await ws.close()
 
+    lookups = {}
     task = asyncio.create_task(outgoing())
     try:
         async for line in ws:
@@ -83,7 +139,19 @@ async def serve(ws, owner, stream, group=None):
                 event = json.loads(line)
                 if event.get("echo") == "maint-reply" and event.get("retcode") != 0:
                     print('{"undelivered":true}', flush=True)
-                req = request(event, owner, bot, time.time(), group, os.getenv("CIRNO_NATURAL")=="1")
+                now = time.time()
+                lookups = {tag:item for tag,item in lookups.items() if item[0] >= now}
+                tag = event.get("echo")
+                if isinstance(tag,str) and tag in lookups:
+                    _, req = lookups.pop(tag)
+                    req["quote"] = checked_quote(event.get("data"),req,bot) if event.get("retcode")==0 else None
+                else:
+                    req = request(event, owner, bot, now, group, os.getenv("CIRNO_NATURAL")=="1", names)
+                    if req and "reply_id" in req:
+                        tag = "plan-" + secrets.token_hex(12)
+                        lookups[tag] = (now+5,req)
+                        await ws.send(json.dumps(dict(action="get_msg",params=dict(message_id=req["reply_id"]),echo=tag)))
+                        continue
                 if req:
                     print(json.dumps(req, ensure_ascii=False), flush=True)
             except (KeyError, TypeError, ValueError, AttributeError):
@@ -103,7 +171,9 @@ async def main():
     await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stream), sys.stdin)
     async with websockets.connect("ws://127.0.0.1:3001/", extra_headers=headers,
                                   max_size=16*1024*1024, open_timeout=8, close_timeout=2) as ws:
-        await serve(ws, owner, stream, allowed_group(Path("/maintenance.toml")))
+        path = Path("/maintenance.toml")
+        policy = tomllib.loads(path.read_text()) if path.is_file() else {}
+        await serve(ws, owner, stream, allowed_group(path), aliases(policy))
 
 
 if __name__ == "__main__":

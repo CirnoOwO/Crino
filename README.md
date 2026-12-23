@@ -1,6 +1,6 @@
 # Cirno
 
-This fork connects the Rust bot directly to SnowLuma using OneBot v11 and runs Codex CLI via its app server. The QQ configuration accepts owner friend messages only by default. The Docker template also enables direct group @mentions from owners. Check-ins and electricity queries stay in private chats. Chat directly, use `/9` for help, `/9 new` for a fresh thread or `/9 stop` to interrupt a turn. The original `/a` prefix remains available.
+This fork connects the Rust bot directly to SnowLuma using OneBot v11 and runs Codex CLI via its app server. The QQ configuration accepts owner friend messages only by default. The Docker template also enables direct group @mentions from owners. Optionally allow direct or quoted mentions from members outside the designated maintenance group. Check-ins and electricity queries stay in private chats. Chat directly, use `/9` for help, `/9 new` for a fresh thread or `/9 stop` to interrupt a turn. The original `/a` prefix remains available.
 
 [Owner-only maintenance (Chinese)](maintenance/README.md) | [Deployment and rollback (Chinese)](deploy/README.md) · [Cirno persona](examples/SOUL.example.md)
 

@@ -34,7 +34,7 @@ class Maintenance(unittest.TestCase):
                         e|dict(user_id=33,sender=dict(user_id=33)), e|dict(sender=dict(user_id=44)),
                         e|dict(anonymous={"name":"x"}), e|dict(sub_type="notice"),
                         e|dict(post_type="message_sent"), e|dict(message=e["message"][1:]),
-                        e|dict(message=[dict(type="text",data=dict(text="@琪露诺 /维护"))]),
+                        e|dict(message=[dict(type="text",data=dict(text="提到 @琪露诺 /维护"))]),
                         e|dict(message=e["message"] + [dict(type="at",data=dict(qq="44"))]),
                         e|dict(message=[dict(type="reply")] + e["message"])]:
             self.assertIsNone(listener.request(invalid,11,22,105,55))

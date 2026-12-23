@@ -58,6 +58,49 @@ class Dialogue(unittest.TestCase):
         self.assertIsNone(listener.request(e,11,22,105,55))
         self.assertTrue(listener.request(e,11,22,105,55,True)["natural"])
 
+    def test_text_mentions(self):
+        names=listener.aliases(dict(text_aliases=["TestBot"]))
+        def parse(text, **values):
+            e=group_message()|dict(message=[dict(type="text",data=dict(text=text))])|values
+            return listener.request(e,11,22,105,55,True,names)
+        for prefix in ("@琪露诺 ", "  ＠琪露诺：", "@TestBot，", "@琪露诺\u2005"):
+            self.assertEqual(parse(prefix+"维护状态")["text"],"维护状态")
+            self.assertEqual(parse(prefix+"/维护")["text"],"/维护")
+        for txt in ("@琪露诺酱 同意","@全体成员 同意","转发 @琪露诺 同意","同意","@琪露诺"):
+            self.assertIsNone(parse(txt))
+        self.assertIsNone(parse("@琪露诺 同意",group_id=88))
+        self.assertIsNone(parse("@琪露诺 同意",user_id=44,sender=dict(user_id=44,role="admin")))
+        self.assertIsNone(parse("@琪露诺 同意",sender=dict(user_id=44)))
+        self.assertIsNone(listener.request(group_message("@琪露诺 同意",44),11,22,105,55,True,names))
+
+    def test_quote_only_current_proposal(self):
+        self.send("给电费插件加个趋势图")
+        state=c.read(c.STATE)
+        plan=state["draft"]["plan"]
+        ref=dict(type="reply", data=dict(id="123"))
+        e=group_message("同意")
+        e["message"].insert(0,ref)
+        req=listener.request(e,11,22,105,55,True)
+        e["message"]=[ref,dict(type="text",data=dict(text="@琪露诺 同意"))]
+        self.assertEqual(listener.request(e,11,22,105,55,True),req)
+        for unsafe in ("@琪露诺 确认部署 123","@琪露诺 /维护 修改 测试","同意","@琪露诺 取消"):
+            e["message"]=[ref,dict(type="text",data=dict(text=unsafe))]
+            self.assertIsNone(listener.request(e,11,22,105,55,True))
+        data=dict(message_type="group",group_id=55,message_id=123,time=int(time.time()),
+                  sender=dict(user_id=22),message=[dict(type="text",data=dict(text=self.replies[-1]))])
+        quote=listener.checked_quote(data,req,22)
+        self.assertEqual(quote["plan"],plan)
+        for change in [dict(group_id=44),dict(sender=dict(user_id=33)),dict(message_id=124),dict(message=[])]:
+            self.assertIsNone(listener.checked_quote(data|change,req,22))
+        for i,bad in enumerate([None,quote|dict(time=1),quote|dict(plan="其他方案")],10):
+            event=req|dict(id=i,quote=bad)
+            daemon.execute(event,self.replies.append,self.router.begin(event))
+            self.generate.assert_not_called()
+        good=req|dict(id=20,quote=quote)
+        daemon.execute(good,self.replies.append,self.router.begin(good))
+        self.generate.assert_called_once()
+        self.deploy.assert_not_called()
+
     def test_two_confirmations(self):
         self.assertTrue(self.send("帮我给电费插件加个趋势图"))
         self.generate.assert_not_called()

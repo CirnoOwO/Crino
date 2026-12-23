@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -34,6 +35,12 @@ def strip_mention(text, names):
                 if not rest or rest[0].isspace() or rest[0] in "，,：:/":
                     return rest.lstrip().lstrip("，,：:").lstrip()
     return None
+
+
+def consent_note(text):
+    """Only an explicit, delimited 同意 can carry an owner note."""
+    match = re.fullmatch(r"同意(?:[\s，,。！!：:；;、]+(.*))?", text.strip(), re.S)
+    return (match[1] or "").strip() if match else None
 
 
 def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺",)):
@@ -73,7 +80,7 @@ def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺
         text = strip_mention(text, names)
         if not text:
             return
-    if quote is not None and text.rstrip("!！。") != "同意":
+    if quote is not None and consent_note(text) is None:
         return
     explicit = text == "/维护" or text.startswith("/维护 ")
     if (explicit or natural and text and not text.startswith("/")) and len(text) <= 1800:

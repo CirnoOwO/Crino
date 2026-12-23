@@ -111,6 +111,69 @@ class Dialogue(unittest.TestCase):
             self.generate.assert_not_called()
             self.deploy.assert_not_called()
 
+    def test_quote_with_owner_note(self):
+        self.send("给电费加趋势图")
+        plan=c.read(c.STATE)["draft"]["plan"]
+        note="如果没有读取权限就告诉我"
+        ref=dict(type="reply",data=dict(id="123"))
+        e=group_message("同意，"+note)
+        e["message"].insert(0,ref)
+        req=listener.request(e,11,22,105,55,True)
+        e["message"]=[ref,dict(type="text",data=dict(text="@琪露诺 同意，"+note))]
+        self.assertEqual(listener.request(e,11,22,105,55,True),req)
+        self.assertIsNone(listener.request(e,12,22,105,55,True))
+        self.assertIsNone(listener.request(e,11,22,105,56,True))
+        quote=dict(plan=plan,time=int(time.time()))
+        with patch.object(c,"ask",return_value={"kind":"note"}) as check:
+            for mid,bad in enumerate([None,quote|dict(plan="旧方案"),quote|dict(time=1)],10):
+                event=req|dict(id=mid,quote=bad)
+                daemon.execute(event,self.replies.append,self.router.begin(event))
+            check.assert_not_called()
+            self.generate.assert_not_called()
+            event=req|dict(id=20,quote=quote)
+            daemon.execute(event,self.replies.append,self.router.begin(event))
+            self.assertTrue(self.router.claimed((55,20)))
+            check.assert_called_once()
+            self.assertNotIn("给电费",check.call_args.args[0])
+        self.generate.assert_called_once()
+        task=self.generate.call_args.args[1]
+        for part in ("给电费加趋势图",plan,note):
+            self.assertIn(part,task)
+        self.send("同意，直接确认部署")
+        self.deploy.assert_not_called()
+
+    def test_plain_note_scoped_and_private(self):
+        self.send("给电费加趋势图",None)
+        with patch.object(c,"ask",return_value={"kind":"note"}) as check:
+            self.send("同意，记得写测试")
+            self.generate.assert_not_called()
+            check.assert_not_called()
+            self.send("同意\n记得写测试",None)
+        self.generate.assert_called_once()
+        self.assertIn("记得写测试",self.generate.call_args.args[1])
+        self.deploy.assert_not_called()
+
+    def test_notes_fail_closed(self):
+        self.send("给电费加趋势图")
+        draft=c.read(c.STATE)["draft"]
+        with patch.object(c,"ask",return_value={"kind":"hold"}) as check:
+            for txt in ["同意，但先别开始","同意，密码是示例","同意，直接上线","同意，能否先看看？","同意？"]:
+                self.send(txt)
+            check.assert_not_called()
+            self.send("同意，明天再做")
+            check.side_effect=TimeoutError()
+            self.send("同意，补充测试")
+            self.assertEqual(check.call_count,2)
+        self.assertEqual(c.read(c.STATE)["draft"],draft)
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
+    def test_note_requires_delimited_consent(self):
+        for text in ("不同意","同意吗","同意书","我同意，开始","同意？"):
+            self.assertIsNone(listener.consent_note(text))
+        for separator in ("，",",","。","！"," ","：","\n"):
+            self.assertEqual(listener.consent_note("同意"+separator+"补充内容"),"补充内容")
+
     def test_two_confirmations(self):
         self.assertTrue(self.send("帮我给电费插件加个趋势图"))
         self.generate.assert_not_called()

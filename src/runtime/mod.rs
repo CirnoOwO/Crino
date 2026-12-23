@@ -14,6 +14,13 @@ pub mod router;
 use crate::core::config::AppConfig;
 pub(crate) use common::{http_client::build_http_client, is_cancelled, wait_cancelled};
 use endpoint::{agy, claude_acp, codex_app_server, llm_http};
+pub(crate) use endpoint::codex_app_server::qq_quota::notice as qq_quota_notice;
+
+// Scope the authenticated QQ sender to the individual inference future. This
+// must remain independent of tool privileges and shared conversation storage.
+tokio::task_local! {
+    pub(crate) static QQ_QUOTA_ACCOUNT: Option<i64>;
+}
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;

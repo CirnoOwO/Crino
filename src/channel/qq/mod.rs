@@ -5889,6 +5889,49 @@ async fn enqueue_and_run_queued(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn quota_account_for_group(
+    cfg: &AppConfig,
+    sender: i64,
+    group: Option<i64>,
+    management_group: Option<i64>,
+) -> Option<i64> {
+    let gid = group?;
+    (gid > 0 && sender > 0 && Some(gid) != management_group && !cfg.has_full_access(sender))
+        .then_some(sender)
+}
+
+fn qq_quota_account(cfg: &AppConfig, event: &MsgEvent) -> Option<i64> {
+    if !event.is_group() || cfg.has_full_access(event.user_id) {
+        return None;
+    }
+    // The existing message gate already excludes guests from the management
+    // group in owner-private mode. Preserve the same exemption in normal mode.
+    #[cfg(unix)]
+    let management_group = extensions::mention_policy().and_then(|p| p["group"].as_i64());
+    #[cfg(not(unix))]
+    let management_group = None;
+    quota_account_for_group(cfg, event.user_id, event.group_id, management_group)
+}
+
+#[cfg(test)]
+#[test]
+fn qq_quota_uses_authenticated_sender_across_groups_and_exempts_admins() {
+    let mut cfg = crate::core::config::test_app_config();
+    cfg.owner_private_only = true;
+    cfg.owner_qq.clear();
+    cfg.full_access_qq.clear();
+    cfg.owner_qq.insert(11);
+    cfg.full_access_qq.insert(12);
+    assert_eq!(quota_account_for_group(&cfg, 21, Some(101), Some(100)), Some(21));
+    assert_eq!(quota_account_for_group(&cfg, 21, Some(102), Some(100)), Some(21));
+    assert_eq!(quota_account_for_group(&cfg, 22, Some(102), Some(100)), Some(22));
+    assert_eq!(quota_account_for_group(&cfg, 11, Some(101), Some(100)), None);
+    assert_eq!(quota_account_for_group(&cfg, 12, Some(101), Some(100)), None);
+    assert_eq!(quota_account_for_group(&cfg, 11, None, Some(100)), None);
+    assert_eq!(quota_account_for_group(&cfg, 21, None, Some(100)), None);
+    assert_eq!(quota_account_for_group(&cfg, 21, Some(100), Some(100)), None);
+}
+
 async fn dispatch_coalesced_batch(
     ctx: Arc<AppCtx>,
     bot: Arc<RuntimeBot>,
@@ -6131,7 +6174,10 @@ async fn dispatch_coalesced_batch(
                 None => RaceOutcome::Recalled,
             }
         }
-        res = ctx.router.decide(&ctx.cfg, &router_input, router_cancel_rx) => {
+        res = crate::runtime::QQ_QUOTA_ACCOUNT.scope(
+            qq_quota_account(&ctx.cfg, &event),
+            ctx.router.decide(&ctx.cfg, &router_input, router_cancel_rx),
+        ) => {
             RaceOutcome::RouterFinished(res)
         }
     };
@@ -6191,6 +6237,12 @@ async fn dispatch_coalesced_batch(
             drop(recall_guards);
         }
         RaceOutcome::RouterFinished(Err(AgentError::Failed(err))) => {
+            if let Some(message) = crate::runtime::qq_quota_notice(&err) {
+                if !is_cancelled(&cancel_rx) {
+                    send_reply(&event, message);
+                }
+                return;
+            }
             eprintln!("[router] decision failed for {chat_key}, falling back to queue: {err}");
             enqueue_and_run_queued(
                 ctx,
@@ -7256,25 +7308,27 @@ async fn run_ask_core(
         .collect();
     let media_dir = media_guard.as_ref().map(|g| g.path());
     let progress_file = progress_guard.as_ref().map(|g| g.path());
-    let ask_res = ctx
-        .runner
-        .ask(
-            AgentRequest {
-                is_owner: full_access,
-                shared_group: event.is_group(),
-                prompt: &model_prompt,
-                conversation_id: active_uuid.as_deref(),
-                model: model.as_deref(),
-                last_soul_hash: last_soul_hash.as_deref(),
-                turns_since_soul,
-                last_compaction_step,
-                media_dir,
-                guest_scope,
-                repo_ids: &repo_ids,
-                progress_file,
-                stream_tx: None,
-            },
-            cancel_rx.clone(),
+    let ask_res = crate::runtime::QQ_QUOTA_ACCOUNT
+        .scope(
+            qq_quota_account(&ctx.cfg, &event),
+            ctx.runner.ask(
+                AgentRequest {
+                    is_owner: full_access,
+                    shared_group: event.is_group(),
+                    prompt: &model_prompt,
+                    conversation_id: active_uuid.as_deref(),
+                    model: model.as_deref(),
+                    last_soul_hash: last_soul_hash.as_deref(),
+                    turns_since_soul,
+                    last_compaction_step,
+                    media_dir,
+                    guest_scope,
+                    repo_ids: &repo_ids,
+                    progress_file,
+                    stream_tx: None,
+                },
+                cancel_rx.clone(),
+            ),
         )
         .await;
 
@@ -7453,7 +7507,9 @@ async fn run_ask_core(
                 eprintln!("[cancel] suppressed error reply after cancel for {chat_key} ({recall_key:?})");
                 return;
             }
-            if ctx.cfg.owner_private_only && event.is_group() {
+            if let Some(message) = crate::runtime::qq_quota_notice(&err) {
+                send_reply(&event, message);
+            } else if ctx.cfg.owner_private_only && event.is_group() {
                 send_reply(&event, "这次没能完成回复，请稍后再试。");
             } else {
                 send_reply(&event, &err);

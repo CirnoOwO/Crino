@@ -303,8 +303,28 @@ def switch(compose, services):
 def recover():
     journal = read(JOURNAL)
     switch(journal["compose"], journal["services"])
-    save(STATE, dict(active=journal["active"], seen=journal["seen"], status="部署未完成，已自动回滚并通过健康检查"))
+    save(STATE, dict(active=journal["active"], seen=journal["seen"],
+                     publication=journal.get("publication"), status="部署未完成，已自动回滚并通过健康检查"))
     JOURNAL.unlink()
+
+
+def publish_active():
+    """Publishing failures never roll back a healthy deployment or disclose raw errors."""
+    import publisher
+    state = read(STATE)
+    ticket = state.get("publication")
+    require(ticket and not JOURNAL.exists() and not state.get("pending"), "当前没有可同步的已部署版本")
+    if ticket.get("done"):
+        return ticket["message"]
+    try:
+        commit = publisher.publish(state)
+        ticket.update(done=True, message="GitHub main 已同步 " + commit)
+    except publisher.Blocked as exc:
+        ticket["message"] = "GitHub 同步未确认。" + str(exc)
+    except Exception:
+        ticket["message"] = "GitHub 同步未确认，请检查发布服务或稍后重试。"
+    save(STATE, state)
+    return ticket["message"]
 
 
 def deploy(state):
@@ -318,14 +338,20 @@ def deploy(state):
     previous = COMPOSE.read_text()
     new = render(previous, pending)
     services = (["plugins"] if pending["plugin"] else []) + (["cirno"] if pending["rust"] else [])
-    save(JOURNAL, dict(compose=previous, services=services, active=state["active"], seen=state["seen"]))
+    save(JOURNAL, dict(compose=previous, services=services, active=state["active"], seen=state["seen"], publication=state.get("publication")))
     try:
         switch(new, services)
         require(inspect("cirno", "{{.Image}}") == pending["image_id"], "镜像核验失败")
-        save(STATE, dict(active=pending["id"], seen=state["seen"], status="部署成功，健康检查通过，版本 "+pending["id"]))
+        save(STATE, dict(active=pending["id"], seen=state["seen"],
+                         publication=dict(version=pending["id"], hash=pending["hash"], done=False,
+                                          message="GitHub 等待同步"),
+                         status="部署成功，健康检查通过，版本 "+pending["id"]))
         JOURNAL.unlink()
     except Exception:
         recover()
+        return
+    # Journal removal commits the deployment. No publication path before this point.
+    publish_active()
 
 
 HELP = """琪露诺 · 管理员维护
@@ -334,6 +360,7 @@ HELP = """琪露诺 · 管理员维护
 /维护 差异 1
 /维护 确认 一次性确认码
 /维护 取消
+/维护 同步（重试最近已部署版本的 GitHub 同步）
 一次一个任务，确认有效期 30 分钟。请直接发纯文字，不要引用消息、填写口令或粘贴凭据。"""
 
 
@@ -361,15 +388,25 @@ def prepare(state, task, notify, *, group=None):
     return describe(state)
 
 
+def deployment_status(state):
+    publication = state.get("publication")
+    text = state["status"]
+    if publication:
+        text += "\n" + publication["message"]
+        if not publication["done"]:
+            text += "\n可发送 /维护 同步 重试。"
+    return text
+
+
 def describe(state):
     if "pending" not in state:
-        return state["status"] + "\n当前版本 " + state["active"]
+        return deployment_status(state) + "\n当前版本 " + state["active"]
     p = state["pending"]
     tests = ("Rust 测试及构建、" if p["rust"] else "") + "插件测试、模拟 QQ 权限检查"
     return (f"候选 {p['id']} · {tests}通过\nCodex 摘要\n{p['summary']}\n"
             + "修改文件 " + "、".join(p["changed"])[:500]
             + f"\n共 {(len(p['diff'])+1099)//1100} 页，发送 /维护 差异 1 查看。"
-            + f"\n确认剩余 {max(0,int((p['expires']-time.time()+59)//60))} 分钟。核对后单独发送\n/维护 确认 {p['code']}")
+            + f"\n部署成功后将自动尝试同步 GitHub，请核对差异和隐私。确认剩余 {max(0,int((p['expires']-time.time()+59)//60))} 分钟，单独发送\n/维护 确认 {p['code']}")
 
 
 def command(state, text, notify, *, group=None):
@@ -383,6 +420,9 @@ def command(state, text, notify, *, group=None):
         return "其他会话有待确认任务，请在原会话中处理。"
     if text == "/维护 状态":
         return describe(state)
+    if text == "/维护 同步":
+        require(not pending, "请先处理待确认的版本")
+        return publish_active()
     if text == "/维护 取消":
         require(pending, "没有待确认的候选版本")
         state.pop("pending")
@@ -399,10 +439,10 @@ def command(state, text, notify, *, group=None):
     if text.startswith("/维护 确认"):
         require(pending and text == "/维护 确认 " + pending["code"], "确认码无效或已失效，未部署")
         # Consume before touching any service. Restart never retries a confirmation.
-        save(STATE, dict(active=state["active"], seen=state["seen"], status="确认已消费，等待部署结果"))
+        save(STATE, dict(active=state["active"], seen=state["seen"], publication=state.get("publication"), status="确认已消费，等待部署结果"))
         notify("已确认 " + pending["id"] + "，开始部署和健康检查。")
         deploy(state)
-        return read(STATE)["status"]
+        return deployment_status(read(STATE))
     if text.startswith("/维护 修改 "):
         require(not pending, "已有待确认的候选，请先确认或取消")
         task = text[7:].strip()

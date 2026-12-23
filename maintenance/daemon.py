@@ -8,7 +8,7 @@ import threading
 import time
 
 from controller import (APP, BASE, DOCKER, HERE, JOURNAL, ROOT, SAFE, STATE, Failure,
-                        command, production, read, recover, run, save)
+                        command, production, publish_active, read, recover, run, save)
 
 
 def execute(event, reply):
@@ -96,6 +96,9 @@ def main():
         if state["status"] in ("正在生成修改", "确认已消费，等待部署结果"):
             state["status"] = "上次任务已中断，请重新提交"
             save(STATE, state)
+        ticket = state.get("publication")
+        if ticket and not ticket["done"] and not state.get("pending") and ticket["message"] == "GitHub 等待同步":
+            publish_active()
         running = [pool.submit(lambda: None)]
         while True:
             try:

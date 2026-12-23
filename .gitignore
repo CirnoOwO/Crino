@@ -70,3 +70,6 @@ maintenance.toml
 /maintenance/target/
 /maintenance/rollback.json
 /maintenance/before-group-*/
+/maintenance/publish/
+/maintenance/before-publish-*/
+publish-deny.txt

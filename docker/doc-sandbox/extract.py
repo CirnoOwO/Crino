@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated in-container document validator & text extractor for madoka-doc-sandbox.
+"""Isolated in-container document validator & text extractor for cirno-doc-sandbox.
 
 Reads untrusted bytes ONLY from STDIN (zero host filesystem mounts, --network=none,
 --read-only, --cap-drop=ALL, uid 65534) and emits a structured JSON result on STDOUT.

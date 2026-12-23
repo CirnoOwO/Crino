@@ -1,11 +1,11 @@
 # Kovi Plugin Access Control Template
 # Copy to `./kovi.plugin.toml` (gitignored) if you want Kovi-level filtering.
 
-[madoka]
+[cirno]
 enable_on_startup = true
 access_control = false
 list_mode = "WhiteList"
 
-[madoka.access_list]
+[cirno.access_list]
 friends = []
 groups = []

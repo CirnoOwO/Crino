@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
-/// Supported model/agent runtime backends selectable via `model_backend` in `madoka.toml`.
+/// Supported model/agent runtime backends selectable via `model_backend` in `cirno.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeBackend {
     /// Antigravity CLI (`agy`) over stream-json (legacy config name: `agy_acp`).
@@ -174,7 +174,7 @@ impl AgentRequest<'_> {
 
 pub type AgentFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AgentError>> + Send + 'a>>;
 
-/// Backend-agnostic contract for plugging different LLM/Agent runtimes into Madoka.
+/// Backend-agnostic contract for plugging different LLM/Agent runtimes into Cirno.
 pub trait AgentRuntime: Send + Sync {
     fn backend_kind(&self) -> RuntimeBackend;
 

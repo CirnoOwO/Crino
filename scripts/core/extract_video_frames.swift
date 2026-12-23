@@ -198,7 +198,7 @@ func extractAudioTrack(
 
 let args = CommandLine.arguments
 if args.count < 3 {
-    fail("Usage: madoka-video-frames <input_video> <output_png> [max_frames] [--audio-out <path.m4a>] [--max-audio-secs <secs>] [--max-audio-bytes <bytes>]")
+    fail("Usage: cirno-video-frames <input_video> <output_png> [max_frames] [--audio-out <path.m4a>] [--max-audio-secs <secs>] [--max-audio-bytes <bytes>]")
 }
 
 let inputPath = args[1]

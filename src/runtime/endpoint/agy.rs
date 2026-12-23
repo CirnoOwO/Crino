@@ -96,7 +96,7 @@ impl AgyRunner {
         {
             cmd.env("AGY_CLI_AUTO_COMPACT_OVERRIDE", threshold.trim());
         }
-        // Prevent agy from switching to file-based token storage if madoka was launched via SSH.
+        // Prevent agy from switching to file-based token storage if cirno was launched via SSH.
         cmd.env_remove("SSH_CONNECTION");
         cmd.env_remove("SSH_CLIENT");
         cmd.env_remove("SSH_TTY");
@@ -429,27 +429,27 @@ impl AgyRunner {
             };
             if !synced_skills.is_empty() {
                 tools.guest_skills_dir = Some(staging_dir.clone());
-                cmd.env("MADOKA_GUEST_SKILLS_DIR", &staging_dir);
+                cmd.env("CIRNO_GUEST_SKILLS_DIR", &staging_dir);
             } else {
-                cmd.env_remove("MADOKA_GUEST_SKILLS_DIR");
+                cmd.env_remove("CIRNO_GUEST_SKILLS_DIR");
             }
             cmd.env(
-                "MADOKA_GUEST_IMAGE_COOLDOWN_SECS",
+                "CIRNO_GUEST_IMAGE_COOLDOWN_SECS",
                 self.cfg.guest_image_gen_cooldown_secs().to_string(),
             );
             cmd.env(
-                "MADOKA_GUEST_IMAGE_RATE_FILE",
+                "CIRNO_GUEST_IMAGE_RATE_FILE",
                 self.cfg.guest_image_rate_limit_path(),
             );
             let turn_start_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            cmd.env("MADOKA_GUEST_TURN_START", turn_start_secs.to_string());
+            cmd.env("CIRNO_GUEST_TURN_START", turn_start_secs.to_string());
             if let Some(guest_brain) = self.cfg.guest_brain_dir() {
-                cmd.env("MADOKA_GUEST_BRAIN_DIR", guest_brain);
+                cmd.env("CIRNO_GUEST_BRAIN_DIR", guest_brain);
             } else {
-                cmd.env_remove("MADOKA_GUEST_BRAIN_DIR");
+                cmd.env_remove("CIRNO_GUEST_BRAIN_DIR");
             }
             if let Some(dir) = media_dir {
                 cmd.arg("--settings").arg(build_guest_scoped_settings(

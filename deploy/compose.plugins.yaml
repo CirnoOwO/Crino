@@ -1,0 +1,77 @@
+name: cirno
+services:
+  cirno:
+    image: local/cirno:0.2-addons
+    container_name: cirno
+    network_mode: container:snowluma
+    restart: unless-stopped
+    init: true
+    read_only: true
+    environment:
+      RUST_LOG: error
+      CIRNO_PLUGIN_SOCKET: /ipc/plugins.sock
+    healthcheck:
+      test: ["CMD", "python3", "/app/health.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m,mode=1777
+    volumes:
+      - ./private/codex:/home/node/.codex
+      - ./private/cirno.toml:/app/cirno.toml:ro
+      - ./private/kovi.conf.toml:/app/kovi.conf.toml:ro
+      - ./private/persona:/app/persona:ro
+      - ./data:/app/data
+      - ./addons/ipc:/ipc:ro
+      - ./health.py:/app/health.py:ro
+      - ./probe.py:/app/probe.py:ro
+    mem_limit: 1536m
+    cpus: 1.5
+    pids_limit: 160
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "3"
+  plugins:
+    image: ${CIRNO_PLUGIN_IMAGE:-local/cirno-plugins:runtime}
+    container_name: cirno-plugins
+    entrypoint: ["python3", "-B", "-u", "/runtime/server.py"]
+    command: []
+    working_dir: /runtime
+    user: "1000:1000"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      HOME: /tmp
+      TZ: Asia/Shanghai
+      PYTHONPATH: /runtime:/plugins
+    volumes:
+      - ./addons/runtime:/runtime:ro
+      - ./addons/code:/plugins:ro
+      - ./addons/settings:/settings:ro
+      - ./addons/data:/state
+      - ./addons/ipc:/ipc
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m,mode=1777
+    shm_size: 256m
+    mem_limit: 1g
+    cpus: 1.25
+    pids_limit: 180
+    healthcheck:
+      test: ["CMD", "python3", "-B", "/runtime/health.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      options:
+        max-size: "3m"
+        max-file: "2"

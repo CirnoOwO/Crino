@@ -11,7 +11,7 @@ use crate::core::config::AppConfig;
 use std::future::Future;
 use std::pin::Pin;
 
-/// Supported IM channel backends selectable via `channel_backend` in `madoka.toml`.
+/// Supported IM channel backends selectable via `channel_backend` in `cirno.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelKind {
     /// QQ over OneBot v11 WebSocket (Kovi + SnowLuma / NapCat / Lagrange).

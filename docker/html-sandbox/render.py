@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated offline HTML-to-PNG renderer running inside madoka-html-sandbox:v1.
+"""Isolated offline HTML-to-PNG renderer running inside cirno-html-sandbox:v1.
 
 Reads a JSON payload from STDIN:
   {

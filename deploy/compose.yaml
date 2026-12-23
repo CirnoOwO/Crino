@@ -1,0 +1,37 @@
+name: cirno
+services:
+  cirno:
+    image: local/cirno:0.1-codex
+    container_name: cirno
+    network_mode: container:snowluma
+    restart: unless-stopped
+    init: true
+    read_only: true
+    environment:
+      RUST_LOG: error
+    healthcheck:
+      test: ["CMD", "python3", "/app/health.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m,mode=1777
+    volumes:
+      - ./private/codex:/home/node/.codex
+      - ./private/cirno.toml:/app/cirno.toml:ro
+      - ./private/kovi.conf.toml:/app/kovi.conf.toml:ro
+      - ./private/persona:/app/persona:ro
+      - ./data:/app/data
+      - ./health.py:/app/health.py:ro
+      - ./probe.py:/app/probe.py:ro
+    mem_limit: 1536m
+    cpus: 1.5
+    pids_limit: 160
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "3"

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Generic detached multi-worker background job runner for Madoka (madoka-bg).
+"""Generic detached multi-worker background job runner for Cirno (cirno-bg).
 
 Spawns a fan-out group of independent `agy` worker processes inside an isolated
 transient launchd job so background work:
-  1. Never occupies Madoka's foreground QQ chat thread/lock.
+  1. Never occupies Cirno's foreground QQ chat thread/lock.
   2. Survives main bot service restarts / reincarnations.
-  3. Tracks live per-task state atomically in ~/.local/state/madoka/bg_jobs/<job_id>/job.json.
+  3. Tracks live per-task state atomically in ~/.local/state/cirno/bg_jobs/<job_id>/job.json.
   4. Waits until ALL workers finish (join barrier), then atomically drops a wakeup event
-     into ~/.local/state/madoka/wakeups/<job_id>.json so Madoka's main chat session is
+     into ~/.local/state/cirno/wakeups/<job_id>.json so Cirno's main chat session is
      natively woken up to synthesize and report the final result.
 """
 
@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 def _detect_real_home() -> Path:
-    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    env_home = os.environ.get("CIRNO_REAL_HOME", "").strip()
     if env_home:
         return Path(env_home).expanduser()
     if pwd is not None and hasattr(os, "getuid"):
@@ -66,16 +66,16 @@ def _build_portable_path(real_home: Path) -> str:
 UTC8 = dt.timezone(dt.timedelta(hours=8))
 REAL_HOME = _detect_real_home()
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-STATE_DIR = Path(os.environ.get("MADOKA_STATE_DIR", str(REAL_HOME / ".local" / "state" / "madoka")))
+STATE_DIR = Path(os.environ.get("CIRNO_STATE_DIR", str(REAL_HOME / ".local" / "state" / "cirno")))
 JOBS_DIR = STATE_DIR / "bg_jobs"
 WAKEUPS_DIR = STATE_DIR / "wakeups"
 AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or str(REAL_HOME / ".local" / "bin" / "agy")
 DEFAULT_CWD = os.environ.get("AGY_OWNER_CWD", str(PROJECT_ROOT.parent))
-LABEL_PREFIX = os.environ.get("MADOKA_BG_LABEL_PREFIX", "com.madoka.bg")
+LABEL_PREFIX = os.environ.get("CIRNO_BG_LABEL_PREFIX", "com.cirno.bg")
 
 
 def _detect_default_owner_qq() -> int:
-    for key in ("MADOKA_OWNER_QQ", "AGY_OWNER_QQ"):
+    for key in ("CIRNO_OWNER_QQ", "AGY_OWNER_QQ"):
         raw = os.environ.get(key, "").strip()
         if raw:
             first = raw.split(",")[0].strip()
@@ -121,7 +121,7 @@ def save_job(job_id: str, data: Dict[str, Any]) -> None:
 
 def clean_worker_env() -> Dict[str, str]:
     env = os.environ.copy()
-    for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MADOKA_PROGRESS_FILE"):
+    for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "CIRNO_PROGRESS_FILE"):
         env.pop(k, None)
     env["HOME"] = str(REAL_HOME)
     env["PATH"] = _build_portable_path(REAL_HOME)
@@ -183,7 +183,7 @@ def launch_via_launchd(job_id: str, job_dir: Path) -> str:
 def launch_via_systemd(job_id: str, job_dir: Path) -> Optional[str]:
     if not shutil.which("systemd-run"):
         return None
-    unit = f"madoka-bg-{job_id}"
+    unit = f"cirno-bg-{job_id}"
     sup_log = job_dir / "supervisor.log"
     cmd = [
         "systemd-run",
@@ -498,7 +498,7 @@ def cmd_supervise(args: argparse.Namespace) -> int:
     job["supervisor_pid"] = os.getpid()
     save_job(job_id, job)
     print(
-        f"[{now_iso()}] [madoka-bg] supervising {job_id} ({job['title']}) "
+        f"[{now_iso()}] [cirno-bg] supervising {job_id} ({job['title']}) "
         f"tasks={len(job['tasks'])} concurrency={job['concurrency']} pid={os.getpid()}",
         flush=True,
     )
@@ -519,13 +519,13 @@ def cmd_supervise(args: argparse.Namespace) -> int:
         "chat_key": job["chat_key"],
         "target_qq": job.get("target_qq"),
         "group_id": job.get("group_id"),
-        "source": "madoka-bg",
+        "source": "cirno-bg",
         "title": job["title"],
         "prompt": build_wakeup_prompt(job, job_dir),
     }
     atomic_write_json(WAKEUPS_DIR / f"{job_id}.json", wakeup_event)
     print(
-        f"[{now_iso()}] [madoka-bg] job {job_id} finished status={job['status']}, wakeup dropped!",
+        f"[{now_iso()}] [cirno-bg] job {job_id} finished status={job['status']}, wakeup dropped!",
         flush=True,
     )
     return 0
@@ -622,7 +622,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="madoka-bg")
+    parser = argparse.ArgumentParser(prog="cirno-bg")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_start = sub.add_parser("start", help="Start a detached background multi-worker job group")

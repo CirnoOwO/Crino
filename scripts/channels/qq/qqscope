@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scope-locked, read-only QQ OneBot query wrapper for madoka Guest sessions."""
+"""Scope-locked, read-only QQ OneBot query wrapper for cirno Guest sessions."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 def _detect_real_home() -> str:
-    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    env_home = os.environ.get("CIRNO_REAL_HOME", "").strip()
     if env_home:
         return os.path.expanduser(env_home)
     if pwd is not None and hasattr(os, "getuid"):
@@ -49,24 +49,24 @@ def _build_portable_path() -> str:
 
 REAL_HOME = _detect_real_home()
 PROJECT_ROOT = str(Path(__file__).resolve().parents[3])
-STATE_DIR = os.environ.get("MADOKA_STATE_DIR", os.path.join(REAL_HOME, ".local", "state", "madoka"))
+STATE_DIR = os.environ.get("CIRNO_STATE_DIR", os.path.join(REAL_HOME, ".local", "state", "cirno"))
 QQCLI_BIN = os.environ.get(
-    "MADOKA_QQCLI_BIN",
+    "CIRNO_QQCLI_BIN",
     os.path.join(PROJECT_ROOT, "scripts", "channels", "qq", "qq.py"),
 )
 CACHE_DB = os.environ.get("QQCLI_CACHE_DB", os.path.join(STATE_DIR, "qq_cache.db"))
 ESCALATIONS_FILE = os.environ.get(
-    "MADOKA_ESCALATIONS_FILE", os.path.join(STATE_DIR, "escalations.jsonl")
+    "CIRNO_ESCALATIONS_FILE", os.path.join(STATE_DIR, "escalations.jsonl")
 )
 KOVI_CONF = os.environ.get("KOVI_CONF_PATH", os.path.join(PROJECT_ROOT, "kovi.conf.toml"))
 _DEFAULT_MEDIA_ROOT = (
-    os.path.join(tempfile.gettempdir(), "madoka-media")
+    os.path.join(tempfile.gettempdir(), "cirno-media")
     if os.name == "nt"
-    else "/tmp/madoka-media"
+    else "/tmp/cirno-media"
 )
-MEDIA_PARENT_REAL = os.path.realpath(os.environ.get("MADOKA_MEDIA_ROOT") or _DEFAULT_MEDIA_ROOT)
-FALLBACK_SELF_ID = int(os.environ.get("MADOKA_BOT_QQ", "0") or "0")
-OWNER_LABEL = os.environ.get("MADOKA_OWNER_NAME", "管理员").strip() or "管理员"
+MEDIA_PARENT_REAL = os.path.realpath(os.environ.get("CIRNO_MEDIA_ROOT") or _DEFAULT_MEDIA_ROOT)
+FALLBACK_SELF_ID = int(os.environ.get("CIRNO_BOT_QQ", "0") or "0")
+OWNER_LABEL = os.environ.get("CIRNO_OWNER_NAME", "管理员").strip() or "管理员"
 
 SCOPE_RE = re.compile(r"^(group|private):([1-9][0-9]{4,14})$")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
@@ -1355,7 +1355,7 @@ def handle_react(
 
 
 def _escalations_path() -> str:
-    return os.environ.get("MADOKA_ESCALATIONS_FILE", ESCALATIONS_FILE)
+    return os.environ.get("CIRNO_ESCALATIONS_FILE", ESCALATIONS_FILE)
 
 
 def _load_escalations(path: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1714,11 +1714,11 @@ def run_self_test() -> int:
 
     # 2. Media dir validation
     os.makedirs(MEDIA_PARENT_REAL, exist_ok=True)
-    good_dir = tempfile.mkdtemp(prefix="selftest-unit-", dir="/tmp/madoka-media")
+    good_dir = tempfile.mkdtemp(prefix="selftest-unit-", dir="/tmp/cirno-media")
     bad_dir = tempfile.mkdtemp(prefix="other-", dir="/tmp")
     try:
         assert validate_media_dir(good_dir) == good_dir.rstrip("/")
-        for bad_path in (bad_dir, "/tmp/madoka-media", REAL_HOME, good_dir + "/../etc"):
+        for bad_path in (bad_dir, "/tmp/cirno-media", REAL_HOME, good_dir + "/../etc"):
             try:
                 validate_media_dir(bad_path)
                 raise AssertionError(f"Expected ValueError for {bad_path!r}")
@@ -1748,7 +1748,7 @@ def run_self_test() -> int:
 
     # 4. Injected flags rejected by strict leading layout & parser
     proc = subprocess.run(
-        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/madoka-media/turn-nonexistent", "history", "--user", "200001"],
+        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/cirno-media/turn-nonexistent", "history", "--user", "200001"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1756,7 +1756,7 @@ def run_self_test() -> int:
     assert proc.returncode != 0
 
     proc_out = subprocess.run(
-        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/madoka-media/turn-nonexistent", "download", "123", "--out", "/tmp/evil"],
+        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/cirno-media/turn-nonexistent", "download", "123", "--out", "/tmp/evil"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1764,7 +1764,7 @@ def run_self_test() -> int:
     assert proc_out.returncode != 0
 
     proc_ess_priv = subprocess.run(
-        [sys.executable, __file__, "--scope", "private:200002", "--media-dir", "/tmp/madoka-media/turn-nonexistent", "essence"],
+        [sys.executable, __file__, "--scope", "private:200002", "--media-dir", "/tmp/cirno-media/turn-nonexistent", "essence"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1772,7 +1772,7 @@ def run_self_test() -> int:
     assert proc_ess_priv.returncode != 0
 
     # 5. React rejected in private scope & turn rate limit enforced
-    react_dir = tempfile.mkdtemp(prefix="selftest-react-", dir="/tmp/madoka-media")
+    react_dir = tempfile.mkdtemp(prefix="selftest-react-", dir="/tmp/cirno-media")
     try:
         proc_react_priv = subprocess.run(
             [sys.executable, __file__, "--scope", "private:200002", "--media-dir", react_dir, "react", "123", "76"],
@@ -1823,13 +1823,13 @@ def run_self_test() -> int:
     assert "888888888" not in sanitized_text
     assert "合并转发多图批量总结" in sanitized_text
 
-    esc_dir = tempfile.mkdtemp(prefix="selftest-esc-", dir="/tmp/madoka-media")
+    esc_dir = tempfile.mkdtemp(prefix="selftest-esc-", dir="/tmp/cirno-media")
     esc_log = os.path.join(esc_dir, "escalations.jsonl")
     try:
         with open(esc_log, "w", encoding="utf-8") as f:
             f.write(json.dumps(sample_records[0], ensure_ascii=False) + "\n")
         env_esc = dict(os.environ)
-        env_esc["MADOKA_ESCALATIONS_FILE"] = esc_log
+        env_esc["CIRNO_ESCALATIONS_FILE"] = esc_log
 
         proc_list = subprocess.run(
             [sys.executable, __file__, "--scope", "group:100001", "--media-dir", esc_dir, "escalate", "--list"],
@@ -1893,7 +1893,7 @@ def run_self_test() -> int:
         os.rmdir(esc_dir)
 
     # 7. Group files & file-get rejected in private scope, traversal/flag injection blocked, turn cap enforced
-    gfile_dir = tempfile.mkdtemp(prefix="selftest-gfile-", dir="/tmp/madoka-media")
+    gfile_dir = tempfile.mkdtemp(prefix="selftest-gfile-", dir="/tmp/cirno-media")
     try:
         proc_files_priv = subprocess.run(
             [sys.executable, __file__, "--scope", "private:200002", "--media-dir", gfile_dir, "files"],
@@ -1950,11 +1950,11 @@ def run_self_test() -> int:
     rewritten = _rewrite_history_paging_hint(
         "[group:100001] 共 30 条\n--- 继续向旧翻页: qqcli history --group 100001 --before 12345 --limit 30 （本次已达 max_pages 上限）\n",
         "group:100001",
-        "/tmp/madoka-media/turn-test",
-        qqscope_bin="/opt/madoka/scripts/channels/qq/qqscope",
+        "/tmp/cirno-media/turn-test",
+        qqscope_bin="/opt/cirno/scripts/channels/qq/qqscope",
     )
     assert "qqcli history" not in rewritten
-    assert "/opt/madoka/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/madoka-media/turn-test history --before 12345 --limit 30" in rewritten
+    assert "/opt/cirno/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/cirno-media/turn-test history --before 12345 --limit 30" in rewritten
 
     sample_cache = {
         "db_path": "/secret/path/qq_cache.db",
@@ -1972,7 +1972,7 @@ def run_self_test() -> int:
     assert "999999" not in json.dumps(filtered)
 
     proc_sync_all = subprocess.run(
-        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/madoka-media/turn-nonexistent", "sync", "--all-groups"],
+        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/cirno-media/turn-nonexistent", "sync", "--all-groups"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1980,7 +1980,7 @@ def run_self_test() -> int:
     assert proc_sync_all.returncode != 0
 
     proc_sync_cross = subprocess.run(
-        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/madoka-media/turn-nonexistent", "sync", "--user", "200002"],
+        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/cirno-media/turn-nonexistent", "sync", "--user", "200002"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

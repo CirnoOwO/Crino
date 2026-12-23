@@ -143,7 +143,7 @@ mod tests {
         assert_eq!(norm[1].role, "assistant");
 
         let dir = std::env::temp_dir().join(format!(
-            "madoka-http-sess-{}",
+            "cirno-http-sess-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

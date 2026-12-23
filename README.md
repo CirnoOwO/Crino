@@ -1,10 +1,15 @@
-# Madoka
+# Cirno
+
+This fork connects the Rust bot directly to SnowLuma using OneBot v11 and runs Codex CLI via its app server. The QQ configuration accepts owner friend messages only by default. Chat directly, use `/9` for help, `/9 new` for a fresh thread or `/9 stop` to interrupt a turn. The original `/a` prefix remains available.
+
+[Deployment and rollback (Chinese)](deploy/README.md) · [Cirno persona](examples/SOUL.example.md)
+
 
 **English** | [简体中文](README.zh-CN.md)
 
 A privacy-first, three-layer AI chat agent orchestration framework written in Rust and Python.
 
-Madoka bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API**, standalone or concurrently in one process) with pluggable agent/LLM runtimes (**Antigravity CLI `stream-json`**, **OpenAI Codex App Server**, **Claude Agent ACP**, native **Claude API**, and native **OpenAI / OpenAI-compatible HTTP API**), featuring strict owner-vs-guest sandboxing, typing-aware message debouncing, concurrent turn routing, containerized document extraction, and clean separation between open-source code and personal persona/memory data.
+Cirno bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API**, standalone or concurrently in one process) with pluggable agent/LLM runtimes (**Antigravity CLI `stream-json`**, **OpenAI Codex App Server**, **Claude Agent ACP**, native **Claude API**, and native **OpenAI / OpenAI-compatible HTTP API**), featuring strict owner-vs-guest sandboxing, typing-aware message debouncing, concurrent turn routing, containerized document extraction, and clean separation between open-source code and personal persona/memory data.
 
 ## Highlights
 
@@ -13,9 +18,9 @@ Madoka bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API*
   - **Core Orchestration Layer** (`src/core/`, `scripts/core/`): Portable config loading, O(1)-indexed session registry, stat-cached persona/memory injection, incremental transcript compaction scanner, shared reply/sticker formatter, `/a` command system, group-partitioned loop guard, group-join moderation, and guest sandboxing.
   - **Model / Agent Runtime Layer** (`src/runtime/`, `scripts/runtime/`): Pluggable runtimes via `AgentRuntime` — supports `agy_acp` (Antigravity CLI `stream-json`), `codex_app_server` (OpenAI Codex App Server over stdio JSON-RPC 2.0), `claude_acp` (Claude Agent ACP v1 over stdio JSON-RPC 2.0), `claude_api` (Anthropic Messages API), and `openai_api` (OpenAI / OpenAI-compatible Chat Completions API), plus a concurrent intent router.
 - **Strict Privacy Separation**:
-  - Personal persona (`SOUL.md`, `SOUL_LIGHT.md`), memories, stickers, and autonomous life data live in **`~/.madoka`** — never inside this git repository.
+  - Personal persona (`SOUL.md`, `SOUL_LIGHT.md`), memories, stickers, and autonomous life data live in **`~/.cirno`** — never inside this git repository.
   - Personal skills live in **`~/.agents/skills`** — never inside this git repository.
-  - All local configs and runtime state (`madoka.toml`, `kovi.conf.toml`, `kovi.plugin.toml`, `data/`, `guest_home/`, `bin/`, `target/`) are gitignored.
+  - All local configs and runtime state (`cirno.toml`, `kovi.conf.toml`, `kovi.plugin.toml`, `data/`, `guest_home/`, `bin/`, `target/`) are gitignored.
 - **Defense-in-Depth Guest Sandbox**:
   - Guests run inside an isolated `empty_cwd` + `guest_home` with regex-restricted tool allowlists, a `PreToolUse` guard hook (`guest-pretool-guard.py`), SSRF-hardened `webscope`, scoped `qqscope` / `reposcope` / `biliscope` / `htmlscope`, and offline `--network=none` Docker sandboxes for document/audio verification (`docker/doc-sandbox/`) and HTML-to-PNG rendering (`docker/html-sandbox/`).
 - **Natural Chat UX**:
@@ -28,7 +33,7 @@ Madoka bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API*
 ## Directory Layout
 
 ```text
-madoka/
+cirno/
 ├── src/
 │   ├── main.rs                 # Entry point & channel dispatch
 │   ├── channel/                # Layer 1: Consumer / IM adapters
@@ -36,7 +41,7 @@ madoka/
 │   │   ├── qq/                 # QQ OneBot v11 adapter & forward parser
 │   │   └── telegram/           # Telegram Bot API long-polling adapter (text, photos, stickers, debounce)
 │   ├── core/                   # Layer 2: Core orchestration
-│   │   ├── config.rs           # Portable config & ~/.madoka discovery
+│   │   ├── config.rs           # Portable config & ~/.cirno discovery
 │   │   ├── persona.rs          # Stat-cached SOUL / SOUL_LIGHT / people memory / incremental compaction scan
 │   │   ├── state.rs            # O(1)-indexed persistent session state
 │   │   ├── reply.rs            # Platform-neutral [[noreply]] / [[split]] / [sticker:ID] / UTF-8 chunker
@@ -56,14 +61,14 @@ madoka/
 │   ├── channels/qq/            # qq.py (qqcli), qqscope, stickers.py, test_qq.py
 │   ├── channels/telegram/      # tg_access.py (dynamic whitelist CLI)
 │   ├── core/                   # guest-pretool-guard.py, reposcope, webscope, biliscope,
-│   │                           # htmlscope, doc_sandbox.py, html_sandbox.py, madoka-bg, reincarnate.sh
+│   │                           # htmlscope, doc_sandbox.py, html_sandbox.py, cirno-bg, reincarnate.sh
 │   └── runtime/                # agy-net-recover.py
 ├── docker/
 │   ├── doc-sandbox/            # Isolated offline document/audio validation container
 │   └── html-sandbox/           # Isolated offline Chromium HTML-to-PNG rendering container
 ├── examples/                   # Generic SOUL.md / SOUL_LIGHT.md / people.md starters
 ├── docs/ARCHITECTURE.md        # Detailed architecture & extension guide
-├── madoka.example.toml         # Main configuration template
+├── cirno.example.toml         # Main configuration template
 ├── kovi.conf.example.toml      # OneBot v11 connection template
 └── kovi.plugin.example.toml    # Kovi plugin access-control template
 ```
@@ -85,33 +90,33 @@ madoka/
   - **OpenAI / Compatible API (`openai_api`)**: API key (`[openai].api_key` or `OPENAI_API_KEY`) and optional custom `api_base`
 - **Docker** (optional, recommended for safe extraction of untrusted PDF/Office/archive attachments)
 
-### 1. Initialize Private Persona Directory (`~/.madoka`)
+### 1. Initialize Private Persona Directory (`~/.cirno`)
 
 ```bash
-mkdir -p ~/.madoka/memory ~/.madoka/stickers ~/.agents/skills
-chmod 700 ~/.madoka
+mkdir -p ~/.cirno/memory ~/.cirno/stickers ~/.agents/skills
+chmod 700 ~/.cirno
 
-cp examples/SOUL.example.md ~/.madoka/SOUL.md
-cp examples/SOUL_LIGHT.example.md ~/.madoka/SOUL_LIGHT.md
-cp examples/memory/people.example.md ~/.madoka/memory/people.md
+cp examples/SOUL.example.md ~/.cirno/SOUL.md
+cp examples/SOUL_LIGHT.example.md ~/.cirno/SOUL_LIGHT.md
+cp examples/memory/people.example.md ~/.cirno/memory/people.md
 ```
 
-Edit `~/.madoka/SOUL.md` and `~/.madoka/SOUL_LIGHT.md` to define your agent's personality.
+Edit `~/.cirno/SOUL.md` and `~/.cirno/SOUL_LIGHT.md` to define your agent's personality.
 
 ### 2. Create Local Runtime Configs & Sandbox Dirs
 
 ```bash
-cp madoka.example.toml madoka.toml
+cp cirno.example.toml cirno.toml
 cp kovi.conf.example.toml kovi.conf.toml
 cp kovi.plugin.example.toml kovi.plugin.toml
 
-mkdir -p empty_cwd data guest_home/.gemini/config
+mkdir -p ~/workspace empty_cwd data guest_home/.gemini/config
 chmod 555 empty_cwd
 ```
 
-Edit `madoka.toml` (set your `owner_qq`, `owner_cwd`, `agy_bin`, etc.) and `kovi.conf.toml` (set your OneBot server `host`, `port`, `access_token`, and `main_admin`).
+Edit `cirno.toml` (set your `owner_qq`, `owner_cwd`, `agy_bin`, etc.) and `kovi.conf.toml` (set your OneBot server `host`, `port`, `access_token`, and `main_admin`).
 
-Register the guest `PreToolUse` hook inside `guest_home/.gemini/config/hooks.json` (replace `/path/to/madoka` with your actual clone path):
+Register the guest `PreToolUse` hook inside `guest_home/.gemini/config/hooks.json` (replace `/path/to/cirno` with your actual clone path):
 
 ```json
 {
@@ -122,7 +127,7 @@ Register the guest `PreToolUse` hook inside `guest_home/.gemini/config/hooks.jso
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /path/to/madoka/scripts/core/guest-pretool-guard.py"
+            "command": "python3 /path/to/cirno/scripts/core/guest-pretool-guard.py"
           }
         ]
       }
@@ -134,8 +139,8 @@ Register the guest `PreToolUse` hook inside `guest_home/.gemini/config/hooks.jso
 ### 3. (Optional) Build the Offline Sandbox Images
 
 ```bash
-docker build -t madoka-doc-sandbox:v1 docker/doc-sandbox
-docker build -t madoka-html-sandbox:v1 docker/html-sandbox
+docker build -t cirno-doc-sandbox:v1 docker/doc-sandbox
+docker build -t cirno-html-sandbox:v1 docker/html-sandbox
 ```
 
 ### 4. Verify & Run
@@ -158,10 +163,10 @@ python3 scripts/core/htmlscope --self-test
 
 # Build release binary and validate configuration
 cargo build --release
-./target/release/madoka --check
+./target/release/cirno --check
 
-# Start Madoka
-./target/release/madoka
+# Start Cirno
+./target/release/cirno
 ```
 
 ### 5. Optional: Connect Telegram Bot and/or Direct Claude / OpenAI APIs
@@ -170,7 +175,7 @@ To connect a **Telegram Bot** (standalone or concurrently alongside QQ):
 
 1. Message `@BotFather` on Telegram, run `/newbot`, and copy the bot token (`<digits>:<secret>`).
 2. Find your numeric Telegram user ID (e.g. via `@userinfobot`).
-3. Configure `[telegram]` in `madoka.toml` (or via environment variables):
+3. Configure `[telegram]` in `cirno.toml` (or via environment variables):
 
 ```toml
 # Standalone Telegram: channel_backend = "telegram"
@@ -192,10 +197,10 @@ In Telegram, owners can approve or deny requests on the fly with `/pending`, `/w
 
 All helper scripts and service orchestration work across platforms without macOS-only tools:
 
-- **Safe upgrade & rollback (`scripts/core/reincarnate.sh`)**: Automatically detects `launchd` (macOS), `systemd` user/system units (Linux, `MADOKA_SYSTEMD_UNIT=madoka.service`), or falls back to a portable `pidfile` manager (`madoka.pid`, works on minimal Linux/BSD/WSL/containers). Zero `jq` or BSD `stat`/`lsof` hard dependencies.
-- **Detached background jobs (`scripts/core/madoka-bg`)**: Automatically selects `launchd` (macOS), `systemd-run --user` (Linux), or detached subprocesses (generic POSIX / Windows).
+- **Safe upgrade & rollback (`scripts/core/reincarnate.sh`)**: Automatically detects `launchd` (macOS), `systemd` user/system units (Linux, `CIRNO_SYSTEMD_UNIT=cirno.service`), or falls back to a portable `pidfile` manager (`cirno.pid`, works on minimal Linux/BSD/WSL/containers). Zero `jq` or BSD `stat`/`lsof` hard dependencies.
+- **Detached background jobs (`scripts/core/cirno-bg`)**: Automatically selects `launchd` (macOS), `systemd-run --user` (Linux), or detached subprocesses (generic POSIX / Windows).
 - **Media & stickers (`scripts/core/extract_media_frames.py`, `scripts/channels/qq/stickers.py`)**: Uses native macOS Swift/`sips` when present, and automatically falls back to cross-platform Pillow / `ffmpeg`+`ffprobe` / ImageMagick on Linux and Windows.
-- **File locking & Docker sandbox (`scripts/core/madoka-lock`, `scripts/core/doc_sandbox.py`)**: Supports both POSIX `fcntl.flock` and Windows `msvcrt.locking`, and auto-detects Docker CLI & sockets across Colima, OrbStack, Rancher Desktop, Docker Desktop, Linux rootless/root `/var/run/docker.sock`, and Windows named pipes.
+- **File locking & Docker sandbox (`scripts/core/cirno-lock`, `scripts/core/doc_sandbox.py`)**: Supports both POSIX `fcntl.flock` and Windows `msvcrt.locking`, and auto-detects Docker CLI & sockets across Colima, OrbStack, Rancher Desktop, Docker Desktop, Linux rootless/root `/var/run/docker.sock`, and Windows named pipes.
 
 To switch Layer 3 to **Codex App Server**, **Claude ACP**, **Claude API**, or **OpenAI / Compatible API**:
 
@@ -222,7 +227,7 @@ api_key = ""                           # Or export OPENAI_API_KEY
 model = "gpt-4o-mini"
 ```
 
-Verify any combination before launching with `./target/release/madoka --check`.
+Verify any combination before launching with `./target/release/cirno --check`.
 
 ## Chat Commands (`/a`)
 
@@ -235,7 +240,7 @@ In private chats, send commands directly; in group chats, `@mention` the bot alo
 | `/a new [prompt]` | Start a fresh session (optionally with an initial prompt) |
 | `/a <id>` | Switch to an existing session by index or session ID |
 | `/a status` | Inspect active turn and session status |
-| `/a jobs` / `/a bg` | List detached background worker jobs (`madoka-bg`) |
+| `/a jobs` / `/a bg` | List detached background worker jobs (`cirno-bg`) |
 | `/a stop [prompt]` | Cancel the current running turn (optionally start a new prompt) |
 | `/a fork <prompt>` | Answer in a parallel side-branch without interrupting the active turn |
 | `/a takeover <prompt>` | Fork and promote the new branch to the active session |
@@ -246,13 +251,13 @@ In private chats, send commands directly; in group chats, `@mention` the bot alo
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `MADOKA_HOME` | Private persona/memory/sticker directory | `~/.madoka` |
-| `MADOKA_ROOT` | Repository root used to resolve `scripts/` | Auto-detected from CWD / binary |
-| `MADOKA_SCRIPTS_DIR` | Override scripts directory | `<MADOKA_ROOT>/scripts` |
-| `MADOKA_STATE_DIR` | Runtime state & scheduled tasks directory | `~/.local/state/madoka` |
-| `MADOKA_CONFIG` | Explicit path to `madoka.toml` | `./madoka.toml` then `~/.madoka/madoka.toml` |
-| `MADOKA_CHANNEL_BACKEND` | Override `channel_backend` (`qq_onebot` / `telegram` / `both`) | From `madoka.toml` |
-| `MADOKA_MODEL_BACKEND` | Override `model_backend` (`agy_acp` / `codex_app_server` / `claude_acp` / `openai_api` / `claude_api`) | From `madoka.toml` |
+| `CIRNO_HOME` | Private persona/memory/sticker directory | `~/.cirno` |
+| `CIRNO_ROOT` | Repository root used to resolve `scripts/` | Auto-detected from CWD / binary |
+| `CIRNO_SCRIPTS_DIR` | Override scripts directory | `<CIRNO_ROOT>/scripts` |
+| `CIRNO_STATE_DIR` | Runtime state & scheduled tasks directory | `~/.local/state/cirno` |
+| `CIRNO_CONFIG` | Explicit path to `cirno.toml` | `./cirno.toml` then `~/.cirno/cirno.toml` |
+| `CIRNO_CHANNEL_BACKEND` | Override `channel_backend` (`qq_onebot` / `telegram` / `both`) | From `cirno.toml` |
+| `CIRNO_MODEL_BACKEND` | Override `model_backend` (`agy_acp` / `codex_app_server` / `claude_acp` / `openai_api` / `claude_api`) | From `cirno.toml` |
 | `CODEX_BIN` / `CODEX_MODEL` | Codex CLI path & default model for `codex_app_server` | `[codex]` |
 | `CLAUDE_ACP_BIN` / `CLAUDE_ACP_MODEL` | Claude ACP binary path & default model for `claude_acp` | `[claude_acp]` |
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot token from `@BotFather` | `[telegram].bot_token` |

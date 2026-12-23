@@ -64,7 +64,7 @@ pub fn validate_telegram_token(token: &str) -> Result<(), String> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return Err(
-            "missing Telegram bot token: set [telegram].bot_token in madoka.toml or TELEGRAM_BOT_TOKEN"
+            "missing Telegram bot token: set [telegram].bot_token in cirno.toml or TELEGRAM_BOT_TOKEN"
                 .to_string(),
         );
     }
@@ -195,7 +195,7 @@ impl TgMediaDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = PathBuf::from(format!(
-            "/tmp/madoka-media/tg-{}-{}-{}",
+            "/tmp/cirno-media/tg-{}-{}-{}",
             std::process::id(),
             seq,
             nanos
@@ -221,7 +221,7 @@ struct TgProgressFile {
 
 impl TgProgressFile {
     fn new() -> std::io::Result<Self> {
-        let dir = PathBuf::from("/tmp/madoka-progress");
+        let dir = PathBuf::from("/tmp/cirno-progress");
         std::fs::create_dir_all(&dir)?;
         let seq = TG_PROGRESS_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("tg-{}-{seq}.jsonl", std::process::id()));
@@ -730,7 +730,7 @@ pub fn rewrite_telegram_slash_shortcut(cleaned_text: &str) -> (String, bool) {
 
 fn help_text(cfg: &AppConfig, is_owner: bool) -> String {
     let mut text = format!(
-        "Madoka Telegram 指令（后端：{}，同样兼容 /a 前缀）：\n\
+        "Cirno Telegram 指令（后端：{}，同样兼容 /a 前缀）：\n\
         /help - 查看帮助\n\
         /ls - 查看当前会话列表\n\
         /new [内容] - 开启新会话\n\
@@ -1090,7 +1090,7 @@ async fn handle_tg_admin_command(ctx: &Arc<TgCtx>, msg: &TgMessage, cmd: TgAdmin
                         .tg
                         .send_text(
                             msg.chat.id,
-                            &format!("动态名单里没有找到 {target_id}（静态配置请直接改 madoka.toml）"),
+                            &format!("动态名单里没有找到 {target_id}（静态配置请直接改 cirno.toml）"),
                             reply_to,
                         )
                         .await;
@@ -2366,15 +2366,15 @@ mod tests {
 
     #[test]
     fn normalizes_bot_mentions_and_slash_commands() {
-        let (t1, m1) = normalize_telegram_incoming_text("@MadokaBot 你好呀", Some("madokabot"));
+        let (t1, m1) = normalize_telegram_incoming_text("@CirnoBot 你好呀", Some("cirnobot"));
         assert_eq!(t1, "你好呀");
         assert!(m1);
 
-        let (t2, m2) = normalize_telegram_incoming_text("/a@MadokaBot ls", Some("MadokaBot"));
+        let (t2, m2) = normalize_telegram_incoming_text("/a@CirnoBot ls", Some("CirnoBot"));
         assert_eq!(t2, "/a ls");
         assert!(m2);
 
-        let (t3, m3) = normalize_telegram_incoming_text("普通群消息", Some("MadokaBot"));
+        let (t3, m3) = normalize_telegram_incoming_text("普通群消息", Some("CirnoBot"));
         assert_eq!(t3, "普通群消息");
         assert!(!m3);
     }

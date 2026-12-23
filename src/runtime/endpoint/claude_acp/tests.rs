@@ -214,7 +214,7 @@ async fn claude_acp_handles_models_streaming_replay_isolation_and_guest_guard() 
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("madoka-claude-acp-test-{nanos}"));
+    let dir = std::env::temp_dir().join(format!("cirno-claude-acp-test-{nanos}"));
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("mock_claude_acp.py");
     fs::write(&script, MOCK_CLAUDE_ACP_PY).unwrap();

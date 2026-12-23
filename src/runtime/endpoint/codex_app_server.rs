@@ -5,7 +5,7 @@
 //! - Session lifecycle: `thread/start` / `thread/resume` (with automatic fallback to `thread/start`)
 //! - Turn execution: `turn/start` with text + `localImage` attachments, streaming `item/agentMessage/delta`
 //! - Tool approvals: server-initiated `item/commandExecution/requestApproval` and
-//!   `item/fileChange/requestApproval` gated by Madoka's `GuestPolicy`
+//!   `item/fileChange/requestApproval` gated by Cirno's `GuestPolicy`
 //! - Cancellation: sends `turn/interrupt` before terminating the child process
 //! - Model discovery: `model/list`
 
@@ -51,8 +51,8 @@ impl CodexAppServerRunner {
                 "initialize",
                 json!({
                     "clientInfo": {
-                        "name": "madoka",
-                        "title": "Madoka",
+                        "name": "cirno",
+                        "title": "Cirno",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
                     "capabilities": {

@@ -4,6 +4,7 @@
 
 # Private runtime configuration (use *.example.toml as templates)
 /madoka.toml
+/cirno.toml
 /kovi.conf.toml
 /kovi.plugin.toml
 
@@ -12,6 +13,39 @@
 /guest_home/
 /empty_cwd/
 /.madoka/
+/.cirno/
+/private/
+/deploy/private/
+/deploy/data/
+/.codex/
+auth.json
+# Plugin exports, private config, local login state and backups
+addons/
+plugin_data/
+private/
+.codex/
+cirno.toml
+kovi.conf.toml
+kovi.plugin.toml
+onebot_*.json
+cmd_config.json
+skland.json
+state.json
+credentials.json
+token.json
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-*
+*.pem
+*.key
+*.p12
+*.pfx
+*.tar.gz
+*.7z
+*.zip
+*.bak
+*.sock
 
 # Logs, SQLite databases, and environment secrets
 *.log

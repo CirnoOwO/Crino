@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 pub fn user_home_dir() -> PathBuf {
-    env::var_os("MADOKA_REAL_HOME")
+    env::var_os("CIRNO_REAL_HOME")
         .or_else(|| env::var_os("HOME"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -27,28 +27,28 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-pub fn default_madoka_home() -> PathBuf {
-    if let Ok(raw) = env::var("MADOKA_HOME") {
+pub fn default_cirno_home() -> PathBuf {
+    if let Ok(raw) = env::var("CIRNO_HOME") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return expand_tilde(trimmed);
         }
     }
-    user_home_dir().join(".madoka")
+    user_home_dir().join(".cirno")
 }
 
 pub fn default_state_dir() -> PathBuf {
-    if let Ok(raw) = env::var("MADOKA_STATE_DIR") {
+    if let Ok(raw) = env::var("CIRNO_STATE_DIR") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return expand_tilde(trimmed);
         }
     }
-    user_home_dir().join(".local/state/madoka")
+    user_home_dir().join(".local/state/cirno")
 }
 
 pub fn detect_project_root() -> PathBuf {
-    if let Ok(raw) = env::var("MADOKA_ROOT") {
+    if let Ok(raw) = env::var("CIRNO_ROOT") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return expand_tilde(trimmed);
@@ -70,7 +70,7 @@ pub fn detect_project_root() -> PathBuf {
 }
 
 pub fn default_scripts_dir() -> PathBuf {
-    if let Ok(raw) = env::var("MADOKA_SCRIPTS_DIR") {
+    if let Ok(raw) = env::var("CIRNO_SCRIPTS_DIR") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return expand_tilde(trimmed);
@@ -464,7 +464,7 @@ fn default_codex_owner_approval_policy() -> String {
 }
 
 fn default_codex_owner_sandbox() -> String {
-    "danger-full-access".to_string()
+    "read-only".to_string()
 }
 
 fn default_codex_guest_approval_policy() -> String {
@@ -639,7 +639,7 @@ pub struct FileConfig {
     #[serde(default = "default_owner_name")]
     pub owner_name: String,
     #[serde(default)]
-    pub madoka_home: Option<String>,
+    pub cirno_home: Option<String>,
     #[serde(default)]
     pub state_dir: Option<String>,
     #[serde(default)]
@@ -712,6 +712,8 @@ pub struct FileConfig {
     pub side_model: Option<String>,
     #[serde(default)]
     pub owner_qq: Vec<i64>,
+    #[serde(default = "default_true")]
+    pub owner_private_only: bool,
     #[serde(default)]
     pub full_access_qq: Vec<i64>,
     #[serde(default)]
@@ -817,7 +819,7 @@ fn default_state_path() -> String {
 
 fn default_soul_path() -> Option<String> {
     Some(
-        default_madoka_home()
+        default_cirno_home()
             .join("SOUL.md")
             .to_string_lossy()
             .into_owned(),
@@ -826,7 +828,7 @@ fn default_soul_path() -> Option<String> {
 
 fn default_soul_light_path() -> Option<String> {
     Some(
-        default_madoka_home()
+        default_cirno_home()
             .join("SOUL_LIGHT.md")
             .to_string_lossy()
             .into_owned(),
@@ -835,7 +837,7 @@ fn default_soul_light_path() -> Option<String> {
 
 fn default_memory_dir() -> Option<String> {
     Some(
-        default_madoka_home()
+        default_cirno_home()
             .join("memory")
             .to_string_lossy()
             .into_owned(),
@@ -903,7 +905,7 @@ impl Default for FileConfig {
             channel_backend: default_channel_backend(),
             model_backend: default_model_backend(),
             owner_name: default_owner_name(),
-            madoka_home: None,
+            cirno_home: None,
             state_dir: None,
             scripts_dir: None,
             stickers_dir: None,
@@ -940,6 +942,7 @@ impl Default for FileConfig {
             router_api_key: None,
             side_model: None,
             owner_qq: Vec::new(),
+            owner_private_only: true,
             full_access_qq: Vec::new(),
             short_bubble_qq: Vec::new(),
             banter_groups: Vec::new(),
@@ -1001,7 +1004,7 @@ struct DynamicRuntimePolicy {
 impl DynamicRuntimePolicy {
     fn from_file_config(file_cfg: &FileConfig) -> Result<Self, String> {
         let mut ignored_users: HashSet<i64> = file_cfg.ignored_users.iter().copied().collect();
-        if let Ok(raw) = env::var("MADOKA_IGNORED_USERS") {
+        if let Ok(raw) = env::var("CIRNO_IGNORED_USERS") {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
                 ignored_users = parsed;
@@ -1009,7 +1012,7 @@ impl DynamicRuntimePolicy {
         }
 
         let mut short_bubble_qq: HashSet<i64> = file_cfg.short_bubble_qq.iter().copied().collect();
-        if let Ok(raw) = env::var("MADOKA_SHORT_BUBBLE_QQ") {
+        if let Ok(raw) = env::var("CIRNO_SHORT_BUBBLE_QQ") {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
                 short_bubble_qq = parsed;
@@ -1017,14 +1020,14 @@ impl DynamicRuntimePolicy {
         }
 
         let mut banter_groups: HashSet<i64> = file_cfg.banter_groups.iter().copied().collect();
-        if let Ok(raw) = env::var("MADOKA_BANTER_GROUPS") {
+        if let Ok(raw) = env::var("CIRNO_BANTER_GROUPS") {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
                 banter_groups = parsed;
             }
         }
 
-        let banter_prompt_path = match env::var("MADOKA_BANTER_PROMPT_PATH") {
+        let banter_prompt_path = match env::var("CIRNO_BANTER_PROMPT_PATH") {
             Ok(val) => {
                 let trimmed = val.trim();
                 if trimmed.is_empty() {
@@ -1041,7 +1044,7 @@ impl DynamicRuntimePolicy {
                 .map(expand_tilde),
         };
 
-        let guest_skills_source_dir = env::var("MADOKA_GUEST_SKILLS_SOURCE_DIR")
+        let guest_skills_source_dir = env::var("CIRNO_GUEST_SKILLS_SOURCE_DIR")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -1056,28 +1059,28 @@ impl DynamicRuntimePolicy {
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(|| user_home_dir().join(".agents/skills"));
 
-        let guest_allowed_skills = match env::var("MADOKA_GUEST_ALLOWED_SKILLS") {
+        let guest_allowed_skills = match env::var("CIRNO_GUEST_ALLOWED_SKILLS") {
             Ok(raw) => parse_skill_csv(&raw),
             Err(_) => sanitize_skill_names(&file_cfg.guest_allowed_skills),
         };
-        let guest_image_gen_cooldown_secs = env::var("MADOKA_GUEST_IMAGE_GEN_COOLDOWN_SECS")
+        let guest_image_gen_cooldown_secs = env::var("CIRNO_GUEST_IMAGE_GEN_COOLDOWN_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(file_cfg.guest_image_gen_cooldown_secs);
 
         let mut group_context_groups: HashSet<i64> =
             file_cfg.group_context_groups.iter().copied().collect();
-        if let Ok(raw) = env::var("MADOKA_GROUP_CONTEXT_GROUPS") {
+        if let Ok(raw) = env::var("CIRNO_GROUP_CONTEXT_GROUPS") {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
                 group_context_groups = parsed;
             }
         }
-        let group_context_default_limit = env::var("MADOKA_GROUP_CONTEXT_DEFAULT_LIMIT")
+        let group_context_default_limit = env::var("CIRNO_GROUP_CONTEXT_DEFAULT_LIMIT")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(file_cfg.group_context_default_limit);
-        let group_context_max_chars = env::var("MADOKA_GROUP_CONTEXT_MAX_CHARS")
+        let group_context_max_chars = env::var("CIRNO_GROUP_CONTEXT_MAX_CHARS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(file_cfg.group_context_max_chars);
@@ -1223,7 +1226,7 @@ pub struct AppConfig {
     pub channel_backend: ChannelKind,
     pub model_backend: RuntimeBackend,
     pub owner_name: String,
-    pub madoka_home: PathBuf,
+    pub cirno_home: PathBuf,
     pub state_dir: PathBuf,
     pub scripts_dir: PathBuf,
     pub stickers_dir: PathBuf,
@@ -1260,6 +1263,7 @@ pub struct AppConfig {
     pub router_api_key: Option<String>,
     pub side_model: Option<String>,
     pub owner_qq: HashSet<i64>,
+    pub owner_private_only: bool,
     pub full_access_qq: HashSet<i64>,
     pub short_bubble_qq: HashSet<i64>,
     pub banter_groups: HashSet<i64>,
@@ -1322,17 +1326,17 @@ fn parse_skill_csv(raw: &str) -> Vec<String> {
 }
 
 fn resolve_config_path() -> PathBuf {
-    if let Ok(raw) = env::var("MADOKA_CONFIG").or_else(|_| env::var("AGY_QQ_CONFIG")) {
+    if let Ok(raw) = env::var("CIRNO_CONFIG").or_else(|_| env::var("AGY_QQ_CONFIG")) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return expand_tilde(trimmed);
         }
     }
-    let cwd_cfg = PathBuf::from("madoka.toml");
+    let cwd_cfg = PathBuf::from("cirno.toml");
     if cwd_cfg.is_file() {
         return cwd_cfg;
     }
-    let home_cfg = default_madoka_home().join("madoka.toml");
+    let home_cfg = default_cirno_home().join("cirno.toml");
     if home_cfg.is_file() {
         return home_cfg;
     }
@@ -1375,12 +1379,12 @@ impl AppConfig {
         }
 
         let channel_backend = ChannelKind::parse(
-            &env::var("MADOKA_CHANNEL_BACKEND").unwrap_or(file_cfg.channel_backend),
+            &env::var("CIRNO_CHANNEL_BACKEND").unwrap_or(file_cfg.channel_backend),
         )?;
         let model_backend = RuntimeBackend::parse(
-            &env::var("MADOKA_MODEL_BACKEND").unwrap_or(file_cfg.model_backend),
+            &env::var("CIRNO_MODEL_BACKEND").unwrap_or(file_cfg.model_backend),
         )?;
-        let owner_name = env::var("MADOKA_OWNER_NAME")
+        let owner_name = env::var("CIRNO_OWNER_NAME")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -1393,39 +1397,39 @@ impl AppConfig {
                 }
             });
 
-        let madoka_home = env::var("MADOKA_HOME")
+        let cirno_home = env::var("CIRNO_HOME")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| file_cfg.madoka_home.filter(|s| !s.trim().is_empty()))
+            .or_else(|| file_cfg.cirno_home.filter(|s| !s.trim().is_empty()))
             .map(|s| expand_tilde(&s))
-            .unwrap_or_else(default_madoka_home);
-        let state_dir = env::var("MADOKA_STATE_DIR")
+            .unwrap_or_else(default_cirno_home);
+        let state_dir = env::var("CIRNO_STATE_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| file_cfg.state_dir.filter(|s| !s.trim().is_empty()))
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(default_state_dir);
-        let scripts_dir = env::var("MADOKA_SCRIPTS_DIR")
+        let scripts_dir = env::var("CIRNO_SCRIPTS_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| file_cfg.scripts_dir.filter(|s| !s.trim().is_empty()))
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(default_scripts_dir);
-        let stickers_dir = env::var("MADOKA_STICKERS_DIR")
+        let stickers_dir = env::var("CIRNO_STICKERS_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| file_cfg.stickers_dir.filter(|s| !s.trim().is_empty()))
             .map(|s| expand_tilde(&s))
-            .unwrap_or_else(|| madoka_home.join("stickers"));
-        let life_dir = env::var("MADOKA_LIFE_DIR")
+            .unwrap_or_else(|| cirno_home.join("stickers"));
+        let life_dir = env::var("CIRNO_LIFE_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| file_cfg.life_dir.filter(|s| !s.trim().is_empty()))
             .map(|s| expand_tilde(&s))
-            .unwrap_or_else(|| madoka_home.join("life"));
+            .unwrap_or_else(|| cirno_home.join("life"));
 
         let mut owner_qq: HashSet<i64> = file_cfg.owner_qq.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_OWNER_QQ").or_else(|_| env::var("AGY_OWNER_QQ")) {
+        if let Ok(raw) = env::var("CIRNO_OWNER_QQ").or_else(|_| env::var("AGY_OWNER_QQ")) {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
                 owner_qq = parsed;
@@ -1433,7 +1437,7 @@ impl AppConfig {
         }
 
         let mut full_access_qq: HashSet<i64> = file_cfg.full_access_qq.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_FULL_ACCESS_QQ").or_else(|_| env::var("AGY_FULL_ACCESS_QQ"))
+        if let Ok(raw) = env::var("CIRNO_FULL_ACCESS_QQ").or_else(|_| env::var("AGY_FULL_ACCESS_QQ"))
         {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
@@ -1483,7 +1487,7 @@ impl AppConfig {
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(file_cfg.timeout_secs);
-        let stream_idle_timeout_secs = env::var("MADOKA_STREAM_IDLE_TIMEOUT_SECS")
+        let stream_idle_timeout_secs = env::var("CIRNO_STREAM_IDLE_TIMEOUT_SECS")
             .or_else(|_| env::var("AGY_STREAM_IDLE_TIMEOUT_SECS"))
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -1493,7 +1497,7 @@ impl AppConfig {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(file_cfg.heartbeat_secs);
         let state_path = expand_tilde(&env::var("AGY_STATE_PATH").unwrap_or(file_cfg.state_path));
-        let soul_path = match env::var("MADOKA_SOUL_PATH") {
+        let soul_path = match env::var("CIRNO_SOUL_PATH") {
             Ok(val) => {
                 let trimmed = val.trim();
                 if trimmed.is_empty() {
@@ -1507,7 +1511,7 @@ impl AppConfig {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| expand_tilde(&s)),
         };
-        let soul_light_path = match env::var("MADOKA_SOUL_LIGHT_PATH") {
+        let soul_light_path = match env::var("CIRNO_SOUL_LIGHT_PATH") {
             Ok(val) => {
                 let trimmed = val.trim();
                 if trimmed.is_empty() {
@@ -1521,7 +1525,7 @@ impl AppConfig {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| expand_tilde(&s)),
         };
-        let memory_dir = match env::var("MADOKA_MEMORY_DIR") {
+        let memory_dir = match env::var("CIRNO_MEMORY_DIR") {
             Ok(val) => {
                 let trimmed = val.trim();
                 if trimmed.is_empty() {
@@ -1535,31 +1539,31 @@ impl AppConfig {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| expand_tilde(&s)),
         };
-        let soul_refresh_turns = env::var("MADOKA_SOUL_REFRESH_TURNS")
+        let soul_refresh_turns = env::var("CIRNO_SOUL_REFRESH_TURNS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(file_cfg.soul_refresh_turns);
-        let debounce_text_ms = env::var("MADOKA_DEBOUNCE_TEXT_MS")
+        let debounce_text_ms = env::var("CIRNO_DEBOUNCE_TEXT_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(file_cfg.debounce_text_ms);
-        let debounce_media_ms = env::var("MADOKA_DEBOUNCE_MEDIA_MS")
+        let debounce_media_ms = env::var("CIRNO_DEBOUNCE_MEDIA_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(file_cfg.debounce_media_ms);
-        let debounce_max_ms = env::var("MADOKA_DEBOUNCE_MAX_MS")
+        let debounce_max_ms = env::var("CIRNO_DEBOUNCE_MAX_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(file_cfg.debounce_max_ms);
-        let debounce_typing_extend_ms = env::var("MADOKA_DEBOUNCE_TYPING_EXTEND_MS")
+        let debounce_typing_extend_ms = env::var("CIRNO_DEBOUNCE_TYPING_EXTEND_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(file_cfg.debounce_typing_extend_ms);
-        let debounce_typing_max_ms = env::var("MADOKA_DEBOUNCE_TYPING_MAX_MS")
+        let debounce_typing_max_ms = env::var("CIRNO_DEBOUNCE_TYPING_MAX_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(file_cfg.debounce_typing_max_ms);
-        let router_enabled = env::var("MADOKA_ROUTER_ENABLED")
+        let router_enabled = env::var("CIRNO_ROUTER_ENABLED")
             .ok()
             .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => Some(true),
@@ -1567,27 +1571,27 @@ impl AppConfig {
                 _ => None,
             })
             .unwrap_or(file_cfg.router_enabled);
-        let router_backend = env::var("MADOKA_ROUTER_BACKEND")
+        let router_backend = env::var("CIRNO_ROUTER_BACKEND")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(file_cfg.router_backend);
-        let router_model = env::var("MADOKA_ROUTER_MODEL")
+        let router_model = env::var("CIRNO_ROUTER_MODEL")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(file_cfg.router_model);
-        let router_timeout_secs = env::var("MADOKA_ROUTER_TIMEOUT_SECS")
+        let router_timeout_secs = env::var("CIRNO_ROUTER_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(file_cfg.router_timeout_secs);
-        let router_api_url = env::var("MADOKA_ROUTER_API_URL")
+        let router_api_url = env::var("CIRNO_ROUTER_API_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| file_cfg.router_api_url.filter(|s| !s.trim().is_empty()));
-        let router_api_key = env::var("MADOKA_ROUTER_API_KEY")
+        let router_api_key = env::var("CIRNO_ROUTER_API_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| file_cfg.router_api_key.filter(|s| !s.trim().is_empty()));
-        let side_model = env::var("MADOKA_SIDE_MODEL")
+        let side_model = env::var("CIRNO_SIDE_MODEL")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| file_cfg.side_model.filter(|s| !s.trim().is_empty()));
@@ -1688,7 +1692,7 @@ impl AppConfig {
         }
 
         let tg_file = file_cfg.telegram;
-        let tg_enabled = env::var("MADOKA_TELEGRAM_ENABLED")
+        let tg_enabled = env::var("CIRNO_TELEGRAM_ENABLED")
             .ok()
             .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
                 "1" | "true" | "yes" | "on" => Some(true),
@@ -1709,35 +1713,35 @@ impl AppConfig {
             .trim()
             .to_string();
         let mut tg_owner_ids: HashSet<i64> = tg_file.owner_ids.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_TG_OWNER_IDS") {
+        if let Ok(raw) = env::var("CIRNO_TG_OWNER_IDS") {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
                 tg_owner_ids = parsed;
             }
         }
         let mut tg_full_access_ids: HashSet<i64> = tg_file.full_access_ids.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_TG_FULL_ACCESS_IDS") {
+        if let Ok(raw) = env::var("CIRNO_TG_FULL_ACCESS_IDS") {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
                 tg_full_access_ids = parsed;
             }
         }
         let mut tg_allowed_users: HashSet<i64> = tg_file.allowed_users.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_TG_ALLOWED_USERS") {
+        if let Ok(raw) = env::var("CIRNO_TG_ALLOWED_USERS") {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
                 tg_allowed_users = parsed;
             }
         }
         let mut tg_allowed_chats: HashSet<i64> = tg_file.allowed_chats.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_TG_ALLOWED_CHATS") {
+        if let Ok(raw) = env::var("CIRNO_TG_ALLOWED_CHATS") {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
                 tg_allowed_chats = parsed;
             }
         }
         let mut tg_ignored_users: HashSet<i64> = tg_file.ignored_users.into_iter().collect();
-        if let Ok(raw) = env::var("MADOKA_TG_IGNORED_USERS") {
+        if let Ok(raw) = env::var("CIRNO_TG_IGNORED_USERS") {
             let parsed = parse_i64_csv(&raw);
             if !parsed.is_empty() {
                 tg_ignored_users = parsed;
@@ -1765,7 +1769,7 @@ impl AppConfig {
             channel_backend,
             model_backend,
             owner_name,
-            madoka_home,
+            cirno_home,
             state_dir,
             scripts_dir,
             stickers_dir,
@@ -1802,6 +1806,7 @@ impl AppConfig {
             router_api_key,
             side_model,
             owner_qq,
+            owner_private_only: file_cfg.owner_private_only,
             full_access_qq,
             short_bubble_qq,
             banter_groups,
@@ -1869,7 +1874,7 @@ impl AppConfig {
     }
 
     pub fn qqcli_bin(&self) -> PathBuf {
-        if let Ok(raw) = env::var("MADOKA_QQCLI_BIN") {
+        if let Ok(raw) = env::var("CIRNO_QQCLI_BIN") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 return expand_tilde(trimmed);
@@ -1907,7 +1912,7 @@ impl AppConfig {
     }
 
     pub fn guest_skills_staging_dir(&self) -> PathBuf {
-        if let Ok(raw) = env::var("MADOKA_GUEST_SKILLS_DIR") {
+        if let Ok(raw) = env::var("CIRNO_GUEST_SKILLS_DIR") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 return expand_tilde(trimmed);
@@ -1915,11 +1920,11 @@ impl AppConfig {
         }
         #[cfg(unix)]
         {
-            PathBuf::from("/tmp/madoka-guest-skills")
+            PathBuf::from("/tmp/cirno-guest-skills")
         }
         #[cfg(not(unix))]
         {
-            std::env::temp_dir().join("madoka-guest-skills")
+            std::env::temp_dir().join("cirno-guest-skills")
         }
     }
 
@@ -1932,7 +1937,7 @@ impl AppConfig {
     }
 
     pub fn progress_bin(&self) -> PathBuf {
-        self.scripts_dir.join("core/madoka-progress")
+        self.scripts_dir.join("core/cirno-progress")
     }
 
     pub fn agy_net_recover_bin(&self) -> PathBuf {
@@ -1940,13 +1945,13 @@ impl AppConfig {
     }
 
     pub fn memory_fts_bin(&self) -> PathBuf {
-        if let Ok(raw) = env::var("MADOKA_MEMORY_FTS_BIN") {
+        if let Ok(raw) = env::var("CIRNO_MEMORY_FTS_BIN") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 return expand_tilde(trimmed);
             }
         }
-        user_home_dir().join(".agents/skills/madoka-life/scripts/memory_fts.py")
+        user_home_dir().join(".agents/skills/cirno-life/scripts/memory_fts.py")
     }
 
     pub fn pending_requests_path(&self) -> PathBuf {
@@ -1967,7 +1972,7 @@ impl AppConfig {
         vec![
             self.life_dir.clone(),
             user_home_dir().join(".gemini/antigravity-cli/brain"),
-            PathBuf::from("/tmp/madoka-media"),
+            PathBuf::from("/tmp/cirno-media"),
         ]
     }
 
@@ -2145,6 +2150,10 @@ impl AppConfig {
     }
 
     pub fn is_allowed(&self, is_group: bool, group_id: Option<i64>, user_id: i64) -> bool {
+        // An owner normally bypasses every allowlist. Check private mode first.
+        if self.owner_private_only {
+            return !is_group && group_id.is_none() && self.is_owner(user_id);
+        }
         if self.has_full_access(user_id) {
             return true;
         }
@@ -2178,24 +2187,24 @@ impl AppConfig {
 
 #[cfg(test)]
 pub(crate) fn test_app_config() -> AppConfig {
-    let madoka_home = PathBuf::from("/tmp/test-madoka-home");
-    let state_dir = PathBuf::from("/tmp/test-madoka-state");
-    let scripts_dir = PathBuf::from("/tmp/test-madoka/scripts");
+    let cirno_home = PathBuf::from("/tmp/test-cirno-home");
+    let state_dir = PathBuf::from("/tmp/test-cirno-state");
+    let scripts_dir = PathBuf::from("/tmp/test-cirno/scripts");
     AppConfig {
         config_path: None,
         channel_backend: ChannelKind::QqOneBot,
         model_backend: RuntimeBackend::AgyAcp,
         owner_name: "管理员".to_string(),
-        madoka_home: madoka_home.clone(),
+        cirno_home: cirno_home.clone(),
         state_dir: state_dir.clone(),
         scripts_dir,
-        stickers_dir: madoka_home.join("stickers"),
-        life_dir: madoka_home.join("life"),
+        stickers_dir: cirno_home.join("stickers"),
+        life_dir: cirno_home.join("life"),
         agy_bin: PathBuf::from("/usr/local/bin/agy"),
         owner_cwd: PathBuf::from("/tmp/workspace"),
         guest_cwd: PathBuf::from("/tmp/workspace/empty_cwd"),
         guest_home: None,
-        guest_skills_source_dir: PathBuf::from("/tmp/test-madoka-skills"),
+        guest_skills_source_dir: PathBuf::from("/tmp/test-cirno-skills"),
         guest_allowed_skills: Vec::new(),
         guest_image_gen_cooldown_secs: default_guest_image_gen_cooldown_secs(),
         proxy_url: String::new(),
@@ -2223,6 +2232,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         router_api_key: None,
         side_model: None,
         owner_qq: HashSet::new(),
+        owner_private_only: false,
         full_access_qq: HashSet::new(),
         short_bubble_qq: HashSet::new(),
         banter_groups: HashSet::new(),
@@ -2264,6 +2274,22 @@ pub(crate) fn test_app_config() -> AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_private_mode_precedes_allowlists() {
+        let mut cfg = test_app_config();
+        cfg.owner_private_only = true;
+        cfg.owner_qq.insert(11);
+        cfg.full_access_qq.insert(22);
+        cfg.allowed_groups.insert(33);
+        assert!(cfg.is_allowed(false, None, 11));
+        assert!(!cfg.is_allowed(true, Some(33), 11));
+        assert!(!cfg.is_allowed(false, Some(33), 11));
+        assert!(!cfg.is_allowed(false, None, 22));
+        assert!(!cfg.is_allowed(false, None, 44));
+        assert!(FileConfig::default().owner_private_only);
+        assert!(toml::from_str::<FileConfig>("owner_qq = [11]").unwrap().owner_private_only);
+    }
 
     #[test]
     fn full_access_list_grants_only_listed_and_owner() {
@@ -2311,7 +2337,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "madoka-hot-policy-{}-{nanos}.toml",
+            "cirno-hot-policy-{}-{nanos}.toml",
             std::process::id()
         ));
 
@@ -2550,8 +2576,8 @@ action = "approve"
 
     #[test]
     fn expand_tilde_resolves_home_prefix() {
-        let p = expand_tilde("~/.madoka/SOUL.md");
-        assert!(p.ends_with(".madoka/SOUL.md"));
+        let p = expand_tilde("~/.cirno/SOUL.md");
+        assert!(p.ends_with(".cirno/SOUL.md"));
         assert!(!p.to_string_lossy().starts_with('~'));
     }
 }

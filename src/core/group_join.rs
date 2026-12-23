@@ -151,7 +151,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("madoka-test-group-join-{label}-{nanos}.json"))
+        std::env::temp_dir().join(format!("cirno-test-group-join-{label}-{nanos}.json"))
     }
 
     #[test]

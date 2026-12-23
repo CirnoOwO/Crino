@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Active proxy failover and recovery with strict rollback for madoka agy."""
+"""Active proxy failover and recovery with strict rollback for cirno agy."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 def _detect_real_home() -> str:
-    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    env_home = os.environ.get("CIRNO_REAL_HOME", "").strip()
     if env_home:
         return os.path.expanduser(env_home)
     if pwd is not None and hasattr(os, "getuid"):
@@ -53,13 +53,13 @@ def _build_portable_path(real_home: str) -> str:
 
 _REAL_HOME = _detect_real_home()
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-_STATE_DIR = os.environ.get("MADOKA_STATE_DIR", os.path.join(_REAL_HOME, ".local", "state", "madoka"))
+_STATE_DIR = os.environ.get("CIRNO_STATE_DIR", os.path.join(_REAL_HOME, ".local", "state", "cirno"))
 
-CONTROLLER = os.environ.get("MADOKA_MIHOMO_CONTROLLER", "http://127.0.0.1:9090")
-SECRET_FILE = os.environ.get("MADOKA_MIHOMO_SECRET_FILE", os.path.join(_STATE_DIR, "mihomo-secret"))
-GROUP_NAME = os.environ.get("MADOKA_PROXY_GROUP", "GoogleAI")
-AUTO_SUBGROUP = os.environ.get("MADOKA_PROXY_AUTO_GROUP", "GoogleAI-Auto")
-PROVIDER_NAME = os.environ.get("MADOKA_PROXY_PROVIDER", "")
+CONTROLLER = os.environ.get("CIRNO_MIHOMO_CONTROLLER", "http://127.0.0.1:9090")
+SECRET_FILE = os.environ.get("CIRNO_MIHOMO_SECRET_FILE", os.path.join(_STATE_DIR, "mihomo-secret"))
+GROUP_NAME = os.environ.get("CIRNO_PROXY_GROUP", "GoogleAI")
+AUTO_SUBGROUP = os.environ.get("CIRNO_PROXY_AUTO_GROUP", "GoogleAI-Auto")
+PROVIDER_NAME = os.environ.get("CIRNO_PROXY_PROVIDER", "")
 PROXY_URL = os.environ.get("AGY_PROXY_URL", "http://127.0.0.1:7897")
 AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or os.path.join(_REAL_HOME, ".local", "bin", "agy")
 GUEST_HOME = os.environ.get("AGY_GUEST_HOME", os.path.join(_PROJECT_ROOT, "guest_home"))
@@ -413,7 +413,7 @@ def run_self_test() -> int:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Active mihomo GoogleAI recovery & rollback for madoka")
+    p = argparse.ArgumentParser(description="Active mihomo GoogleAI recovery & rollback for cirno")
     p.add_argument("--reason", default="manual")
     p.add_argument("--force", action="store_true")
     p.add_argument("--self-test", action="store_true")

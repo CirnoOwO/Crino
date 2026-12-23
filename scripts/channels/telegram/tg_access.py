@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Manage Madoka's dynamic Telegram whitelist & pending approval queue.
+"""Manage Cirno's dynamic Telegram whitelist & pending approval queue.
 
-Updates `<state_dir>/telegram_access.json` atomically so the live Madoka
+Updates `<state_dir>/telegram_access.json` atomically so the live Cirno
 Telegram poller hot-reloads changes immediately without restarting.
 """
 
@@ -18,10 +18,10 @@ import urllib.request
 
 
 def default_state_dir() -> pathlib.Path:
-    env_dir = os.environ.get("MADOKA_STATE_DIR", "").strip()
+    env_dir = os.environ.get("CIRNO_STATE_DIR", "").strip()
     if env_dir:
         return pathlib.Path(env_dir).expanduser()
-    return pathlib.Path.home() / ".local" / "state" / "madoka"
+    return pathlib.Path.home() / ".local" / "state" / "cirno"
 
 
 def load_data(path: pathlib.Path) -> dict:
@@ -63,11 +63,11 @@ def read_tg_token_and_proxy() -> tuple[str, str, str]:
     proxy = os.environ.get("HTTPS_PROXY", "").strip() or os.environ.get("https_proxy", "").strip()
 
     cfg_candidates = []
-    if os.environ.get("MADOKA_CONFIG"):
-        cfg_candidates.append(pathlib.Path(os.environ["MADOKA_CONFIG"]).expanduser())
+    if os.environ.get("CIRNO_CONFIG"):
+        cfg_candidates.append(pathlib.Path(os.environ["CIRNO_CONFIG"]).expanduser())
     repo_root = pathlib.Path(__file__).resolve().parents[3]
-    cfg_candidates.append(repo_root / "madoka.toml")
-    cfg_candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
+    cfg_candidates.append(repo_root / "cirno.toml")
+    cfg_candidates.append(pathlib.Path.home() / ".cirno" / "cirno.toml")
 
     for cand in cfg_candidates:
         if not cand.is_file():
@@ -251,8 +251,8 @@ def self_test() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Madoka Telegram whitelist manager")
-    parser.add_argument("--state-dir", help="Override MADOKA_STATE_DIR")
+    parser = argparse.ArgumentParser(description="Cirno Telegram whitelist manager")
+    parser.add_argument("--state-dir", help="Override CIRNO_STATE_DIR")
     parser.add_argument("--self-test", action="store_true", help="Run self-test")
     sub = parser.add_subparsers(dest="cmd")
 

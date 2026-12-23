@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform animated image & video contact-sheet extractor for Madoka.
+"""Cross-platform animated image & video contact-sheet extractor for Cirno.
 
 Works on Linux, macOS, and Windows using Pillow and/or ffmpeg/ffprobe, matching
 the exact JSON output schemas of extract_anim_frames.swift & extract_video_frames.swift.
@@ -396,7 +396,7 @@ def extract_video(
     effective_dur = min(duration, 1800.0)
     sample_times = compute_sample_times(effective_dur, max_frames)
 
-    with tempfile.TemporaryDirectory(prefix="madoka-vframes-") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="cirno-vframes-") as tmpdir:
         extracted: List[Tuple[float, str]] = []
         for idx, t in enumerate(sample_times):
             frame_file = os.path.join(tmpdir, f"f_{idx:02d}.png")
@@ -512,7 +512,7 @@ def run_self_test() -> int:
     try:
         from PIL import Image  # type: ignore
 
-        with tempfile.TemporaryDirectory(prefix="madoka-media-test-") as td:
+        with tempfile.TemporaryDirectory(prefix="cirno-media-test-") as td:
             gif_path = os.path.join(td, "anim.gif")
             out_png = os.path.join(td, "grid.png")
             colors = [(240, 80, 80), (80, 200, 120), (80, 120, 240), (240, 200, 80)]

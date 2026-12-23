@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QQ / OneBot IM CLI for madoka with SQLite WAL + FTS5 incremental cache."""
+"""QQ / OneBot IM CLI for cirno with SQLite WAL + FTS5 incremental cache."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 def _detect_real_home() -> str:
-    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    env_home = os.environ.get("CIRNO_REAL_HOME", "").strip()
     if env_home:
         return os.path.expanduser(env_home)
     if pwd is not None and hasattr(os, "getuid"):
@@ -39,19 +39,19 @@ def _detect_real_home() -> str:
 
 _REAL_HOME = _detect_real_home()
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[3])
-_MADOKA_HOME = os.environ.get("MADOKA_HOME", os.path.join(_REAL_HOME, ".madoka"))
-_STATE_DIR = os.environ.get("MADOKA_STATE_DIR", os.path.join(_REAL_HOME, ".local", "state", "madoka"))
+_CIRNO_HOME = os.environ.get("CIRNO_HOME", os.path.join(_REAL_HOME, ".cirno"))
+_STATE_DIR = os.environ.get("CIRNO_STATE_DIR", os.path.join(_REAL_HOME, ".local", "state", "cirno"))
 
 KOVI_CONF = os.environ.get("KOVI_CONF_PATH", os.path.join(_PROJECT_ROOT, "kovi.conf.toml"))
 DEFAULT_CACHE_DB = os.path.join(_STATE_DIR, "qq_cache.db")
 DEFAULT_STICKERS_DIR = os.environ.get(
-    "MADOKA_STICKERS_DIR", os.path.join(_MADOKA_HOME, "stickers")
+    "CIRNO_STICKERS_DIR", os.path.join(_CIRNO_HOME, "stickers")
 )
 ANIM_FRAMES_BIN = os.environ.get(
-    "MADOKA_ANIM_FRAMES_BIN", os.path.join(_PROJECT_ROOT, "bin", "madoka-anim-frames")
+    "CIRNO_ANIM_FRAMES_BIN", os.path.join(_PROJECT_ROOT, "bin", "cirno-anim-frames")
 )
 VIDEO_FRAMES_BIN = os.environ.get(
-    "MADOKA_VIDEO_FRAMES_BIN", os.path.join(_PROJECT_ROOT, "bin", "madoka-video-frames")
+    "CIRNO_VIDEO_FRAMES_BIN", os.path.join(_PROJECT_ROOT, "bin", "cirno-video-frames")
 )
 MEDIA_FRAMES_PY = os.path.join(_PROJECT_ROOT, "scripts", "core", "extract_media_frames.py")
 DEFAULT_MAX_GROUP_FILE_BYTES = 20 * 1024 * 1024  # 20 MiB
@@ -182,7 +182,7 @@ def _resolve_sticker_segment(sticker_id: str) -> Optional[Dict[str, Any]]:
     sid = sticker_id.strip().lower()
     if not sid or not re.match(r"^[a-z0-9_-]{1,48}$", sid):
         return None
-    stickers_dir = Path(os.environ.get("MADOKA_STICKERS_DIR", DEFAULT_STICKERS_DIR))
+    stickers_dir = Path(os.environ.get("CIRNO_STICKERS_DIR", DEFAULT_STICKERS_DIR))
     manifest_path = stickers_dir / "manifest.json"
     if not manifest_path.is_file():
         return None

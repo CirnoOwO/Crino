@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only, SSRF-hardened public HTTP/HTTPS fetcher (safe curl) for madoka Guest sessions."""
+"""Read-only, SSRF-hardened public HTTP/HTTPS fetcher (safe curl) for cirno Guest sessions."""
 
 from __future__ import annotations
 

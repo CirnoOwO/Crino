@@ -1,10 +1,15 @@
-# Madoka
+# Cirno · 琪露诺
+
+这个版本使用 Rust 主程序直连 SnowLuma，通过 Codex CLI 回复。默认只接收管理员的 QQ 好友私聊。直接发消息即可聊天，`/9` 查看帮助，`/9 new` 开启新会话，`/9 stop` 中断回复。原来的 `/a` 指令也能用。
+
+[森空岛、网易签到和重庆大学电费指令](extensions/README.md) · [Docker 部署、验证与回退](deploy/README.md) · [完整人设](examples/SOUL.example.md) · [简短人设](examples/SOUL_LIGHT.example.md)
+
 
 [English](README.md) | **简体中文**
 
 一个以隐私隔离为先、采用三层解耦架构的 AI 聊天 Agent 编排框架（Rust + Python）。
 
-Madoka 将即时通讯渠道（**QQ OneBot v11 / Kovi** 与 **Telegram Bot API**，支持单通道或同进程双通道并行）与可插拔的模型/Agent 运行时（**Antigravity CLI `stream-json`**、**OpenAI Codex App Server**、**Claude Agent ACP**、原生 **Claude API**、原生 **OpenAI / 兼容 HTTP API**）解耦桥接，内置严格的管理员/访客纵深沙箱、输入态感知防抖合并、并发意图路由、离线容器化文档解析，以及开源源码与个人人设/记忆的彻底隔离。
+Cirno 将即时通讯渠道（**QQ OneBot v11 / Kovi** 与 **Telegram Bot API**，支持单通道或同进程双通道并行）与可插拔的模型/Agent 运行时（**Antigravity CLI `stream-json`**、**OpenAI Codex App Server**、**Claude Agent ACP**、原生 **Claude API**、原生 **OpenAI / 兼容 HTTP API**）解耦桥接，内置严格的管理员/访客纵深沙箱、输入态感知防抖合并、并发意图路由、离线容器化文档解析，以及开源源码与个人人设/记忆的彻底隔离。
 
 ## 核心特性
 
@@ -13,9 +18,9 @@ Madoka 将即时通讯渠道（**QQ OneBot v11 / Kovi** 与 **Telegram Bot API**
   - **核心编排层**（`src/core/`、`scripts/core/`）：可移植配置加载、带 `O(1)` 二级索引的会话状态注册表、基于 `(len, mtime)` 缓存热重载的人设与记忆注入、字节偏移增量压缩扫描、跨渠道统一回复/表情包切分器、`/a` 指令系统、按群分桶防循环保护、规则化审群与访客沙箱。
   - **模型 / Agent 运行时层**（`src/runtime/`、`scripts/runtime/`）：基于 `AgentRuntime` trait 支持 `agy_acp`（Antigravity CLI `stream-json`）、`codex_app_server`（OpenAI Codex App Server，双向 stdio JSON-RPC 2.0）、`claude_acp`（Claude Agent ACP v1，双向 stdio JSON-RPC 2.0）、`claude_api`（Anthropic Messages API）与 `openai_api`（OpenAI 及兼容 Chat Completions API），并配备并发意图路由器。
 - **严格的隐私隔离**：
-  - 个人人设（`SOUL.md`、`SOUL_LIGHT.md`）、记忆、表情包与自主生活数据全部独立存放在 **`~/.madoka`**，永不进入本代码仓库。
+  - 个人人设（`SOUL.md`、`SOUL_LIGHT.md`）、记忆、表情包与自主生活数据全部独立存放在 **`~/.cirno`**，永不进入本代码仓库。
   - 个人自定义技能独立存放在 **`~/.agents/skills`**，与开源代码完全分离。
-  - 所有本地运行配置与状态目录（`madoka.toml`、`kovi.conf.toml`、`kovi.plugin.toml`、`data/`、`guest_home/`、`bin/`、`target/`）均已加入 `.gitignore`。
+  - 所有本地运行配置与状态目录（`cirno.toml`、`kovi.conf.toml`、`kovi.plugin.toml`、`data/`、`guest_home/`、`bin/`、`target/`）均已加入 `.gitignore`。
 - **纵深防御访客沙箱**：
   - 非管理员访客运行在隔离的 `empty_cwd` + `guest_home` 环境中，叠加正则收敛的工具白名单、`PreToolUse` 拦截钩子（`guest-pretool-guard.py`）、防 SSRF 的 `webscope`、作用域限定的 `qqscope` / `reposcope` / `biliscope` / `htmlscope`，以及无网 `--network=none` 的 Docker 文档/音频校验沙箱（`docker/doc-sandbox/`）与 HTML 渲染成图沙箱（`docker/html-sandbox/`）。
 - **自然拟人的聊天体验**：
@@ -28,7 +33,7 @@ Madoka 将即时通讯渠道（**QQ OneBot v11 / Kovi** 与 **Telegram Bot API**
 ## 目录结构
 
 ```text
-madoka/
+cirno/
 ├── src/
 │   ├── main.rs                 # 程序入口与渠道分发
 │   ├── channel/                # 第一层：消费 / IM 渠道适配
@@ -36,7 +41,7 @@ madoka/
 │   │   ├── qq/                 # QQ OneBot v11 适配器与合并转发解析器
 │   │   └── telegram/           # Telegram Bot API 长轮询适配器与默认拒绝白名单审核
 │   ├── core/                   # 第二层：核心编排
-│   │   ├── config.rs           # 可移植配置与 ~/.madoka 自动发现
+│   │   ├── config.rs           # 可移植配置与 ~/.cirno 自动发现
 │   │   ├── persona.rs          # stat 缓存人设/记忆加载与 transcript 增量压缩扫描
 │   │   ├── state.rs            # O(1) 索引持久化会话状态管理
 │   │   ├── reply.rs            # 跨平台 [[noreply]] / [[split]] / [sticker:ID] / UTF-8 分片
@@ -56,14 +61,14 @@ madoka/
 │   ├── channels/qq/            # qq.py (qqcli)、qqscope、stickers.py、test_qq.py
 │   ├── channels/telegram/      # tg_access.py（动态白名单热更新命令行）
 │   ├── core/                   # guest-pretool-guard.py、reposcope、webscope、biliscope、
-│   │                           # htmlscope、doc_sandbox.py、html_sandbox.py、madoka-bg、reincarnate.sh
+│   │                           # htmlscope、doc_sandbox.py、html_sandbox.py、cirno-bg、reincarnate.sh
 │   └── runtime/                # agy-net-recover.py
 ├── docker/
 │   ├── doc-sandbox/            # 离线隔离文档与音频校验容器
 │   └── html-sandbox/           # 离线隔离 Chromium HTML 渲染成图容器
 ├── examples/                   # 通用 SOUL.md / SOUL_LIGHT.md / people.md 模板
 ├── docs/ARCHITECTURE.md        # 详细架构设计与扩展指南
-├── madoka.example.toml         # 主配置文件模板
+├── cirno.example.toml         # 主配置文件模板
 ├── kovi.conf.example.toml      # OneBot v11 连接配置模板
 └── kovi.plugin.example.toml    # Kovi 插件权限模板
 ```
@@ -78,40 +83,40 @@ madoka/
   - **QQ（`qq_onebot`）**：OneBot v11 服务端（如 NapCat / LLOneBot / Lagrange）
   - **Telegram（`telegram`）**：通过 `@BotFather` 创建的 Bot Token（可通过 `channel_backend = "both"` 或 `[telegram] enabled = true` 与 QQ 并行）
 - **至少一个模型 / Agent 运行时**：
-  - **Antigravity CLI（`agy_acp`）**：安装 `agy` 至 `~/.local/bin/agy`（或在 `madoka.toml` 中指定 `agy_bin`）
+  - **Antigravity CLI（`agy_acp`）**：安装 `agy` 至 `~/.local/bin/agy`（或在 `cirno.toml` 中指定 `agy_bin`）
   - **OpenAI Codex App Server（`codex_app_server`）**：安装 `codex` CLI（配置 `[codex].bin` 或 `CODEX_BIN`，自动通过 `codex app-server` 通信）
   - **Claude Agent ACP（`claude_acp`）**：安装 `claude-agent-acp`（或用 `npx -y @agentclientprotocol/claude-agent-acp`，配置在 `[claude_acp]`）
   - **Claude API（`claude_api`）**：Anthropic API Key（`[claude].api_key` 或 `ANTHROPIC_API_KEY`）
   - **OpenAI / 兼容 API（`openai_api`）**：API Key（`[openai].api_key` 或 `OPENAI_API_KEY`）及可选自定义 `api_base`
 - **Docker**（可选，推荐用于安全解析访客发送的 PDF / Office / 压缩包附件）
 
-### 1. 初始化私有个人目录（`~/.madoka`）
+### 1. 初始化私有个人目录（`~/.cirno`）
 
 ```bash
-mkdir -p ~/.madoka/memory ~/.madoka/stickers ~/.agents/skills
-chmod 700 ~/.madoka
+mkdir -p ~/.cirno/memory ~/.cirno/stickers ~/.agents/skills
+chmod 700 ~/.cirno
 
-cp examples/SOUL.example.md ~/.madoka/SOUL.md
-cp examples/SOUL_LIGHT.example.md ~/.madoka/SOUL_LIGHT.md
-cp examples/memory/people.example.md ~/.madoka/memory/people.md
+cp examples/SOUL.example.md ~/.cirno/SOUL.md
+cp examples/SOUL_LIGHT.example.md ~/.cirno/SOUL_LIGHT.md
+cp examples/memory/people.example.md ~/.cirno/memory/people.md
 ```
 
-按需编辑 `~/.madoka/SOUL.md` 和 `~/.madoka/SOUL_LIGHT.md` 自定义你的 Agent 人设。
+按需编辑 `~/.cirno/SOUL.md` 和 `~/.cirno/SOUL_LIGHT.md` 自定义你的 Agent 人设。
 
 ### 2. 创建本地运行配置与沙箱目录
 
 ```bash
-cp madoka.example.toml madoka.toml
+cp cirno.example.toml cirno.toml
 cp kovi.conf.example.toml kovi.conf.toml
 cp kovi.plugin.example.toml kovi.plugin.toml
 
-mkdir -p empty_cwd data guest_home/.gemini/config
+mkdir -p ~/workspace empty_cwd data guest_home/.gemini/config
 chmod 555 empty_cwd
 ```
 
-编辑 `madoka.toml`（填写 `owner_qq`、`owner_cwd`、`agy_bin` 等）与 `kovi.conf.toml`（填写 OneBot 服务端的 `host`、`port`、`access_token` 和 `main_admin`）。
+编辑 `cirno.toml`（填写 `owner_qq`、`owner_cwd`、`[codex].bin` 等）与 `kovi.conf.toml`（填写 OneBot 服务端的 `host`、`port`、`access_token` 和 `main_admin`）。
 
-在 `guest_home/.gemini/config/hooks.json` 中注册访客 `PreToolUse` 守卫钩子（将 `/path/to/madoka` 替换为你的实际仓库路径）：
+在 `guest_home/.gemini/config/hooks.json` 中注册访客 `PreToolUse` 守卫钩子（将 `/path/to/cirno` 替换为你的实际仓库路径）：
 
 ```json
 {
@@ -122,7 +127,7 @@ chmod 555 empty_cwd
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /path/to/madoka/scripts/core/guest-pretool-guard.py"
+            "command": "python3 /path/to/cirno/scripts/core/guest-pretool-guard.py"
           }
         ]
       }
@@ -134,8 +139,8 @@ chmod 555 empty_cwd
 ### 3. （可选）构建离线隔离沙箱镜像
 
 ```bash
-docker build -t madoka-doc-sandbox:v1 docker/doc-sandbox
-docker build -t madoka-html-sandbox:v1 docker/html-sandbox
+docker build -t cirno-doc-sandbox:v1 docker/doc-sandbox
+docker build -t cirno-html-sandbox:v1 docker/html-sandbox
 ```
 
 ### 4. 测试验证与启动
@@ -158,10 +163,10 @@ python3 scripts/core/htmlscope --self-test
 
 # 编译 release 二进制并校验配置
 cargo build --release
-./target/release/madoka --check
+./target/release/cirno --check
 
-# 启动 Madoka
-./target/release/madoka
+# 启动 Cirno
+./target/release/cirno
 ```
 
 ### 5. 可选：接入 Telegram Bot 或直连 Claude / OpenAI API
@@ -170,7 +175,7 @@ cargo build --release
 
 1. 在 Telegram 找 `@BotFather` 执行 `/newbot` 获取 Bot Token（`<数字>:<密钥>`）。
 2. 获取自己的 Telegram 数字用户 ID（例如通过 `@userinfobot`）。
-3. 在 `madoka.toml` 中配置 `[telegram]`（或使用环境变量）：
+3. 在 `cirno.toml` 中配置 `[telegram]`（或使用环境变量）：
 
 ```toml
 # 仅跑 Telegram：channel_backend = "telegram"
@@ -192,10 +197,10 @@ stream_edit_interval_ms = 700
 
 所有辅助脚本与服务编排均已移除对 macOS 专属工具的硬依赖，可跨平台运行：
 
-- **安全升级与回滚（`scripts/core/reincarnate.sh`）**：自动识别 `launchd`（macOS）、`systemd` 用户/系统服务（Linux，`MADOKA_SYSTEMD_UNIT=madoka.service`），或自动回退到通用 `pidfile` 管理（`madoka.pid`，适用于精简 Linux / BSD / WSL / 容器），不强依赖 `jq` 或 BSD `stat`/`lsof`。
-- **独立后台作业（`scripts/core/madoka-bg`）**：自动选择 `launchd`（macOS）、`systemd-run --user`（Linux）或分离式子进程（通用 POSIX / Windows）。
+- **安全升级与回滚（`scripts/core/reincarnate.sh`）**：自动识别 `launchd`（macOS）、`systemd` 用户/系统服务（Linux，`CIRNO_SYSTEMD_UNIT=cirno.service`），或自动回退到通用 `pidfile` 管理（`cirno.pid`，适用于精简 Linux / BSD / WSL / 容器），不强依赖 `jq` 或 BSD `stat`/`lsof`。
+- **独立后台作业（`scripts/core/cirno-bg`）**：自动选择 `launchd`（macOS）、`systemd-run --user`（Linux）或分离式子进程（通用 POSIX / Windows）。
 - **媒体抽帧与表情包（`scripts/core/extract_media_frames.py`、`scripts/channels/qq/stickers.py`）**：在 macOS 上优先使用原生 Swift/`sips`，在 Linux 和 Windows 上自动回退到跨平台 Pillow / `ffmpeg`+`ffprobe` / ImageMagick。
-- **文件锁与 Docker 沙箱（`scripts/core/madoka-lock`、`scripts/core/doc_sandbox.py`）**：同时支持 POSIX `fcntl.flock` 与 Windows `msvcrt.locking`，并自动探测 Colima、OrbStack、Rancher Desktop、Docker Desktop、Linux rootless/root `/var/run/docker.sock` 以及 Windows 命名管道。
+- **文件锁与 Docker 沙箱（`scripts/core/cirno-lock`、`scripts/core/doc_sandbox.py`）**：同时支持 POSIX `fcntl.flock` 与 Windows `msvcrt.locking`，并自动探测 Colima、OrbStack、Rancher Desktop、Docker Desktop、Linux rootless/root `/var/run/docker.sock` 以及 Windows 命名管道。
 
 将第三层切换为 **Codex App Server**、**Claude ACP**、**Claude API** 或 **OpenAI / 兼容 API**：
 
@@ -222,7 +227,7 @@ api_key = ""                           # 或设置环境变量 OPENAI_API_KEY
 model = "gpt-4o-mini"
 ```
 
-任意渠道与运行时组合启动前均可通过 `./target/release/madoka --check` 校验。
+任意渠道与运行时组合启动前均可通过 `./target/release/cirno --check` 校验。
 
 ## 聊天指令（`/a`）
 
@@ -235,7 +240,7 @@ model = "gpt-4o-mini"
 | `/a new [内容]` | 开启新会话（可选附带首条消息） |
 | `/a <编号或ID>` | 切换到指定历史会话 |
 | `/a status` | 查看当前运行状态与活跃会话 |
-| `/a jobs` / `/a bg` | 查看独立后台作业列表（`madoka-bg`） |
+| `/a jobs` / `/a bg` | 查看独立后台作业列表（`cirno-bg`） |
 | `/a stop [内容]` | 中断正在进行的回复（可选立即开始新提问） |
 | `/a fork <内容>` | 不打断主任务，开一条并行旁支回复 |
 | `/a takeover <内容>` | 派生新分支并将其提升为当前主会话 |
@@ -246,13 +251,13 @@ model = "gpt-4o-mini"
 
 | 变量名 | 用途 | 默认值 |
 |---|---|---|
-| `MADOKA_HOME` | 私有个人人设/记忆/表情包目录 | `~/.madoka` |
-| `MADOKA_ROOT` | 解析 `scripts/` 所用的仓库根目录 | 自动根据工作目录或二进制位置探测 |
-| `MADOKA_SCRIPTS_DIR` | 覆盖脚本目录路径 | `<MADOKA_ROOT>/scripts` |
-| `MADOKA_STATE_DIR` | 运行时状态与定时任务目录 | `~/.local/state/madoka` |
-| `MADOKA_CONFIG` | 显式指定 `madoka.toml` 路径 | 依次查找 `./madoka.toml`、`~/.madoka/madoka.toml` |
-| `MADOKA_CHANNEL_BACKEND` | 覆盖 `channel_backend`（`qq_onebot` / `telegram` / `both`） | 读取 `madoka.toml` |
-| `MADOKA_MODEL_BACKEND` | 覆盖 `model_backend`（`agy_acp` / `codex_app_server` / `claude_acp` / `openai_api` / `claude_api`） | 读取 `madoka.toml` |
+| `CIRNO_HOME` | 私有个人人设/记忆/表情包目录 | `~/.cirno` |
+| `CIRNO_ROOT` | 解析 `scripts/` 所用的仓库根目录 | 自动根据工作目录或二进制位置探测 |
+| `CIRNO_SCRIPTS_DIR` | 覆盖脚本目录路径 | `<CIRNO_ROOT>/scripts` |
+| `CIRNO_STATE_DIR` | 运行时状态与定时任务目录 | `~/.local/state/cirno` |
+| `CIRNO_CONFIG` | 显式指定 `cirno.toml` 路径 | 依次查找 `./cirno.toml`、`~/.cirno/cirno.toml` |
+| `CIRNO_CHANNEL_BACKEND` | 覆盖 `channel_backend`（`qq_onebot` / `telegram` / `both`） | 读取 `cirno.toml` |
+| `CIRNO_MODEL_BACKEND` | 覆盖 `model_backend`（`agy_acp` / `codex_app_server` / `claude_acp` / `openai_api` / `claude_api`） | 读取 `cirno.toml` |
 | `CODEX_BIN` / `CODEX_MODEL` | `codex_app_server` 的 Codex CLI 路径与默认模型 | 读取 `[codex]` |
 | `CLAUDE_ACP_BIN` / `CLAUDE_ACP_MODEL` | `claude_acp` 的 ACP 二进制路径与默认模型 | 读取 `[claude_acp]` |
 | `TELEGRAM_BOT_TOKEN` | `@BotFather` 颁发的 Telegram Bot Token | 读取 `[telegram].bot_token` |

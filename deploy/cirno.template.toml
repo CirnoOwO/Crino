@@ -1,0 +1,25 @@
+channel_backend = "qq_onebot"
+model_backend = "codex_app_server"
+owner_private_only = true
+owner_qq = [123456789]
+owner_cwd = "/app/data/workspace"
+guest_cwd = "/app/data/empty"
+cirno_home = "/app/data"
+state_path = "/app/data/state.json"
+state_dir = "/app/data/state"
+soul_path = "/app/persona/SOUL.md"
+soul_light_path = "/app/persona/SOUL_LIGHT.md"
+soul_refresh_turns = 15
+router_enabled = false
+timeout_secs = 150
+stream_idle_timeout_secs = 90
+debounce_text_ms = 900
+debounce_max_ms = 3500
+
+[codex]
+bin = "/usr/local/bin/codex"
+args = ["app-server", "-c", "features.shell_tool=false", "-c", "features.unified_exec=false", "-c", "features.apps=false", "-c", "web_search='disabled'"]
+owner_sandbox = "read-only"
+owner_approval_policy = "never"
+guest_sandbox = "read-only"
+guest_approval_policy = "never"

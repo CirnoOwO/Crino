@@ -3,7 +3,7 @@ use crate::runtime::{AgentRequest, GuestScope, RuntimeToolPaths};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Strictly enforces Madoka's guest read-only & scoped-tool boundary inside protocol
+/// Strictly enforces Cirno's guest read-only & scoped-tool boundary inside protocol
 /// approval callbacks (`codex app-server` `requestApproval` & ACP `session/request_permission`).
 #[derive(Debug, Clone)]
 pub struct GuestPolicy {
@@ -309,21 +309,21 @@ mod tests {
 
     fn test_tools() -> RuntimeToolPaths {
         RuntimeToolPaths {
-            qqscope_bin: PathBuf::from("/opt/madoka/scripts/channels/qq/qqscope"),
-            reposcope_bin: PathBuf::from("/opt/madoka/scripts/core/reposcope"),
-            webscope_bin: PathBuf::from("/opt/madoka/scripts/core/webscope"),
-            biliscope_bin: PathBuf::from("/opt/madoka/scripts/core/biliscope"),
-            htmlscope_bin: PathBuf::from("/opt/madoka/scripts/core/htmlscope"),
-            xhsscope_bin: PathBuf::from("/opt/madoka/scripts/core/xhsscope"),
-            linuxdoscope_bin: PathBuf::from("/opt/madoka/scripts/core/linuxdoscope"),
+            qqscope_bin: PathBuf::from("/opt/cirno/scripts/channels/qq/qqscope"),
+            reposcope_bin: PathBuf::from("/opt/cirno/scripts/core/reposcope"),
+            webscope_bin: PathBuf::from("/opt/cirno/scripts/core/webscope"),
+            biliscope_bin: PathBuf::from("/opt/cirno/scripts/core/biliscope"),
+            htmlscope_bin: PathBuf::from("/opt/cirno/scripts/core/htmlscope"),
+            xhsscope_bin: PathBuf::from("/opt/cirno/scripts/core/xhsscope"),
+            linuxdoscope_bin: PathBuf::from("/opt/cirno/scripts/core/linuxdoscope"),
             guest_skills_dir: None,
-            net_recover_bin: PathBuf::from("/opt/madoka/scripts/runtime/agy-net-recover.py"),
+            net_recover_bin: PathBuf::from("/opt/cirno/scripts/runtime/agy-net-recover.py"),
         }
     }
 
     #[test]
     fn guest_policy_enforces_command_whitelist_and_metacharacters() {
-        let media = std::env::temp_dir().join("madoka-rpc-policy-test");
+        let media = std::env::temp_dir().join("cirno-rpc-policy-test");
         let _ = fs::create_dir_all(media.join("work"));
         let policy = GuestPolicy {
             is_owner: false,
@@ -331,17 +331,17 @@ mod tests {
             media_dir: Some(media.clone()),
             guest_skills_dir: None,
             guest_scope: Some(GuestScope::Group(10001)),
-            repo_ids: vec!["madoka".to_string()],
+            repo_ids: vec!["cirno".to_string()],
             tools: test_tools(),
         };
 
         let ok_qq = format!(
-            "/opt/madoka/scripts/channels/qq/qqscope --scope group:10001 --media-dir {} history --limit 10",
+            "/opt/cirno/scripts/channels/qq/qqscope --scope group:10001 --media-dir {} history --limit 10",
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_qq));
         let ok_qq_sync = format!(
-            "/opt/madoka/scripts/channels/qq/qqscope --scope group:10001 --media-dir {} sync --since 7d --max-pages 30",
+            "/opt/cirno/scripts/channels/qq/qqscope --scope group:10001 --media-dir {} sync --since 7d --max-pages 30",
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_qq_sync));
@@ -349,33 +349,33 @@ mod tests {
         // Quoted multi-parameter URLs containing `&` must be allowed, while unquoted `&`,
         // unbalanced quotes, backslash escapes, and other metacharacters remain blocked.
         let ok_xhs_dq = format!(
-            "/opt/madoka/scripts/core/xhsscope --media-dir {} info \"https://www.xiaohongshu.com/discovery/item/123?a=1&xsec_token=abc%3D\"",
+            "/opt/cirno/scripts/core/xhsscope --media-dir {} info \"https://www.xiaohongshu.com/discovery/item/123?a=1&xsec_token=abc%3D\"",
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_xhs_dq));
         let ok_xhs_sq = format!(
-            "/opt/madoka/scripts/core/xhsscope --media-dir {} download 'https://www.xiaohongshu.com/discovery/item/123?a=1&xsec_token=abc%3D'",
+            "/opt/cirno/scripts/core/xhsscope --media-dir {} download 'https://www.xiaohongshu.com/discovery/item/123?a=1&xsec_token=abc%3D'",
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_xhs_sq));
         assert!(!policy.is_allowed_command(&format!(
-            "/opt/madoka/scripts/core/xhsscope --media-dir {} info https://www.xiaohongshu.com/discovery/item/123?a=1&whoami",
+            "/opt/cirno/scripts/core/xhsscope --media-dir {} info https://www.xiaohongshu.com/discovery/item/123?a=1&whoami",
             media.display()
         )));
         assert!(!policy.is_allowed_command(&format!(
-            "/opt/madoka/scripts/core/xhsscope --media-dir {} info \"https://xhslink.com/a\" && whoami",
+            "/opt/cirno/scripts/core/xhsscope --media-dir {} info \"https://xhslink.com/a\" && whoami",
             media.display()
         )));
         assert!(!policy.is_allowed_command(&format!(
-            "/opt/madoka/scripts/core/xhsscope --media-dir {} info \"https://xhslink.com/a&b",
+            "/opt/cirno/scripts/core/xhsscope --media-dir {} info \"https://xhslink.com/a&b",
             media.display()
         )));
         assert!(!policy.is_allowed_command(&format!(
-            "/opt/madoka/scripts/core/xhsscope --media-dir {} info \"https://xhslink.com/a\\\"&whoami\"",
+            "/opt/cirno/scripts/core/xhsscope --media-dir {} info \"https://xhslink.com/a\\\"&whoami\"",
             media.display()
         )));
         assert!(!policy.is_allowed_command(&format!(
-            "/opt/madoka/scripts/core/xhsscope --media-dir {} info \"$(whoami)&b=1\"",
+            "/opt/cirno/scripts/core/xhsscope --media-dir {} info \"$(whoami)&b=1\"",
             media.display()
         )));
 
@@ -384,17 +384,17 @@ mod tests {
         assert!(!policy.is_allowed_command(&format!("{ok_qq} | head")));
         assert!(!policy.is_allowed_command("ls -la /Users"));
         assert!(!policy.is_allowed_command(
-            "/opt/madoka/scripts/channels/qq/qqscope --scope group:99999 --media-dir /tmp history"
+            "/opt/cirno/scripts/channels/qq/qqscope --scope group:99999 --media-dir /tmp history"
         ));
 
         // Scoped repo allowed, unauthorized repo blocked.
         assert!(
             policy
-                .is_allowed_command("/opt/madoka/scripts/core/reposcope --repo madoka search foo")
+                .is_allowed_command("/opt/cirno/scripts/core/reposcope --repo cirno search foo")
         );
         assert!(
             !policy
-                .is_allowed_command("/opt/madoka/scripts/core/reposcope --repo secret search foo")
+                .is_allowed_command("/opt/cirno/scripts/core/reposcope --repo secret search foo")
         );
 
         // Scoped HTML write allowed, non-HTML or outside work/ blocked.
@@ -418,12 +418,12 @@ mod tests {
             media_dir: Some(PathBuf::from("/tmp")),
             guest_skills_dir: None,
             guest_scope: Some(GuestScope::Group(1)),
-            repo_ids: vec!["madoka".to_string()],
+            repo_ids: vec!["cirno".to_string()],
             tools: test_tools(),
         };
         assert!(
             !policy
-                .is_allowed_command("/opt/madoka/scripts/core/webscope fetch https://example.com")
+                .is_allowed_command("/opt/cirno/scripts/core/webscope fetch https://example.com")
         );
         assert!(!policy.is_allowed_read_path(Path::new("/tmp/a.png")));
         assert!(!policy.is_allowed_write_path(Path::new("/tmp/work/a.html")));

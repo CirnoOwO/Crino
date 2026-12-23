@@ -119,11 +119,11 @@ mod tests {
     #[test]
     fn extracts_shell_wrapped_command_for_approval() {
         let wrapped = json!({
-            "command": ["/bin/zsh", "-lc", "/opt/madoka/scripts/core/webscope fetch https://example.com"]
+            "command": ["/bin/zsh", "-lc", "/opt/cirno/scripts/core/webscope fetch https://example.com"]
         });
         assert_eq!(
             extract_command_for_approval(&wrapped),
-            "/opt/madoka/scripts/core/webscope fetch https://example.com"
+            "/opt/cirno/scripts/core/webscope fetch https://example.com"
         );
         let plain = json!({ "command": "ls -la" });
         assert_eq!(extract_command_for_approval(&plain), "ls -la");

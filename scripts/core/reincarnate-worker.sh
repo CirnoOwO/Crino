@@ -2,16 +2,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="${MADOKA_PROJECT_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+PROJECT_DIR="${CIRNO_PROJECT_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 USER_HOME="${HOME:-$(eval echo ~"$(id -un)")}"
-STATE_DIR="${MADOKA_STATE_DIR:-$USER_HOME/.local/state/madoka}"
+STATE_DIR="${CIRNO_STATE_DIR:-$USER_HOME/.local/state/cirno}"
 JOB_FILE="${1:-$STATE_DIR/reincarnate-job.json}"
 RELEASES_DIR="$STATE_DIR/releases"
 BACKUPS_DIR="$STATE_DIR/backups"
 BIN_DIR="$PROJECT_DIR/bin"
-LIVE_BIN="$BIN_DIR/madoka"
+LIVE_BIN="$BIN_DIR/cirno"
 LOCK_DIR="$STATE_DIR/reincarnate.lock"
-PID_FILE="${MADOKA_PID_FILE:-$STATE_DIR/madoka.pid}"
+PID_FILE="${CIRNO_PID_FILE:-$STATE_DIR/cirno.pid}"
 SECRET_GUARD="$SCRIPT_DIR/secret-guard.py"
 OS_NAME="$(uname -s 2>/dev/null || echo Unknown)"
 
@@ -38,25 +38,25 @@ _build_portable_path() {
 export PATH="$(_build_portable_path)"
 
 _detect_service_label() {
-  if [ -n "${MADOKA_SERVICE_LABEL:-}" ]; then
-    printf '%s' "$MADOKA_SERVICE_LABEL"
+  if [ -n "${CIRNO_SERVICE_LABEL:-}" ]; then
+    printf '%s' "$CIRNO_SERVICE_LABEL"
     return
   fi
   if [ "$OS_NAME" = "Darwin" ]; then
     local p
-    for p in "$USER_HOME"/Library/LaunchAgents/*.madoka.plist "$USER_HOME"/Library/LaunchAgents/com.madoka.bot.plist; do
+    for p in "$USER_HOME"/Library/LaunchAgents/*.cirno.plist "$USER_HOME"/Library/LaunchAgents/com.cirno.bot.plist; do
       if [ -f "$p" ]; then
         basename "$p" .plist
         return
       fi
     done
   fi
-  printf '%s' "com.madoka.bot"
+  printf '%s' "com.cirno.bot"
 }
 
 SERVICE_LABEL="$(_detect_service_label)"
-SERVICE_PLIST="${MADOKA_SERVICE_PLIST:-$USER_HOME/Library/LaunchAgents/${SERVICE_LABEL}.plist}"
-SYSTEMD_UNIT="${MADOKA_SYSTEMD_UNIT:-madoka.service}"
+SERVICE_PLIST="${CIRNO_SERVICE_PLIST:-$USER_HOME/Library/LaunchAgents/${SERVICE_LABEL}.plist}"
+SYSTEMD_UNIT="${CIRNO_SYSTEMD_UNIT:-cirno.service}"
 STDERR_LOG="$STATE_DIR/stderr.log"
 STDOUT_LOG="$STATE_DIR/stdout.log"
 UID_NUM="$(id -u)"
@@ -123,8 +123,8 @@ SERVICE_MANAGER="$(read_job_field service_manager "")"
 RESOLVED_SYSTEMD_SCOPE="$(read_job_field systemd_scope user)"
 
 if [ -z "$SERVICE_MANAGER" ]; then
-  if [ -n "${MADOKA_SERVICE_MANAGER:-}" ]; then
-    SERVICE_MANAGER="$MADOKA_SERVICE_MANAGER"
+  if [ -n "${CIRNO_SERVICE_MANAGER:-}" ]; then
+    SERVICE_MANAGER="$CIRNO_SERVICE_MANAGER"
   elif [ "$OS_NAME" = "Darwin" ] && command -v launchctl >/dev/null 2>&1 && [ -f "$SERVICE_PLIST" ]; then
     SERVICE_MANAGER="launchd"
   elif [ "$OS_NAME" = "Linux" ] && command -v systemctl >/dev/null 2>&1; then
@@ -240,7 +240,7 @@ PY
 }
 
 read_channel_flags() {
-  python3 - "$PROJECT_DIR/madoka.toml" <<'PY'
+  python3 - "$PROJECT_DIR/cirno.toml" <<'PY'
 import os, pathlib, re, sys
 
 def strip_comment(line: str) -> str:
@@ -264,10 +264,10 @@ def unquote(val: str) -> str:
 
 need_qq, need_tg, tg_owner = 1, 0, ""
 candidates = []
-if os.environ.get("MADOKA_CONFIG"):
-    candidates.append(pathlib.Path(os.environ["MADOKA_CONFIG"]).expanduser())
+if os.environ.get("CIRNO_CONFIG"):
+    candidates.append(pathlib.Path(os.environ["CIRNO_CONFIG"]).expanduser())
 candidates.append(pathlib.Path(sys.argv[1]))
-candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
+candidates.append(pathlib.Path.home() / ".cirno" / "cirno.toml")
 for cand in candidates:
     if not cand.is_file():
         continue
@@ -367,7 +367,7 @@ send_telegram() {
   local msg="$1"
   local i
   for i in 1 2 3; do
-    if python3 - "$PROJECT_DIR/madoka.toml" "$NOTIFY_TARGET" "$msg" <<'PY'
+    if python3 - "$PROJECT_DIR/cirno.toml" "$NOTIFY_TARGET" "$msg" <<'PY'
 import json, os, pathlib, re, sys, urllib.request
 
 def strip_comment(line: str) -> str:
@@ -395,10 +395,10 @@ api_base = os.environ.get("TELEGRAM_API_BASE", "").strip() or "https://api.teleg
 proxy = os.environ.get("HTTPS_PROXY", "").strip() or os.environ.get("https_proxy", "").strip()
 
 candidates = []
-if os.environ.get("MADOKA_CONFIG"):
-    candidates.append(pathlib.Path(os.environ["MADOKA_CONFIG"]).expanduser())
+if os.environ.get("CIRNO_CONFIG"):
+    candidates.append(pathlib.Path(os.environ["CIRNO_CONFIG"]).expanduser())
 candidates.append(pathlib.Path(cfg_path))
-candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
+candidates.append(pathlib.Path.home() / ".cirno" / "cirno.toml")
 for cand in candidates:
     if not cand.is_file():
         continue
@@ -637,7 +637,7 @@ restart_service() {
       _systemctl_cmd restart "$SYSTEMD_UNIT"
       ;;
     pidfile|*)
-      log "Restarting madoka via pidfile manager ($PID_FILE)..."
+      log "Restarting cirno via pidfile manager ($PID_FILE)..."
       local cur_pid
       cur_pid="$(get_service_pid)"
       if [ -n "$cur_pid" ] && kill -0 "$cur_pid" 2>/dev/null; then
@@ -688,7 +688,7 @@ PY
 
 HEALTH_ERROR=""
 NEW_PID=""
-HEALTH_TIMEOUT_SECS="${MADOKA_HEALTH_TIMEOUT_SECS:-35}"
+HEALTH_TIMEOUT_SECS="${CIRNO_HEALTH_TIMEOUT_SECS:-35}"
 
 health_check() {
   local log_offset="$1"
@@ -729,7 +729,7 @@ health_check() {
     if [ -f "$STDERR_LOG" ]; then
       local early_logs
       early_logs="$(tail -c +"$((log_offset + 1))" "$STDERR_LOG" 2>/dev/null || true)"
-      if echo "$early_logs" | grep -qE 'panicked at|Failed to load madoka config|Failed to load kovi|\[telegram\] fatal error'; then
+      if echo "$early_logs" | grep -qE 'panicked at|Failed to load cirno config|Failed to load kovi|\[telegram\] fatal error'; then
         HEALTH_ERROR="启动日志检测到致命报错"
         return 1
       fi
@@ -771,7 +771,7 @@ health_check() {
   if [ -f "$STDERR_LOG" ]; then
     local new_logs
     new_logs="$(tail -c +"$((log_offset + 1))" "$STDERR_LOG" 2>/dev/null || true)"
-    if echo "$new_logs" | grep -qE 'panicked at|Failed to load madoka config|Failed to load kovi|\[telegram\] fatal error'; then
+    if echo "$new_logs" | grep -qE 'panicked at|Failed to load cirno config|Failed to load kovi|\[telegram\] fatal error'; then
       HEALTH_ERROR="启动日志检测到致命报错"
       return 1
     fi
@@ -801,7 +801,7 @@ GIT_REPORT=""
 run_git_push_safe() {
   local remote_url gh_user
   remote_url="$(git -C "$PROJECT_DIR" remote get-url origin 2>/dev/null || true)"
-  gh_user="${MADOKA_GIT_GH_USER:-}"
+  gh_user="${CIRNO_GIT_GH_USER:-}"
   if [ -z "$gh_user" ]; then
     if [[ "$remote_url" =~ ^https://github\.com/([^/]+)/ ]]; then
       gh_user="${BASH_REMATCH[1]}"
@@ -976,7 +976,7 @@ cooldown_allows() {
 spawn_offline_rescue_agent() {
   local diag_prompt="$1"
   local agy_bin="${AGY_BIN:-$(command -v agy 2>/dev/null || echo "$USER_HOME/.local/bin/agy")}"
-  if [ "${MADOKA_FAIL_AUTO_AGY:-1}" = "0" ] || [ ! -x "$agy_bin" ]; then
+  if [ "${CIRNO_FAIL_AUTO_AGY:-1}" = "0" ] || [ ! -x "$agy_bin" ]; then
     return 1
   fi
   local rescue_log="$STATE_DIR/reincarnate-rescue-agent.log"

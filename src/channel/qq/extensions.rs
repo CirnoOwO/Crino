@@ -1,0 +1,89 @@
+use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+pub fn route(raw: &str) -> Option<&str> {
+    let input = raw.trim();
+    let input = input.strip_prefix("/9").or_else(|| input.strip_prefix("/a ")).unwrap_or(input);
+    let cmd = input.trim_start().trim_start_matches('/').trim_start();
+    let lower = cmd.to_ascii_lowercase();
+    if ["skd","森空岛","网易签到","网易登录","网易帮助","网易通知","网易记录","网易状态",
+        "网易云签到","网易云登录","网易云帮助","网易云通知","网易云记录","网易云状态","电费","electricity"]
+        .iter().any(|p| lower.starts_with(p)) || cmd == "插件" || cmd == "签到帮助" {
+        Some(cmd)
+    } else if lower.contains("skdlogin") {
+        // Never forward an embedded credential to the chat model.
+        Some("skdhelp")
+    } else {
+        None
+    }
+}
+
+pub fn enabled() -> bool {
+    std::env::var_os("CIRNO_PLUGIN_SOCKET").is_some()
+}
+
+async fn exchange(bot: &RuntimeBot, owner: i64, request: Value) -> Result<(), ()> {
+    let path = std::env::var_os("CIRNO_PLUGIN_SOCKET").ok_or(())?;
+    let mut stream = UnixStream::connect(path).await.map_err(|_| ())?;
+    let bytes = serde_json::to_vec(&request).map_err(|_| ())?;
+    stream.write_all(&bytes).await.map_err(|_| ())?;
+    stream.write_all(b"\n").await.map_err(|_| ())?;
+    let len = stream.read_u32().await.map_err(|_| ())? as usize;
+    if len > 16 * 1024 * 1024 { return Err(()); }
+    let mut buf = vec![0; len];
+    stream.read_exact(&mut buf).await.map_err(|_| ())?;
+    let parts: Vec<Value> = serde_json::from_slice(&buf).map_err(|_| ())?;
+    let mut ok = true;
+    for item in parts {
+        let segment = if let Some(text) = item.get("text").and_then(Value::as_str) {
+            serde_json::json!({"type":"text","data":{"text":text}})
+        } else if let Some(b64) = item.get("image").and_then(Value::as_str) {
+            serde_json::json!({"type":"image","data":{"file":format!("base64://{b64}")}})
+        } else {
+            return Err(());
+        };
+        let data = serde_json::json!({"user_id": owner, "message":[segment]});
+        let result = tokio::time::timeout(Duration::from_secs(15),
+            bot.send_api_return("send_private_msg",data)).await;
+        if !matches!(result, Ok(Ok(resp)) if resp.retcode == 0) {
+            ok = false;
+            break;
+        }
+    }
+    let _ = stream.write_all(if ok { b"1" } else { b"0" }).await;
+    if ok { Ok(()) } else { Err(()) }
+}
+
+pub async fn command(bot: &RuntimeBot, event: &MsgEvent, cmd: &str) {
+    let request = serde_json::json!({"owner":event.user_id.to_string(),
+        "id":event.message_id,"command":cmd});
+    let result = tokio::time::timeout(Duration::from_secs(170),
+        exchange(bot,event.user_id,request)).await;
+    if !matches!(result,Ok(Ok(()))) {
+        send_reply(event,"插件暂时无法确认处理结果，请先查状态，避免重复提交。");
+    }
+}
+
+pub async fn reports(bot: Arc<RuntimeBot>, owner: i64) {
+    loop {
+        let request = serde_json::json!({"owner":owner.to_string(),"poll":true});
+        let result = tokio::time::timeout(Duration::from_secs(65),
+            exchange(&bot,owner,request)).await;
+        if !matches!(result,Ok(Ok(()))) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+}
+
+#[test]
+fn routes_plugin_commands_without_stealing_chat() {
+    assert_eq!(route("/9skd"),Some("skd"));
+    assert_eq!(route("/9 电费 月报"),Some("电费 月报"));
+    assert_eq!(route(" /网易云签到"),Some("网易云签到"));
+    assert_eq!(route(" /skdlogin example"),Some("skdlogin example"));
+    assert_eq!(route("误发 /skdlogin example"),Some("skdhelp"));
+    for msg in ["/9","/9 new","/a ls","帮我分析一下电费","你好","网易云音乐好听吗"] {
+        assert_eq!(route(msg),None);
+    }
+}

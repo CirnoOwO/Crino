@@ -548,7 +548,7 @@ mod tests {
     #[test]
     fn incremental_transcript_compaction_scan_tracks_appends_and_truncations() {
         let path = std::env::temp_dir().join(format!(
-            "madoka-transcript-inc-{}-{}.jsonl",
+            "cirno-transcript-inc-{}-{}.jsonl",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -613,7 +613,7 @@ mod tests {
     #[test]
     fn load_memory_block_isolates_owner_private_memory_from_guests() {
         let base = std::env::temp_dir().join(format!(
-            "madoka-mem-test-{}-{}",
+            "cirno-mem-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -648,7 +648,7 @@ mod tests {
         assert!(default_block.ends_with('\n'));
 
         let path = std::env::temp_dir().join(format!(
-            "madoka-banter-test-{}-{}.md",
+            "cirno-banter-test-{}-{}.md",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

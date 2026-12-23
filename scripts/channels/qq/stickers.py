@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage Madoka's annotated sticker/meme library and sync compact catalog to memory/stickers.md."""
+"""Manage Cirno's annotated sticker/meme library and sync compact catalog to memory/stickers.md."""
 
 from __future__ import annotations
 
@@ -13,14 +13,14 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
-_MADOKA_HOME = Path(os.environ.get("MADOKA_HOME", str(Path.home() / ".madoka")))
+_CIRNO_HOME = Path(os.environ.get("CIRNO_HOME", str(Path.home() / ".cirno")))
 DEFAULT_STICKERS_DIR = Path(
-    os.environ.get("MADOKA_STICKERS_DIR", str(_MADOKA_HOME / "stickers"))
+    os.environ.get("CIRNO_STICKERS_DIR", str(_CIRNO_HOME / "stickers"))
 )
 DEFAULT_CATALOG_PATH = Path(
     os.environ.get(
-        "MADOKA_STICKERS_CATALOG",
-        str(_MADOKA_HOME / "memory" / "stickers.md"),
+        "CIRNO_STICKERS_CATALOG",
+        str(_CIRNO_HOME / "memory" / "stickers.md"),
     )
 )
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -253,7 +253,7 @@ def cmd_validate(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Manage Madoka's annotated sticker library")
+    p = argparse.ArgumentParser(description="Manage Cirno's annotated sticker library")
     p.add_argument("--dir", default=str(DEFAULT_STICKERS_DIR))
     p.add_argument("--catalog", default=str(DEFAULT_CATALOG_PATH))
     sub = p.add_subparsers(dest="cmd", required=True)

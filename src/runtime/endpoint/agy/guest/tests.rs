@@ -3,15 +3,15 @@ use serde_json::Value;
 use std::time::SystemTime;
 fn test_tools() -> RuntimeToolPaths {
     RuntimeToolPaths {
-        qqscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/channels/qq/qqscope"),
-        reposcope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/reposcope"),
-        webscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/webscope"),
-        biliscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/biliscope"),
-        htmlscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/htmlscope"),
-        xhsscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/xhsscope"),
-        linuxdoscope_bin: std::path::PathBuf::from("/opt/madoka/scripts/core/linuxdoscope"),
+        qqscope_bin: std::path::PathBuf::from("/opt/cirno/scripts/channels/qq/qqscope"),
+        reposcope_bin: std::path::PathBuf::from("/opt/cirno/scripts/core/reposcope"),
+        webscope_bin: std::path::PathBuf::from("/opt/cirno/scripts/core/webscope"),
+        biliscope_bin: std::path::PathBuf::from("/opt/cirno/scripts/core/biliscope"),
+        htmlscope_bin: std::path::PathBuf::from("/opt/cirno/scripts/core/htmlscope"),
+        xhsscope_bin: std::path::PathBuf::from("/opt/cirno/scripts/core/xhsscope"),
+        linuxdoscope_bin: std::path::PathBuf::from("/opt/cirno/scripts/core/linuxdoscope"),
         guest_skills_dir: None,
-        net_recover_bin: std::path::PathBuf::from("/opt/madoka/scripts/runtime/agy-net-recover.py"),
+        net_recover_bin: std::path::PathBuf::from("/opt/cirno/scripts/runtime/agy-net-recover.py"),
     }
 }
 
@@ -22,7 +22,7 @@ fn ensure_guest_keychain_link_creates_and_repairs_symlink() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("madoka-keychain-test-{nanos}"));
+    let root = std::env::temp_dir().join(format!("cirno-keychain-test-{nanos}"));
     let real_home = root.join("real_home");
     let guest_home = root.join("guest_home");
     let real_keychains = real_home.join("Library").join("Keychains");
@@ -51,7 +51,7 @@ fn ensure_guest_keychain_link_creates_and_repairs_symlink() {
 #[test]
 fn guest_media_settings_allow_only_turn_dir_without_glob_and_deny_host() {
     let tools = test_tools();
-    let json_str = build_guest_media_settings(Path::new("/tmp/madoka-media/turn-123"), &tools);
+    let json_str = build_guest_media_settings(Path::new("/tmp/cirno-media/turn-123"), &tools);
     let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
     assert_eq!(v["toolPermission"], "request-review");
     assert_eq!(v["agentMode"], "");
@@ -62,8 +62,8 @@ fn guest_media_settings_allow_only_turn_dir_without_glob_and_deny_host() {
         .filter_map(|x| x.as_str())
         .collect();
     assert!(allow.contains(&"read_url(*)"));
-    assert!(allow.contains(&"read_file(/tmp/madoka-media/turn-123)"));
-    assert!(allow.contains(&"read_file(/private/tmp/madoka-media/turn-123)"));
+    assert!(allow.contains(&"read_file(/tmp/cirno-media/turn-123)"));
+    assert!(allow.contains(&"read_file(/private/tmp/cirno-media/turn-123)"));
     assert!(!allow.iter().any(|s| s.ends_with("/*)")));
 
     let deny: Vec<&str> = v["permissions"]["deny"]
@@ -81,7 +81,7 @@ fn guest_media_settings_allow_only_turn_dir_without_glob_and_deny_host() {
 fn guest_scoped_settings_lock_command_regex_to_scope_and_dir() {
     let tools = test_tools();
     let json_str = build_guest_scoped_settings(
-        Path::new("/tmp/madoka-media/turn-99"),
+        Path::new("/tmp/cirno-media/turn-99"),
         Some(GuestScope::Group(100001)),
         &[],
         &tools,
@@ -95,50 +95,50 @@ fn guest_scoped_settings_lock_command_regex_to_scope_and_dir() {
         .filter_map(|x| x.as_str())
         .collect();
     let expected_rule = format!(
-        "command(regex:^/opt/madoka/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/madoka-media/turn-99 (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate){SAFE_GUEST_CMD_ARGS_RE})"
+        "command(regex:^/opt/cirno/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/cirno-media/turn-99 (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate){SAFE_GUEST_CMD_ARGS_RE})"
     );
     assert!(
         allow.contains(&expected_rule.as_str()),
         "allow rules were: {allow:?}"
     );
     let expected_web_rule = format!(
-        "command(regex:^/opt/madoka/scripts/core/webscope (fetch|head){SAFE_GUEST_CMD_ARGS_RE})"
+        "command(regex:^/opt/cirno/scripts/core/webscope (fetch|head){SAFE_GUEST_CMD_ARGS_RE})"
     );
     assert!(
         allow.contains(&expected_web_rule.as_str()),
         "allow rules were: {allow:?}"
     );
     let expected_bili_rule = format!(
-        "command(regex:^/opt/madoka/scripts/core/biliscope --media-dir /tmp/madoka-media/turn-99 (video|frames|audio|search|user|user-videos|hot|rank){SAFE_GUEST_CMD_ARGS_RE})"
+        "command(regex:^/opt/cirno/scripts/core/biliscope --media-dir /tmp/cirno-media/turn-99 (video|frames|audio|search|user|user-videos|hot|rank){SAFE_GUEST_CMD_ARGS_RE})"
     );
     assert!(
         allow.contains(&expected_bili_rule.as_str()),
         "allow rules were: {allow:?}"
     );
     let expected_html_rule = format!(
-        "command(regex:^/opt/madoka/scripts/core/htmlscope --media-dir /tmp/madoka-media/turn-99 render{SAFE_GUEST_CMD_ARGS_RE})"
+        "command(regex:^/opt/cirno/scripts/core/htmlscope --media-dir /tmp/cirno-media/turn-99 render{SAFE_GUEST_CMD_ARGS_RE})"
     );
     assert!(
         allow.contains(&expected_html_rule.as_str()),
         "allow rules were: {allow:?}"
     );
     let expected_xhs_rule = format!(
-        "command(regex:^/opt/madoka/scripts/core/xhsscope --media-dir /tmp/madoka-media/turn-99 (info|download){SAFE_GUEST_CMD_ARGS_RE})"
+        "command(regex:^/opt/cirno/scripts/core/xhsscope --media-dir /tmp/cirno-media/turn-99 (info|download){SAFE_GUEST_CMD_ARGS_RE})"
     );
     assert!(
         allow.contains(&expected_xhs_rule.as_str()),
         "allow rules were: {allow:?}"
     );
     let expected_linuxdo_rule = format!(
-        "command(regex:^/opt/madoka/scripts/core/linuxdoscope feed (top|latest|develop|resource|gossip|general|welfare){SAFE_GUEST_CMD_ARGS_RE})"
+        "command(regex:^/opt/cirno/scripts/core/linuxdoscope feed (top|latest|develop|resource|gossip|general|welfare){SAFE_GUEST_CMD_ARGS_RE})"
     );
     assert!(
         allow.contains(&expected_linuxdo_rule.as_str()),
         "allow rules were: {allow:?}"
     );
-    assert!(allow.contains(&"read_file(/tmp/madoka-media/turn-99)"));
-    assert!(allow.contains(&"write_file(/tmp/madoka-media/turn-99/work)"));
-    assert!(allow.contains(&"edit_file(/tmp/madoka-media/turn-99/work)"));
+    assert!(allow.contains(&"read_file(/tmp/cirno-media/turn-99)"));
+    assert!(allow.contains(&"write_file(/tmp/cirno-media/turn-99/work)"));
+    assert!(allow.contains(&"edit_file(/tmp/cirno-media/turn-99/work)"));
     assert!(!allow.iter().any(|s| s.contains("reposcope")));
 
     let deny: Vec<&str> = v["permissions"]["deny"]
@@ -161,7 +161,7 @@ fn guest_scoped_settings_lock_command_regex_to_scope_and_dir() {
 fn guest_scoped_settings_include_reposcope_only_for_granted_repos() {
     let tools = test_tools();
     let json_str = build_guest_scoped_settings(
-        Path::new("/tmp/madoka-media/turn-100"),
+        Path::new("/tmp/cirno-media/turn-100"),
         Some(GuestScope::Group(100002)),
         &["sample-docs"],
         &tools,
@@ -174,7 +174,7 @@ fn guest_scoped_settings_include_reposcope_only_for_granted_repos() {
         .filter_map(|x| x.as_str())
         .collect();
     let expected_repo_rule = format!(
-        "command(regex:^/opt/madoka/scripts/core/reposcope --repo sample-docs (find|search|read|tree|log|status){SAFE_GUEST_CMD_ARGS_RE})"
+        "command(regex:^/opt/cirno/scripts/core/reposcope --repo sample-docs (find|search|read|tree|log|status){SAFE_GUEST_CMD_ARGS_RE})"
     );
     assert!(
         allow.contains(&expected_repo_rule.as_str()),
@@ -193,7 +193,7 @@ fn guest_scoped_settings_include_reposcope_only_for_granted_repos() {
 #[test]
 fn detects_guest_conversations_bound_to_ephemeral_media_dirs() {
     let tmp_home = std::env::temp_dir().join(format!(
-        "madoka-guest-ws-test-{}-{}",
+        "cirno-guest-ws-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -211,8 +211,8 @@ fn detects_guest_conversations_bound_to_ephemeral_media_dirs() {
             workspace_uris TEXT NOT NULL
         );
         INSERT INTO conversation_summaries VALUES
-            ('bad-conv-1', '["file:///private/tmp/madoka-media/turn-26183-109"]'),
-            ('good-conv-2', '["file:///opt/workspace/madoka/empty_cwd"]');
+            ('bad-conv-1', '["file:///private/tmp/cirno-media/turn-26183-109"]'),
+            ('good-conv-2', '["file:///opt/workspace/cirno/empty_cwd"]');
     "#;
     let status = std::process::Command::new("/usr/bin/sqlite3")
         .arg(&db_path)
@@ -251,7 +251,7 @@ fn sync_guest_skills_dir_materializes_sanitized_subset_and_cleans_stale() {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "madoka-guest-skills-test-{}-{nanos}",
+        "cirno-guest-skills-test-{}-{nanos}",
         std::process::id()
     ));
     let src = root.join("src_skills");
@@ -353,9 +353,9 @@ fn sync_guest_skills_dir_materializes_sanitized_subset_and_cleans_stale() {
 #[test]
 fn guest_scoped_settings_allow_guest_skills_dir_and_content_scopes_while_denying_users() {
     let mut tools = test_tools();
-    tools.guest_skills_dir = Some(std::path::PathBuf::from("/tmp/madoka-guest-skills"));
+    tools.guest_skills_dir = Some(std::path::PathBuf::from("/tmp/cirno-guest-skills"));
     let json_str = build_guest_scoped_settings(
-        Path::new("/tmp/madoka-media/turn-99"),
+        Path::new("/tmp/cirno-media/turn-99"),
         Some(GuestScope::Group(100001)),
         &[],
         &tools,
@@ -374,8 +374,8 @@ fn guest_scoped_settings_allow_guest_skills_dir_and_content_scopes_while_denying
         .filter_map(|x| x.as_str())
         .collect();
 
-    assert!(allow.contains(&"read_file(/tmp/madoka-guest-skills)"));
-    assert!(allow.contains(&"read_file(/private/tmp/madoka-guest-skills)"));
+    assert!(allow.contains(&"read_file(/tmp/cirno-guest-skills)"));
+    assert!(allow.contains(&"read_file(/private/tmp/cirno-guest-skills)"));
     assert!(
         allow
             .iter()

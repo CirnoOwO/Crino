@@ -59,7 +59,7 @@ pub(crate) fn guest_conversation_has_ephemeral_workspace(guest_home: &Path, conv
         return false;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.contains("/madoka-media/turn-")
+    stdout.contains("/cirno-media/turn-")
 }
 
 #[cfg(test)]

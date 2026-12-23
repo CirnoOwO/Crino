@@ -100,7 +100,7 @@ async fn codex_app_server_streams_resumes_and_guards_guest_approvals() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("madoka-codex-test-{nanos}"));
+    let dir = std::env::temp_dir().join(format!("cirno-codex-test-{nanos}"));
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("mock_codex.py");
     fs::write(&script, MOCK_CODEX_SERVER_PY).unwrap();

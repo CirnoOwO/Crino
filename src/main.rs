@@ -69,13 +69,18 @@ fn check_enabled_channels(cfg: &AppConfig) -> Result<Vec<&'static str>, String> 
 #[tokio::main]
 async fn main() {
     let check_only = std::env::args().any(|a| a == "--check");
-    let cfg = AppConfig::load().expect("Failed to load madoka config");
+    let cfg = AppConfig::load().expect("Failed to load cirno config");
     validate_runtime(&cfg).expect("Invalid runtime backend configuration");
+    if cfg.qq_enabled() && cfg.owner_private_only
+        && (cfg.owner_qq.is_empty() || cfg.owner_qq.iter().any(|id| *id <= 0))
+    {
+        panic!("owner_private_only requires a valid owner_qq");
+    }
 
     if check_only {
         let channels = check_enabled_channels(&cfg).expect("Channel configuration check failed");
         println!(
-            "madoka config check OK (channels={}, runtime={})",
+            "cirno config check OK (channels={}, runtime={})",
             channels.join("+"),
             cfg.model_backend.as_str()
         );
@@ -108,7 +113,7 @@ async fn main() {
             TelegramChannel.run(cfg).await;
         }
         (false, false) => {
-            panic!("No IM channel is enabled in madoka configuration");
+            panic!("No IM channel is enabled in cirno configuration");
         }
     }
 }

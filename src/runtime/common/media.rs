@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn only_valid_images_count_toward_the_sorted_limit() {
-        let dir = std::env::temp_dir().join(format!("madoka-media-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cirno-media-test-{}", std::process::id()));
         fs::create_dir_all(dir.join("images")).unwrap();
         fs::write(dir.join("0.png"), []).unwrap();
         fs::File::create(dir.join("1.jpg"))

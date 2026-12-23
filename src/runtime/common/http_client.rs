@@ -10,7 +10,7 @@ pub fn build_http_client(proxy_url: &str, timeout_secs: u64) -> Result<Client, S
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_per_host(8)
         .tcp_keepalive(Duration::from_secs(30))
-        .user_agent(concat!("madoka/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("cirno/", env!("CARGO_PKG_VERSION")));
 
     if timeout_secs > 0 {
         builder = builder.timeout(Duration::from_secs(timeout_secs));

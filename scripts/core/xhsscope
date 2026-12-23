@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Read-only, account-isolated Xiaohongshu (小红书) CLI wrapper for madoka Guest sessions.
+"""Read-only, account-isolated Xiaohongshu (小红书) CLI wrapper for cirno Guest sessions.
 
 Exposes only public zero-login commands (`info`, `download`) backed by `~/.local/bin/xhs`
 (JoeanAmier/XHS-Downloader). Never loads host cookies or `.env` files, never exposes
 `--cookie`, `--proxy`, or `raw`, always routes domestic direct, and confines downloaded
-images strictly to `<media-dir>/xhs/` under `/tmp/madoka-media/` with per-turn caps.
+images strictly to `<media-dir>/xhs/` under `/tmp/cirno-media/` with per-turn caps.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from typing import Dict, List, Sequence
 
 
 def _detect_real_home() -> str:
-    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    env_home = os.environ.get("CIRNO_REAL_HOME", "").strip()
     if env_home:
         return os.path.expanduser(env_home)
     if pwd is not None and hasattr(os, "getuid"):
@@ -51,8 +51,8 @@ def _build_portable_path(real_home: str) -> str:
 
 
 REAL_HOME = _detect_real_home()
-XHS_BIN = os.environ.get("MADOKA_XHS_BIN", os.path.join(REAL_HOME, ".local", "bin", "xhs"))
-MEDIA_PARENT_REAL = os.path.realpath("/tmp/madoka-media")
+XHS_BIN = os.environ.get("CIRNO_XHS_BIN", os.path.join(REAL_HOME, ".local", "bin", "xhs"))
+MEDIA_PARENT_REAL = os.path.realpath("/tmp/cirno-media")
 
 MAX_OUTPUT_CHARS = 12000
 MAX_DOWNLOAD_CALLS_PER_TURN = 2
@@ -88,7 +88,7 @@ def validate_media_dir(raw_dir: str) -> str:
         raise ValueError("--media-dir 不能为空")
     real_dir = os.path.realpath(os.path.abspath(raw_dir))
     if real_dir == MEDIA_PARENT_REAL or not real_dir.startswith(MEDIA_PARENT_REAL + os.sep):
-        raise ValueError("media-dir 必须位于 /tmp/madoka-media/ 的本轮子目录内")
+        raise ValueError("media-dir 必须位于 /tmp/cirno-media/ 的本轮子目录内")
     if not os.path.isdir(real_dir):
         raise ValueError(f"media-dir 不存在或不是目录: {raw_dir}")
     return raw_dir.rstrip("/")
@@ -340,11 +340,11 @@ def run_self_test() -> int:
     import tempfile
 
     os.makedirs(MEDIA_PARENT_REAL, exist_ok=True)
-    good_dir = tempfile.mkdtemp(prefix="selftest-xhs-", dir="/tmp/madoka-media")
+    good_dir = tempfile.mkdtemp(prefix="selftest-xhs-", dir="/tmp/cirno-media")
     bad_dir = tempfile.mkdtemp(prefix="other-", dir="/tmp")
     try:
         assert validate_media_dir(good_dir) == good_dir.rstrip("/")
-        for bad_path in (bad_dir, "/tmp/madoka-media", REAL_HOME, good_dir + "/../etc"):
+        for bad_path in (bad_dir, "/tmp/cirno-media", REAL_HOME, good_dir + "/../etc"):
             try:
                 validate_media_dir(bad_path)
                 raise AssertionError(f"Expected ValueError for {bad_path!r}")

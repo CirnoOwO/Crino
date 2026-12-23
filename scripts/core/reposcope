@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scope-locked, read-only Git repository query wrapper for madoka Guest sessions."""
+"""Scope-locked, read-only Git repository query wrapper for cirno Guest sessions."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 def _detect_real_home() -> str:
-    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    env_home = os.environ.get("CIRNO_REAL_HOME", "").strip()
     if env_home:
         return os.path.expanduser(env_home)
     if pwd is not None and hasattr(os, "getuid"):
@@ -49,8 +49,8 @@ def _build_portable_path() -> str:
 
 _REAL_HOME = _detect_real_home()
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-MADOKA_TOML = os.environ.get("MADOKA_CONFIG", os.path.join(_PROJECT_ROOT, "madoka.toml"))
-STATE_DIR = os.environ.get("MADOKA_STATE_DIR", os.path.join(_REAL_HOME, ".local", "state", "madoka"))
+CIRNO_TOML = os.environ.get("CIRNO_CONFIG", os.path.join(_PROJECT_ROOT, "cirno.toml"))
+STATE_DIR = os.environ.get("CIRNO_STATE_DIR", os.path.join(_REAL_HOME, ".local", "state", "cirno"))
 GIT_BIN = shutil.which("git") or "/usr/bin/git"
 
 REPO_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
@@ -111,10 +111,10 @@ def _parse_toml_scalar(raw: str) -> Any:
         return val
 
 
-def load_madoka_repo_config(
-    config_path: str = MADOKA_TOML,
+def load_cirno_repo_config(
+    config_path: str = CIRNO_TOML,
 ) -> Tuple[str, Dict[str, Dict[str, Any]]]:
-    """Parse proxy_url and [[group_repos]] entries from madoka.toml (Python 3.9 compatible)."""
+    """Parse proxy_url and [[group_repos]] entries from cirno.toml (Python 3.9 compatible)."""
     proxy_url = ""
     repos: Dict[str, Dict[str, Any]] = {}
     current_repo: Optional[Dict[str, Any]] = None
@@ -666,7 +666,7 @@ def run_self_test() -> int:
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix="reposcope-test-") as tmp:
-        toml_file = os.path.join(tmp, "madoka.toml")
+        toml_file = os.path.join(tmp, "cirno.toml")
         repo_dir = os.path.join(tmp, "sample-repo")
         outside_file = os.path.join(tmp, "secret.txt")
         os.makedirs(os.path.join(repo_dir, "public", "doc"), exist_ok=True)
@@ -689,7 +689,7 @@ def run_self_test() -> int:
                 f'description = "测试仓库"\n'
             )
 
-        proxy, repos = load_madoka_repo_config(toml_file)
+        proxy, repos = load_cirno_repo_config(toml_file)
         assert proxy == "http://127.0.0.1:7897"
         assert "demo-repo" in repos
         assert repos["demo-repo"]["path"] == repo_dir
@@ -731,7 +731,7 @@ def main(argv: Sequence[str]) -> int:
         sys.stderr.write(f"非法 --repo 参数: {repo_id!r}\n")
         return 2
 
-    proxy_url, repos = load_madoka_repo_config()
+    proxy_url, repos = load_cirno_repo_config()
     repo_cfg = repos.get(repo_id)
     if not repo_cfg:
         sys.stderr.write(f"未配置该仓库权限: {repo_id}\n")

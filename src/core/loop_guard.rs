@@ -215,7 +215,7 @@ impl GroupLoopGuard {
             peer.hard_bot_cooldown_until = None;
         }
 
-        // 2. Check quote-only cooldown (explicit @madoka bypasses & clears it for real humans!).
+        // 2. Check quote-only cooldown (explicit @cirno bypasses & clears it for real humans!).
         if let Some(until) = peer.quote_only_cooldown_until {
             if now < until {
                 if is_quote_only {
@@ -551,7 +551,7 @@ mod tests {
         let d7 = guard.evaluate_trigger_at(gid, bot_b, false, true, 10, cursor + Duration::from_secs(10));
         assert!(matches!(d7, LoopDecision::DropQuoteCooldown { .. }));
 
-        // Explicit @madoka bypasses & clears quote-only cooldown for real humans!
+        // Explicit @cirno bypasses & clears quote-only cooldown for real humans!
         let d_at = guard.evaluate_trigger_at(gid, bot_b, true, false, 10, cursor + Duration::from_secs(12));
         assert!(matches!(d_at, LoopDecision::Allow(_)));
     }
@@ -588,7 +588,7 @@ mod tests {
         let gid = 100003;
         let user = 555666;
 
-        // User sends 4 quote messages in 2 seconds before madoka replies once.
+        // User sends 4 quote messages in 2 seconds before cirno replies once.
         for i in 0..4 {
             let d = guard.evaluate_trigger_at(gid, user, false, true, 20, t0 + Duration::from_millis(i * 400));
             match d {

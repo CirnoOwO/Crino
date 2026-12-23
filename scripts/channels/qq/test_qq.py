@@ -173,14 +173,14 @@ class TestQQCli(unittest.TestCase):
     def test_search_fts5_short_word_regex_sender_context(self):
         msgs = [
             make_group_msg(1, 1700000001, "第一条上下文", sender_id=101, nickname="甲"),
-            make_group_msg(2, 1700000002, "欢迎使用 madoka 机器人", sender_id=102, nickname="乙"),
+            make_group_msg(2, 1700000002, "欢迎使用 cirno 机器人", sender_id=102, nickname="乙"),
             make_group_msg(3, 1700000003, "紧随其后的上下文", sender_id=101, nickname="甲"),
             make_group_msg(4, 1700000004, "群里测试单字检索", sender_id=103, nickname="丙"),
         ]
         qq.upsert_messages(self.conn, "group", 9999, msgs)
 
         # >= 3 chars -> FTS5 trigram
-        hits_fts = qq.search_cached_messages(self.conn, "madoka")
+        hits_fts = qq.search_cached_messages(self.conn, "cirno")
         self.assertEqual(len(hits_fts), 1)
         self.assertEqual(hits_fts[0]["message_id"], 100002)
 
@@ -190,9 +190,9 @@ class TestQQCli(unittest.TestCase):
         self.assertEqual(hits_short[0]["message_id"], 100004)
 
         # regex + sender filter
-        hits_re = qq.search_cached_messages(self.conn, r"mad\w+a", sender_id=102, regex=True)
+        hits_re = qq.search_cached_messages(self.conn, r"cir\w+o", sender_id=102, regex=True)
         self.assertEqual(len(hits_re), 1)
-        self.assertEqual(len(qq.search_cached_messages(self.conn, r"mad\w+a", sender_id=101, regex=True)), 0)
+        self.assertEqual(len(qq.search_cached_messages(self.conn, r"cir\w+o", sender_id=101, regex=True)), 0)
 
         # context=1 around msg 2
         ctx_rows = qq._fetch_context_around(self.conn, hits_fts[0], 1)

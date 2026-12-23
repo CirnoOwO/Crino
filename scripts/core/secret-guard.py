@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Pre-commit / pre-reincarnation leak scanner for open-source Madoka repos.
+"""Pre-commit / pre-reincarnation leak scanner for open-source Cirno repos.
 
 Scans staged or working-tree repository files for:
 1. Forbidden private config / secret / runtime filenames.
 2. High-confidence generic secret patterns (API keys, bot tokens, private keys,
    hardcoded personal home directories).
 3. Optional local private pattern file (outside git):
-   $MADOKA_SECRET_PATTERNS_FILE or ~/.madoka/secret-guard-patterns.txt
+   $CIRNO_SECRET_PATTERNS_FILE or ~/.cirno/secret-guard-patterns.txt
 
 Exit code 0 = clean, 1 = leak(s) detected, 2 = usage/runtime error.
 """
@@ -25,6 +25,11 @@ from dataclasses import dataclass
 ALLOW_MARKER = "secret-guard: allow"
 
 FORBIDDEN_EXACT_NAMES = {
+    "cirno.toml",
+    "auth.json",
+    "cmd_config.json",
+    "skland.json",
+    "state.json",
     "madoka.toml",
     "kovi.conf.toml",
     "kovi.plugin.toml",
@@ -53,7 +58,10 @@ FORBIDDEN_TOP_DIRS = {
     "data",
     "guest_home",
     "bin",
+    ".cirno",
     ".madoka",
+    ".codex",
+    "private",
 }
 
 # Placeholder snippets explicitly allowed in docs/examples/tests.
@@ -134,10 +142,16 @@ def check_forbidden_path(rel_path: str) -> str | None:
     parts = p.parts
     if not parts:
         return None
+    if any(part.lower() in {"addons", "plugin_data", "private", ".codex"} for part in parts[:-1]):
+        return "private runtime directory"
     if parts[0] in FORBIDDEN_TOP_DIRS:
         return f"forbidden runtime directory '{parts[0]}/'"
     name = p.name
     lower_name = name.lower()
+    if lower_name.startswith("onebot_") and lower_name.endswith(".json"):
+        return "private OneBot configuration"
+    if lower_name.endswith((".tar.gz", ".7z", ".zip", ".bak", ".sock", "-wal", "-shm", "-journal")):
+        return "runtime state or archive"
     if lower_name in FORBIDDEN_EXACT_NAMES:
         return f"forbidden private file '{name}'"
     if lower_name.startswith(".env.") and lower_name not in {".env.example", ".env.sample", ".env.template"}:
@@ -150,10 +164,10 @@ def check_forbidden_path(rel_path: str) -> str | None:
 
 
 def default_local_patterns_path() -> pathlib.Path:
-    env_p = os.environ.get("MADOKA_SECRET_PATTERNS_FILE", "").strip()
+    env_p = os.environ.get("CIRNO_SECRET_PATTERNS_FILE", "").strip()
     if env_p:
         return pathlib.Path(env_p).expanduser()
-    return pathlib.Path.home() / ".madoka" / "secret-guard-patterns.txt"
+    return pathlib.Path.home() / ".cirno" / "secret-guard-patterns.txt"
 
 
 def load_local_rules(path: pathlib.Path) -> list[LocalRule]:
@@ -309,11 +323,15 @@ def self_test() -> int:
         rules = load_local_rules(p)
         assert len(rules) == 3
 
-        assert check_forbidden_path("madoka.toml") is not None
-        assert check_forbidden_path("madoka.example.toml") is None
+        assert check_forbidden_path("cirno.toml") is not None
+        assert check_forbidden_path("cirno.example.toml") is None
         assert check_forbidden_path(".env.prod") is not None
         assert check_forbidden_path(".env.example") is None
         assert check_forbidden_path("data/state.json") is not None
+        for private in ("deploy/addons/settings/config.json", "deploy/private/persona/SOUL.md",
+                        "backup/onebot_123.json", "old/electricity.db-wal", "private.tar.gz"):
+            assert check_forbidden_path(private) is not None
+        assert check_forbidden_path("deploy/cirno.template.toml") is None
 
         f1 = scan_text("src/demo.rs", 'let tok = "123456789:AAH_real_secret_token_payload_987654321";', rules)
         assert any(f.rule == "telegram-bot-token" for f in f1), f1
@@ -338,7 +356,7 @@ def self_test() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Open-source leak guard for Madoka repo")
+    parser = argparse.ArgumentParser(description="Open-source leak guard for Cirno repo")
     parser.add_argument("--repo", default=".", help="Git repository root")
     parser.add_argument(
         "--mode",

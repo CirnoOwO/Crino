@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse guard hook for madoka guest (read-only) sessions.
+"""PreToolUse guard hook for cirno guest (read-only) sessions.
 
 Instead of letting agy's headless request-review hard-abort the turn with an
 empty response when a guest agent accidentally tries an out-of-policy tool
@@ -25,13 +25,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 _SCRIPTS_ROOT = Path(__file__).resolve().parents[1]
-QQSCOPE_BIN = os.environ.get("MADOKA_QQSCOPE_BIN", str(_SCRIPTS_ROOT / "channels" / "qq" / "qqscope"))
-REPOSCOPE_BIN = os.environ.get("MADOKA_REPOSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "reposcope"))
-WEBSCOPE_BIN = os.environ.get("MADOKA_WEBSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "webscope"))
-BILISCOPE_BIN = os.environ.get("MADOKA_BILISCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "biliscope"))
-HTMLSCOPE_BIN = os.environ.get("MADOKA_HTMLSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "htmlscope"))
-XHSSCOPE_BIN = os.environ.get("MADOKA_XHSSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "xhsscope"))
-LINUXDOSCOPE_BIN = os.environ.get("MADOKA_LINUXDOSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "linuxdoscope"))
+QQSCOPE_BIN = os.environ.get("CIRNO_QQSCOPE_BIN", str(_SCRIPTS_ROOT / "channels" / "qq" / "qqscope"))
+REPOSCOPE_BIN = os.environ.get("CIRNO_REPOSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "reposcope"))
+WEBSCOPE_BIN = os.environ.get("CIRNO_WEBSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "webscope"))
+BILISCOPE_BIN = os.environ.get("CIRNO_BILISCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "biliscope"))
+HTMLSCOPE_BIN = os.environ.get("CIRNO_HTMLSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "htmlscope"))
+XHSSCOPE_BIN = os.environ.get("CIRNO_XHSSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "xhsscope"))
+LINUXDOSCOPE_BIN = os.environ.get("CIRNO_LINUXDOSCOPE_BIN", str(_SCRIPTS_ROOT / "core" / "linuxdoscope"))
 
 ALLOWED_SKILL_DOC_EXTS = {".md", ".txt"}
 
@@ -263,7 +263,7 @@ def _is_allowed_guest_skill_doc(path: str, skills_dir: str) -> bool:
 
 
 def _parse_cooldown_secs(env_map: Dict[str, str]) -> int:
-    raw = (env_map.get("MADOKA_GUEST_IMAGE_COOLDOWN_SECS") or "").strip()
+    raw = (env_map.get("CIRNO_GUEST_IMAGE_COOLDOWN_SECS") or "").strip()
     if not raw:
         return DEFAULT_IMAGE_GEN_COOLDOWN_SECS
     try:
@@ -274,10 +274,10 @@ def _parse_cooldown_secs(env_map: Dict[str, str]) -> int:
 
 
 def _rate_limit_file(env_map: Dict[str, str]) -> Optional[Path]:
-    raw = (env_map.get("MADOKA_GUEST_IMAGE_RATE_FILE") or "").strip()
+    raw = (env_map.get("CIRNO_GUEST_IMAGE_RATE_FILE") or "").strip()
     if raw:
         return Path(raw)
-    return Path("/tmp/madoka-guest-image-rate-limit.json")
+    return Path("/tmp/cirno-guest-image-rate-limit.json")
 
 
 def _format_duration_cn(secs: float) -> str:
@@ -407,20 +407,20 @@ def evaluate_tool_call(
 ) -> Tuple[str, Optional[str]]:
     env_map = env if env is not None else os.environ
     # Owner-invoked turns inside a shared group session run under guest_home so
-    # owner and group members resume the same conversation; Rust madoka strips
-    # MADOKA_OWNER_TURN on every non-owner turn and sets it to "1" only for owner turns.
-    if (env_map.get("MADOKA_OWNER_TURN") or "").strip() == "1":
+    # owner and group members resume the same conversation; Rust cirno strips
+    # CIRNO_OWNER_TURN on every non-owner turn and sets it to "1" only for owner turns.
+    if (env_map.get("CIRNO_OWNER_TURN") or "").strip() == "1":
         return "allow", None
-    media_dir = (env_map.get("MADOKA_GUEST_MEDIA_DIR") or "").strip()
-    scope = (env_map.get("MADOKA_GUEST_SCOPE") or "").strip()
-    guest_brain_dir = (env_map.get("MADOKA_GUEST_BRAIN_DIR") or "").strip()
-    guest_skills_dir = (env_map.get("MADOKA_GUEST_SKILLS_DIR") or "").strip()
-    turn_start_raw = (env_map.get("MADOKA_GUEST_TURN_START") or "").strip()
+    media_dir = (env_map.get("CIRNO_GUEST_MEDIA_DIR") or "").strip()
+    scope = (env_map.get("CIRNO_GUEST_SCOPE") or "").strip()
+    guest_brain_dir = (env_map.get("CIRNO_GUEST_BRAIN_DIR") or "").strip()
+    guest_skills_dir = (env_map.get("CIRNO_GUEST_SKILLS_DIR") or "").strip()
+    turn_start_raw = (env_map.get("CIRNO_GUEST_TURN_START") or "").strip()
     cooldown_secs = _parse_cooldown_secs(env_map)
     rate_file = _rate_limit_file(env_map)
     repo_ids = [
         r.strip()
-        for r in (env_map.get("MADOKA_GUEST_REPOS") or "").split(",")
+        for r in (env_map.get("CIRNO_GUEST_REPOS") or "").split(",")
         if r.strip()
     ]
 

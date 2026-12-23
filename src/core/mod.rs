@@ -1,6 +1,6 @@
 //! Layer 2: Core Orchestration Layer (channel- and model-agnostic).
 //!
-//! Owns portable configuration (`~/.madoka` separation), persona & memory injection,
+//! Owns portable configuration (`~/.cirno` separation), persona & memory injection,
 //! multi-thread session state, slash-command parsing, reply post-processing,
 //! anti-bot loop protection, and delayed group-join scheduling.
 

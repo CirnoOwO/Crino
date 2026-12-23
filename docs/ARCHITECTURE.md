@@ -1,6 +1,6 @@
-# Madoka Architecture
+# Cirno Architecture
 
-Madoka is structured into **three decoupled layers** so you can swap or add IM channels and agent/LLM runtimes independently while keeping orchestration, session state, persona injection, and guest sandboxing reusable.
+Cirno is structured into **three decoupled layers** so you can swap or add IM channels and agent/LLM runtimes independently while keeping orchestration, session state, persona injection, and guest sandboxing reusable.
 
 ```mermaid
 flowchart TB
@@ -13,7 +13,7 @@ flowchart TB
     end
 
     subgraph L2["2. Core Orchestration Layer (src/core/ + scripts/core/)"]
-        Cfg["config.rs<br/>Portable paths & ~/.madoka discovery"]
+        Cfg["config.rs<br/>Portable paths & ~/.cirno discovery"]
         Persona["persona.rs<br/>Stat-cached SOUL / memory / incremental compaction scan"]
         State["state.rs & reply.rs<br/>O(1)-indexed sessions & shared bubble/sticker formatter"]
         Cmd["commands.rs<br/>/a command parser & dispatch"]
@@ -37,7 +37,7 @@ flowchart TB
     end
 
     subgraph Private["Local Private Data (NEVER committed to git)"]
-        Home["~/.madoka/<br/>SOUL.md · SOUL_LIGHT.md · memory/ · stickers/ · life/"]
+        Home["~/.cirno/<br/>SOUL.md · SOUL_LIGHT.md · memory/ · stickers/ · life/"]
         Skills["~/.agents/skills/<br/>Personal agent skills & custom tools"]
     end
 
@@ -49,7 +49,7 @@ flowchart TB
 
 ## 1. Consumer / Channel Layer (`src/channel/`, `scripts/channels/`)
 
-Responsible for talking to external messaging platforms and translating platform-specific payloads into Madoka's internal workflow:
+Responsible for talking to external messaging platforms and translating platform-specific payloads into Cirno's internal workflow:
 
 - `src/channel/mod.rs`: Defines `ChannelKind`, `ChatScope`, `SenderRole`, `IncomingMessage`, `OutgoingMessage`, and the `ChannelAdapter` trait (`kind()`, `run()`).
 - `src/channel/qq/mod.rs`: `QqOneBotChannel` powered by `kovi` / `kovi-onebot`. Handles:
@@ -64,11 +64,11 @@ Responsible for talking to external messaging platforms and translating platform
   - **Default-deny whitelist & owner approval gate** (`allow_all = false` by default): unapproved users/groups never reach `AgentRuntime`; pending requests are persisted in `<state_dir>/telegram_access.json` with hot-reload, forwarded to Telegram `owner_ids` and optionally `owner_qq`, and managed via `/pending`, `/whitelist`, `/allow <id>`, `/deny <id>`, `/revoke <id>`, or `scripts/channels/telegram/tg_access.py`
   - Private & group chats, `@bot_username` mention stripping, reply-quote context, `/start`, `/help`, `/jobs`, and top-level slash shortcuts (`/new`, `/ls`, `/status`, `/model`, `/stop`)
   - **End-to-end streaming replies** (`streaming = true`, throttled `editMessageText` every `stream_edit_interval_ms`) across all three Layer 3 runtimes (`agy_acp`, `openai_api`, `claude_api`), with live `[[split]]` multi-bubble splitting, incomplete tag masking, `[[noreply]]` suppression, and tool-turn reset handling
-  - Burst message coalescing (`debounce_ms`), ephemeral RAII photo download for multimodal runtimes, `[sticker:ID]` photo delivery, `[[split]]` bubbles, `[[noreply]]`, 5-minute heartbeat + incremental `madoka-progress`, and owner/guest session isolation (`tg:owner:...` / `tg:guest:...`)
+  - Burst message coalescing (`debounce_ms`), ephemeral RAII photo download for multimodal runtimes, `[sticker:ID]` photo delivery, `[[split]]` bubbles, `[[noreply]]`, 5-minute heartbeat + incremental `cirno-progress`, and owner/guest session isolation (`tg:owner:...` / `tg:guest:...`)
 - `scripts/channels/qq/`:
   - `qq.py` (`qqcli`): Local OneBot API helper & SQLite message cache
   - `qqscope`: Strict read-only chat history query wrapper for guest sandboxes
-  - `stickers.py`: Sticker catalog resolver reading `~/.madoka/stickers/`
+  - `stickers.py`: Sticker catalog resolver reading `~/.cirno/stickers/`
 
 ### Adding Another Channel (e.g., Discord / Slack)
 
@@ -81,12 +81,12 @@ Responsible for talking to external messaging platforms and translating platform
 
 Platform-agnostic and model-agnostic state, security, and persona primitives (optimized for hot-path zero-redundancy I/O):
 
-- `src/core/config.rs`: Portable configuration loader (`./madoka.toml` with fallback to `~/.madoka/madoka.toml`), `~/` path expansion, environment variable overrides (`MADOKA_ROOT`, `MADOKA_HOME`, `MADOKA_STATE_DIR`, `MADOKA_SCRIPTS_DIR`, `OPENAI_*`, `ANTHROPIC_*`, `TELEGRAM_*`), allocation-free rule matchers, and dynamic resolution of tool binary paths.
+- `src/core/config.rs`: Portable configuration loader (`./cirno.toml` with fallback to `~/.cirno/cirno.toml`), `~/` path expansion, environment variable overrides (`CIRNO_ROOT`, `CIRNO_HOME`, `CIRNO_STATE_DIR`, `CIRNO_SCRIPTS_DIR`, `OPENAI_*`, `ANTHROPIC_*`, `TELEGRAM_*`), allocation-free rule matchers, and dynamic resolution of tool binary paths.
 - `src/core/persona.rs`:
-  - `(len, mtime)` stat-validated caching for `SOUL.md`, `SOUL_LIGHT.md`, and `~/.madoka/memory/*.md` blocks (instant hot-reload on file edit, zero redundant disk reads on unchanged turns)
+  - `(len, mtime)` stat-validated caching for `SOUL.md`, `SOUL_LIGHT.md`, and `~/.cirno/memory/*.md` blocks (instant hot-reload on file edit, zero redundant disk reads on unchanged turns)
   - Streaming FNV-1a hashing for persona/memory change detection without temporary concatenation buffers
   - Incremental byte-offset tail scanner for `transcript.jsonl` compaction detection (`O(delta_bytes)` instead of rescanning multi-MB transcripts every turn)
-  - Dynamic per-user profile lookup from `~/.madoka/memory/people.md` (strictly scoped so guests never see unrelated profiles) and optional sticker manifest loading from `~/.madoka/stickers/`
+  - Dynamic per-user profile lookup from `~/.cirno/memory/people.md` (strictly scoped so guests never see unrelated profiles) and optional sticker manifest loading from `~/.cirno/stickers/`
 - `src/core/state.rs`: Persistent JSON session registry with `O(1)` secondary indices (`by_chat_uuid`, `by_short_id`), single-pass UTF-8 preview truncation, write-skipping when values are unchanged, and collision-free atomic temp file renames.
 - `src/core/reply.rs`: Platform-neutral `[[noreply]]` detection, capped `[[split]]` bubble splitting, UTF-8-safe chunking, and `[sticker:ID]` token parsing shared by QQ and Telegram channels.
 - `src/core/commands.rs`: Parser for `/a` chat commands (`help`, `ls`, `new`, `status`, `jobs`, `stop`, `fork`, `takeover`, `queue`, `model`, session switching).
@@ -99,7 +99,7 @@ Platform-agnostic and model-agnostic state, security, and persona primitives (op
   - `biliscope`: Read-only Bilibili metadata, subtitle, and videoshot storyboard inspector
   - `doc_sandbox.py` + `docker/doc-sandbox/`: Isolated container (`--network=none`, `--read-only`, `--cap-drop=ALL`, memory/CPU/PID limits) for safely extracting text & validating audio from untrusted PDF/DOCX/XLSX/PPTX/ZIP/EPUB/audio attachments
   - `html_sandbox.py` + `htmlscope` + `docker/html-sandbox/`: Isolated offline Chromium container (`--network=none`, `--read-only`, `--cap-drop=ALL`, zero host mounts) for rendering self-contained HTML/CSS/SVG cards into 2x PNGs strictly scoped to the current turn's `work/` and `out/` dirs
-  - `madoka-bg`, `madoka-lock`, `madoka-progress`: Cross-platform detached background job runner (`launchd` / `systemd-run` / detached process), POSIX+Windows file lock helper, and long-task progress announcer
+  - `cirno-bg`, `cirno-lock`, `cirno-progress`: Cross-platform detached background job runner (`launchd` / `systemd-run` / detached process), POSIX+Windows file lock helper, and long-task progress announcer
   - `extract_media_frames.py`: Cross-platform animated image & video contact-sheet extractor (Pillow / `ffmpeg`+`ffprobe`, paired with optional macOS Swift fast paths)
   - `reincarnate.sh`, `reincarnate-worker.sh`, `secret-guard.py`: Cross-platform (`launchd` / `systemd` / `pidfile`) safe build, leak-check, drain, atomic upgrade, rollback, post-success git commit+push, and auto-resume lifecycle manager
 
@@ -144,7 +144,7 @@ To make the repository safe to open-source and share without ever risking person
 | Category | Location | Tracked in Git? |
 |---|---|---|
 | Source code, helper scripts, Dockerfiles, docs, `*.example.*` templates | This repository | Yes |
-| Local deployment configs (`madoka.toml`, `kovi.conf.toml`, `kovi.plugin.toml`) | Repository root (or `~/.madoka/madoka.toml`) | **No** (`.gitignore`d) |
-| Personal persona (`SOUL.md`, `SOUL_LIGHT.md`), memories, stickers, autonomous life | `~/.madoka/` | **No** (outside repo) |
+| Local deployment configs (`cirno.toml`, `kovi.conf.toml`, `kovi.plugin.toml`) | Repository root (or `~/.cirno/cirno.toml`) | **No** (`.gitignore`d) |
+| Personal persona (`SOUL.md`, `SOUL_LIGHT.md`), memories, stickers, autonomous life | `~/.cirno/` | **No** (outside repo) |
 | Personal agent skills | `~/.agents/skills/` | **No** (outside repo) |
-| Session DBs, logs, `guest_home/`, `data/`, `bin/`, `target/` | Local disk / `~/.local/state/madoka` | **No** (`.gitignore`d) |
+| Session DBs, logs, `guest_home/`, `data/`, `bin/`, `target/` | Local disk / `~/.local/state/cirno` | **No** (`.gitignore`d) |

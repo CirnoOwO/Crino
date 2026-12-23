@@ -9,7 +9,7 @@
 //!   `session/set_config_option`)
 //! - Turn execution: `session/prompt` with text + optional inline base64 `image` blocks,
 //!   streaming `session/update` (`agent_message_chunk`, `tool_call`, `tool_call_update`)
-//! - Cooperative permission gate: `session/request_permission` enforced by Madoka's `GuestPolicy`
+//! - Cooperative permission gate: `session/request_permission` enforced by Cirno's `GuestPolicy`
 //! - Cancellation: sends `session/cancel` notification before terminating the child process
 
 mod approvals;
@@ -72,7 +72,7 @@ impl ClaudeAcpRunner {
                     "protocolVersion": 1,
                     "clientCapabilities": {},
                     "clientInfo": {
-                        "name": "madoka",
+                        "name": "cirno",
                         "version": env!("CARGO_PKG_VERSION"),
                     }
                 }),

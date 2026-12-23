@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Reusable hardened offline HTML-to-PNG rendering sandbox for madoka.
+"""Reusable hardened offline HTML-to-PNG rendering sandbox for cirno.
 
 Runs untrusted HTML/CSS/JS rendering inside an ephemeral, network-disabled,
-read-only, rootless Docker container (`madoka-html-sandbox:v1`) with zero host
+read-only, rootless Docker container (`cirno-html-sandbox:v1`) with zero host
 bind mounts. HTML payload is streamed over STDIN and rendered PNG bytes return
 over STDOUT.
 """
@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional
 
 
 def _detect_real_home() -> str:
-    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    env_home = os.environ.get("CIRNO_REAL_HOME", "").strip()
     if env_home:
         return os.path.expanduser(env_home)
     if pwd is not None and hasattr(os, "getuid"):
@@ -57,13 +57,13 @@ def _build_portable_path() -> str:
 
 
 REAL_HOME = _detect_real_home()
-DOCKER_BIN = os.environ.get("MADOKA_DOCKER_BIN", "").strip()
+DOCKER_BIN = os.environ.get("CIRNO_DOCKER_BIN", "").strip()
 
 
 def _detect_docker_host() -> str:
     explicit = (
-        os.environ.get("MADOKA_HTML_SANDBOX_DOCKER_HOST")
-        or os.environ.get("MADOKA_SANDBOX_DOCKER_HOST")
+        os.environ.get("CIRNO_HTML_SANDBOX_DOCKER_HOST")
+        or os.environ.get("CIRNO_SANDBOX_DOCKER_HOST")
         or os.environ.get("DOCKER_HOST")
         or ""
     ).strip()
@@ -88,7 +88,7 @@ def _detect_docker_host() -> str:
 
 
 DOCKER_HOST = _detect_docker_host()
-HTML_SANDBOX_IMAGE = os.environ.get("MADOKA_HTML_SANDBOX_IMAGE", "madoka-html-sandbox:v1")
+HTML_SANDBOX_IMAGE = os.environ.get("CIRNO_HTML_SANDBOX_IMAGE", "cirno-html-sandbox:v1")
 MAX_HTML_BYTES = 512 * 1024
 MAX_PNG_BYTES = 10 * 1024 * 1024
 MIN_DIM = 200
@@ -156,7 +156,7 @@ def render_html_to_png(
     ).encode("utf-8")
 
     docker = _find_docker()
-    cname = f"madoka-html-{uuid.uuid4().hex[:12]}"
+    cname = f"cirno-html-{uuid.uuid4().hex[:12]}"
     cmd = [
         docker,
         "run",
@@ -252,7 +252,7 @@ def render_html_to_png(
 
 
 def self_test() -> int:
-    with tempfile.TemporaryDirectory(prefix="madoka-html-selftest-") as td:
+    with tempfile.TemporaryDirectory(prefix="cirno-html-selftest-") as td:
         # 1. Valid Chinese + CSS + SVG grain card with auto-height
         sample_html = """<!doctype html>
 <html lang="zh-CN">

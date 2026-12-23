@@ -70,7 +70,7 @@ func drawBadge(ctx: CGContext, text: String, x: CGFloat, y: CGFloat) {
 
 let args = CommandLine.arguments
 if args.count < 3 {
-    fail("Usage: madoka-anim-frames <input_image> <output_png> [max_frames]")
+    fail("Usage: cirno-anim-frames <input_image> <output_png> [max_frames]")
 }
 
 let inputPath = args[1]

@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn default_deny_and_dynamic_approval_lifecycle_work() {
         let tmp_dir = std::env::temp_dir().join(format!(
-            "madoka-tg-access-test-{}-{}",
+            "cirno-tg-access-test-{}-{}",
             std::process::id(),
             now_unix()
         ));

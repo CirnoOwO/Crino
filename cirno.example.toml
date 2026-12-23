@@ -1,11 +1,11 @@
-# Madoka Configuration Template
+# Cirno Configuration Template
 #
-# Copy this file to `./madoka.toml` (gitignored) or `~/.madoka/madoka.toml`
+# Copy this file to `./cirno.toml` (gitignored) or `~/.cirno/cirno.toml`
 # and customize it for your environment.
 #
 # Privacy Separation:
 #   - Personal persona (SOUL.md / SOUL_LIGHT.md), long-term memory, stickers,
-#     and autonomous life state live in `~/.madoka` (NEVER inside this git repo).
+#     and autonomous life state live in `~/.cirno` (NEVER inside this git repo).
 #   - Personal agent skills live in `~/.agents/skills` (NEVER inside this git repo).
 
 # ---------------------------------------------------------------------------
@@ -15,7 +15,7 @@
 channel_backend = "qq_onebot"
 
 # Model / Agent runtime backend. Supported: "agy_acp", "codex_app_server", "claude_acp", "openai_api", "claude_api".
-model_backend = "agy_acp"
+model_backend = "codex_app_server"
 
 # Display name of the bot owner in system notifications & prompts
 owner_name = "Owner"
@@ -23,15 +23,15 @@ owner_name = "Owner"
 # ---------------------------------------------------------------------------
 # 2. Private Persona, Memory & Runtime Paths (all support `~/` expansion)
 # ---------------------------------------------------------------------------
-madoka_home = "~/.madoka"
-state_dir = "~/.local/state/madoka"
+cirno_home = "~/.cirno"
+state_dir = "~/.local/state/cirno"
 # scripts_dir = "./scripts"            # Auto-detected from project root if omitted
-# stickers_dir = "~/.madoka/stickers"  # Defaults to <madoka_home>/stickers
-# life_dir = "~/.madoka/life"          # Defaults to <madoka_home>/life
+# stickers_dir = "~/.cirno/stickers"  # Defaults to <cirno_home>/stickers
+# life_dir = "~/.cirno/life"          # Defaults to <cirno_home>/life
 
-soul_path = "~/.madoka/SOUL.md"
-soul_light_path = "~/.madoka/SOUL_LIGHT.md"
-memory_dir = "~/.madoka/memory"
+soul_path = "~/.cirno/SOUL.md"
+soul_light_path = "~/.cirno/SOUL_LIGHT.md"
+memory_dir = "~/.cirno/memory"
 
 # Periodically re-inject full SOUL.md after N turns in long sessions (0 = only on new session)
 soul_refresh_turns = 20
@@ -93,9 +93,8 @@ debounce_typing_max_ms = 20000
 # ---------------------------------------------------------------------------
 # Classifies new messages arriving while an active turn is still running
 # into: interrupt / fork_side / fork_takeover / queue / steer.
-router_enabled = true
-router_backend = "agy"                 # "agy", "codex_app_server", "claude_acp", "openai_api", or "claude_api"
-router_model = "gemini-2.5-flash"
+router_enabled = false
+router_backend = "codex_app_server"
 router_timeout_secs = 20
 # router_api_url = "https://api.example.com/v1/chat/completions"
 # router_api_key = ""
@@ -106,6 +105,8 @@ router_timeout_secs = 20
 # ---------------------------------------------------------------------------
 # Owners: full tool access, admin commands, and approval notifications
 owner_qq = [123456789]
+# Only accept direct QQ friend messages from owners. Blocks groups even for owners.
+owner_private_only = true
 
 # Trusted users with full tool access (optional)
 full_access_qq = []
@@ -131,7 +132,7 @@ group_context_max_chars = 3000
 # Groups whitelisted for dynamic playful/banter mode context injection
 # (bot autonomously distinguishes serious requests from banter/shitposting)
 banter_groups = []
-# banter_prompt_path = "~/.madoka/BANTER.md"  # Optional hot-reloaded custom prompt override
+# banter_prompt_path = "~/.cirno/BANTER.md"  # Optional hot-reloaded custom prompt override
 
 [group_context_limits]
 # "100000001" = 25
@@ -160,7 +161,7 @@ banter_groups = []
 # ---------------------------------------------------------------------------
 # 9. Automated Group Join Moderation (Optional)
 # ---------------------------------------------------------------------------
-# group_join_schedule_path = "~/.local/state/madoka/scheduled_group_requests.json"
+# group_join_schedule_path = "~/.local/state/cirno/scheduled_group_requests.json"
 #
 # [[group_join_rules]]
 # name = "approve-valid-keyword"
@@ -212,8 +213,8 @@ bin = "codex"                          # Or set CODEX_BIN (supports `~/` expansi
 args = ["app-server"]                  # Subcommand/flags passed to `codex`
 # model = "gpt-5-codex"                # Or set CODEX_MODEL (falls back to default_model)
 owner_approval_policy = "never"        # "never", "on-request", "on-failure", "untrusted"
-owner_sandbox = "danger-full-access"   # "danger-full-access", "workspace-write", "read-only"
-guest_approval_policy = "on-request"   # Route guest tool approvals through Madoka GuestPolicy
+owner_sandbox = "read-only"
+guest_approval_policy = "on-request"   # Route guest tool approvals through Cirno GuestPolicy
 guest_sandbox = "read-only"
 timeout_secs = 0                       # 0 = inherit global timeout_secs
 # idle_timeout_secs = 60               # Inherits stream_idle_timeout_secs if omitted
@@ -230,7 +231,7 @@ bin = "claude-agent-acp"               # Or set CLAUDE_ACP_BIN; or use bin = "np
 args = []                              # e.g. ["-y", "@agentclientprotocol/claude-agent-acp"]
 # model = "sonnet"                     # Or set CLAUDE_ACP_MODEL (falls back to default_model)
 owner_mode = "bypassPermissions"       # "bypassPermissions", "acceptEdits", "default", "dontAsk", "plan"
-guest_mode = "default"                 # Route guest tool permissions through Madoka GuestPolicy
+guest_mode = "default"                 # Route guest tool permissions through Cirno GuestPolicy
 timeout_secs = 0                       # 0 = inherit global timeout_secs
 # idle_timeout_secs = 60               # Inherits stream_idle_timeout_secs if omitted
 

@@ -1,0 +1,56 @@
+# Cirno 运行与恢复
+
+安装私聊插件请参阅 [插件版运行手册](../extensions/README.md) 和 `compose.plugins.yaml`。以下介绍基础版的部署与恢复。
+
+## 日常使用
+
+管理员通过 QQ 好友私聊直接发消息，`/9` 查看指令，`/9 new` 开新会话，`/9 ls` 查看最近会话，`/9 stop` 停止当前回答。也可以用 `/a`。在 `owner_private_only = true` 下，管理员在群里 @、其他好友、群临时会话和机器人自己的消息都不会触发 Cirno。好友及入群申请、定时主动发送也停止。SnowLuma 自带的管理命令独立于 Cirno。
+
+基础版使用 Rust、Kovi 和 Codex CLI 的 stdio app-server，沿用 SnowLuma 的 QQ 登录。新会话独立存储。此模板只启用 QQ，不包含 Telegram、文档沙箱、绘图和自主后台任务。Codex 使用只读沙箱，关闭 shell、统一命令执行、应用和网页搜索。不要把登录目录或私有配置提交到 Git。
+
+## 检查与调整
+
+在 Docker 主机的部署用户下操作。运行目录是 `~/cirno`，源码与构建缓存位于 `~/cirno-build`。真实配置在 `~/cirno/private`，其中 `codex` 是独立的登录目录。人设文件在 `private/persona`，修改后新开一个会话可立即检查。机器人会把触发的对话内容交给登录的 Codex 处理。
+
+```sh
+cd ~/cirno
+sudo docker compose ps
+sudo docker exec cirno python3 /app/health.py
+sudo docker exec cirno python3 /app/probe.py
+sudo docker exec cirno codex login status
+```
+
+健康检查确认 Kovi 的 API 与事件连接都存在。probe 另查 QQ 登录、收发健康和管理员是否为好友，不发消息。需要端到端检查时，由管理员在 QQ 私聊发送 `/9` 和一个普通问题。重新登录可以执行 `sudo docker exec -it cirno codex login --device-auth`，只在官方页面输入设备码。
+
+容器共享 SnowLuma 的网络命名空间，使用回环地址上的 3001 端口，没有开放新端口。如果重建了 SnowLuma，确认 QQ 在线后，在运行目录执行 `sudo docker compose up -d --force-recreate cirno`，再核对上述两项检查。修改挂载的 TOML 文件后也可用此命令重新加载。放开访问前先配置明确的允许列表，关闭私聊限制会恢复原框架的权限规则，空列表允许全部，管理员可绕过列表。
+
+## 回退
+
+```sh
+cd ~/cirno
+sh switch.sh rollback
+sudo docker inspect astrbot cirno --format '{{.Name}} {{.State.Status}} {{.HostConfig.RestartPolicy.Name}}'
+```
+
+脚本先停下 Cirno 并关闭其自动重启，再恢复 AstrBot 原有的 always 策略并启动。SnowLuma 保留原来的反向 WebSocket 目标，AstrBot 重启后由它自动重连。用原管理员的 AstrBot 指令确认插件恢复。重新切换用 `sh switch.sh activate`，要求 AstrBot 正在运行、重启策略为 always、SnowLuma 在线且 Codex 已登录。切换时若连接检查失败，脚本会恢复 AstrBot。
+
+## 重建与隔离测试
+
+以下命令针对现有 Linux x86_64 主机、UID 1000、已安装 Docker Compose 的环境。从源码目录执行，镜像构建目录只放公用模板和二进制。首次部署才需要执行 provision，现有实例不要重复初始化。
+
+```sh
+cd ~/cirno-build/src
+mkdir -p ../image ../cache
+sudo docker build -t local/cirno-test:1 -f deploy/Tools.Dockerfile deploy
+sudo docker build -t local/cirno-cli:0.180.0 -f deploy/Codex.Dockerfile deploy
+sudo docker run --rm --cpus 2 --memory 4g --user 1000:1000 -e CARGO_HOME=/cache -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_INCREMENTAL=0 -v "$HOME/cirno-build/cache:/cache" -v "$PWD:/work" -w /work local/cirno-test:1 sh -c 'cargo test --locked -j 2 && cargo build --locked -j 2'
+cp target/debug/cirno examples/SOUL*.md kovi.plugin.example.toml deploy/cirno.template.toml deploy/Dockerfile ../image/
+sudo docker build -t local/cirno:0.1-codex ../image
+sudo docker run --rm --network none -v "$PWD/deploy/smoke.py:/smoke.py:ro" --entrypoint python3 local/cirno:0.1-codex /smoke.py
+```
+
+首次初始化时执行 `python3 deploy/provision.py <SnowLuma的config目录>`。它在服务器内读取唯一的 AstrBot 管理员及本地 OneBot 凭据。先运行 `cd ~/cirno && sudo docker compose run --rm --no-deps --entrypoint codex cirno login --device-auth` 登录。已登录时可从源码目录执行下面的测试，模拟 QQ，实际调用两轮 Codex。通过后执行 `sh ~/cirno/switch.sh activate`。
+
+```sh
+sudo docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 -e RUST_LOG=warn -v "$HOME/cirno/private/codex:/home/node/.codex" -v "$PWD/deploy/smoke.py:/smoke.py:ro" --entrypoint python3 local/cirno:0.1-codex /smoke.py --live-model
+```

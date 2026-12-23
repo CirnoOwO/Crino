@@ -1,0 +1,5 @@
+*.sh text eol=lf
+*.py text eol=lf
+scripts/core/cirno-* text eol=lf
+scripts/core/*scope text eol=lf
+scripts/channels/qq/qqscope text eol=lf

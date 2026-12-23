@@ -130,6 +130,9 @@ pub fn parse_incoming(
 }
 
 fn strip_a_prefix(text: &str) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix("/9") {
+        return Some(rest.trim_start());
+    }
     if text == "/a" {
         return Some("");
     }
@@ -156,6 +159,14 @@ fn strip_word_ci<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cirno_wake_prefix_and_direct_chat() {
+        assert_eq!(parse_incoming(false, false, false, "/9"), Some(Command::Help));
+        assert_eq!(parse_incoming(false, false, false, "/9新话题"), Some(Command::Ask("新话题".into())));
+        assert_eq!(parse_incoming(false, false, false, "/9 new"), Some(Command::New(None)));
+        assert_eq!(parse_incoming(false, false, false, "你好"), Some(Command::Ask("你好".into())));
+    }
 
     #[test]
     fn parses_core_commands() {

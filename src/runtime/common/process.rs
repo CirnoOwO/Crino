@@ -44,7 +44,7 @@ pub(crate) fn sanitize_cli_arg(s: &str) -> std::borrow::Cow<'_, str> {
 /// per-turn ephemeral `media_dir` (which is deleted after the first turn finishes, causing
 /// subsequent resumed turns to fail every `run_command` with "no such directory").
 /// Access to the current turn's `media_dir` is granted via `--settings` `read_file(...)`
-/// rules and `MADOKA_GUEST_MEDIA_DIR`.
+/// rules and `CIRNO_GUEST_MEDIA_DIR`.
 pub(crate) fn resolve_ask_cwd<'a>(
     is_owner: bool,
     owner_cwd: &'a Path,
@@ -62,40 +62,40 @@ pub fn apply_runtime_env(cmd: &mut Command, cfg: &AppConfig, req: Option<&AgentR
             "localhost,127.0.0.1,100.64.0.0/10,192.168.0.0/16",
         );
     }
-    cmd.env("MADOKA_STATE_DIR", &cfg.state_dir);
-    cmd.env("MADOKA_SCRIPTS_DIR", &cfg.scripts_dir);
-    cmd.env("MADOKA_OWNER_NAME", &cfg.owner_name);
+    cmd.env("CIRNO_STATE_DIR", &cfg.state_dir);
+    cmd.env("CIRNO_SCRIPTS_DIR", &cfg.scripts_dir);
+    cmd.env("CIRNO_OWNER_NAME", &cfg.owner_name);
 
     // Do not inherit turn-scoped values from a parent process.
     for key in [
-        "MADOKA_OWNER_TURN",
-        "MADOKA_PROGRESS_FILE",
-        "MADOKA_GUEST_MEDIA_DIR",
-        "MADOKA_GUEST_SCOPE",
-        "MADOKA_GUEST_REPOS",
+        "CIRNO_OWNER_TURN",
+        "CIRNO_PROGRESS_FILE",
+        "CIRNO_GUEST_MEDIA_DIR",
+        "CIRNO_GUEST_SCOPE",
+        "CIRNO_GUEST_REPOS",
     ] {
         cmd.env_remove(key);
     }
     let Some(req) = req else { return };
     if req.is_owner {
-        cmd.env("MADOKA_OWNER_TURN", "1");
+        cmd.env("CIRNO_OWNER_TURN", "1");
         if let Some(pf) = req.progress_file {
-            cmd.env("MADOKA_PROGRESS_FILE", pf);
+            cmd.env("CIRNO_PROGRESS_FILE", pf);
         }
     } else {
         let tools = cfg.runtime_tool_paths();
-        cmd.env("MADOKA_HTMLSCOPE_BIN", &tools.htmlscope_bin);
-        cmd.env("MADOKA_XHSSCOPE_BIN", &tools.xhsscope_bin);
-        cmd.env("MADOKA_LINUXDOSCOPE_BIN", &tools.linuxdoscope_bin);
+        cmd.env("CIRNO_HTMLSCOPE_BIN", &tools.htmlscope_bin);
+        cmd.env("CIRNO_XHSSCOPE_BIN", &tools.xhsscope_bin);
+        cmd.env("CIRNO_LINUXDOSCOPE_BIN", &tools.linuxdoscope_bin);
 
         if let Some(dir) = req.media_dir {
-            cmd.env("MADOKA_GUEST_MEDIA_DIR", dir);
+            cmd.env("CIRNO_GUEST_MEDIA_DIR", dir);
         }
         if let Some(scope) = req.guest_scope {
-            cmd.env("MADOKA_GUEST_SCOPE", scope.as_arg());
+            cmd.env("CIRNO_GUEST_SCOPE", scope.as_arg());
         }
         if !req.repo_ids.is_empty() {
-            cmd.env("MADOKA_GUEST_REPOS", req.repo_ids.join(","));
+            cmd.env("CIRNO_GUEST_REPOS", req.repo_ids.join(","));
         }
     }
 }
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn resolve_ask_cwd_always_uses_persistent_guest_cwd() {
         let owner_dir = Path::new("/opt/workspace");
-        let guest_dir = Path::new("/opt/workspace/madoka/empty_cwd");
+        let guest_dir = Path::new("/opt/workspace/cirno/empty_cwd");
         assert_eq!(resolve_ask_cwd(true, owner_dir, guest_dir), owner_dir);
         assert_eq!(resolve_ask_cwd(false, owner_dir, guest_dir), guest_dir);
     }

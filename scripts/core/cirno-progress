@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Send an in-progress milestone update for the active madoka turn.
+"""Send an in-progress milestone update for the active cirno turn.
 
-Appends a JSONL record to MADOKA_PROGRESS_FILE (injected by madoka only for
-full-access turns). The running madoka daemon forwards it to the current QQ
+Appends a JSONL record to CIRNO_PROGRESS_FILE (injected by cirno only for
+full-access turns). The running cirno daemon forwards it to the current QQ
 chat and resets the 5-minute heartbeat timer.
 """
 
@@ -14,7 +14,7 @@ import sys
 def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print(
-            "Usage: madoka-progress \"<进度消息（纯文本，末尾请说明仍在继续处理）>\"",
+            "Usage: cirno-progress \"<进度消息（纯文本，末尾请说明仍在继续处理）>\"",
             file=sys.stderr,
         )
         return 0 if len(sys.argv) >= 2 else 2
@@ -24,10 +24,10 @@ def main() -> int:
         print("Error: progress message cannot be empty", file=sys.stderr)
         return 1
 
-    progress_file = os.environ.get("MADOKA_PROGRESS_FILE", "").strip()
+    progress_file = os.environ.get("CIRNO_PROGRESS_FILE", "").strip()
     if not progress_file:
         print(
-            "Error: MADOKA_PROGRESS_FILE is not set (only available inside an active madoka turn)",
+            "Error: CIRNO_PROGRESS_FILE is not set (only available inside an active cirno turn)",
             file=sys.stderr,
         )
         return 1

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Scoped HTML-to-PNG sandbox wrapper for madoka guest sessions.
+"""Scoped HTML-to-PNG sandbox wrapper for cirno guest sessions.
 
 Security invariants:
-1. Enforces `--media-dir` matches `MADOKA_GUEST_MEDIA_DIR` (when set in env).
+1. Enforces `--media-dir` matches `CIRNO_GUEST_MEDIA_DIR` (when set in env).
 2. Input HTML file must live strictly inside `<media_dir>/work/` with `.html`/`.htm` extension.
 3. Output PNG is always written strictly inside `<media_dir>/out/<safe_name>.png`.
 4. Caps total renders per turn (`MAX_RENDERS_PER_TURN = 4`) via `<media_dir>/.html_turn_state.json`.
-5. Actual rendering runs inside the offline read-only Docker container `madoka-html-sandbox:v1`
+5. Actual rendering runs inside the offline read-only Docker container `cirno-html-sandbox:v1`
    with zero host mounts.
 """
 
@@ -69,11 +69,11 @@ def _save_turn_count(media_dir: Path, count: int) -> None:
 
 
 def handle_render(media_dir: Path, args: argparse.Namespace) -> int:
-    env_dir = (os.environ.get("MADOKA_GUEST_MEDIA_DIR") or "").strip()
+    env_dir = (os.environ.get("CIRNO_GUEST_MEDIA_DIR") or "").strip()
     if env_dir:
         try:
             if media_dir.resolve(strict=False) != Path(env_dir).resolve(strict=False):
-                sys.stderr.write("error: --media-dir must match MADOKA_GUEST_MEDIA_DIR\n")
+                sys.stderr.write("error: --media-dir must match CIRNO_GUEST_MEDIA_DIR\n")
                 return 2
         except OSError:
             sys.stderr.write("error: invalid --media-dir\n")
@@ -125,7 +125,7 @@ def handle_render(media_dir: Path, args: argparse.Namespace) -> int:
         return 1
 
     _save_turn_count(media_dir, used + 1)
-    # Keep path rooted under caller's media_dir prefix (e.g. /tmp/madoka-media/...) for [image:...] clarity
+    # Keep path rooted under caller's media_dir prefix (e.g. /tmp/cirno-media/...) for [image:...] clarity
     display_path = str(out_path)
     info["path"] = display_path
     info["renders_used"] = used + 1
@@ -161,8 +161,8 @@ def run_self_test() -> int:
             "<h2>htmlscope 自检成功</h2><p>隔离渲染输出</p></body></html>",
             encoding="utf-8",
         )
-        old_env = os.environ.get("MADOKA_GUEST_MEDIA_DIR")
-        os.environ["MADOKA_GUEST_MEDIA_DIR"] = str(media_dir)
+        old_env = os.environ.get("CIRNO_GUEST_MEDIA_DIR")
+        os.environ["CIRNO_GUEST_MEDIA_DIR"] = str(media_dir)
         try:
             ns_ok = argparse.Namespace(file=str(good), name="demo_out", width=600, height=0, scale=2, selector="", wait_ms=100)
             rc_ok = handle_render(media_dir, ns_ok)
@@ -171,16 +171,16 @@ def run_self_test() -> int:
             assert _load_turn_count(media_dir) == 1
         finally:
             if old_env is None:
-                os.environ.pop("MADOKA_GUEST_MEDIA_DIR", None)
+                os.environ.pop("CIRNO_GUEST_MEDIA_DIR", None)
             else:
-                os.environ["MADOKA_GUEST_MEDIA_DIR"] = old_env
+                os.environ["CIRNO_GUEST_MEDIA_DIR"] = old_env
 
     print("HTMLSCOPE_SELF_TEST_PASS")
     return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Scoped HTML-to-PNG sandbox CLI for madoka guest sessions.")
+    parser = argparse.ArgumentParser(description="Scoped HTML-to-PNG sandbox CLI for cirno guest sessions.")
     parser.add_argument("--self-test", action="store_true", help="Run built-in self-test")
     parser.add_argument("--media-dir", help="Per-turn ephemeral media directory")
     sub = parser.add_subparsers(dest="cmd")

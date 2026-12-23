@@ -32,7 +32,7 @@ async fn sse_error_after_a_delta_does_not_commit_partial_history() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = test_app_config();
-    cfg.state_dir = std::env::temp_dir().join(generate_conversation_id("madoka-sse"));
+    cfg.state_dir = std::env::temp_dir().join(generate_conversation_id("cirno-sse"));
     cfg.openai.api_base = format!("http://{}", listener.local_addr().unwrap());
     cfg.openai.api_key = "test".into();
     cfg.openai.max_history_messages = 2;

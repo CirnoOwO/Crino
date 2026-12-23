@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Reusable hardened document inspection & extraction sandbox for madoka.
+"""Reusable hardened document inspection & extraction sandbox for cirno.
 
 Runs untrusted document parsing inside an ephemeral, network-disabled, read-only,
-rootless Docker container (`madoka-doc-sandbox:v1`) on the existing `colima-snowluma`
+rootless Docker container (`cirno-doc-sandbox:v1`) on the existing `colima-snowluma`
 VM, streaming bytes over STDIN with zero host bind mounts.
 
 Intended to be reused across:
@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 def _detect_real_home() -> str:
-    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    env_home = os.environ.get("CIRNO_REAL_HOME", "").strip()
     if env_home:
         return os.path.expanduser(env_home)
     if pwd is not None and hasattr(os, "getuid"):
@@ -59,11 +59,11 @@ def _build_portable_path() -> str:
 
 
 REAL_HOME = _detect_real_home()
-DOCKER_BIN = os.environ.get("MADOKA_DOCKER_BIN", "").strip()
+DOCKER_BIN = os.environ.get("CIRNO_DOCKER_BIN", "").strip()
 
 
 def _detect_docker_host() -> str:
-    explicit = (os.environ.get("MADOKA_SANDBOX_DOCKER_HOST") or os.environ.get("DOCKER_HOST") or "").strip()
+    explicit = (os.environ.get("CIRNO_SANDBOX_DOCKER_HOST") or os.environ.get("DOCKER_HOST") or "").strip()
     if explicit:
         return explicit
     if os.name == "nt":
@@ -85,7 +85,7 @@ def _detect_docker_host() -> str:
 
 
 COLIMA_DOCKER_HOST = _detect_docker_host()
-SANDBOX_IMAGE = os.environ.get("MADOKA_SANDBOX_IMAGE", "madoka-doc-sandbox:v1")
+SANDBOX_IMAGE = os.environ.get("CIRNO_SANDBOX_IMAGE", "cirno-doc-sandbox:v1")
 MAX_DOC_BYTES = 20 * 1024 * 1024  # 20 MiB hard cap
 SANDBOX_TIMEOUT_SECS = 35
 
@@ -259,7 +259,7 @@ def _kill_container_best_effort(docker_bin: str, cname: str) -> None:
 
 def _run_container_extractor(raw_path: str, ext: str, safe_name: str) -> Dict[str, Any]:
     docker_bin = _docker_bin()
-    cname = f"madoka-doc-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    cname = f"cirno-doc-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     cmd = [
         docker_bin,
         "run",
@@ -479,7 +479,7 @@ def run_self_test() -> int:
         ok, _, _ = classify_extension(bad)
         assert not ok, f"Expected {bad} to be rejected"
 
-    tmp = tempfile.mkdtemp(prefix="madoka-doc-sandbox-test-")
+    tmp = tempfile.mkdtemp(prefix="cirno-doc-sandbox-test-")
     try:
         # 2. Fake exe renamed to .txt must fail
         fake_txt = os.path.join(tmp, "fake.txt")

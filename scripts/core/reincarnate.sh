@@ -2,16 +2,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="${MADOKA_PROJECT_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+PROJECT_DIR="${CIRNO_PROJECT_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 USER_HOME="${HOME:-$(eval echo ~"$(id -un)")}"
-STATE_DIR="${MADOKA_STATE_DIR:-$USER_HOME/.local/state/madoka}"
+STATE_DIR="${CIRNO_STATE_DIR:-$USER_HOME/.local/state/cirno}"
 RELEASES_DIR="$STATE_DIR/releases"
 BACKUPS_DIR="$STATE_DIR/backups"
 BIN_DIR="$PROJECT_DIR/bin"
-LIVE_BIN="$BIN_DIR/madoka"
+LIVE_BIN="$BIN_DIR/cirno"
 LOCK_DIR="$STATE_DIR/reincarnate.lock"
 JOB_FILE="$STATE_DIR/reincarnate-job.json"
-PID_FILE="${MADOKA_PID_FILE:-$STATE_DIR/madoka.pid}"
+PID_FILE="${CIRNO_PID_FILE:-$STATE_DIR/cirno.pid}"
 WORKER_SCRIPT="$SCRIPT_DIR/reincarnate-worker.sh"
 SECRET_GUARD="$SCRIPT_DIR/secret-guard.py"
 OS_NAME="$(uname -s 2>/dev/null || echo Unknown)"
@@ -39,26 +39,26 @@ _build_portable_path() {
 export PATH="$(_build_portable_path)"
 
 _detect_service_label() {
-  if [ -n "${MADOKA_SERVICE_LABEL:-}" ]; then
-    printf '%s' "$MADOKA_SERVICE_LABEL"
+  if [ -n "${CIRNO_SERVICE_LABEL:-}" ]; then
+    printf '%s' "$CIRNO_SERVICE_LABEL"
     return
   fi
   if [ "$OS_NAME" = "Darwin" ]; then
     local p
-    for p in "$USER_HOME"/Library/LaunchAgents/*.madoka.plist "$USER_HOME"/Library/LaunchAgents/com.madoka.bot.plist; do
+    for p in "$USER_HOME"/Library/LaunchAgents/*.cirno.plist "$USER_HOME"/Library/LaunchAgents/com.cirno.bot.plist; do
       if [ -f "$p" ]; then
         basename "$p" .plist
         return
       fi
     done
   fi
-  printf '%s' "com.madoka.bot"
+  printf '%s' "com.cirno.bot"
 }
 
 SERVICE_LABEL="$(_detect_service_label)"
-SERVICE_PLIST="${MADOKA_SERVICE_PLIST:-$USER_HOME/Library/LaunchAgents/${SERVICE_LABEL}.plist}"
-SYSTEMD_UNIT="${MADOKA_SYSTEMD_UNIT:-madoka.service}"
-SYSTEMD_SCOPE="${MADOKA_SYSTEMD_SCOPE:-auto}"
+SERVICE_PLIST="${CIRNO_SERVICE_PLIST:-$USER_HOME/Library/LaunchAgents/${SERVICE_LABEL}.plist}"
+SYSTEMD_UNIT="${CIRNO_SYSTEMD_UNIT:-cirno.service}"
+SYSTEMD_SCOPE="${CIRNO_SYSTEMD_SCOPE:-auto}"
 WORKER_LABEL="${SERVICE_LABEL}.reincarnate"
 WORKER_PLIST="$STATE_DIR/${WORKER_LABEL}.plist"
 UID_NUM="$(id -u)"
@@ -85,8 +85,8 @@ _detect_systemd_scope() {
 }
 
 _detect_service_manager() {
-  if [ -n "${MADOKA_SERVICE_MANAGER:-}" ]; then
-    printf '%s' "$MADOKA_SERVICE_MANAGER"
+  if [ -n "${CIRNO_SERVICE_MANAGER:-}" ]; then
+    printf '%s' "$CIRNO_SERVICE_MANAGER"
     return
   fi
   if [ "$OS_NAME" = "Darwin" ] && command -v launchctl >/dev/null 2>&1; then
@@ -120,21 +120,21 @@ usage() {
   cat <<'EOF'
 Usage: reincarnate.sh <command> [options]
 
-Cross-platform service managers (auto-detected, override with MADOKA_SERVICE_MANAGER):
+Cross-platform service managers (auto-detected, override with CIRNO_SERVICE_MANAGER):
   - launchd  (macOS LaunchAgent plist)
-  - systemd  (Linux systemd user/system unit; MADOKA_SYSTEMD_UNIT=madoka.service)
-  - pidfile  (generic Linux/BSD/WSL/container background process via madoka.pid)
+  - systemd  (Linux systemd user/system unit; CIRNO_SYSTEMD_UNIT=cirno.service)
+  - pidfile  (generic Linux/BSD/WSL/container background process via cirno.pid)
 
 Commands:
   status
-      Show running madoka PID, service manager, live binary target, OneBot connection, and recent releases.
+      Show running cirno PID, service manager, live binary target, OneBot connection, and recent releases.
 
   guard [--mode worktree|staged|all]
       Run open-source leak / secret guard scan against the repository.
 
   build [--skip-tests] [--skip-guard]
       Run secret-guard precheck, snapshot current known-good binary, run cargo test &
-      cargo build --release, stage into releases/<id>/madoka, and run --check.
+      cargo build --release, stage into releases/<id>/cirno, and run --check.
       Zero impact on live service. Prints RELEASE_ID=<id> on success.
 
   launch [--release <id>] [--reason <text>] [--commit-msg|-m <msg>] [--no-git]
@@ -152,7 +152,7 @@ Commands:
       Roll back live binary to last_good (or specified release_id) via detached worker.
 
   stop-children [--grace <secs>]
-      Gracefully stop child processes (e.g. hung agy workers) of current madoka without restarting madoka.
+      Gracefully stop child processes (e.g. hung agy workers) of current cirno without restarting cirno.
 
   notify --message <text> [--notify-qq <qq> | --notify-group <gid> | --notify-tg <chat_id|auto>]
       Send a plain-text notification via OneBot HTTP API (QQ) or Telegram Bot API.
@@ -319,7 +319,7 @@ PY
 }
 
 read_tg_default_owner() {
-  python3 - "$PROJECT_DIR/madoka.toml" <<'PY'
+  python3 - "$PROJECT_DIR/cirno.toml" <<'PY'
 import os, pathlib, re, sys
 
 def strip_comment(line: str) -> str:
@@ -336,10 +336,10 @@ def strip_comment(line: str) -> str:
     return "".join(out).strip()
 
 candidates = []
-if os.environ.get("MADOKA_CONFIG"):
-    candidates.append(pathlib.Path(os.environ["MADOKA_CONFIG"]).expanduser())
+if os.environ.get("CIRNO_CONFIG"):
+    candidates.append(pathlib.Path(os.environ["CIRNO_CONFIG"]).expanduser())
 candidates.append(pathlib.Path(sys.argv[1]))
-candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
+candidates.append(pathlib.Path.home() / ".cirno" / "cirno.toml")
 for cand in candidates:
     if not cand.is_file():
         continue
@@ -366,7 +366,7 @@ PY
 send_tg_notify() {
   local msg="$1"
   local chat_id="${2:-}"
-  python3 - "$PROJECT_DIR/madoka.toml" "$chat_id" "$msg" <<'PY'
+  python3 - "$PROJECT_DIR/cirno.toml" "$chat_id" "$msg" <<'PY'
 import json, os, pathlib, re, sys, urllib.request
 
 def strip_comment(line: str) -> str:
@@ -395,10 +395,10 @@ proxy = os.environ.get("HTTPS_PROXY", "").strip() or os.environ.get("https_proxy
 default_owner = ""
 
 candidates = []
-if os.environ.get("MADOKA_CONFIG"):
-    candidates.append(pathlib.Path(os.environ["MADOKA_CONFIG"]).expanduser())
+if os.environ.get("CIRNO_CONFIG"):
+    candidates.append(pathlib.Path(os.environ["CIRNO_CONFIG"]).expanduser())
 candidates.append(pathlib.Path(cfg_path))
-candidates.append(pathlib.Path.home() / ".madoka" / "madoka.toml")
+candidates.append(pathlib.Path.home() / ".cirno" / "cirno.toml")
 for cand in candidates:
     if not cand.is_file():
         continue
@@ -601,18 +601,18 @@ cmd_build() {
     run_secret_guard worktree
   fi
 
-  # Ensure current live binary is backed up BEFORE cargo build touches target/release/madoka
+  # Ensure current live binary is backed up BEFORE cargo build touches target/release/cirno
   local current_prog
   current_prog="$(get_configured_program)"
   if [ -z "$current_prog" ]; then
-    current_prog="$PROJECT_DIR/target/release/madoka"
+    current_prog="$PROJECT_DIR/target/release/cirno"
   fi
   if [ ! -L "$RELEASES_DIR/last_good" ] && [ -x "$current_prog" ]; then
     local seed_id="baseline-$(date +%Y%m%d-%H%M%S)"
     local seed_dir="$RELEASES_DIR/$seed_id"
     mkdir -p "$seed_dir"
-    cp -p "$current_prog" "$seed_dir/madoka"
-    cp -p "$PROJECT_DIR/madoka.toml" "$seed_dir/madoka.toml" 2>/dev/null || true
+    cp -p "$current_prog" "$seed_dir/cirno"
+    cp -p "$PROJECT_DIR/cirno.toml" "$seed_dir/cirno.toml" 2>/dev/null || true
     cp -p "$PROJECT_DIR/kovi.conf.toml" "$seed_dir/kovi.conf.toml" 2>/dev/null || true
     ln -sfn "$seed_dir" "$RELEASES_DIR/last_good"
     echo "Seeded baseline release: $seed_id"
@@ -630,16 +630,16 @@ cmd_build() {
   local release_id="rel-$(date +%Y%m%d-%H%M%S)"
   local release_dir="$RELEASES_DIR/$release_id"
   mkdir -p "$release_dir"
-  cp -p "$PROJECT_DIR/target/release/madoka" "$release_dir/madoka"
-  chmod +x "$release_dir/madoka"
-  cp -p "$PROJECT_DIR/madoka.toml" "$release_dir/madoka.toml" 2>/dev/null || true
+  cp -p "$PROJECT_DIR/target/release/cirno" "$release_dir/cirno"
+  chmod +x "$release_dir/cirno"
+  cp -p "$PROJECT_DIR/cirno.toml" "$release_dir/cirno.toml" 2>/dev/null || true
   cp -p "$PROJECT_DIR/kovi.conf.toml" "$release_dir/kovi.conf.toml" 2>/dev/null || true
 
   echo "[build] Running binary self-check (--check)..."
-  (cd "$PROJECT_DIR" && "$release_dir/madoka" --check)
+  (cd "$PROJECT_DIR" && "$release_dir/cirno" --check)
 
   echo "RELEASE_ID=$release_id"
-  echo "STAGED_BIN=$release_dir/madoka"
+  echo "STAGED_BIN=$release_dir/cirno"
 }
 
 write_worker_plist() {
@@ -690,7 +690,7 @@ spawn_detached_worker() {
   fi
 
   if [ "$SERVICE_MANAGER" = "systemd" ] && command -v systemd-run >/dev/null 2>&1; then
-    local unit_name="madoka-reincarnate-$(date +%s)"
+    local unit_name="cirno-reincarnate-$(date +%s)"
     local sd_args=(--unit "$unit_name" --collect --working-directory "$PROJECT_DIR" -p "StandardOutput=append:${worker_log}" -p "StandardError=append:${worker_log}")
     if [ "$RESOLVED_SYSTEMD_SCOPE" = "user" ]; then
       if systemd-run --user "${sd_args[@]}" /usr/bin/env bash "$WORKER_SCRIPT" "$JOB_FILE" >/dev/null 2>&1; then
@@ -844,7 +844,7 @@ cmd_launch() {
   if [ -z "$release_id" ]; then
     release_id="$(ls -1t "$RELEASES_DIR" 2>/dev/null | grep '^rel-' | head -n 1 || true)"
   fi
-  if [ -z "$release_id" ] || [ ! -x "$RELEASES_DIR/$release_id/madoka" ]; then
+  if [ -z "$release_id" ] || [ ! -x "$RELEASES_DIR/$release_id/cirno" ]; then
     echo "ERROR: Valid staged release not found ($release_id). Run 'reincarnate.sh build' first." >&2
     exit 1
   fi
@@ -864,16 +864,16 @@ cmd_launch() {
     fi
   fi
 
-  local staged_bin="$RELEASES_DIR/$release_id/madoka"
+  local staged_bin="$RELEASES_DIR/$release_id/cirno"
   local backup_bin=""
-  if [ -L "$RELEASES_DIR/last_good" ] && [ -x "$RELEASES_DIR/last_good/madoka" ]; then
-    backup_bin="$(readlink "$RELEASES_DIR/last_good")/madoka"
+  if [ -L "$RELEASES_DIR/last_good" ] && [ -x "$RELEASES_DIR/last_good/cirno" ]; then
+    backup_bin="$(readlink "$RELEASES_DIR/last_good")/cirno"
   elif [ -L "$LIVE_BIN" ] && [ -x "$LIVE_BIN" ]; then
     backup_bin="$(readlink "$LIVE_BIN")"
   else
     backup_bin="$(get_configured_program)"
     if [ -z "$backup_bin" ]; then
-      backup_bin="$PROJECT_DIR/target/release/madoka"
+      backup_bin="$PROJECT_DIR/target/release/cirno"
     fi
   fi
 
@@ -901,10 +901,10 @@ cmd_rollback() {
 
   local target_bin=""
   if [ -n "$target_rel" ]; then
-    target_bin="$RELEASES_DIR/$target_rel/madoka"
+    target_bin="$RELEASES_DIR/$target_rel/cirno"
   elif [ -L "$RELEASES_DIR/last_good" ]; then
     target_rel="$(basename "$(readlink "$RELEASES_DIR/last_good")")"
-    target_bin="$(readlink "$RELEASES_DIR/last_good")/madoka"
+    target_bin="$(readlink "$RELEASES_DIR/last_good")/cirno"
   fi
 
   if [ -z "$target_bin" ] || [ ! -x "$target_bin" ]; then
@@ -928,7 +928,7 @@ cmd_stop_children() {
   pid="$(get_service_pid)"
   self_agy="$(find_ancestor_agy_pid)"
   if [ -z "$pid" ]; then
-    echo "madoka is not running."
+    echo "cirno is not running."
     return 0
   fi
 
@@ -940,7 +940,7 @@ cmd_stop_children() {
   done
 
   if [ "${#targets[@]}" -eq 0 ]; then
-    echo "No other child processes found under madoka (PID $pid)."
+    echo "No other child processes found under cirno (PID $pid)."
     return 0
   fi
 

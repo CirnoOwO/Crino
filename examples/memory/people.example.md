@@ -1,7 +1,7 @@
 # People Memory (Example Template)
 
-Copy this file to `~/.madoka/memory/people.md`.
-Madoka dynamically injects matching sections from `memory/people.md` when a
+Copy this file to `~/.cirno/memory/people.md`.
+Cirno dynamically injects matching sections from `memory/people.md` when a
 known user chats, without leaking other users' private profiles.
 
 ## Alice (123456789)

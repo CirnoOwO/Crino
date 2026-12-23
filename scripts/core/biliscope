@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Read-only, account-isolated Bilibili CLI wrapper for madoka Guest sessions.
+"""Read-only, account-isolated Bilibili CLI wrapper for cirno Guest sessions.
 
 Exposes only public read-only commands (`video`, `frames`, `audio`, `search`, `user`,
 `user-videos`, `hot`, `rank`) backed by `~/.local/bin/bili` and `~/.local/bin/bili-frames`.
 Never exposes account-mutating (`like`, `coin`, `triple`, `dynamic-post`, `unfollow`) or
 personal-data (`whoami`, `status`, `history`, `favorites`, `feed`, `login`)
 commands, and confines `audio` / `frames` downloads strictly to the turn's ephemeral
-`--media-dir` under `/tmp/madoka-media/` with duration, size, and per-turn caps.
+`--media-dir` under `/tmp/cirno-media/` with duration, size, and per-turn caps.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Sequence, Tuple
 
 
 def _detect_real_home() -> str:
-    env_home = os.environ.get("MADOKA_REAL_HOME", "").strip()
+    env_home = os.environ.get("CIRNO_REAL_HOME", "").strip()
     if env_home:
         return os.path.expanduser(env_home)
     if pwd is not None and hasattr(os, "getuid"):
@@ -53,18 +53,18 @@ def _build_portable_path(real_home: str) -> str:
 
 
 REAL_HOME = _detect_real_home()
-BILI_BIN = os.environ.get("MADOKA_BILI_BIN") or shutil.which("bili") or os.path.join(REAL_HOME, ".local", "bin", "bili")
+BILI_BIN = os.environ.get("CIRNO_BILI_BIN") or shutil.which("bili") or os.path.join(REAL_HOME, ".local", "bin", "bili")
 BILI_FRAMES_BIN = (
-    os.environ.get("MADOKA_BILI_FRAMES_BIN")
+    os.environ.get("CIRNO_BILI_FRAMES_BIN")
     or shutil.which("bili-frames")
     or os.path.join(REAL_HOME, ".local", "bin", "bili-frames")
 )
 _DEFAULT_MEDIA_ROOT = (
-    os.path.join(tempfile.gettempdir(), "madoka-media")
+    os.path.join(tempfile.gettempdir(), "cirno-media")
     if os.name == "nt"
-    else "/tmp/madoka-media"
+    else "/tmp/cirno-media"
 )
-MEDIA_PARENT_REAL = os.path.realpath(os.environ.get("MADOKA_MEDIA_ROOT") or _DEFAULT_MEDIA_ROOT)
+MEDIA_PARENT_REAL = os.path.realpath(os.environ.get("CIRNO_MEDIA_ROOT") or _DEFAULT_MEDIA_ROOT)
 
 BVID_RE = re.compile(r"^BV[0-9A-Za-z]{6,20}$")
 AVID_RE = re.compile(r"^av[0-9]{1,15}$", re.IGNORECASE)
@@ -104,7 +104,7 @@ def validate_media_dir(raw_dir: str) -> str:
         raise ValueError(f"非法 media-dir: {raw_dir!r}")
     real = os.path.realpath(raw_dir)
     if real == MEDIA_PARENT_REAL or not real.startswith(MEDIA_PARENT_REAL + os.sep):
-        raise ValueError(f"media-dir 必须位于 /tmp/madoka-media/ 子目录内: {raw_dir!r}")
+        raise ValueError(f"media-dir 必须位于 /tmp/cirno-media/ 子目录内: {raw_dir!r}")
     rel = real[len(MEDIA_PARENT_REAL) + 1 :]
     if "/" in rel or not rel:
         raise ValueError(f"media-dir 必须是单层会话目录: {raw_dir!r}")
@@ -604,11 +604,11 @@ def run_self_test() -> int:
 
     # 1. Media dir validation
     os.makedirs(MEDIA_PARENT_REAL, exist_ok=True)
-    good_dir = tempfile.mkdtemp(prefix="selftest-bili-", dir="/tmp/madoka-media")
+    good_dir = tempfile.mkdtemp(prefix="selftest-bili-", dir="/tmp/cirno-media")
     bad_dir = tempfile.mkdtemp(prefix="other-", dir="/tmp")
     try:
         assert validate_media_dir(good_dir) == good_dir.rstrip("/")
-        for bad_path in (bad_dir, "/tmp/madoka-media", REAL_HOME, good_dir + "/../etc"):
+        for bad_path in (bad_dir, "/tmp/cirno-media", REAL_HOME, good_dir + "/../etc"):
             try:
                 validate_media_dir(bad_path)
                 raise AssertionError(f"Expected ValueError for {bad_path!r}")

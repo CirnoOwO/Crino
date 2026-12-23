@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only, zero-credential LINUX DO public RSS CLI wrapper for madoka Guest sessions.
+"""Read-only, zero-credential LINUX DO public RSS CLI wrapper for cirno Guest sessions.
 
 Exposes only public preset RSS feeds (`top`, `latest`, `develop`, `resource`, `gossip`,
 `general`, `welfare`) with strict output truncation. Never reads host `.env` or

@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn tail_window_keeps_a_line_that_starts_exactly_at_the_boundary() {
-        let path = std::env::temp_dir().join(format!("madoka-tail-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("cirno-tail-{}", std::process::id()));
         std::fs::write(&path, "old\nnew\n").unwrap();
         assert_eq!(read_file_tail_utf8(&path, 4), Some(("new\n".into(), true)));
         assert_eq!(read_file_tail_utf8(&path, 3), Some((String::new(), true)));

@@ -1,9 +1,11 @@
+#[cfg(unix)]
+mod extensions;
 mod forward;
 
 use crate::channel::{ChannelAdapter, ChannelKind};
 use crate::core::commands::{Command, parse_incoming};
 use crate::core::config::{
-    AppConfig, GroupJoinAction, default_madoka_home, default_scripts_dir, default_state_dir,
+    AppConfig, GroupJoinAction, default_cirno_home, default_scripts_dir, default_state_dir,
     extract_join_answer, user_home_dir,
 };
 use crate::core::group_join::{GroupJoinQueue, ScheduledGroupJoin, now_unix_secs};
@@ -962,10 +964,21 @@ mod agy_plugin {
                             let Some(ctx) = CTX.get().cloned() else {
                                 return;
                             };
-                            handle_request(ctx, bot, event).await;
+                            if !ctx.cfg.owner_private_only {
+                                handle_request(ctx, bot, event).await;
+                            }
                         }
                     });
                     if let Some(ctx) = CTX.get().cloned() {
+                        if ctx.cfg.owner_private_only {
+                            eprintln!("[cirno] owner friend messages only, generic scheduled sends disabled");
+                            #[cfg(unix)]
+                            if extensions::enabled() && ctx.cfg.owner_qq.len() == 1 {
+                                let owner = *ctx.cfg.owner_qq.iter().next().unwrap();
+                                tokio::spawn(extensions::reports(Arc::clone(&bot), owner));
+                            }
+                            return;
+                        }
                         tokio::spawn(wakeup_inbox_loop(Arc::clone(&ctx), Arc::clone(&bot)));
                         tokio::spawn(group_join_scheduler_loop(ctx, Arc::clone(&bot)));
                     }
@@ -1312,7 +1325,7 @@ fn memory_fts_bin_path() -> PathBuf {
     if let Some(ctx) = CTX.get() {
         return ctx.cfg.memory_fts_bin();
     }
-    user_home_dir().join(".agents/skills/madoka-life/scripts/memory_fts.py")
+    user_home_dir().join(".agents/skills/cirno-life/scripts/memory_fts.py")
 }
 
 const AUTO_RECALL_TIMEOUT_MS: u64 = 800;
@@ -1333,7 +1346,7 @@ struct TempProgressFile {
 
 impl TempProgressFile {
     fn new() -> std::io::Result<Self> {
-        let dir = PathBuf::from("/tmp/madoka-progress");
+        let dir = PathBuf::from("/tmp/cirno-progress");
         std::fs::create_dir_all(&dir)?;
         let seq = PROGRESS_TURN_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!("turn-{}-{seq}.jsonl", std::process::id()));
@@ -1392,7 +1405,7 @@ struct TempMediaDir {
 impl TempMediaDir {
     fn new() -> std::io::Result<Self> {
         let seq = MEDIA_TURN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(format!("/tmp/madoka-media/turn-{}-{seq}", std::process::id()));
+        let root = PathBuf::from(format!("/tmp/cirno-media/turn-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(root.join("dl"))?;
         std::fs::create_dir_all(root.join("work"))?;
         std::fs::create_dir_all(root.join("out"))?;
@@ -2035,12 +2048,12 @@ fn stickers_dir_path() -> PathBuf {
     if let Some(ctx) = CTX.get() {
         return ctx.cfg.stickers_dir.clone();
     }
-    std::env::var("MADOKA_STICKERS_DIR")
+    std::env::var("CIRNO_STICKERS_DIR")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| default_madoka_home().join("stickers"))
+        .unwrap_or_else(|| default_cirno_home().join("stickers"))
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -2085,18 +2098,18 @@ fn resolve_sticker_base64_in_dir(stickers_dir: &Path, sticker_id: &str) -> Optio
         || file_name.contains('\\')
         || file_name.contains("..")
     {
-        eprintln!("[madoka] rejected unsafe sticker filename for id={normalized}: {file_name:?}");
+        eprintln!("[cirno] rejected unsafe sticker filename for id={normalized}: {file_name:?}");
         return None;
     }
     let canon_dir = std::fs::canonicalize(stickers_dir).ok()?;
     let canon_file = std::fs::canonicalize(stickers_dir.join(file_name)).ok()?;
     if !canon_file.starts_with(&canon_dir) {
-        eprintln!("[madoka] rejected sticker path escaping stickers dir: {}", canon_file.display());
+        eprintln!("[cirno] rejected sticker path escaping stickers dir: {}", canon_file.display());
         return None;
     }
     let meta = std::fs::metadata(&canon_file).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_STICKER_FILE_BYTES {
-        eprintln!("[madoka] rejected sticker size={} for id={normalized}", meta.len());
+        eprintln!("[cirno] rejected sticker size={} for id={normalized}", meta.len());
         return None;
     }
     let bytes = std::fs::read(&canon_file).ok()?;
@@ -2180,9 +2193,9 @@ fn allowed_local_image_roots() -> Vec<PathBuf> {
         return ctx.cfg.allowed_local_image_roots();
     }
     vec![
-        default_madoka_home().join("life"),
+        default_cirno_home().join("life"),
         user_home_dir().join(".gemini/antigravity-cli/brain"),
-        PathBuf::from("/tmp/madoka-media"),
+        PathBuf::from("/tmp/cirno-media"),
     ]
 }
 
@@ -2218,12 +2231,12 @@ fn resolve_local_image_base64_with_policy(
     }
     let canon_file = std::fs::canonicalize(trimmed).ok()?;
     if !is_allowed_image_ext(&canon_file) {
-        eprintln!("[madoka] rejected non-image local path: {}", canon_file.display());
+        eprintln!("[cirno] rejected non-image local path: {}", canon_file.display());
         return None;
     }
     let meta = std::fs::metadata(&canon_file).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() as usize > policy.max_file_bytes {
-        eprintln!("[madoka] rejected local image size={} for {}", meta.len(), canon_file.display());
+        eprintln!("[cirno] rejected local image size={} for {}", meta.len(), canon_file.display());
         return None;
     }
 
@@ -2254,12 +2267,12 @@ fn resolve_local_image_base64_with_policy(
     };
 
     if !in_allowed_root && !in_fresh_root {
-        eprintln!("[madoka] rejected local image outside allowed policy: {}", canon_file.display());
+        eprintln!("[cirno] rejected local image outside allowed policy: {}", canon_file.display());
         return None;
     }
     let bytes = std::fs::read(&canon_file).ok()?;
     if !has_valid_image_magic(&bytes) {
-        eprintln!("[madoka] rejected local image with invalid magic header: {}", canon_file.display());
+        eprintln!("[cirno] rejected local image with invalid magic header: {}", canon_file.display());
         return None;
     }
     Some(format!("base64://{}", base64_encode(&bytes)))
@@ -2362,7 +2375,7 @@ fn push_sticker_segment(msg: &mut Message, stickers_dir: &Path, sticker_id: &str
             }),
         });
     } else {
-        eprintln!("[madoka] sticker not found or unreadable, skipping: {sticker_id}");
+        eprintln!("[cirno] sticker not found or unreadable, skipping: {sticker_id}");
     }
 }
 
@@ -2373,12 +2386,12 @@ fn push_local_image_segment_with_policy(
     remaining_images: &mut Option<usize>,
 ) {
     if !policy.enabled {
-        eprintln!("[madoka] local image tag ignored (disabled): {path_str}");
+        eprintln!("[cirno] local image tag ignored (disabled): {path_str}");
         return;
     }
     if let Some(rem) = remaining_images.as_mut() {
         if *rem == 0 {
-            eprintln!("[madoka] local image quota exceeded, skipping: {path_str}");
+            eprintln!("[cirno] local image quota exceeded, skipping: {path_str}");
             return;
         }
     }
@@ -2393,7 +2406,7 @@ fn push_local_image_segment_with_policy(
             }),
         });
     } else {
-        eprintln!("[madoka] local image not found or disallowed, skipping: {path_str}");
+        eprintln!("[cirno] local image not found or disallowed, skipping: {path_str}");
     }
 }
 
@@ -3013,7 +3026,7 @@ async fn resolve_bot_forward_identity(bot: &RuntimeBot, fallback_self_id: i64) -
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("madoka")
+                .unwrap_or("cirno")
                 .to_string();
             if uid > 0 {
                 *bot_login_identity_cache()
@@ -3023,7 +3036,7 @@ async fn resolve_bot_forward_identity(bot: &RuntimeBot, fallback_self_id: i64) -
             }
         }
     }
-    (fallback_self_id.max(0), "madoka".to_string())
+    (fallback_self_id.max(0), "cirno".to_string())
 }
 
 fn visible_text_chars(messages: &[&Message]) -> usize {
@@ -3056,7 +3069,7 @@ fn build_group_forward_payload(
     let display_name = {
         let trimmed = nickname.trim();
         if trimmed.is_empty() {
-            "madoka"
+            "cirno"
         } else {
             trimmed
         }
@@ -4420,6 +4433,14 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     if event.user_id == event.self_id {
         return;
     }
+    if ctx.cfg.owner_private_only
+        && (event.sub_type != "friend"
+            || event.original_json.get("message_type").and_then(|v| v.as_str()) != Some("private")
+            || !ctx.cfg.is_owner(event.user_id)
+            || event.group_id.is_some())
+    {
+        return;
+    }
     if ctx.cfg.is_ignored_user(event.user_id) {
         eprintln!(
             "[ignore] dropped message from ignored user {}",
@@ -4440,6 +4461,16 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
 
     let incoming = parse_incoming_segments(&event);
+    #[cfg(unix)]
+    if let Some(cmd) = extensions::route(&incoming.text) {
+        if !is_group && event.sub_type == "friend" && event.group_id.is_none()
+            && ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1
+            && ctx.cfg.is_owner(event.user_id)
+        {
+            extensions::command(&bot, &event, cmd).await;
+        }
+        return;
+    }
     if !is_group
         && !ctx.cfg.is_owner(event.user_id)
         && !incoming.has_direct_visual_media()
@@ -4647,14 +4678,15 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
 
     let has_full_access = ctx.cfg.has_full_access(event.user_id);
     let chat_key = chat_scope_key(has_full_access, is_group, event.group_id, event.user_id);
-    let role_tag = if has_full_access { "满血" } else { "只读+搜索" };
+    let role_tag = if ctx.cfg.owner_private_only { "管理员私聊" } else if has_full_access { "管理员" } else { "访客" };
     let session_tag = if is_group { "群共享会话" } else { role_tag };
 
     match cmd {
         Command::Help => {
-            let prefix_hint = if is_group { "@我 /a" } else { "/a" };
+            let prefix_hint = if is_group { "@我 /9" } else { "/9" };
             let help = format!(
-                "Antigravity ({role_tag})\n\
+                "琪露诺 Cirno · {role_tag}\n\
+                森空岛签到 · 网易状态 · 电费 · 插件（更多指令）\n\
                 {prefix_hint} new [问题] - 新建会话\n\
                 {prefix_hint} ls - 查看最近会话\n\
                 {prefix_hint} <id> - 切换会话\n\
@@ -6495,7 +6527,7 @@ async fn run_ask_core(
         Vec::new()
     };
 
-    // Report to admin friend when someone else initiates private chat with madoka for the first time
+    // Report to admin friend when someone else initiates private chat with cirno for the first time
     // (deduplicated per user_id so fast supersede-merge retries never send duplicate notifications).
     if !is_side_branch && !event.is_group() && !ctx.cfg.is_owner(event.user_id) && is_first_private {
         let should_notify = ctx
@@ -7092,7 +7124,7 @@ async fn run_ask_core(
     }
     if event.is_group() && full_access {
         model_prompt.push_str(
-            "[本轮为管理员在群共享会话中唤起：已放开完整工具权限；(1)若涉及其他群/私聊上下文或身边人近况，请主动用 qqcli history/search 与 life.py recall 获取全部相关上下文，别靠旧印象猜；(2)若本轮出现重要新事实、状态变化或约定，顺手调用 life.py remember 或更新 ~/.madoka/life/memory/ 对应 L2 文件保持跨会话连续性；(3)本会话由全群共享，严禁在群内输出密码、密钥、钱包或私聊隐私]\n",
+            "[本轮为管理员在群共享会话中唤起：已放开完整工具权限；(1)若涉及其他群/私聊上下文或身边人近况，请主动用 qqcli history/search 与 life.py recall 获取全部相关上下文，别靠旧印象猜；(2)若本轮出现重要新事实、状态变化或约定，顺手调用 life.py remember 或更新 ~/.cirno/life/memory/ 对应 L2 文件保持跨会话连续性；(3)本会话由全群共享，严禁在群内输出密码、密钥、钱包或私聊隐私]\n",
         );
     }
     if event.is_group() {
@@ -7356,7 +7388,7 @@ struct BgJobSummary {
     tasks: Vec<BgTaskSummary>,
 }
 
-fn madoka_runtime_state_dir() -> PathBuf {
+fn cirno_runtime_state_dir() -> PathBuf {
     if let Some(ctx) = CTX.get() {
         return ctx.cfg.state_dir.clone();
     }
@@ -7364,11 +7396,11 @@ fn madoka_runtime_state_dir() -> PathBuf {
 }
 
 fn bg_jobs_dir() -> PathBuf {
-    madoka_runtime_state_dir().join("bg_jobs")
+    cirno_runtime_state_dir().join("bg_jobs")
 }
 
 fn wakeups_dir() -> PathBuf {
-    madoka_runtime_state_dir().join("wakeups")
+    cirno_runtime_state_dir().join("wakeups")
 }
 
 fn load_bg_jobs_in(dir: &Path) -> Vec<BgJobSummary> {
@@ -7575,7 +7607,7 @@ async fn handle_wakeup_event(
         1,
     );
 
-    let is_autonomous = ev.source == "madoka-life";
+    let is_autonomous = ev.source == "cirno-life";
     if !is_autonomous {
         if let (None, Some(uid)) = (ev.group_id, ev.target_qq) {
             bot.send_api(
@@ -7771,7 +7803,7 @@ impl ChannelAdapter for QqOneBotChannel {
 }
 
 async fn run_qq_channel(cfg: AppConfig) {
-    let reaped = cleanup_stale_media_dirs_in(Path::new("/tmp/madoka-media"));
+    let reaped = cleanup_stale_media_dirs_in(Path::new("/tmp/cirno-media"));
     if reaped > 0 {
         eprintln!("[media] cleaned up {reaped} stale turn media dir(s) on startup");
     }
@@ -7912,7 +7944,7 @@ mod tests {
         assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
 
         let tmp = std::env::temp_dir().join(format!(
-            "madoka-sticker-test-{}-{}",
+            "cirno-sticker-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -7968,7 +8000,7 @@ mod tests {
     #[test]
     fn guest_local_image_policy_restricts_to_current_turn_out_and_fresh_brain_images() {
         let tmp = std::env::temp_dir().join(format!(
-            "madoka-guest-img-policy-test-{}-{}",
+            "cirno-guest-img-policy-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -8103,7 +8135,7 @@ mod tests {
     #[test]
     fn resolves_local_images_safely_only_when_allowed() {
         let tmp = std::env::temp_dir().join(format!(
-            "madoka-local-image-test-{}-{}",
+            "cirno-local-image-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -8171,7 +8203,7 @@ mod tests {
     #[test]
     fn cleans_up_stale_dead_pid_media_dirs_only() {
         let base = std::env::temp_dir().join(format!(
-            "madoka-media-reap-test-{}-{}",
+            "cirno-media-reap-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -8207,7 +8239,7 @@ mod tests {
             "user_id": 200000i64,
             "sender": {
                 "user_id": 200000i64,
-                "nickname": "madoka",
+                "nickname": "cirno",
                 "card": ""
             },
             "message": [
@@ -8221,7 +8253,7 @@ mod tests {
         assert_eq!(q.msg_id, None);
         assert!(q.has_images);
         assert_eq!(q.sender_id, Some(200000));
-        assert_eq!(q.sender_name, "madoka");
+        assert_eq!(q.sender_name, "cirno");
         assert_eq!(q.text, "第一句 [at:200002] [图片]");
     }
 
@@ -8752,7 +8784,7 @@ mod tests {
     #[test]
     fn formats_bg_jobs_summary_and_parses_wakeup_event() {
         let base = std::env::temp_dir().join(format!(
-            "madoka-bg-test-{}-{}",
+            "cirno-bg-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -8773,7 +8805,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
 
         let ev: WakeupEvent = serde_json::from_str(
-            r#"{"id":"w1","chat_key":"owner:private:200001","target_qq":200001,"source":"madoka-bg","title":"5 tasks","prompt":"all done"}"#,
+            r#"{"id":"w1","chat_key":"owner:private:200001","target_qq":200001,"source":"cirno-bg","title":"5 tasks","prompt":"all done"}"#,
         )
         .unwrap();
         assert_eq!(ev.id, "w1");
@@ -8928,7 +8960,7 @@ mod tests {
         ));
         assert!(!should_fast_supersede_same_sender(
             &snap,
-            Some("- [工具] edit_file(/opt/madoka/src/main.rs)"),
+            Some("- [工具] edit_file(/opt/cirno/src/main.rs)"),
             "补充一句"
         ));
 
@@ -8976,7 +9008,7 @@ mod tests {
         ));
         assert!(is_auto_friend_greeting("你好呀我是同学", Some("你好呀我是同学")));
         assert!(!is_auto_friend_greeting("👀", Some("你好呀我是同学")));
-        assert!(!is_auto_friend_greeting("你好呀小圆", None));
+        assert!(!is_auto_friend_greeting("你好呀琪露诺", None));
     }
 
     #[test]

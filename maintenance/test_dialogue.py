@@ -114,6 +114,59 @@ class Dialogue(unittest.TestCase):
         daemon.execute(req,self.replies.append,self.router.begin(req))
         return self.router.claimed((55,self.index))
 
+    def test_cancel_paused_reply(self):
+        for typed in (False,True):
+            state=c.read(c.STATE)
+            state.update(status="连续三轮未取得新进展，已暂停",
+                         paused=dict(group=55,since=int(time.time()),work=dict(rounds=5)))
+            c.save(c.STATE,state)
+            body=c.describe(state)
+            for bad in [dict(sender=33),dict(gid=56),dict(when=1),dict(when=int(time.time())+60)]:
+                self.assertTrue(self.quoted("取消维护",body,typed=typed,**bad))
+                self.assertIn("未取消",self.replies[-1])
+                self.assertIn("paused",c.read(c.STATE))
+            for other in ("你好",body.replace("5 轮","4 轮")):
+                self.assertTrue(self.quoted("取消维护",other,typed=typed))
+                self.assertIn("paused",c.read(c.STATE))
+            self.assertTrue(self.quoted("取消维护",body,typed=typed))
+            self.assertEqual(self.replies[-1],"已取消暂停的任务。")
+            self.assertNotIn("paused",c.read(c.STATE))
+            self.assertTrue(self.quoted("取消维护",body,typed=typed))
+            self.assertIn("没有可取消",self.replies[-1])
+        self.ask.assert_not_called()
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
+    def test_cancel_quote_scope(self):
+        body="连续三轮未取得新进展，已暂停（已运行 5 轮）。可在原会话发送「继续维护」或「取消维护」。"
+        state=c.read(c.STATE)
+        state.update(status="连续三轮未取得新进展，已暂停",
+                     paused=dict(group=None,since=int(time.time()),work=dict(rounds=5)))
+        c.save(c.STATE,state)
+        self.assertTrue(self.quoted("取消维护",body))
+        self.assertIn("paused",c.read(c.STATE))
+        msg=group_message("取消维护")
+        ref=dict(type="reply",data=dict(id="123"))
+        msg["message"].insert(0,ref)
+        for parts in ([ref,msg["message"][-1]], [ref]+msg["message"]):
+            self.assertIsNone(listener.request(msg|dict(message=parts),11,22,105,55,True))
+        for owner,group in [(33,55),(11,66)]:
+            self.assertIsNone(listener.request(msg,owner,22,105,group,True))
+        self.ask.assert_not_called()
+
+    def test_cancel_plan_and_candidate(self):
+        self.send("给电费插件增加趋势图")
+        self.assertTrue(self.quoted("取消维护",self.replies[-1]))
+        self.assertNotIn("draft",c.read(c.STATE))
+        self.send("给电费插件增加趋势图")
+        self.send("同意")
+        body=self.replies[-1]
+        self.assertTrue(self.quoted("取消维护",body.replace("确认部署","历史部署")))
+        self.assertIn("pending",c.read(c.STATE))
+        self.assertTrue(self.quoted("取消维护！",body,typed=True))
+        self.assertNotIn("pending",c.read(c.STATE))
+        self.deploy.assert_not_called()
+
     def test_discuss_then_adopt(self):
         self.ask.return_value=dict(intent="clarify",plan="哪些群使用，额度怎样分配？")
         original="给机器人增加周限额和五小时限额，你建议怎么做？"

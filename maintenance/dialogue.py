@@ -7,7 +7,7 @@ import time
 import tomllib
 
 import controller as c
-from listener import ADVICE_PREFIX, PLAN_PREFIX, QUESTION_END, aliases, consent_note, deploy_code
+from listener import ADVICE_PREFIX, PLAN_PREFIX, QUESTION_END, aliases, consent_note, deploy_code, quoted_cancel
 
 TTL = 60 * 60
 PROGRESS = ("维护状态","维护进度","维护进度怎么样","改得怎么样了","查看维护状态","维护到哪了","查看进度","查看维护进度")
@@ -89,6 +89,14 @@ hold：只咨询可行性、风险、权限现状、时间或原因，尚有疑�
     return kind if kind in ("note","revise") else "hold"
 
 
+def matches_candidate(quote, pending, when):
+    persona = pending.get("kind") == "persona"
+    return (quote.get("persona") == persona
+            and quote.get("candidate") == (pending["commit"][:12] if persona else pending["id"])
+            and quote.get("code") == pending["code"]
+            and pending["expires"]-1800-2 <= when <= min(pending["expires"],time.time()+5))
+
+
 def route(state, event, notify, decide):
     """decide(True) reserves the message before any persistent change or reply."""
     group, text = event.get("group_id"), event["text"].strip()
@@ -118,13 +126,29 @@ def route(state, event, notify, decide):
     cancel = False
     note = consent_note(text)
     supplement = None
+    if quoted_cancel(event):
+        # Always claim an explicit cancellation, including failed OneBot lookups.
+        # A chat reply must never be mistaken for a maintenance acknowledgement.
+        if not decide(True):
+            return
+        quote = event.get("quote") or {}
+        paused = state.get("paused")
+        when = quote.get("time",0)
+        if not (paused or pending or draft):
+            return "当前没有可取消的维护任务。"
+        if group and when <= time.time()+5:
+            if (paused and paused["group"] == group and paused.get("since",float("inf")) <= when
+                    and quote.get("status") == c.describe(state)):
+                return c.command(state,"/维护 取消",notify,group=group)
+            if local and quote.get("plan") == local["plan"] and local["expires"]-TTL-2 <= when:
+                return c.command(state,"/维护 取消",notify,group=group)
+            if same and matches_candidate(quote,pending,when):
+                return c.command(state,"/维护 取消",notify,group=group)
+        return "未能核对当前维护任务，未取消。请在原会话查看「维护状态」，或直接 @ 我发送「取消维护」。"
     if "reply_id" in event and text.startswith("确认部署"):
         quote = event.get("quote") or {}
-        persona = bool(same and pending.get("kind")=="persona")
-        if (not group or not same or quote.get("persona") != persona
-                or quote.get("candidate") != (pending["commit"][:12] if persona else pending["id"])
-                or quote.get("code") != pending["code"] or deploy_code(text) != pending["code"]
-                or not pending["expires"]-1800-2 <= quote.get("time",0) <= min(pending["expires"],time.time()+5)):
+        if (not group or not same or not matches_candidate(quote,pending,quote.get("time",0))
+                or deploy_code(text) != pending["code"]):
             if decide(True):
                 return "未能核对当前候选或确认码，未部署。可发送「维护状态」后引用最新结果并 @ 我确认。"
             return

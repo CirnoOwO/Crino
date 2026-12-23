@@ -1,6 +1,9 @@
 """Maintenance progress controls never grant deployment rights."""
 import tempfile
 import threading
+import time
+import listener
+from test_maintenance import group_message
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -105,6 +108,28 @@ class Progress(unittest.TestCase):
         self.assertIsNone(c.ACTIVE_JOB)
         self.assertIn("已取消",c.read(c.STATE)["status"])
         c.verify.assert_not_called()
+
+    def test_cancel_progress_reply(self):
+        def cancel(*args,**kwargs):
+            msg=group_message("取消维护")
+            msg["message"].insert(0,dict(type="reply",data=dict(id="7")))
+            ev=listener.request(msg,11,22,105,55,True)
+            status=daemon.busy_reply(listener.request(group_message("维护进度"),11,22,105,55,True),lambda b:b)
+            ref=group_message(status)
+            ref["sender"]["user_id"]=22
+            ref.update(message_id=7,time=int(time.time()),message=[dict(type="text",data=dict(text=status))])
+            quote=listener.checked_quote(ref,ev,22)
+            for bad in [None,dict(quote,time=1),dict(quote,status="其他任务")]:
+                self.assertIn("未取消",daemon.busy_reply(dict(ev,quote=bad),lambda b:b))
+                self.assertFalse(c.ACTIVE_JOB.cancelled)
+            self.assertIn("取消请求",daemon.busy_reply(dict(ev,quote=quote),lambda b:b))
+            return "img","id"
+        c.verify.side_effect=cancel
+        with patch.object(c,"ask",side_effect=[read_line(1),change()]):
+            self.start()
+        self.assertIn("已取消",c.read(c.STATE)["status"])
+        self.assertNotIn("pending",c.read(c.STATE))
+        c.deploy.assert_not_called()
 
     def test_cancel_during_test(self):
         def cancel(*args,**kwargs):

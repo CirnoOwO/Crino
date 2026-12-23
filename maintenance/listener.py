@@ -125,8 +125,12 @@ def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺
         return req
 
 
+def quoted_cancel(req):
+    return "reply_id" in req and req["text"].strip().rstrip("。！! ") == "取消维护"
+
+
 def checked_quote(data, req, bot):
-    """Extract only a verified proposal or candidate reference. Never classify quotes."""
+    """Extract verified maintenance references only. Never classify quoted text."""
     if (not isinstance(data,dict) or data.get("message_type") != "group"
             or data.get("group_id") != req.get("group_id")
             or data.get("sender",{}).get("user_id") != bot
@@ -137,7 +141,12 @@ def checked_quote(data, req, bot):
     if not isinstance(parts,list) or not all(s.get("type")=="text" for s in parts):
         return None
     text = "".join(s["data"]["text"] for s in parts)
-    if deploy_code(req.get("text","")):
+    cancel = quoted_cancel(req)
+    if cancel and len(text) <= 700 and (
+            text.startswith(("已收到，Codex 正在隔离副本中准备修改。","已继续维护。","正在离线测试 ","维护进度 · "))
+            or "，已暂停（已运行 " in text):
+        return dict(time=data["time"], status=text)
+    if deploy_code(req.get("text","")) or (cancel and text.startswith(("候选 ","人设来源 GitHub main "))):
         header = re.match(r"(候选|人设来源 GitHub main) ([0-9a-f]{12})(?: · |，)",text)
         footer = re.search(r"\n确认部署 ([0-9a-f]{10})\Z",text.rstrip())
         if header and footer:

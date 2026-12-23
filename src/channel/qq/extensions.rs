@@ -81,9 +81,11 @@ pub async fn maintenance_claimed(event: &MsgEvent, text: &str) -> bool {
         stream.read_u8().await.ok()
     }).await;
     // OneBot may still be fetching the quoted plan when the decision socket times out.
-    // Never give a second answer to a setup-group approval through ordinary chat.
+    // Quoted approvals and cancellations belong to the maintenance listener.
+    // Ordinary chat cannot know whether a job stopped, even on a lookup timeout.
     matches!(decision, Ok(Some(b'1'))) || text.starts_with("确认部署")
-        || (setup_quote && consent_prefix(text))
+        || (setup_quote && (consent_prefix(text)
+            || text.trim_end_matches(['。', '！', '!', ' ']) == "取消维护"))
 }
 
 pub fn enabled() -> bool {

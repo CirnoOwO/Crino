@@ -752,10 +752,10 @@ pub(crate) mod qq_quota {
     const UNIT: u32 = 10_000;
     const WEEK_LIMIT: u32 = 15 * UNIT;
     // A five-hour window starts with the first admitted guest. All groups
-    // share it, with the original 1:5 ratio between a member and the pool.
+    // share it. The pool is independent of the per-member threshold.
     const PERIOD: u64 = 5 * 3600;
     const MEMBER: u64 = 36_000;
-    const POOL: u64 = 5 * MEMBER;
+    const POOL: u64 = 360_000;
     // Reserve one typical turn until the first actual usage report. A crash
     // or a provider that sends no usage must not make requests free.
     const RESERVE: u64 = 10_500;
@@ -1231,13 +1231,21 @@ pub(crate) mod qq_quota {
         fn shared_pool_survives_restart() {
             let mut b = Ledger::default();
             b.reconcile(sample(0, PERIOD * 4), 1).unwrap();
-            for user in 1..=5 {
+            assert_eq!(MEMBER, 36_000);
+            for user in 1..=9 {
+                b.check(user, 10).unwrap();
                 b.tokens.reserve(user, 10);
                 b.tokens.charge(user, RESERVE, MEMBER);
+                blocked(&b, user, 11, PERSONAL);
             }
+            b.tokens.reserve(10, 12);
+            b.tokens.charge(10, RESERVE, MEMBER - 1);
+            b.check(11, 13).unwrap();
+            b.tokens.charge(10, 0, 1);
+            assert_eq!(b.tokens.used, 360_000);
             let b: Ledger = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
-            blocked(&b, 9, PERIOD, SHORT);
-            b.check(9, PERIOD + 10).unwrap();
+            blocked(&b, 11, PERIOD, SHORT);
+            b.check(11, PERIOD + 10).unwrap();
         }
 
         #[test]

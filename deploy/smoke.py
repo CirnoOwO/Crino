@@ -221,6 +221,9 @@ access_token="dummy"
                     await send(83,"同意，要不改成加个开关？",kind="group",subtype="normal",quote=True)
                     # Unclaimed while the maintenance listener is fetching the quote.
                     await send(84,"@琪露诺 同意，能否改成两周？",kind="group",subtype="normal",mention=None,quote=True)
+                    # No chat response even when a cancellation lookup times out.
+                    await send(105,"取消维护",kind="group",subtype="normal",quote=True)
+                    await send(106,"@琪露诺 取消维护！",kind="group",subtype="normal",mention=None,quote=True)
                     # Deployment codes belong only to the independent listener.
                     confirm = "确认部署 " + "af" * 5
                     await send(88,confirm,kind="group",subtype="normal",quote=True)
@@ -245,6 +248,8 @@ access_token="dummy"
                     assert not any(k.endswith((" 72"," 73"," 74")) for k in decisions)
                     assert not any(k.endswith((" 88"," 89"," 90")) for k in decisions)
                     assert all(decisions.count(f"998877 {n}")==1 for n in (103,104))
+                    setup=json.loads(Path("mentions.json").read_text())["group"]
+                    assert all(decisions.count(f"{setup} {n}")==1 for n in (105,106))
                     assert sorted(lookups)==[507,508,509], lookups
                     assert not any(k.startswith("998876 ") for k in decisions)
                     print("PASS guest reply gate and cross-group quote rejection",flush=True)

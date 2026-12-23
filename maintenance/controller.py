@@ -72,11 +72,18 @@ class Work:
     def __init__(self, group=None, saved=None):
         self.group = group
         self.cancelled = False
+        self.started = int(time.time())
+        self.notices = set()
         self.stage = "核对需求和资料"
         self.data = saved or dict(rounds=0, ranges=[], recent=[], feedback="", failed="", failures=0)
         self.seen = {(p,i) for p,a,b in self.data["ranges"] for i in range(a,b)}
         self.stale = 0
         self.retry = ""
+
+    def reported(self, text):
+        with JOB_LOCK:
+            self.notices.add(text)
+        return text
 
     def check(self, stage=None):
         with JOB_LOCK:
@@ -133,21 +140,24 @@ class Work:
         self.progress(new, "" if new else "未读到新的有效源码。请换用新的行范围，或直接给出完整 edits。")
 
 
-def busy_control(text, group):
+def busy_control(text, group, *, quote=None):
     with JOB_LOCK:
         job = ACTIVE_JOB
         if job is None:
             return None
         if job.group != group:
             return "其他会话有正在处理的任务，请在原会话查看或取消。"
+        if quote is not None and (not group or quote.get("status") not in job.notices
+                or not job.started <= quote.get("time",0) <= time.time()+5):
+            return "没能核对当前任务的引用，未取消。请直接 @ 我发送「取消维护」。"
         if text in ("/维护 取消","取消维护","停止维护","取消修改","取消"):
             job.cancelled = True
             return "已收到取消请求，当前步骤结束后停止，不会生成部署确认码。"
         stage = "正在取消" if job.cancelled else job.stage
         rounds = job.data["rounds"]
         if not rounds:
-            return f"维护进度 · {stage}。"
-        return f"维护进度 · {stage}，第 {rounds} 轮，已读 {len(job.seen)} 行。"
+            return job.reported(f"维护进度 · {stage}。")
+        return job.reported(f"维护进度 · {stage}，第 {rounds} 轮，已读 {len(job.seen)} 行。")
 
 
 def source_view(text):
@@ -673,7 +683,7 @@ def prepare(state, task, notify, *, group=None, resume=None):
         state.pop("paused",None)
         state["status"] = "正在生成修改"
         save(STATE,state)
-        notify("已继续维护。" if resume else "已收到，Codex 正在隔离副本中准备修改。")
+        notify(work.reported("已继续维护。" if resume else "已收到，Codex 正在隔离副本中准备修改。"))
         tag = secrets.token_hex(6)
         announced = False
         while True:
@@ -690,7 +700,7 @@ def prepare(state, task, notify, *, group=None, resume=None):
                     (tree / path).parent.mkdir(exist_ok=True, parents=True)
                     (tree / path).write_text(content)
                 if not announced:
-                    notify("正在离线测试 " + "、".join(changed)[:500])
+                    notify(work.reported("正在离线测试 " + "、".join(changed)[:500]))
                     announced = True
                 try:
                     image, image_id = verify(tree, rust, work=work)
@@ -715,7 +725,7 @@ def prepare(state, task, notify, *, group=None, resume=None):
     except Stalled as exc:
         with JOB_LOCK:
             work.check()
-            state.update(status=f"{exc}，已暂停",paused=dict(group=group,task=task,work=work.data,
+            state.update(status=f"{exc}，已暂停",paused=dict(group=group,task=task,work=work.data,since=int(time.time()),
                          production=baseline,hash=digest(files)))
             save(STATE,state)
             ACTIVE_JOB = None
@@ -739,7 +749,8 @@ def deployment_status(state):
 def describe(state):
     if state.get("paused"):
         return (state["status"]+f"（已运行 {state['paused']['work']['rounds']} 轮）。"
-                "可在原会话发送「继续维护」或「取消维护」。")
+                "可在原会话发送「继续维护」或「取消维护」。"
+                + ("群内请先 @ 我。" if state["paused"]["group"] else ""))
     if "pending" not in state:
         return deployment_status(state) + "\n当前版本 " + state["active"]
     p = state["pending"]

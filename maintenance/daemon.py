@@ -63,6 +63,9 @@ def busy_reply(event, decide):
             return None
         if not decide(True):
             return None
+    if dialogue.quoted_cancel(event):
+        answer = busy_control(text,event.get("group_id"),quote=event.get("quote") or {})
+        return answer or "当前步骤无法取消，未执行操作。请稍后查看维护状态。"
     if control and "reply_id" not in event:
         answer = busy_control(text,event.get("group_id"))
         if answer:

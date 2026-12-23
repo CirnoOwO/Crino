@@ -153,6 +153,41 @@ class Dialogue(unittest.TestCase):
         self.assertIn("记得写测试",self.generate.call_args.args[1])
         self.deploy.assert_not_called()
 
+    def test_quoted_question_revises_current_plan(self):
+        self.send("把趋势图改成七天")
+        plan=c.read(c.STATE)["draft"]["plan"]
+        note="要不改成最近两周，你能自动计算每日用量吗？"
+        e=group_message("同意，"+note)
+        e["message"].insert(0,dict(type="reply",data=dict(id="123")))
+        req=listener.request(e|dict(message_id=10),11,22,105,55,True)
+        req["quote"]=dict(plan=plan,time=int(time.time()))
+        with patch.object(c,"ask",return_value={"kind":"revise"}) as check:
+            daemon.execute(req,self.replies.append,self.router.begin(req))
+            check.assert_called_once()
+        self.assertTrue(self.router.claimed((55,10)))
+        self.generate.assert_called_once()
+        task=self.generate.call_args.args[1]
+        self.assertIn(plan,task)
+        self.assertIn("优先替代",task)
+        self.assertTrue(task.endswith(note))
+        self.assertIn("pending",c.read(c.STATE))
+        self.deploy.assert_not_called()
+
+    def test_question_cannot_grant_consent(self):
+        self.send("给电费加趋势图")
+        draft=c.read(c.STATE)["draft"]
+        with patch.object(c,"ask",return_value={"kind":"revise"}) as check:
+            for text in ("同意，先别改，能加开关吗？","同意，能直接部署吗？","同意，等我确认再开工"):
+                self.assertTrue(self.send(text))
+            check.assert_not_called()
+            check.return_value={"kind":"hold"}
+            self.assertTrue(self.send("同意，这样安全吗？"))
+            check.return_value={"kind":"note"}
+            self.assertTrue(self.send("同意，多久能好?"))
+        self.assertEqual(c.read(c.STATE)["draft"],draft)
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
     def test_notes_fail_closed(self):
         self.send("给电费加趋势图")
         draft=c.read(c.STATE)["draft"]

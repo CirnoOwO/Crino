@@ -102,7 +102,7 @@ access_token="dummy"
             async def decide(reader, writer):
                 key = (await reader.readline()).decode().strip()
                 decisions.append(key)
-                writer.write(b"1" if key.endswith((" 70", " 71", " 75", " 76", " 77")) else b"0")
+                writer.write(b"1" if key.endswith((" 70", " 71", " 75", " 76", " 77", " 83")) else b"0")
                 await writer.drain()
                 writer.close()
             decision_server = await asyncio.start_unix_server(decide, os.environ["CIRNO_DECISION_SOCKET"])
@@ -177,6 +177,9 @@ access_token="dummy"
                     await send(80,"@琪露诺酱 /9",kind="group",subtype="normal",mention=None)
                     await send(81,"@琪露诺 /9",kind="group",subtype="normal",mention=BOT+2)
                     await send(82,"@琪露诺 电费",kind="group",subtype="normal",mention=None)
+                    await send(83,"同意，要不改成加个开关？",kind="group",subtype="normal",quote=True)
+                    # Unclaimed while the maintenance listener is fetching the quote.
+                    await send(84,"@琪露诺 同意，能否改成两周？",kind="group",subtype="normal",mention=None,quote=True)
                     for mid, txt, at, ref, gid in [
                         (91, "你好",BOT,501,998877), (92,"@琪露诺 你好",None,502,998877),
                         (93,"你好",None,False,998876), (94,"@琪露诺酱 你好",None,False,998876),
@@ -189,7 +192,7 @@ access_token="dummy"
                 await asyncio.sleep(1.5)
                 if "--dialogue" in sys.argv:
                     assert "0 70" in decisions and "998877 71" in decisions
-                    assert all(f"998877 {n}" in decisions for n in (75,76,77))
+                    assert all(f"998877 {n}" in decisions for n in (75,76,77,83,84))
                     assert not any(k.endswith((" 33"," 78"," 79"," 80"," 81")) for k in decisions)
                     assert not any(k.endswith((" 72"," 73"," 74")) for k in decisions)
                     assert sorted(lookups)==[507,508,509], lookups

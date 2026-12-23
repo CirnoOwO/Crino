@@ -41,6 +41,22 @@ pub fn text_mention(policy: &Value, setup: bool, text: &str) -> Option<String> {
     })
 }
 
+fn consent_prefix(text: &str) -> bool {
+    text.trim().strip_prefix("同意").is_some_and(|tail| {
+        tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace() || "，,。！!：:；;、".contains(c))
+    })
+}
+
+#[test]
+fn quoted_consent_notes() {
+    for text in ["同意", "同意，能不能加个开关？", "同意, 先等一下", "同意\n补充说明", "同意。"] {
+        assert!(consent_prefix(text));
+    }
+    for text in ["不同意", "同意吗", "同意？", "同意书", "我同意，改一下"] {
+        assert!(!consent_prefix(text));
+    }
+}
+
 /// The independent listener authenticates the OneBot event. This socket can
 /// only ask whether a message was claimed. It cannot submit maintenance jobs.
 pub async fn maintenance_claimed(event: &MsgEvent, text: &str) -> bool {
@@ -48,7 +64,8 @@ pub async fn maintenance_claimed(event: &MsgEvent, text: &str) -> bool {
         return false;
     };
     let text = text.trim();
-    let quote_consent = event.is_group() && text.trim_end_matches(['!', '！', '。']) == "同意";
+    let quote_consent = event.is_group() && consent_prefix(text)
+        && event.message.iter().any(|s| s.kind == "reply");
     if text.is_empty() || text.starts_with('/') || text.chars().count() > 1800
         || !event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "at")
             || (quote_consent && s.kind == "reply"))
@@ -61,7 +78,10 @@ pub async fn maintenance_claimed(event: &MsgEvent, text: &str) -> bool {
         stream.write_all(request.as_bytes()).await.ok()?;
         stream.read_u8().await.ok()
     }).await;
+    // OneBot may still be fetching the quoted plan when the decision socket times out.
+    // Never give a second answer to a setup-group approval through ordinary chat.
     matches!(decision, Ok(Some(b'1'))) || text.starts_with("确认部署")
+        || (quote_consent && mention_policy().is_some_and(|p| p["group"].as_i64() == event.group_id))
 }
 
 pub fn enabled() -> bool {

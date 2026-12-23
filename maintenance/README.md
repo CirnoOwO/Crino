@@ -14,12 +14,21 @@
 
 在部署目录的 `private/maintenance.toml` 顶层添加 `natural = true`，保留已有的 `group_id`。先以部署账户创建权限为 700 的 `maintenance/route` 目录。将 `./maintenance/route:/maintenance-route:ro` 挂载给 Cirno 主容器，环境变量 `CIRNO_DECISION_SOCKET` 设置为 `/maintenance-route/decision.sock`。启用前需同时更新 Rust 主程序、维护服务脚本和模拟测试脚本。
 
+## 公开资料与人设
+
+发公开链接或询问近期资料，普通聊天可以联网并给出来源。需要按公开文档改代码时，把链接和修改目标一起写进需求。管理员同意方案后，独立的只读 Codex 会话只接收本次需求与方案，按需打开公开网页或搜索。生成代码的会话才会看到源码，搜索工具在该阶段关闭。检索结果只作参考，无法核实必要资料时暂停修改。不要在需求中发送凭据、私有网址或个人信息。
+
+在管理员私聊中说「同步一下 GitHub 上的最新人设」，或在设置群里 @ 后发送这句话。回复「同意」后，控制器从已配置的仓库 main 读取 `examples/SOUL.example.md` 和 `examples/SOUL_LIGHT.example.md`，检查类型、大小、隐私和线上挂载。发送「查看差异 1」可看新增内容与移除行数，旧私有正文不回显。两份文件都一致时不会生成候选。
+
+在原会话单独发送「确认部署 确认码」后重新核对提交、配置和文件摘要。若有变化，需重新发起。通过后只替换变化的人设文件，核对容器可见内容并做健康检查。失败或中断时按本机回滚记录恢复。人设只从仓库同步到本机，不写回 GitHub，不影响代码版本。回复风格仍取决于模型和会话历史，可发 `/9 new` 开新会话。
+
 ## 兼容指令
 
 | 发送内容 | 效果 |
 |---|---|
 | `/维护` | 查看指令 |
 | `/维护 修改 把插件帮助里的网易签到改成网易云签到` | 在独立副本生成修改并运行测试 |
+| `/维护 同步人设` | 直接核对本仓库人设，部署仍需确认码 |
 | `/维护 状态` | 查询状态，待确认时可重新查看摘要和确认码 |
 | `/维护 差异 1` | 查看第一页代码差异，后续页修改页码 |
 | `/维护 确认 <确认码>` | 在 30 分钟内单独发送，部署通过测试的指定版本 |
@@ -36,7 +45,7 @@
 ## 范围与隔离
 
 - 日常消息交给 Cirno。Rust 主程序预留 `/维护`，独立监听器从 SnowLuma 验证登录和消息身份，按请求来源向管理员私聊或指定维护群发送文本。它使用回环 OneBot 连接，不开放新端口。
-- Codex CLI 使用单独的临时只读环境，禁用 Shell、应用和网页搜索。用户本次需求、源码索引及模型选中的源码片段会交给 Codex。输出为结构化文本替换，控制器校验路径、匹配和大小。仅支持修改现有 Rust 源码、插件运行模块与移植插件的 Python 和 HTML。新增依赖、维护服务本身、部署配置和个人数据不开放给 QQ。
+- Codex CLI 使用单独的临时只读环境，禁用 Shell 和应用。仅公开资料检索会话启用网页工具。代码会话输出结构化文本替换，控制器校验路径、匹配和大小。仅支持修改现有 Rust 源码、插件运行模块与移植插件的 Python 和 HTML。新增依赖、维护服务本身、部署配置和个人数据不开放给 QQ。
 - 控制器以原部署账户运行，使用现有 Docker 权限。聊天、监听、模型和测试容器不挂载 Docker 套接字。测试使用离线网络和模拟账号。每次运行插件测试与模拟 QQ 检查，变更 Rust 时另做离线编译和 Rust 测试。
 - 确认码对应候选源码摘要、镜像和部署配置。确认仅消费一次。健康检查覆盖主程序、OneBot、管理员好友关系、Codex 登录、插件和重启次数。部署期间发生错误或中断时，恢复原 Compose 文件和原镜像、插件代码路径并重建受影响的服务。控制器重启后优先处理未完成的回滚。
 - 回滚仅覆盖部署和启动检查阶段，不撤销数据库写入、外部签到、已发消息或稍后才出现的业务问题。涉及数据迁移时需另做备份和人工部署。
@@ -62,7 +71,7 @@ Linux 环境需要 Python 3.11、systemd、Docker Compose、既有 Codex 登录�
 
 ```sh
 cd ~/cirno/maintenance/trusted
-python3 -B -m unittest -v test_dialogue test_maintenance test_publisher
+python3 -B -m unittest -v test_dialogue test_maintenance test_publisher test_persona
 systemctl status cirno-maint.service
 sudo docker exec cirno python3 /app/probe.py
 sudo docker exec cirno-plugins python3 /runtime/health.py

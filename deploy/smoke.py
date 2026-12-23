@@ -230,6 +230,16 @@ access_token="dummy"
                     assert image["type"]=="image" and image["data"]["file"].startswith("base64://")
                     assert len(plugin_requests) == 5
                     print("PASS private electricity dashboard",len(image["data"]["file"]))
+                if "--public-web" in sys.argv:
+                    await send(201,"请读 https://www.rfc-editor.org/rfc/rfc9110.html 第 15.5.19 节，仅一条回复给出英文标题和原文链接。",
+                               uid=OWNER+1,kind="group",subtype="normal",gid=998876)
+                    answer = await group_reply(155,998876)
+                    assert "unused" in answer.lower() and "rfc-editor.org" in answer, "public page"
+                    print("PASS guest public page",flush=True)
+                    await send(202,"Rust 目前最新稳定版是哪版？仅一条回复给出版本号和 Rust 官方发布公告原文链接。")
+                    answer = await receive(155)
+                    assert "blog.rust-lang.org" in answer and "1." in answer, "live search"
+                    print("PASS owner live lookup",flush=True)
                 if "--guest-model" in sys.argv:
                     for n,at,prefix,answer in [(111,BOT,"","63"),(112,None,"@琪露诺 ","52")]:
                         await send(n,prefix+"仅回答数字 "+answer,uid=OWNER+1,kind="group",

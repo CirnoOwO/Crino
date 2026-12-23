@@ -10,7 +10,11 @@
 
 如需恢复仅私聊，把 `allow_owner_group_mentions` 改为 `false`，在部署目录执行 `sudo docker compose up -d --no-deps --force-recreate cirno`。保持 `owner_private_only` 开启。
 
-基础版使用 Rust、Kovi 和 Codex CLI 的 stdio app-server，沿用 SnowLuma 的 QQ 登录。新会话独立存储。此模板只启用 QQ，不包含 Telegram、文档沙箱、绘图和自主后台任务。Codex 使用只读沙箱，关闭 shell、统一命令执行、应用和网页搜索。不要把登录目录或私有配置提交到 Git。
+基础版使用 Rust、Kovi 和 Codex CLI 的 stdio app-server，沿用 SnowLuma 的 QQ 登录。新会话独立存储。此模板只启用 QQ，不包含 Telegram、文档沙箱、绘图和自主后台任务。Codex 使用只读沙箱，关闭 shell、统一命令执行和应用。不要把登录目录或私有配置提交到 Git。
+
+聊天模板启用 Codex 托管的实时网页搜索。发公开链接时可让琪露诺阅读原文，需要近期资料时它可以主动搜索并给出出处。普通群成员仍需 @，无需另发搜索指令。搜索关键词和网址可能发送给外部服务，勿粘贴含凭据的链接或个人资料。需要登录、禁止抓取或依赖动态渲染的页面可能无法读取。
+
+已有部署要将模板中 `[codex]` 的 `args` 同步到私有配置并重建 Cirno 容器。要关闭聊天联网，将其中的 `web_search='live'` 改成 `web_search='disabled'` 并移除联网提示参数。维护检索和[确认后同步人设](../maintenance/README.md)由独立服务处理。
 
 ## 检查与调整
 

@@ -101,6 +101,16 @@ class Dialogue(unittest.TestCase):
         self.generate.assert_called_once()
         self.deploy.assert_not_called()
 
+    def test_persona_needs_separate_confirmation(self):
+        self.ask.return_value=dict(intent="persona",plan="")
+        with patch("persona.prepare",return_value="核对完成") as prepare:
+            self.assertTrue(self.send("同步 GitHub 上的最新人设"))
+            prepare.assert_not_called()
+            self.assertTrue(self.send("同意"))
+            prepare.assert_called_once()
+            self.generate.assert_not_called()
+            self.deploy.assert_not_called()
+
     def test_two_confirmations(self):
         self.assertTrue(self.send("帮我给电费插件加个趋势图"))
         self.generate.assert_not_called()

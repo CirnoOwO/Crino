@@ -966,7 +966,7 @@ mod agy_plugin {
                             let Some(ctx) = CTX.get().cloned() else {
                                 return;
                             };
-                            if !ctx.cfg.owner_private_only {
+                            if !ctx.cfg.owner_private_only || event.request_type.as_str() == "friend" {
                                 handle_request(ctx, bot, event).await;
                             }
                         }
@@ -3780,6 +3780,415 @@ fn save_pending_request(
     }
 }
 
+mod friend_requests {
+    use super::*;
+    use serde::Serialize;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::{fs, io};
+
+    const TTL: u64 = 7 * 24 * 60 * 60;
+    static FILE_LOCK: StdMutex<()> = StdMutex::new(());
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    enum Status {
+        Pending,
+        Submitting,
+        Done(bool),
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct Application {
+        id: u64,
+        user_id: i64,
+        received: u64,
+        flag: String,
+        status: Status,
+    }
+
+    impl Application {
+        fn valid_at(&self, now: u64) -> bool {
+            now >= self.received && now - self.received < TTL
+        }
+
+        fn payload(&self, approve: bool) -> Value {
+            json!({"flag": self.flag, "approve": approve, "remark": ""})
+        }
+    }
+
+    #[derive(Default, Serialize, Deserialize)]
+    struct Book {
+        last_id: u64,
+        applications: Vec<Application>,
+        // Retain only the owner/message binding after expiry, never the applicant or flag.
+        notices: BTreeMap<String, u64>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Decision {
+        quote: Option<i32>,
+        number: Option<u64>,
+        approve: bool,
+    }
+
+    impl Book {
+        fn prune(&mut self, now: u64) {
+            self.applications.retain(|r| now < r.received.saturating_add(TTL));
+        }
+
+        fn add(&mut self, user_id: i64, flag: &str, received: u64) -> Option<u64> {
+            if user_id <= 0 || flag.trim().is_empty() || received == 0
+                || self.applications.iter().any(|r| r.flag == flag)
+            {
+                return None;
+            }
+            let id = self.last_id.checked_add(1)?;
+            self.last_id = id;
+            self.applications.push(Application {
+                id, user_id, received, flag: flag.to_owned(), status: Status::Pending,
+            });
+            Some(id)
+        }
+
+        fn bind(&mut self, owner: i64, message_id: i32, id: u64) {
+            // A reused message ID must never redirect an old reply to a new applicant.
+            self.notices.entry(format!("{owner}:{message_id}"))
+                .and_modify(|old| { if *old != id { *old = 0; } })
+                .or_insert(id);
+        }
+
+        fn claim(&mut self, owner: i64, decision: Decision, now: u64)
+            -> Result<Option<Application>, &'static str>
+        {
+            let id = match decision.quote {
+                Some(mid) => match self.notices.get(&format!("{owner}:{mid}")).copied() {
+                    None if decision.number.is_none() => return Ok(None),
+                    Some(n) if n > 0 && decision.number.is_none_or(|id| id == n) => n,
+                    _ => return Err("引用与好友申请编号无法唯一匹配，请单独发送通知中的编号指令。"),
+                },
+                None => match decision.number {
+                    Some(n) => n,
+                    None => return Ok(None),
+                },
+            };
+            if id == 0 || id > self.last_id {
+                return Err("找不到这个好友申请编号，请核对原通知。" );
+            }
+            let Some(request) = self.applications.iter_mut().find(|r| r.id == id) else {
+                return Err("这条好友申请已过期，超过七天不能处理了。" );
+            };
+            if !request.valid_at(now) {
+                return Err("这条好友申请已过期或时间异常，未执行操作。" );
+            }
+            match request.status {
+                Status::Pending => {
+                    request.status = Status::Submitting;
+                    Ok(Some(request.clone()))
+                }
+                Status::Submitting => Err("这条申请正在提交或结果待核实，请在 QQ 中确认，未重复提交。"),
+                Status::Done(true) => Err("这条好友申请已经同意过了。"),
+                Status::Done(false) => Err("这条好友申请已经拒绝过了。"),
+            }
+        }
+
+        fn finish(&mut self, id: u64, status: Status) {
+            if let Some(r) = self.applications.iter_mut().find(|r| r.id == id)
+                && r.status == Status::Submitting
+            {
+                r.status = status;
+            }
+        }
+    }
+
+    fn path(ctx: &AppCtx, bot_id: i64) -> PathBuf {
+        ctx.cfg.pending_requests_path().with_file_name(format!("friend_approvals_{bot_id}.json"))
+    }
+
+    // Serialize read/modify/rename without holding a synchronous lock across network I/O.
+    // A malformed or unreadable existing file must never be replaced by an empty queue.
+    fn update<T>(path: &Path, change: impl FnOnce(&mut Book, u64) -> T) -> io::Result<T> {
+        let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let mut book: Book = match previous.as_deref() {
+            Some(bytes) => serde_json::from_slice(bytes).map_err(io::Error::other)?,
+            None => Book::default(),
+        };
+        let now = now_unix_secs();
+        if now == 0 { return Err(io::Error::other("invalid system time")); }
+        let result = change(&mut book, now);
+        book.prune(now);
+        if previous.is_none() && book.last_id == 0 { return Ok(result); }
+        let bytes = serde_json::to_vec(&book).map_err(io::Error::other)?;
+        if previous.as_deref() != Some(bytes.as_slice()) {
+            if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+            let tmp = path.with_extension("json.tmp");
+            fs::write(&tmp, bytes)?;
+            fs::rename(tmp, path)?;
+        }
+        Ok(result)
+    }
+
+    fn display_field(value: &str, limit: usize) -> String {
+        let mut chars = value.trim().chars().map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                ' '
+            } else { c }
+        });
+        let mut text: String = chars.by_ref().take(limit).collect();
+        if chars.next().is_some() { text.push('…'); }
+        if text.trim().is_empty() { "无".to_owned() } else { text }
+    }
+
+    pub(super) async fn receive(ctx: &AppCtx, bot: &RuntimeBot, raw: &Value, flag: &str, comment: &str) {
+        let received = now_unix_secs();
+        let Some(bot_id) = json_i64(raw.get("self_id")).filter(|id| *id > 0) else { return; };
+        let Some(user_id) = json_i64(raw.get("user_id")).filter(|id| *id > 0) else { return; };
+        if raw["post_type"].as_str() != Some("request") || raw["request_type"].as_str() != Some("friend")
+            || user_id == bot_id || ctx.cfg.is_ignored_user(user_id) || ctx.cfg.owner_qq.is_empty()
+        {
+            return;
+        }
+        if flag.is_empty() || received == 0 {
+            notify_owners(ctx, bot, &format!("收到 QQ {user_id} 的好友申请，但申请凭据或时间无效，未处理，请在 QQ 中查看。"));
+            return;
+        }
+        let file = path(ctx, bot_id);
+        let id = match update(&file, |book, _| book.add(user_id, flag, received)) {
+            Ok(Some(id)) => id,
+            Ok(None) => return,
+            Err(_) => {
+                notify_owners(ctx, bot, &format!("收到 QQ {user_id} 的好友申请，但保存失败，未处理，请在 QQ 中查看。"));
+                return;
+            }
+        };
+        if !comment.is_empty() {
+            let mut map = ctx.recent_friend_comments.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(86400));
+            map.insert(user_id, (comment.to_owned(), now));
+        }
+        let nick = fetch_stranger_nickname(bot, user_id, false).await;
+        let nick = display_field(nick.as_deref().unwrap_or("未知"), 80);
+        let comment = display_field(comment, 500);
+        let text = format!(
+            "好友申请 #{id}\n申请人：QQ {user_id}\n昵称：{nick}\n验证消息：{comment}\n\n要加为好友吗？请引用这条通知回复“同意”或“拒绝”。\n也可单独发送“同意好友 {id}”或“拒绝好友 {id}”。\n从收到申请起七天内有效，未回复不会自动通过。"
+        );
+        for owner in ctx.cfg.owner_qq.iter().copied().filter(|id| *id > 0 && *id != bot_id) {
+            let payload = json!({
+                "user_id": owner,
+                "message": [{"type": "text", "data": {"text": text}}],
+            });
+            let response = tokio::time::timeout(
+                Duration::from_secs(10), bot.send_api_return("send_private_msg", payload),
+            ).await;
+            match response {
+                Ok(Ok(ret)) if ret.retcode == 0 => {
+                    let mid = json_i64(ret.data.get("message_id")).and_then(|n| i32::try_from(n).ok());
+                    if let Some(mid) = mid {
+                        if update(&file, |book, _| book.bind(owner, mid, id)).is_ok() { continue; }
+                    }
+                    bot.send_private_msg(owner, format!("好友申请 #{id} 无法绑定引用，请单独发送“同意好友 {id}”或“拒绝好友 {id}”。").as_str());
+                }
+                _ => {
+                    eprintln!("[friend] private notification failed for request #{id}");
+                    bot.send_private_msg(owner, text.as_str());
+                }
+            }
+        }
+    }
+
+    fn parse(raw: &Value, owner: i64, bot_id: i64, message_id: i32) -> Option<Decision> {
+        if owner <= 0 || bot_id <= 0 || owner == bot_id
+            || raw["post_type"].as_str() != Some("message")
+            || raw["message_type"].as_str() != Some("private")
+            || raw["sub_type"].as_str() != Some("friend")
+            || !raw["group_id"].is_null() || !raw["anonymous"].is_null()
+            || json_i64(raw.get("user_id")) != Some(owner)
+            || json_i64(raw.pointer("/sender/user_id")) != Some(owner)
+            || json_i64(raw.get("self_id")) != Some(bot_id)
+            || json_i64(raw.get("message_id")) != Some(i64::from(message_id))
+        {
+            return None;
+        }
+        let mut quote = None;
+        let mut at = false;
+        let mut body = String::new();
+        for seg in raw.get("message")?.as_array()? {
+            let data = seg.get("data")?;
+            match seg.get("type")?.as_str()? {
+                "reply" if quote.is_none() && body.trim().is_empty() => {
+                    quote = Some(i32::try_from(json_i64(data.get("id"))?).ok()?);
+                }
+                "at" if quote.is_some() && !at && body.trim().is_empty()
+                    && json_i64(data.get("qq")) == Some(bot_id) => at = true,
+                "text" => body.push_str(data.get("text")?.as_str()?),
+                _ => return None,
+            }
+        }
+        let mut words = body.split_whitespace();
+        let verb = words.next()?;
+        let (approve, number) = match verb {
+            "同意" | "拒绝" if quote.is_some() => (verb == "同意", None),
+            "同意好友" | "拒绝好友" => {
+                let digits = words.next()?;
+                if !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+                let id = digits.parse::<u64>().ok()?;
+                if id == 0 { return None; }
+                (verb == "同意好友", Some(id))
+            }
+            _ => return None,
+        };
+        if words.next().is_some() { return None; }
+        Some(Decision { quote, number, approve })
+    }
+
+    pub(super) async fn handle(ctx: &AppCtx, bot: &RuntimeBot, event: &MsgEvent, cancelled: impl Fn() -> bool) -> bool {
+        if event.is_group() || event.group_id.is_some() || event.sub_type != "friend"
+            || !ctx.cfg.is_owner(event.user_id) || ctx.cfg.is_ignored_user(event.user_id)
+            || !ctx.cfg.is_allowed(false, None, event.user_id)
+        {
+            return false;
+        }
+        let Some(decision) = parse(&event.original_json, event.user_id, event.self_id, event.message_id) else {
+            return false;
+        };
+        if cancelled() { return true; }
+        let file = path(ctx, event.self_id);
+        let request = match update(&file, |book, now| book.claim(event.user_id, decision, now)) {
+            Ok(Ok(None)) => return false,
+            Ok(Ok(Some(request))) => request,
+            Ok(Err(note)) => {
+                if !cancelled() { send_reply(event, note); }
+                return true;
+            }
+            Err(_) => {
+                if !cancelled() { send_reply(event, "好友申请记录读写失败，未提交操作。请稍后重试或在 QQ 中查看。"); }
+                return true;
+            }
+        };
+        let id = request.id;
+        if cancelled() || !request.valid_at(now_unix_secs()) {
+            let _ = update(&file, |book, _| book.finish(id, Status::Pending));
+            if !cancelled() { send_reply(event, "这条好友申请已过期，未执行操作。"); }
+            return true;
+        }
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            bot.send_api_return("set_friend_add_request", request.payload(decision.approve)),
+        ).await;
+        let action = if decision.approve { "同意" } else { "拒绝" };
+        let (status, mut note) = match response {
+            Ok(Ok(ret)) if ret.retcode == 0 => (
+                Status::Done(decision.approve),
+                format!("已{action} QQ {} 的好友申请 #{id}。", request.user_id),
+            ),
+            Ok(Ok(_)) | Ok(Err(_)) => (
+                Status::Pending,
+                format!("QQ 未确认{action}好友申请 #{id}，请核对申请状态，有效期内可重试。"),
+            ),
+            Err(_) => (
+                Status::Submitting,
+                format!("好友申请 #{id} 的操作超时，结果未知。为避免重复提交，请在 QQ 中核实。"),
+            ),
+        };
+        if update(&file, |book, _| book.finish(id, status)).is_err() {
+            note.push_str("\n本地审批状态保存失败，请在 QQ 中核实，暂勿重复操作。");
+        }
+        if !cancelled() { send_reply(event, &note); }
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn quoted(mid: i32, approve: bool) -> Decision {
+            Decision { quote: Some(mid), number: None, approve }
+        }
+
+        #[test]
+        fn approval_rejection_and_unanswered_requests_are_independent() {
+            let mut book = Book::default();
+            let a = book.add(100, "first", 1000).unwrap();
+            let b = book.add(200, "second", 1000).unwrap();
+            let c = book.add(300, "third", 1000).unwrap();
+            assert_eq!(book.add(100, "first", 2000), None);
+            book.bind(9, 51, a);
+            book.bind(9, 52, b);
+            book.bind(10, 53, a);
+            let mut book: Book = serde_json::from_slice(&serde_json::to_vec(&book).unwrap()).unwrap();
+            assert!(book.claim(10, quoted(51, true), 1001).unwrap().is_none());
+            let reject = book.claim(9, quoted(52, false), 1001).unwrap().unwrap();
+            assert_eq!(reject.payload(false), json!({"flag":"second","approve":false,"remark":""}));
+            book.finish(b, Status::Done(false));
+            assert!(book.claim(9, quoted(52, true), 1002).is_err());
+            let approve = book.claim(9, quoted(51, true), 1000 + TTL - 1).unwrap().unwrap();
+            assert_eq!(approve.payload(true), json!({"flag":"first","approve":true,"remark":""}));
+            assert!(book.claim(10, quoted(53, false), 1000 + TTL - 1).is_err());
+            book.finish(a, Status::Done(true));
+            assert_eq!(book.applications.iter().find(|r| r.id == c).unwrap().status, Status::Pending);
+            book.prune(1000 + TTL);
+            assert!(book.applications.is_empty());
+            assert!(book.claim(9, quoted(51, true), 1000 + TTL).unwrap_err().contains("过期"));
+        }
+
+        #[test]
+        fn exact_expiry_retry_and_ambiguous_replies() {
+            let mut book = Book::default();
+            let a = book.add(100, "old", 1000).unwrap();
+            let b = book.add(100, "new", 2000).unwrap();
+            book.bind(9, 1, a);
+            book.bind(9, 2, b);
+            let wrong = Decision { quote: Some(1), number: Some(b), approve: true };
+            assert!(book.claim(9, wrong, 2001).is_err());
+            assert!(book.claim(9, quoted(1, false), 1000 + TTL).unwrap_err().contains("过期"));
+            book.prune(1000 + TTL);
+            let old = Decision { quote: None, number: Some(a), approve: true };
+            assert!(book.claim(9, old, 1001 + TTL).unwrap_err().contains("过期"));
+            assert_eq!(book.applications[0].status, Status::Pending);
+            book.bind(9, 1, b);
+            assert!(book.claim(9, quoted(1, true), 1001 + TTL).is_err());
+            let numbered = Decision { quote: None, number: Some(b), approve: false };
+            assert_eq!(book.claim(9, numbered, 1001 + TTL).unwrap().unwrap().flag, "new");
+            book.finish(b, Status::Pending);
+            assert!(book.claim(9, quoted(2, false), 1002 + TTL).unwrap().is_some());
+        }
+
+        #[test]
+        fn private_decisions_require_authentic_unambiguous_segments() {
+            let raw = json!({
+                "post_type":"message", "message_type":"private", "sub_type":"friend",
+                "user_id":9, "self_id":8, "sender":{"user_id":9}, "message_id":42,
+                "message":[{"type":"reply","data":{"id":"51"}}, {"type":"text","data":{"text":"同意"}}]
+            });
+            assert_eq!(parse(&raw, 9, 8, 42), Some(quoted(51, true)));
+            assert!(parse(&raw, 10, 8, 42).is_none());
+            for (key, value) in [("message_type", json!("group")), ("sub_type", json!("group")),
+                ("group_id", json!(100)), ("sender", json!({"user_id":10})), ("post_type", json!("message_sent"))] {
+                let mut bad = raw.clone();
+                bad[key] = value;
+                assert!(parse(&bad, 9, 8, 42).is_none());
+            }
+            for extra in [json!({"type":"reply","data":{"id":52}}), json!({"type":"image","data":{}})] {
+                let mut bad = raw.clone();
+                bad["message"].as_array_mut().unwrap().push(extra);
+                assert!(parse(&bad, 9, 8, 42).is_none());
+            }
+            let mut direct = raw.clone();
+            direct["message"] = json!([{"type":"text","data":{"text":"拒绝好友 2"}}]);
+            assert_eq!(parse(&direct, 9, 8, 42), Some(Decision { quote: None, number: Some(2), approve: false }));
+            for text in ["同意", "拒绝", "同意好友 2 3", "同意好友 -1", "确认部署", "/维护"] {
+                direct["message"][0]["data"]["text"] = json!(text);
+                assert!(parse(&direct, 9, 8, 42).is_none());
+            }
+        }
+    }
+}
+
 async fn handle_request(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<RequestEvent>) {
     let json = &event.original_json;
     let user_id = json.get("user_id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -3872,32 +4281,7 @@ async fn handle_request(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<Reque
             }
         }
         "friend" => {
-            if user_id > 0 && !comment.is_empty() {
-                let mut map = ctx
-                    .recent_friend_comments
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(86400));
-                map.insert(user_id, (comment.to_string(), now));
-            }
-            let user_label = resolve_user_label(&bot, user_id, None).await;
-            save_pending_request(
-                "friend",
-                "",
-                user_id,
-                None,
-                &user_label,
-                None,
-                comment,
-                flag,
-            );
-            let mut msg = format!("刚刚 {user_label} 申请加我好友");
-            if !comment.is_empty() {
-                msg.push_str(&format!("\n验证消息：{comment}"));
-            }
-            msg.push_str("\n我先没点通过，要加的话跟我说一声就好");
-            notify_owners(&ctx, &bot, &msg);
+            friend_requests::receive(&ctx, &bot, json, flag, comment).await;
         }
         _ => {}
     }
@@ -4561,6 +4945,11 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
     #[cfg(unix)]
     if owner && extensions::emoji::handle(&ctx.cfg, &bot, &event, &cancel_rx).await {
+        return;
+    }
+    if owner && !is_group && event.group_id.is_none() && event.sub_type == "friend"
+        && friend_requests::handle(&ctx, &bot, &event, || is_cancelled(&cancel_rx)).await
+    {
         return;
     }
     if !is_group

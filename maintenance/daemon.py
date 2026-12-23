@@ -38,7 +38,8 @@ def execute(event, reply, decide=None):
             result = command(state, event["text"], reply, group=group)
     except Exception as exc:
         if JOURNAL.exists():
-            reply("自动回滚尚未通过检查，维护已锁定，后台将重试。")
+            reason = read(JOURNAL).get("failure", "部署未完成")
+            reply(reason+"。自动回滚尚未通过检查，维护已锁定，后台将重试。")
             return
         state = read(STATE)
         result = str(exc) if isinstance(exc, Failure) else "处理失败，请检查维护服务"

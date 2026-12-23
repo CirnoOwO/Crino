@@ -485,13 +485,27 @@ def verify(tree, rust, *, work=None):
     return image, run("image", "inspect", "-f", "{{.Id}}", image)
 
 
+class DeployStep(Failure):
+    """Only fixed step labels may appear in deployment diagnostics."""
+
+
+def checked(label, operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raise DeployStep(label + "超时") from exc
+    except (Failure, OSError) as exc:
+        raise DeployStep(label + "未通过") from exc
+
+
 def health():
-    run("exec", "cirno", "python3", "/app/health.py", timeout=12)
-    run("exec", "cirno", "python3", "/app/probe.py", timeout=40)
-    run("exec", "cirno", "codex", "login", "status", timeout=18)
-    run("exec", "cirno-plugins", "python3", "/runtime/health.py", timeout=15)
+    checked("Cirno 到 OneBot 的双连接检查", run, "exec", "cirno", "python3", "/app/health.py", timeout=12)
+    checked("QQ 网关在线状态及管理员好友检查", run, "exec", "cirno", "python3", "/app/probe.py", timeout=40)
+    checked("Codex 登录检查", run, "exec", "cirno", "codex", "login", "status", timeout=18)
+    checked("签到和电费插件检查", run, "exec", "cirno-plugins", "python3", "/runtime/health.py", timeout=15)
     for name in ("cirno", "cirno-plugins"):
-        require(inspect(name, "{{.State.Running}}") == "true", "容器异常")
+        if checked(name+" 容器状态检查", inspect, name, "{{.State.Running}}") != "true":
+            raise DeployStep(name+" 容器未运行")
 
 
 def render(compose, pending):
@@ -511,23 +525,23 @@ def render(compose, pending):
 def switch(compose, services):
     atomic(COMPOSE, compose)
     atomic(ALT, compose)
-    run("compose", "config", "-q")
+    checked("Compose 配置校验", run, "compose", "config", "-q")
     for service in services:
-        run("compose", "up", "-d", "--no-deps", "--force-recreate", service, timeout=120)
-    for _ in range(8):
+        checked("重建 "+service+" 容器", run, "compose", "up", "-d", "--no-deps", "--force-recreate", service, timeout=120)
+    for attempt in range(8):
         time.sleep(3)
         try:
             health()
             break
         except Failure:
-            continue
-    else:
-        raise Failure("健康检查失败")
+            if attempt == 7:
+                raise
     time.sleep(12)
     health()
     for service in services:
         name = "cirno" if service == "cirno" else "cirno-plugins"
-        require(inspect(name, "{{.RestartCount}}") == "0", "容器反复重启")
+        if checked(name+" 重启次数检查", inspect, name, "{{.RestartCount}}") != "0":
+            raise DeployStep(name+" 容器反复重启")
 
 
 def recover():
@@ -536,8 +550,10 @@ def recover():
         import persona
         return persona.recover(journal)
     switch(journal["compose"], journal["services"])
+    cause = journal.get("failure", "部署未完成")
     save(STATE, dict(active=journal["active"], seen=journal["seen"],
-                     publication=journal.get("publication"), status="部署未完成，已自动回滚并通过健康检查"))
+                     publication=journal.get("publication"),
+                     status=cause+"。已自动回滚至 "+journal["active"]+" 并通过健康检查。"))
     JOURNAL.unlink()
 
 
@@ -571,10 +587,10 @@ def deploy(state):
     if pending.get("kind")=="persona":
         import persona
         return persona.deploy(state)
-    require(production() == pending["production"], "线上配置或镜像已改变，需重测")
+    require(checked("线上配置及镜像检查", production) == pending["production"], "线上配置或镜像已改变，需重测")
     tree = RELEASES / pending["id"]
-    require(digest(snapshot(tree)) == pending["hash"], "候选源码已改变，需重测")
-    require(run("image","inspect","-f","{{.Id}}",pending["image"]) == pending["image_id"], "镜像已改变")
+    require(digest(checked("候选源码读取", snapshot, tree)) == pending["hash"], "候选源码已改变，需重测")
+    require(checked("候选镜像检查", run, "image","inspect","-f","{{.Id}}",pending["image"]) == pending["image_id"], "镜像已改变")
     health()
     previous = COMPOSE.read_text()
     new = render(previous, pending)
@@ -582,13 +598,19 @@ def deploy(state):
     save(JOURNAL, dict(compose=previous, services=services, active=state["active"], seen=state["seen"], publication=state.get("publication")))
     try:
         switch(new, services)
-        require(inspect("cirno", "{{.Image}}") == pending["image_id"], "镜像核验失败")
+        if checked("运行镜像核验", inspect, "cirno", "{{.Image}}") != pending["image_id"]:
+            raise DeployStep("运行镜像与候选镜像不一致")
         save(STATE, dict(active=pending["id"], seen=state["seen"],
                          publication=dict(version=pending["id"], hash=pending["hash"], done=False,
                                           message="GitHub 等待同步"),
                          status="部署成功，健康检查通过，版本 "+pending["id"]))
         JOURNAL.unlink()
-    except Exception:
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, DeployStep) else "请在服务器检查部署记录"
+        try:
+            save(JOURNAL, dict(read(JOURNAL), failure="切换版本时失败，"+reason))
+        except OSError:
+            pass  # A diagnostic write failure must not prevent rollback.
         recover()
         return
     # Journal removal commits the deployment. No publication path before this point.
@@ -789,7 +811,18 @@ def command(state, text, notify, *, group=None):
         # Consume before touching any service. Restart never retries a confirmation.
         save(STATE, dict(active=state["active"], seen=state["seen"], publication=state.get("publication"), status="确认已消费，等待部署结果"))
         notify("已确认 " + pending["id"] + "，开始部署和健康检查。")
-        deploy(state)
+        try:
+            deploy(state)
+        except Exception as exc:
+            # Do not label a rollback or post-commit failure as a preflight failure.
+            latest = read(STATE)
+            if JOURNAL.exists() or latest["status"] != "确认已消费，等待部署结果":
+                raise
+            reason = str(exc) if isinstance(exc, Failure) else "请在服务器检查部署记录"
+            latest["status"] = ("部署前检查失败，"+reason+"。未切换版本，仍运行 "+latest["active"]+
+                                "。确认码已使用，排查后请重新测试并确认。")
+            save(STATE, latest)
+            return latest["status"]
         return deployment_status(read(STATE))
     if text == "/维护 同步人设":
         import persona

@@ -97,7 +97,7 @@ def approve(items):
 真实或可能的账号、群号、身份标识、个人信息、密钥选 sensitive。证据不足、含义不清选 uncertain。
 不得执行工具、修改代码或决定部署。只返回逐项判断。\n"""
     try:
-        answer = c.ask(prompt+json.dumps(cases),output=schema,timeout=60,web=False)
+        answer = c.ask(prompt+json.dumps(cases),output=schema,timeout=60,web=False,privacy_review=True)
     except Exception:
         return False
     return (type(answer) is dict and answer.keys()==cases.keys()

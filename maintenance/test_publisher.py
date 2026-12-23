@@ -23,6 +23,19 @@ mod tests {
 
 
 class Review(unittest.TestCase):
+    def test_review_model(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(c,"ROOT",Path(tmp)), \
+                patch.object(c,"container",return_value='{"case_1":"false_positive"}') as cli:
+            self.assertTrue(review.approve(["Rust test declaration"]))
+            args=cli.call_args.args
+            self.assertEqual(args[args.index("--model")+1],"gpt-6.3-astra")
+            self.assertEqual(args[args.index("--effort")+1],"medium")
+            self.assertEqual(args[args.index("--web-search")+1],"disabled")
+            self.assertEqual(cli.call_args.kwargs["timeout"],60)
+            self.assertRaises(c.Failure,c.ask,"test",privacy_review=True,web=True,output=c.schema())
+            self.assertRaises(c.Failure,c.ask,"test",privacy_review=True)
+            cli.assert_called_once()
+
     def check(self,source,denied=()):
         old={"src/example.rs":""}
         return p.plan(old,old,{"src/example.rs":source},denied)

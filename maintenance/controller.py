@@ -306,7 +306,14 @@ def schema():
                edits=dict(type="array",items=obj(file=string,before=string,after=string)))
 
 
-def ask(prompt, *, output=None, timeout=360, web=False):
+def ask(prompt, *, output=None, timeout=360, web=False, privacy_review=False):
+    if privacy_review:
+        require(output and not web, "隐私复核需要结构化输出且禁止联网搜索")
+        model_args = ["--model","gpt-6.3-astra","--effort","medium"]
+    elif output or web:
+        model_args = ["--effort","low"]
+    else:
+        model_args = ["--model","gpt-6.3-astra","--effort","high"]
     path = ROOT / "schema.json"
     save(path, output or schema())
     data = container("model", "-i", *SAFE, "--memory", "1200m",
@@ -314,7 +321,7 @@ def ask(prompt, *, output=None, timeout=360, web=False):
         "-v", f"{APP}/private/codex/auth.json:/home/node/.codex/auth.json:ro",
         "-v", f"{path}:/schema:ro", "local/cirno-cli:0.180.0", "exec",
         "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--no-read-memories",
-        *(["--effort","low"] if output or web else ["--model","gpt-6.3-astra","--effort","high"]),
+        *model_args,
         "--no-subagents", "-s", "read-only", "--disable", "shell_tool", "--disable", "unified_exec",
         "--disable", "apps", "--web-search", "live" if web else "disabled", "--output-schema", "/schema", "-",
         stdin=prompt, timeout=timeout)

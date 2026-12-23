@@ -119,7 +119,7 @@ impl CodexAppServerRunner {
                 endpoint.guest_sandbox.as_str(),
             ),
         };
-        let result = run_turn_session(
+        let mut result = run_turn_session(
             &mut rpc, opts, approval, sandbox, cancel_rx, quota.as_mut(),
         ).await;
 
@@ -129,6 +129,13 @@ impl CodexAppServerRunner {
             && meter.finish(&mut rpc).await.is_err()
         {
             eprintln!("[qq-quota] settlement deferred until the next account snapshot");
+        }
+        if let (TurnInput::Chat(_), Some(meter), Ok(reply)) = (input, quota.as_ref(), &mut result)
+            && !crate::core::reply::is_noreply_response(&reply.response)
+            && let Some(message) = meter.exhausted()
+        {
+            reply.response.push_str("\n\n");
+            reply.response.push_str(&message);
         }
         rpc.shutdown().await;
         result
@@ -328,6 +335,11 @@ async fn run_turn_session(
                         }
                     }
                     RpcEvent::Notification { method, params } => {
+                        if method == "thread/tokenUsage/updated"
+                            && let Some(meter) = quota.as_deref_mut()
+                        {
+                            meter.usage(&params, &state.thread_id, state.turn_id.as_deref())?;
+                        }
                         if method == "account/rateLimits/updated"
                             && let Some(meter) = quota.as_deref_mut()
                             && let Err(err) = meter.updated(&params)
@@ -736,22 +748,100 @@ pub(crate) mod qq_quota {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use tokio::sync::{Mutex, MutexGuard};
 
-    // Fixed-point percentage points of the entire provider window.
+    // The weekly pool is measured in fixed-point provider percentage points.
     const UNIT: u32 = 10_000;
-    const SHARED_LIMIT: u32 = 15 * UNIT;
-    const PERSONAL_LIMIT: u32 = 3 * UNIT;
-    const WEEK: &str = "本周的共享额度已用完，请等周额度恢复后再试。";
-    const SHORT: &str = "大家的五小时共享额度已用完，请等额度恢复后再试。";
-    const PERSONAL: &str = "你在各群共用的五小时个人额度已用完，请等额度恢复后再试。";
-    const UNAVAILABLE: &str = "暂时无法确认可用额度，请稍后再试。";
+    const WEEK_LIMIT: u32 = 15 * UNIT;
+    // A five-hour window starts with the first admitted guest. All groups
+    // share it, with the original 1:5 ratio between a member and the pool.
+    const PERIOD: u64 = 5 * 3600;
+    const MEMBER: u64 = 36_000;
+    const POOL: u64 = 5 * MEMBER;
+    // Reserve one typical turn until the first actual usage report. A crash
+    // or a provider that sends no usage must not make requests free.
+    const RESERVE: u64 = 10_500;
+    const WEEK: &str = "呜哇，大家这周的共享额度用完啦！";
+    const SHORT: &str = "哎呀，大家这五小时的共享额度用完啦！";
+    const PERSONAL: &str = "哎呀，你这五小时的个人额度用完啦！";
+    const BOTH: &str = "呜哇，五小时额度和大家的周额度都用完啦！";
+    const UNAVAILABLE: &str = "咦，咱暂时查不到周额度，稍后再来找咱吧！";
     const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(8);
-
-    // All QQ guest groups share one FIFO. Owners and other channels never wait
-    // on this mutex. Keep the guard until the final account sample is recorded.
     static GUEST_TURNS: Mutex<()> = Mutex::const_new(());
 
-    pub(crate) fn notice(text: &str) -> Option<&'static str> {
-        [WEEK, SHORT, PERSONAL, UNAVAILABLE].into_iter().find(|s| *s == text)
+    // Only locally generated quota messages may pass through the QQ error filter.
+    pub(crate) fn notice(text: &str) -> Option<&str> {
+        if text == UNAVAILABLE {
+            return Some(UNAVAILABLE);
+        }
+        let (reason, times) = text.split_once('\n')?;
+        if ![WEEK, SHORT, PERSONAL, BOTH].contains(&reason) {
+            return None;
+        }
+        let (short, week) = times
+            .strip_prefix("五小时额度：")?
+            .split_once("\n共享周额度：")?;
+        let week = week.strip_suffix("\n都是北京时间哦，等冰力恢复了再来找咱吧！⑨")?;
+        let valid = |s: &str| {
+            s == "已恢复，下次使用时重新计时"
+                || s == "平台暂未给出刷新时间"
+                || (s.len() <= 40
+                    && s.ends_with(" 刷新")
+                    && s.trim_end_matches(" 刷新")
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || "月日 :".contains(c)))
+        };
+        (valid(short) && valid(week)).then_some(text)
+    }
+
+    // Format provider Unix seconds in Beijing time, independent of container TZ.
+    fn reset_time(until: u64, at: u64) -> String {
+        if until == 0 {
+            return "平台暂未给出刷新时间".into();
+        }
+        if until <= at {
+            return "已恢复，下次使用时重新计时".into();
+        }
+        let Some(local) = until.checked_add(8 * 3600) else {
+            return "平台暂未给出刷新时间".into();
+        };
+        let mut day = local / (24 * 3600);
+        for year in 1970..=9999 {
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let days = if leap { 366 } else { 365 };
+            if day >= days {
+                day -= days;
+                continue;
+            }
+            for (index, length) in [
+                31,
+                if leap { 29 } else { 28 },
+                31,
+                30,
+                31,
+                30,
+                31,
+                31,
+                30,
+                31,
+                30,
+                31,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if day < length {
+                    return format!(
+                        "{}月{}日 {:02}:{:02}:{:02} 刷新",
+                        index + 1,
+                        day + 1,
+                        local / 3600 % 24,
+                        local / 60 % 60,
+                        local % 60
+                    );
+                }
+                day -= length;
+            }
+        }
+        "平台暂未给出刷新时间".into()
     }
 
     fn unavailable() -> AgentError {
@@ -759,8 +849,10 @@ pub(crate) mod qq_quota {
     }
 
     fn now() -> Result<u64, AgentError> {
-        SystemTime::now().duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs()).map_err(|_| unavailable())
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .map_err(|_| unavailable())
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -795,32 +887,33 @@ pub(crate) mod qq_quota {
         }
     }
 
+    // Old pending records also contained a provider short window. Serde
+    // ignores that obsolete field while preserving the weekly settlement.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Sample {
-        short: Window,
         week: Window,
     }
 
     impl Sample {
         fn parse(payload: &Value, at: u64) -> Option<Self> {
-            let limits = payload.pointer("/rateLimitsByLimitId/codex")
+            let limits = payload
+                .pointer("/rateLimitsByLimitId/codex")
+                .filter(|v| v.is_object())
                 .or_else(|| payload.get("rateLimits"))?;
-            if limits.get("limitId").and_then(Value::as_str)
+            if limits
+                .get("limitId")
+                .and_then(Value::as_str)
                 .is_some_and(|id| !id.eq_ignore_ascii_case("codex"))
             {
                 return None;
             }
-            let mut short = None;
-            let mut week = None;
-            for key in ["primary", "secondary"] {
-                let window = limits.get(key)?;
-                match window.get("windowDurationMins")?.as_u64()? {
-                    300 => short = Window::parse(window, at),
-                    10080 => week = Window::parse(window, at),
-                    _ => return None,
-                }
-            }
-            Some(Self { short: short?, week: week? })
+            let week = ["primary", "secondary"]
+                .iter()
+                .filter_map(|k| limits.get(*k))
+                .find(|v| v["windowDurationMins"].as_u64() == Some(7 * 24 * 60))?;
+            Some(Self {
+                week: Window::parse(week, at)?,
+            })
         }
     }
 
@@ -829,11 +922,13 @@ pub(crate) mod qq_quota {
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(Sample, u64), AgentError> {
         let result = tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
-            let id = rpc.send_request("account/rateLimits/read", json!({})).await?;
-            rpc.wait_for_response(
-                id, Some(Instant::now() + SNAPSHOT_TIMEOUT), cancel_rx, None,
-            ).await
-        }).await;
+            let id = rpc
+                .send_request("account/rateLimits/read", json!({}))
+                .await?;
+            rpc.wait_for_response(id, Some(Instant::now() + SNAPSHOT_TIMEOUT), cancel_rx, None)
+                .await
+        })
+        .await;
         let payload = match result {
             Ok(Ok(value)) => value,
             Ok(Err(AgentError::Cancelled)) => return Err(AgentError::Cancelled),
@@ -843,64 +938,82 @@ pub(crate) mod qq_quota {
         Ok((Sample::parse(&payload, at).ok_or_else(unavailable)?, at))
     }
 
+    #[derive(Default, Debug, Serialize, Deserialize)]
+    struct Tokens {
+        until: u64,
+        used: u64,
+        members: BTreeMap<i64, u64>,
+    }
+
+    impl Tokens {
+        fn reserve(&mut self, uid: i64, at: u64) {
+            if self.until <= at {
+                *self = Self {
+                    until: at.saturating_add(PERIOD),
+                    ..Self::default()
+                };
+            }
+            self.charge(uid, 0, RESERVE);
+        }
+
+        fn charge(&mut self, uid: i64, refund: u64, amount: u64) {
+            self.used = self.used.saturating_sub(refund).saturating_add(amount);
+            let personal = self.members.entry(uid).or_default();
+            *personal = personal.saturating_sub(refund).saturating_add(amount);
+        }
+    }
+
     #[derive(Debug, Default, Serialize, Deserialize)]
     struct Ledger {
-        short: Window,
+        #[serde(default)]
+        tokens: Tokens,
         week: Window,
-        by_qq: BTreeMap<i64, u32>,
         pending: Option<(i64, Sample)>,
     }
 
     impl Ledger {
-        fn check(&self, uid: i64, at: u64) -> Result<(), AgentError> {
-            let message = if self.week.until > at && self.week.used >= SHARED_LIMIT {
-                WEEK
-            } else if self.short.until > at && self.short.used >= SHARED_LIMIT {
-                SHORT
-            } else if self.short.until > at
-                && self.by_qq.get(&uid).copied().unwrap_or(0) >= PERSONAL_LIMIT
-            {
-                PERSONAL
-            } else {
-                return Ok(());
+        fn limit(&self, uid: i64, at: u64) -> Option<String> {
+            let week = self.week.until > at && self.week.used >= WEEK_LIMIT;
+            let shared = self.tokens.until > at && self.tokens.used >= POOL;
+            let personal = self.tokens.until > at
+                && self.tokens.members.get(&uid).copied().unwrap_or(0) >= MEMBER;
+            let reason = match (week, shared, personal) {
+                (true, false, false) => WEEK,
+                (true, _, _) => BOTH,
+                (_, true, _) => SHORT,
+                (_, _, true) => PERSONAL,
+                _ => return None,
             };
-            Err(AgentError::Failed(message.to_owned()))
+            let short = if self.tokens.until <= at {
+                "已恢复，下次使用时重新计时".to_owned()
+            } else {
+                reset_time(self.tokens.until, at)
+            };
+            let weekly = reset_time(self.week.until, at);
+            Some(format!(
+                "{reason}\n五小时额度：{short}\n共享周额度：{weekly}\n都是北京时间哦，等冰力恢复了再来找咱吧！⑨"
+            ))
         }
 
-        // Only attribute changes while a metered request was pending. Account
-        // consumption between guest calls is deliberately excluded.
+        fn check(&self, uid: i64, at: u64) -> Result<(), AgentError> {
+            match self.limit(uid, at) {
+                Some(message) => Err(AgentError::Failed(message)),
+                None => Ok(()),
+            }
+        }
+
         fn reconcile(&mut self, sample: Sample, at: u64) -> Result<(), AgentError> {
             let charge = match self.pending {
-                Some((uid, previous)) => Some((
-                    uid,
-                    sample.short.delta(previous.short, at)?,
-                    sample.week.delta(previous.week, at)?,
-                )),
-                None => None,
+                Some((_, previous)) => sample.week.delta(previous.week, at)?,
+                None => 0,
             };
-            if self.short.until <= at {
-                self.short = Window::default();
-                self.by_qq.clear();
-            }
             if self.week.until <= at {
                 self.week = Window::default();
-            }
-            // A missing reset time is valid only for an unused provider window.
-            // Never erase an existing live guest ledger on an empty snapshot.
-            if sample.short.until > at {
-                self.short.until = sample.short.until;
             }
             if sample.week.until > at {
                 self.week.until = sample.week.until;
             }
-            if let Some((uid, short, week)) = charge {
-                self.short.used = self.short.used.saturating_add(short);
-                self.week.used = self.week.used.saturating_add(week);
-                if short > 0 {
-                    let personal = self.by_qq.entry(uid).or_default();
-                    *personal = personal.saturating_add(short);
-                }
-            }
+            self.week.used = self.week.used.saturating_add(charge);
             self.pending = None;
             Ok(())
         }
@@ -915,11 +1028,16 @@ pub(crate) mod qq_quota {
 
         fn save(&self, path: &Path) -> Result<(), AgentError> {
             let bytes = serde_json::to_vec(self).map_err(|_| unavailable())?;
-            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)
-                .map_err(|_| unavailable())?.as_nanos();
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| unavailable())?
+                .as_nanos();
             let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), stamp));
-            let mut file = fs::OpenOptions::new().write(true).create_new(true)
-                .open(&temp).map_err(|_| unavailable())?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|_| unavailable())?;
             let result = file.write_all(&bytes).and_then(|_| file.sync_all());
             drop(file);
             if result.and_then(|_| fs::rename(&temp, path)).is_err() {
@@ -936,6 +1054,7 @@ pub(crate) mod qq_quota {
         path: PathBuf,
         ledger: Ledger,
         started: bool,
+        last_total: Option<u64>,
     }
 
     impl Meter {
@@ -958,8 +1077,21 @@ pub(crate) mod qq_quota {
             fs::create_dir_all(&cfg.state_dir).map_err(|_| unavailable())?;
             let path = cfg.state_dir.join("qq-codex-guest-quota-v1.json");
             let ledger = Ledger::load(&path)?;
-            ledger.check(uid, now()?)?;
-            Ok(Self { _guard: guard, uid, path, ledger, started: false })
+            // If the week rolled over during a short lockout, read its
+            // new deadline before denying the turn. begin() checks again
+            // before any model request can be submitted.
+            let at = now()?;
+            if ledger.week.until > at {
+                ledger.check(uid, at)?;
+            }
+            Ok(Self {
+                _guard: guard,
+                uid,
+                path,
+                ledger,
+                started: false,
+                last_total: None,
+            })
         }
 
         pub(super) async fn begin(
@@ -976,23 +1108,71 @@ pub(crate) mod qq_quota {
             if is_cancelled(cancel_rx) {
                 return Err(AgentError::Cancelled);
             }
+            self.ledger.tokens.reserve(self.uid, at);
             self.ledger.pending = Some((self.uid, sample));
             self.ledger.save(&self.path)?;
             self.started = true;
             Ok(())
         }
 
+        // 'last' is the cost of the latest inference, including cached input.
+        // 'total' is cumulative across the whole thread, including old turns.
+        // Use it only to identify repeated usage notifications.
+        pub(super) fn usage(
+            &mut self,
+            params: &Value,
+            thread: &str,
+            turn: Option<&str>,
+        ) -> Result<(), AgentError> {
+            if params["threadId"].as_str() != Some(thread)
+                || turn.is_some_and(|id| params["turnId"].as_str() != Some(id))
+            {
+                return Ok(());
+            }
+            let usage = &params["tokenUsage"];
+            let (Some(last), Some(total)) = (
+                usage["last"]["totalTokens"].as_u64(),
+                usage["total"]["totalTokens"].as_u64(),
+            ) else {
+                return Ok(());
+            };
+            if last == 0 || total < last || self.last_total.is_some_and(|prev| total <= prev) {
+                return Ok(());
+            }
+            let refund = if self.last_total.is_none() {
+                RESERVE
+            } else {
+                0
+            };
+            self.ledger.tokens.charge(self.uid, refund, last);
+            self.last_total = Some(total);
+            self.ledger.save(&self.path)
+        }
+
+        pub(super) fn exhausted(&self) -> Option<String> {
+            if !self.started {
+                return None;
+            }
+            self.ledger.limit(self.uid, now().ok()?)
+        }
+
         pub(super) fn updated(&mut self, payload: &Value) -> Result<(), AgentError> {
             let at = now()?;
             // Other products can produce notifications on the same connection.
-            let Some(sample) = Sample::parse(payload, at) else { return Ok(()); };
+            let Some(sample) = Sample::parse(payload, at) else {
+                return Ok(());
+            };
             if self.ledger.pending == Some((self.uid, sample)) {
                 return Ok(());
             }
             self.ledger.reconcile(sample, at)?;
             self.ledger.pending = Some((self.uid, sample));
             self.ledger.save(&self.path)?;
-            self.ledger.check(self.uid, at)
+            // Allow the answer that reaches a token threshold to finish.
+            if self.ledger.week.used >= WEEK_LIMIT {
+                self.ledger.check(self.uid, at)?;
+            }
+            Ok(())
         }
 
         pub(super) async fn finish(&mut self, rpc: &mut StdioRpcProcess) -> Result<(), AgentError> {
@@ -1003,7 +1183,6 @@ pub(crate) mod qq_quota {
             let (sample, at) = read_sample(rpc, &mut rx).await?;
             self.ledger.reconcile(sample, at)?;
             self.ledger.save(&self.path)?;
-            self.started = false;
             Ok(())
         }
     }
@@ -1011,113 +1190,163 @@ pub(crate) mod qq_quota {
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        fn sample(short: u32, week: u32, short_end: u64, week_end: u64) -> Sample {
+        fn sample(percent: u32, end: u64) -> Sample {
             Sample {
-                short: Window { until: short_end, used: short * UNIT },
-                week: Window { until: week_end, used: week * UNIT },
+                week: Window {
+                    until: end,
+                    used: percent * UNIT,
+                },
+            }
+        }
+        fn blocked(book: &Ledger, uid: i64, at: u64, reason: &str) {
+            let Err(AgentError::Failed(msg)) = book.check(uid, at) else {
+                panic!("admitted")
+            };
+            assert!(msg.starts_with(reason));
+            assert_eq!(notice(&msg), Some(msg.as_str()));
+            assert!(
+                msg.contains("五小时额度：")
+                    && msg.contains("共享周额度：")
+                    && msg.contains("北京时间")
+            );
+        }
+        #[test]
+        fn member_reset_preserves_week() {
+            let mut b = Ledger::default();
+            b.reconcile(sample(31, PERIOD * 3), 10).unwrap();
+            b.tokens.reserve(1, 10);
+            b.tokens.charge(1, RESERVE, MEMBER - 1);
+            b.check(1, 20).unwrap();
+            b.tokens.charge(1, 0, 1);
+            blocked(&b, 1, 20, PERSONAL);
+            b.check(2, 20).unwrap();
+            b.check(1, PERIOD + 10).unwrap();
+            b.tokens.reserve(2, PERIOD + 10);
+            assert!(!b.tokens.members.contains_key(&1));
+            assert_eq!(b.tokens.used, RESERVE);
+            assert_eq!(b.week.until, PERIOD * 3);
+        }
+
+        #[test]
+        fn shared_pool_survives_restart() {
+            let mut b = Ledger::default();
+            b.reconcile(sample(0, PERIOD * 4), 1).unwrap();
+            for user in 1..=5 {
+                b.tokens.reserve(user, 10);
+                b.tokens.charge(user, RESERVE, MEMBER);
+            }
+            let b: Ledger = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+            blocked(&b, 9, PERIOD, SHORT);
+            b.check(9, PERIOD + 10).unwrap();
+        }
+
+        #[test]
+        fn independent_limits() {
+            let mut b = Ledger::default();
+            b.tokens.reserve(1, 15);
+            b.tokens.charge(1, RESERVE, MEMBER);
+            b.week = sample(15, PERIOD * 2).week;
+            blocked(&b, 1, 16, BOTH);
+            blocked(&b, 2, 16, WEEK);
+            blocked(&b, 1, PERIOD + 15, WEEK);
+            assert!(b.limit(1, PERIOD + 15).unwrap().contains("已恢复"));
+            b.week.until = 25;
+            blocked(&b, 1, 25, PERSONAL);
+            b.check(2, 25).unwrap();
+        }
+
+        #[test]
+        fn recover_legacy_pending_once() {
+            let old = json!({"short":{"until":500,"used":1},"by_qq":{"7":1},
+                "week":{"until":900,"used":UNIT},
+                "pending":[7,{"short":{"until":500,"used":1},"week":{"until":900,"used":3*UNIT}}]});
+            let mut b: Ledger = serde_json::from_value(old).unwrap();
+            assert_eq!(b.tokens.used, 0);
+            b.reconcile(sample(5, 900), 100).unwrap();
+            b.reconcile(sample(9, 900), 110).unwrap();
+            assert_eq!(b.week.used, 3 * UNIT);
+            assert!(b.pending.is_none());
+        }
+
+        #[test]
+        fn locate_week_without_short() {
+            let week = json!({"usedPercent":13.25,"windowDurationMins":7*24*60,"resetsAt":900});
+            let other = json!({"usedPercent":1,"windowDurationMins":300,"resetsAt":500});
+            for v in [
+                json!({"primary":week}),
+                json!({"primary":week,"secondary":null}),
+                json!({"primary":other,"secondary":week}),
+            ] {
+                let r = json!({"rateLimits":v});
+                assert_eq!(
+                    Sample::parse(&r, 600).unwrap().week.used,
+                    13 * UNIT + UNIT / 4
+                );
+                assert!(Sample::parse(&r, 900).is_none());
+            }
+            for bad in [
+                json!({}),
+                json!({"rateLimits":{"primary":other}}),
+                json!({"rateLimits":{"limitId":"other","primary":week}}),
+            ] {
+                assert!(Sample::parse(&bad, 100).is_none());
             }
         }
 
-        fn turn(book: &mut Ledger, uid: i64, before: Sample, after: Sample, at: u64) {
-            book.reconcile(before, at).unwrap();
-            book.check(uid, at).unwrap();
-            book.pending = Some((uid, before));
-            book.reconcile(after, at).unwrap();
-        }
-
         #[test]
-        fn cross_group_personal_limit_and_independent_reset() {
-            let mut book = Ledger::default();
-            turn(&mut book, 101, sample(40, 20, 500, 900), sample(42, 21, 500, 900), 100);
-            // The same QQ account in another group retains its previous usage.
-            turn(&mut book, 101, sample(47, 24, 500, 900), sample(48, 25, 500, 900), 110);
-            assert_eq!(book.short.used, 3 * UNIT);
-            assert_eq!(book.week.used, 2 * UNIT);
-            assert_eq!(book.check(101, 120), Err(AgentError::Failed(PERSONAL.into())));
-            assert!(book.check(102, 120).is_ok());
-            book.reconcile(sample(0, 26, 1000, 900), 500).unwrap();
-            assert!(book.check(101, 500).is_ok());
-            assert!(book.by_qq.is_empty());
-            assert_eq!(book.week.used, 2 * UNIT);
-        }
-
-        #[test]
-        fn shared_short_limit_stops_every_guest_until_reset() {
-            let mut book = Ledger::default();
-            for n in 0..5u32 {
-                turn(&mut book, i64::from(n) + 1,
-                    sample(n * 3, n, 500, 900), sample(n * 3 + 3, n + 1, 500, 900), 100);
+        fn weekly_delta_after_reset() {
+            let mut b = Ledger::default();
+            b.tokens.reserve(1, 20);
+            for (start, end, at) in [
+                (sample(50, 100), sample(51, 100), 30),
+                (sample(51, 100), sample(51, 100), 50),
+                (sample(51, 100), sample(2, 200), 110),
+            ] {
+                b.pending = Some((1, start));
+                b.reconcile(end, at).unwrap();
             }
-            assert_eq!(book.check(99, 499), Err(AgentError::Failed(SHORT.into())));
-            assert!(book.check(99, 500).is_ok());
-            book.reconcile(sample(0, 5, 1000, 900), 500).unwrap();
-            assert_eq!(book.short.used, 0);
-            assert_eq!(book.week.used, 5 * UNIT);
+            assert_eq!(b.week.used, 2 * UNIT);
+            assert_eq!(b.tokens.used, RESERVE);
         }
 
         #[test]
-        fn weekly_limit_survives_short_resets_and_restart() {
-            let mut book = Ledger::default();
-            for n in 0..5u32 {
-                let at = 100 + u64::from(n) * 100;
-                turn(&mut book, 77, sample(0, n * 3, at + 100, 900),
-                    sample(2, n * 3 + 3, at + 100, 900), at);
+        fn beijing_dates_and_error_filter() {
+            assert_eq!(reset_time(16 * 3600, 0), "1月2日 00:00:00 刷新");
+            assert_eq!(
+                reset_time((365 * 2 + 31 + 28) * 24 * 3600, 0),
+                "2月29日 08:00:00 刷新"
+            );
+            assert_eq!(reset_time(365 * 24 * 3600 - 1, 0), "1月1日 07:59:59 刷新");
+            assert!(notice("Codex 执行失败").is_none());
+            assert!(notice(&format!("{WEEK}\n账号信息")).is_none());
+        }
+
+        #[tokio::test]
+        async fn deduplicate_current_turn_usage() {
+            let path = std::env::temp_dir().join(format!("tokens-{}", std::process::id()));
+            let mut m = Meter {
+                _guard: GUEST_TURNS.lock().await,
+                uid: 3,
+                path: path.clone(),
+                ledger: Ledger::default(),
+                started: true,
+                last_total: None,
+            };
+            m.ledger.tokens.reserve(3, 20);
+            let update = |turn: &str, last: u64, total: u64| json!({"threadId":"a","turnId":turn,"tokenUsage":{"last":{"totalTokens":last},"total":{"totalTokens":total}}});
+            m.usage(&update("x", 100, 800), "a", Some("b")).unwrap();
+            assert_eq!(m.ledger.tokens.used, RESERVE);
+            for event in [
+                update("b", 50, 900),
+                update("b", 50, 900),
+                update("b", 10, 910),
+            ] {
+                m.usage(&event, "a", Some("b")).unwrap();
             }
-            let data = serde_json::to_vec(&book).unwrap();
-            let mut restored: Ledger = serde_json::from_slice(&data).unwrap();
-            assert_eq!(restored.check(88, 700), Err(AgentError::Failed(WEEK.into())));
-            restored.reconcile(sample(0, 0, 1200, 1800), 900).unwrap();
-            assert!(restored.check(88, 900).is_ok());
-            assert_eq!(restored.week.used, 0);
-        }
-
-        #[test]
-        fn pending_turn_is_recovered_once_without_charging_idle_account_use() {
-            let mut book = Ledger::default();
-            let before = sample(20, 30, 500, 900);
-            book.reconcile(before, 100).unwrap();
-            book.pending = Some((42, before));
-            let data = serde_json::to_vec(&book).unwrap();
-            let mut book: Ledger = serde_json::from_slice(&data).unwrap();
-            book.reconcile(sample(23, 32, 500, 900), 110).unwrap();
-            book.reconcile(sample(38, 45, 500, 900), 120).unwrap();
-            assert_eq!(book.short.used, 3 * UNIT);
-            assert_eq!(book.week.used, 2 * UNIT);
-            assert_eq!(book.by_qq.get(&42), Some(&(3 * UNIT)));
-            assert!(book.pending.is_none());
-        }
-
-        #[test]
-        fn window_parser_matches_duration_and_rejects_missing_or_stale_data() {
-            let payload = json!({"rateLimits": {
-                "primary": {"usedPercent": 30.25, "windowDurationMins": 10080, "resetsAt": 900},
-                "secondary": {"usedPercent": 1.5, "windowDurationMins": 300, "resetsAt": 500}
-            }});
-            let parsed = Sample::parse(&payload, 100).unwrap();
-            assert_eq!(parsed.short.used, 15_000);
-            assert_eq!(parsed.week.used, 302_500);
-            assert!(Sample::parse(&payload, 500).is_none());
-            assert!(Sample::parse(&json!({}), 100).is_none());
-            assert!(Sample::parse(&json!({"rateLimits": {"primary": null}}), 100).is_none());
-        }
-
-        #[test]
-        fn incremental_samples_do_not_charge_twice_and_reset_independently() {
-            let mut book = Ledger::default();
-            let first = sample(30, 50, 500, 900);
-            let second = sample(32, 51, 500, 900);
-            book.reconcile(first, 100).unwrap();
-            book.pending = Some((7, first));
-            book.reconcile(second, 200).unwrap();
-            book.pending = Some((7, second));
-            book.reconcile(second, 300).unwrap();
-            assert_eq!(book.short.used, 2 * UNIT);
-            book.pending = Some((7, second));
-            book.reconcile(sample(1, 52, 1000, 900), 501).unwrap();
-            assert_eq!(book.short.used, UNIT);
-            assert_eq!(book.week.used, 2 * UNIT);
-            assert_eq!(book.by_qq.get(&7), Some(&UNIT));
+            let saved = Ledger::load(&path).unwrap();
+            assert_eq!(saved.tokens.used, 60);
+            assert_eq!(saved.tokens.members[&3], 60);
+            fs::remove_file(path).unwrap();
         }
     }
 }

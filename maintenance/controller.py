@@ -542,6 +542,7 @@ def publish_active():
     require(ticket and not JOURNAL.exists() and not state.get("pending"), "当前没有可同步的已部署版本")
     if ticket.get("done"):
         return ticket["message"]
+    original = ticket.copy()
     try:
         commit = publisher.publish(state)
         ticket.update(done=True, message="GitHub main 已同步 " + commit)
@@ -549,7 +550,11 @@ def publish_active():
         ticket["message"] = "GitHub 同步未确认。" + str(exc)
     except Exception:
         ticket["message"] = "GitHub 同步未确认，请检查发布服务或稍后重试。"
-    save(STATE, state)
+    latest = read(STATE)
+    require(latest["active"]==state["active"] and latest.get("publication")==original,
+            "同步期间版本已变化，请查看当前维护状态")
+    latest["publication"] = ticket
+    save(STATE, latest)
     return ticket["message"]
 
 

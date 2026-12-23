@@ -10,11 +10,18 @@ import tomllib
 import unicodedata
 
 import controller as c
+import privacy_review
 
 REMOTE = None  # tests supply an isolated local destination
 REF = "refs/heads/main"
 ROOT = c.ROOT / "publish"
 CODE = re.compile(r"(?:src/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.rs|extensions/(?:plugins|skland|bridge|server)\.py|plugins/(?:cq|sk|nc)/[A-Za-z0-9_-]+\.(?:py|html))")
+HARD_PRIVATE = re.compile(
+    r"(?i)(?:真实姓名|身份证号?|家庭地址|收货地址|联系电话|微信号|学号|手机号|QQ号|群号码?)"
+    r"\s*(?:[:=]|是|为)\s*\S|"
+    r"(?:确认部署|/维护\s+确认)\s*[0-9a-f]{10}\b|"
+    r"""(?:\d["']\s*\+\s*["'](?=\d))"""
+)
 # Prefer blocking a benign literal over publishing private data. No bypass in QQ.
 SENSITIVE = re.compile(
     r"(?ix)"
@@ -48,25 +55,43 @@ def private_literals():
     values.extend([Path.home().name, destination().split("/")[-2]])
     policy = private/"maintenance.toml"
     if policy.exists():
-        values.append(str(tomllib.loads(policy.read_text())["group_id"]))
+        settings = tomllib.loads(policy.read_text())
+        if settings.get("group_id"):
+            values.append(str(settings["group_id"]))
+        values.extend(settings.get("text_aliases",[]))
     extra = private/"publish-deny.txt"
     if extra.exists():
         values.extend(extra.read_text().splitlines())
-    return [s.strip().casefold() for s in values if s.strip()]
+    return [unicodedata.normalize("NFKC",s.strip()).casefold() for s in values if s.strip()]
 
 
-def scan(text, denied, *, path=None, first=1):
+def blocked_at(path, line=None, reason="请在服务器核查源码"):
+    location = ("（" + path + (f" 第 {line} 行" if line else "") + "）") if path else ""
+    return Blocked("隐私检查拦截"+location+"，"+reason)
+
+
+def scan(text, denied, *, path=None, first=1, lines=None, findings=None):
     normalized = unicodedata.normalize("NFKC", text)
     compact = re.sub(r"[\s'\"+._-]", "", normalized.casefold())
-    hit = SENSITIVE.search(normalized) or c.CREDENTIAL.search(normalized)
-    if hit or any(unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0" for ch in text) or any(
+    # These checks always inspect the complete unmasked block and cannot be appealed.
+    hard = (c.CREDENTIAL.search(normalized) or c.SOURCE_SECRET.search(normalized)
+            or HARD_PRIVATE.search(normalized))
+    if hard or any(unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0" for ch in text) or any(
             v in normalized.casefold() or (len(v)>=5 and v in compact) for v in denied):
-        # Report coordinates only. Never quote the match or the private deny list.
-        location = ""
-        if path:
-            line = first + normalized.count("\n",0,hit.start()) if hit else None
-            location = "（" + path + (f" 第 {line} 行" if line else "") + "）"
-        raise Blocked("隐私检查拦截"+location+"，请在服务器核查源码")
+        raise blocked_at(path,first+normalized.count("\n",0,hard.start()) if hard else None)
+    for hit in SENSITIVE.finditer(normalized):
+        line = first + normalized.count("\n",0,hit.start())
+        fact = None
+        if findings is not None and lines is not None and path.endswith(".rs"):
+            offset = normalized.rfind("\n",0,hit.start())+1
+            end = normalized.find("\n",hit.start())
+            raw = lines[line-1].removesuffix("\n")
+            if (raw == normalized[offset:end if end>=0 else None] and raw.isascii()
+                    and "\n" not in hit[0] and len(findings)<64):
+                fact = privacy_review.evidence(lines,line-1,hit.start()-offset,hit.end()-offset)
+        if not fact:
+            raise blocked_at(path,line)
+        findings.append((path,line,fact))
 
 
 def plugin_patch(name, original, current):
@@ -82,6 +107,7 @@ def plan(initial, old, new, denied):
     """Map the last published release to the successful release, never a directory upload."""
     require(initial.keys() == old.keys() == new.keys())
     files = {}
+    findings = []
     for name in sorted(new):
         if new[name] == old[name]:
             continue
@@ -100,8 +126,14 @@ def plan(initial, old, new, denied):
             matcher = difflib.SequenceMatcher(None, prev.splitlines(keepends=True), lines, autojunk=False)
             for op, _, _, start, end in matcher.get_opcodes():
                 if op in ("replace", "insert"):
-                    scan("".join(lines[start:end]), denied, path=path, first=start+1)
+                    scan("".join(lines[start:end]), denied, path=path, first=start+1,
+                         lines=lines,findings=findings)
         files[path] = (prev, content)
+    # Do not contact the model if any file in the batch failed a hard check.
+    if findings:
+        if not privacy_review.approve([fact for _,_,fact in findings]):
+            raise blocked_at(*findings[0][:2],reason="模型复核未全部通过，未推送，请在服务器核查")
+        print("Privacy review accepted",len(findings),"structural findings",flush=True)
     return files
 
 
@@ -190,7 +222,17 @@ def publish(state):
         initial = release("initial",cursor["initial"])
         previous = release(cursor["version"],cursor["hash"])
         current = release(state["active"],state["publication"]["hash"])
-        files = plan(initial, previous, current, private_literals())
+        denied = private_literals()
+        files = plan(initial, previous, current, denied)
+        # A slow review cannot authorize another release or a changed privacy policy.
+        latest = c.read(c.STATE)
+        require(not c.JOURNAL.exists() and not latest.get("pending")
+                and latest["active"]==state["active"]
+                and latest["publication"]["version"]==latest["active"]
+                and latest["publication"]["hash"]==state["publication"]["hash"]
+                and c.read(ROOT/"cursor.json")==cursor and private_literals()==denied,
+                "复核期间版本或隐私配置有变化，未推送")
+        release(state["active"],state["publication"]["hash"])
         head = Repository(Path(tmp)/"index").publish(files)
         c.save(ROOT/"cursor.json",dict(initial=cursor["initial"],version=state["active"],
                                        hash=state["publication"]["hash"],commit=head))

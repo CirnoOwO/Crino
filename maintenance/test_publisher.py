@@ -8,6 +8,95 @@ from unittest.mock import patch
 
 import controller as c
 import publisher as p
+import privacy_review as review
+
+
+TEST_SOURCE = "#[test]\nfn rejects_ambiguous_commands_from_groups() {\n}\n"
+TEST_JSON = """#[cfg(test)]
+mod tests {
+    #[test]
+    fn event() {
+        let v = json!({"user_id":1,"group_id":3,"qq":"2"});
+    }
+}
+"""
+
+
+class Review(unittest.TestCase):
+    def check(self,source,denied=()):
+        old={"src/example.rs":""}
+        return p.plan(old,old,{"src/example.rs":source},denied)
+
+    def test_structural_facts_only(self):
+        marker="unrelated source content"
+        source=TEST_SOURCE+TEST_JSON+"// "+marker+"\n"
+        source+='let obj = json!({"group_id":gid,"user_id":self.owner});\n'
+        source+=review.FINGERPRINT+"\n"+review.WEEK+" => week = Window::parse(window, at),\n"
+        source+="\n".join(review.DECLARATIONS)+"\n"
+        with patch.object(c,"ask",return_value={f"case_{n}":"false_positive" for n in range(1,13)}) as ask:
+            self.assertEqual(self.check(source)["src/example.rs"][1],source)
+        ask.assert_called_once()
+        prompt=ask.call_args.args[0]
+        for value in (marker,TEST_SOURCE.splitlines()[1],"gid","self.owner","user_id","src/example.rs",
+                      "QQ_QUOTA_ACCOUNT",review.WEEK,"json!","#[cfg"):
+            self.assertNotIn(value,prompt)
+        self.assertIs(ask.call_args.kwargs["web"],False)
+        self.assertFalse(ask.call_args.kwargs["output"]["additionalProperties"])
+
+    def test_mixed_batch_never_leaves_host(self):
+        old={"src/a.rs":"","src/z.rs":""}
+        with patch.object(c,"ask") as ask:
+            for bad in ['"qq":'+"12"*4,'group_id = 45','let account = "example";',
+                        '"user_id":"uid"', 'let token = "'+'x'*16+'";','密码：示例',
+                        'QQ：'+"２"*8,"u"+"@sample.invalid","test\u200bvalue","name-on-deny-list",
+                        "确认部署 "+"ab"*5,'家庭地址：示例','"42" + "42" + "42"',
+                        "let url = "+"https"+"://sample.invalid;",'/* 私有测试 */\x00']:
+                with self.subTest(case=bad[:3]):
+                    self.assertRaises(p.Blocked,p.plan,old,old,{"src/a.rs":TEST_SOURCE,
+                                      "src/z.rs":bad},["name-on-deny-list"])
+            self.assertRaises(p.Blocked,self.check,TEST_SOURCE,["ambiguous"])
+            self.assertRaises(p.Blocked,self.check,TEST_JSON,["user_id"])
+            self.assertRaises(p.Blocked,self.check,TEST_SOURCE+"// token = '"+'x'*16+"'")
+            ask.assert_not_called()
+
+    def test_unsafe_lookalikes(self):
+        with patch.object(c,"ask") as ask:
+            for value in [TEST_SOURCE.replace("#[test]","// #[test]"),
+                          TEST_SOURCE.replace("rejects","mysteryvalue"),
+                          TEST_SOURCE.replace("rejects","rejects1"),
+                          TEST_JSON.replace("#[cfg(test)]",""),
+                          TEST_JSON.replace('"2"','"123"'),
+                          TEST_JSON.replace('"2"','"2a"'),
+                          TEST_JSON.replace('"2"', '2_1'),
+                          '"user_id":uid_other,', '"user_id":uid.to_string(),',
+                          'let owner = '+review.WEEK+';',
+                          review.FINGERPRINT.replace("encoded","user"),
+                          'let test = "'+"a"*42+'";']:
+                self.assertRaises(p.Blocked,self.check,value)
+            self.assertRaises(p.Blocked,p.scan,TEST_SOURCE,[])
+            self.assertRaises(p.Blocked,p.plan,{"extensions/plugins.py":""},{"extensions/plugins.py":""},
+                              {"extensions/plugins.py":TEST_SOURCE},[])
+            ask.assert_not_called()
+
+    def test_incomplete_or_unsafe_verdicts(self):
+        with patch.object(c,"ask") as ask:
+            for value in [None,True,[],{},{"case_1":"false_positive"},
+                          {"case_1":"false_positive","case_2":"uncertain"},
+                          {"case_1":"sensitive","case_2":"false_positive"},
+                          {"case_1":"false_positive","case_2":"false_positive","extra":"false_positive"}]:
+                ask.return_value=value
+                self.assertRaises(p.Blocked,self.check,TEST_SOURCE*2)
+            ask.side_effect=TimeoutError("private diagnostic")
+            with self.assertRaises(p.Blocked) as caught:
+                self.check(TEST_SOURCE)
+            self.assertIn("模型复核",str(caught.exception))
+            self.assertNotIn("private diagnostic",str(caught.exception))
+            self.assertNotIn("rejects",str(caught.exception))
+
+    def test_clean_source_needs_no_model(self):
+        with patch.object(c,"ask") as ask:
+            self.check("fn run() {}\n")
+            ask.assert_not_called()
 
 
 class Privacy(unittest.TestCase):
@@ -115,6 +204,43 @@ class Sync(unittest.TestCase):
         newer=self.repo.publish({"src/main.rs":(self.old["src/main.rs"],"independent change\n")})
         self.assertIn("未覆盖",c.publish_active())
         self.assertEqual(self.repo.fetch(),newer)
+
+    def prepare_review(self):
+        self.new["src/main.rs"]=TEST_SOURCE
+        (c.RELEASES/self.version/"src/main.rs").write_text(TEST_SOURCE)
+        self.state["publication"]["hash"]=c.digest(self.new)
+        c.save(c.STATE,self.state)
+
+    def test_review_retry_with_real_git(self):
+        self.prepare_review()
+        with patch.object(c,"ask",return_value={"case_1":"uncertain"}) as ask:
+            self.assertIn("模型复核",c.publish_active())
+            self.assertEqual(self.repo.fetch(),self.start)
+            self.assertFalse(c.read(c.STATE)["publication"]["done"])
+            ask.return_value={"case_1":"false_positive"}
+            self.assertIn("已同步",c.publish_active())
+            self.assertEqual(ask.call_count,2)
+        self.assertEqual(self.git("show",self.repo.fetch()+":src/main.rs"),TEST_SOURCE)
+        self.assertTrue(c.read(c.STATE)["publication"]["done"])
+
+    def test_recheck_after_model(self):
+        self.prepare_review()
+        def changed(*args,**kwargs):
+            (c.RELEASES/self.version/"src/main.rs").write_text("different")
+            return {"case_1":"false_positive"}
+        with patch.object(c,"ask",side_effect=changed):
+            self.assertIn("不一致",c.publish_active())
+        self.assertEqual(self.repo.fetch(),self.start)
+
+    def test_review_cannot_replace_new_release(self):
+        self.prepare_review()
+        def changed(*args,**kwargs):
+            c.save(c.STATE,dict(active="next",publication=None))
+            return {"case_1":"false_positive"}
+        with patch.object(c,"ask",side_effect=changed):
+            self.assertRaises(c.Failure,c.publish_active)
+        self.assertEqual(self.repo.fetch(),self.start)
+        self.assertEqual(c.read(c.STATE)["active"],"next")
 
     def test_tamper_and_privacy(self):
         self.new["src/main.rs"]="private-fixture\n"

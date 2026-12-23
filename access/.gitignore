@@ -1,0 +1,6 @@
+/private/
+/shared/
+/code/
+*.crt
+*.json
+*.new

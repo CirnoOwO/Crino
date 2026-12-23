@@ -911,7 +911,113 @@ pub(super) mod emoji {
     }
 }
 
-async fn exchange(bot: &RuntimeBot, owner: i64, request: Value) -> Result<(), ()> {
+// No login, binding, notification, reminder or account-management commands here.
+fn shared_kind(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "skd" | "skdstatus" | "skdhelp" | "森空岛" | "森空岛签到" | "森空岛状态"
+        | "森空岛记录" | "森空岛帮助" => Some("skland"),
+        "网易云签到" | "网易云状态" | "网易云帮助" | "网易云记录"
+        | "网易签到" | "网易状态" | "网易帮助" | "网易记录" => Some("netease"),
+        _ => {
+            let tail = cmd.strip_prefix("电费").or_else(|| cmd.strip_prefix("electricity"))?.trim();
+            match tail {
+                "" | "查询" | "余额" | "详情" | "刷新" | "历史" | "月报" | "本轮"
+                | "月报 本月" | "月报 上月" | "status" | "detail" | "refresh" => Some("power"),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn member(list: &Value, id: i64) -> bool {
+    let expected = id.to_string();
+    list.as_array().is_some_and(|values| values.iter().any(|v| v.as_str()==Some(&expected)))
+}
+
+fn permits(rule: &Value, live: &Value, actor: i64, owner: i64, group: Option<i64>, now: u64) -> bool {
+    if live["timestamp"].as_u64().is_none_or(|at| at > now || now-at > 180)
+        || !member(&live["friends"],actor) { return false; }
+    if let Some(gid) = group {
+        if !member(&rule["groups"],gid) || !member(&live["groups"],gid) { return false; }
+    }
+    actor == owner || member(&rule["friends"],actor)
+}
+
+fn allowed_plugin(event: &MsgEvent, owner: i64, kind: &str) -> bool {
+    let Some(socket) = std::env::var_os("CIRNO_DECISION_SOCKET") else { return false; };
+    let base = PathBuf::from(socket);
+    let read = |name: &str| -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(base.parent()?.join(name)).ok()?).ok()
+    };
+    let (Some(policy),Some(live)) = (read("acl/policy.json"),read("presence/ids.json")) else { return false; };
+    if policy["version"].as_u64()!=Some(1) || [&policy,&live].iter().any(|s|
+        s["bot"] != event.self_id.to_string() || s["owner"] != owner.to_string()) { return false; }
+    permits(&policy["plugins"][kind],&live,event.user_id,owner,event.group_id,now_unix_secs())
+}
+
+pub async fn shared_plugin(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent) -> bool {
+    let Some(&owner) = cfg.owner_qq.iter().next() else { return false; };
+    let raw = &event.original_json;
+    let sender = event.user_id;
+    if sender <= 0 || event.self_id <= 0 || raw["post_type"]!="message"
+        || json_i64(raw.get("user_id")) != Some(sender)
+        || json_i64(raw.pointer("/sender/user_id")) != Some(sender)
+        || json_i64(raw.get("self_id")) != Some(event.self_id)
+        || json_i64(raw.get("message_id")) != Some(i64::from(event.message_id))
+        || !raw["anonymous"].is_null() { return false; }
+    let mut at = false;
+    let mut body = String::new();
+    for part in event.message.iter() {
+        match part.kind.as_str() {
+            "text" => body.push_str(part.data["text"].as_str().unwrap_or_default()),
+            "at" if event.is_group() && !at && json_i64(part.data.get("qq"))==Some(event.self_id) => at=true,
+            _ => return false,
+        }
+    }
+    let mut text = body.trim().to_owned();
+    if let Some(gid) = event.group_id {
+        if gid<=0 || !event.is_group() || raw["message_type"]!="group" || event.sub_type!="normal"
+            || json_i64(raw.get("group_id"))!=Some(gid) { return false; }
+        if !at && !text.starts_with("/9") && !text.starts_with(['@','＠']) { return false; }
+        let Some(policy) = mention_policy() else { return false; };
+        let setup = policy["group"].as_i64()==Some(gid);
+        if setup && sender!=owner { return false; }
+        if !at && !text.starts_with("/9") {
+            let Some(rest) = text_mention(&policy,setup,&text) else { return false; };
+            text=rest;
+        }
+    } else if event.is_group() || event.sub_type!="friend" || raw["message_type"]!="private"
+        || !raw["group_id"].is_null() { return false; }
+    let Some(cmd) = route(&text) else { return false; };
+    let Some(kind) = shared_kind(cmd) else { return true; };
+    if !allowed_plugin(event,owner,kind) { return true; }
+    let request = serde_json::json!({"owner":owner.to_string(),"id":event.message_id,"command":cmd});
+    // The backend operates on the owner's existing binding. Never send a result
+    // (including transport failures) back through the originating group event.
+    let result = tokio::time::timeout(Duration::from_secs(170),exchange(bot,sender,request)).await;
+    if !matches!(result,Ok(Ok(()))) {
+        eprintln!("[plugins] private delivery unconfirmed");
+    }
+    true
+}
+
+#[test]
+fn plugin_scope() {
+    let rule=serde_json::json!({"friends":["2"],"groups":["4"]});
+    let live=serde_json::json!({"friends":["1","2","3"],"groups":["4","5"],"timestamp":10});
+    assert!(permits(&rule,&live,2,1,None,11));
+    assert!(permits(&rule,&live,2,1,Some(4),11));
+    assert!(permits(&rule,&live,1,1,Some(4),11));
+    assert!(!permits(&rule,&live,1,1,Some(5),11));
+    assert!(!permits(&rule,&live,3,1,Some(4),11));
+    assert!(!permits(&rule,&live,2,1,Some(5),11));
+    assert!(!permits(&rule,&live,2,1,Some(4),191));
+    for cmd in ["skdlogout","skdlogin","网易登录","网易云通知 开","电费 绑定","电费 提醒","电费 详情 extra"] {
+        assert_eq!(shared_kind(cmd),None);
+    }
+}
+
+async fn exchange(bot: &RuntimeBot, uid: i64, request: Value) -> Result<(), ()> {
     let path = std::env::var_os("CIRNO_PLUGIN_SOCKET").ok_or(())?;
     let mut stream = UnixStream::connect(path).await.map_err(|_| ())?;
     let bytes = serde_json::to_vec(&request).map_err(|_| ())?;
@@ -931,7 +1037,7 @@ async fn exchange(bot: &RuntimeBot, owner: i64, request: Value) -> Result<(), ()
         } else {
             return Err(());
         };
-        let data = serde_json::json!({"user_id": owner, "message":[segment]});
+        let data = serde_json::json!({"user_id": uid, "message":[segment]});
         let result = tokio::time::timeout(Duration::from_secs(15),
             bot.send_api_return("send_private_msg",data)).await;
         if !matches!(result, Ok(Ok(resp)) if resp.retcode == 0) {

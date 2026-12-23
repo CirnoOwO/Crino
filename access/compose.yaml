@@ -1,0 +1,32 @@
+x-base: &base
+  image: local/cirno:0.4-maint
+  user: "1000:1000"
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 96
+  cpus: 1
+  mem_limit: 256m
+  entrypoint: ["python3", "-B", "-u"]
+  tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+
+services:
+  directory:
+    <<: *base
+    network_mode: container:snowluma
+    command: ["/app-access/directory.py"]
+    volumes:
+      - ./code:/app-access:ro
+      - ../private/kovi.conf.toml:/kovi.toml:ro
+      - ../maintenance/route/presence:/presence
+      - ./shared:/shared
+  web:
+    <<: *base
+    network_mode: host
+    command: ["/app-access/web.py"]
+    volumes:
+      - ./code:/app-access:ro
+      - ./private:/private:ro
+      - ./shared:/shared:ro
+      - ../maintenance/route/acl:/rules

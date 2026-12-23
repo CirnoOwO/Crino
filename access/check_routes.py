@@ -1,0 +1,151 @@
+"""Run only in the candidate image with --network none. Both peers are fake."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+
+import websockets
+
+OWNER, BOT, FRIEND, GROUP, SETUP = 11, 22, 33, 44, 55
+
+
+async def run():
+    peers, calls, sends = set(), [], []
+
+    async def onebot(ws):
+        peers.add(ws)
+        try:
+            async for line in ws:
+                obj=json.loads(line)
+                action=obj["action"]
+                data={}
+                if action=="get_login_info":
+                    data=dict(user_id=BOT,nickname="Cirno")
+                elif action.startswith("send"):
+                    sends.append((action,obj["params"]))
+                    data=dict(message_id=1)
+                await ws.send(json.dumps(dict(status="ok",retcode=0,echo=obj["echo"],data=data)))
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        finally:
+            peers.discard(ws)
+
+    async def plugin(reader,writer):
+        try:
+            req=json.loads(await reader.readline())
+            if req.get("poll"):
+                await asyncio.sleep(30)
+                return
+            calls.append(req)
+            result=json.dumps([dict(text="fixture")]).encode()
+            writer.write(len(result).to_bytes(4,"big")+result)
+            await writer.drain()
+            await reader.readexactly(1)
+        finally:
+            writer.close()
+
+    mid=0
+    async def check(text,allowed,actor=FRIEND,gid=GROUP,at=False,sub=None,mismatch=False):
+        nonlocal mid
+        mid+=1
+        n=len(calls)
+        assert len(sends)==n
+        msg=[dict(type="text",data=dict(text=text))]
+        if at:
+            msg.insert(0,dict(type="at",data=dict(qq=str(BOT))))
+        event=dict(time=int(time.time()),self_id=BOT,post_type="message",message_id=mid,
+                   message_type="group" if gid else "private",sub_type=sub or ("normal" if gid else "friend"),
+                   font=0,user_id=actor,raw_message=text,message=msg,
+                   sender=dict(user_id=actor+int(mismatch),nickname="Test"))
+        if gid:
+            event["group_id"]=gid
+        for ws in list(peers):
+            await ws.send(json.dumps(event))
+        for _ in range(80 if allowed else 8):
+            await asyncio.sleep(.05)
+            if len(sends)>n:
+                break
+        assert len(calls)==len(sends)==n+int(allowed), (mid,text,len(calls),len(sends),n)
+        if allowed:
+            assert calls[-1]["owner"]==str(OWNER) and calls[-1]["id"]==mid
+            action,args=sends[-1]
+            assert action=="send_private_msg" and args["user_id"]==actor and "group_id" not in args
+            assert args["message"][0]["data"]["text"]=="fixture"
+
+    with tempfile.TemporaryDirectory() as td:
+        os.chdir(td)
+        for sub in ("workspace","empty","state","acl","presence"):
+            Path(sub).mkdir()
+        config=Path("/app/cirno.template.toml").read_text().replace("/app/data",td).replace("/app/persona/","/app/")
+        Path("cirno.toml").write_text(re.sub(r"owner_qq = .*",f"owner_qq = [{OWNER}]",config))
+        Path("kovi.plugin.toml").write_bytes(Path("/app/kovi.plugin.toml").read_bytes())
+        Path("kovi.conf.toml").write_text(f"""[config]
+main_admin={OWNER}
+admins=[]
+debug=false
+[server]
+host="127.0.0.1"
+port=31337
+path="/"
+all_in_one=true
+secure=false
+access_token="dummy"
+""")
+        os.environ["CIRNO_DECISION_SOCKET"]=td+"/decision.sock"
+        os.environ["CIRNO_PLUGIN_SOCKET"]=td+"/plugin.sock"
+        Path("mentions.json").write_text(json.dumps(dict(group=SETUP,public_mentions=True,aliases=["琪露诺"])))
+        ids=dict(bot=str(BOT),owner=str(OWNER))
+        live=dict(ids,friends=[str(OWNER),str(FRIEND),"66"],groups=[str(GROUP),str(SETUP),"77"],timestamp=int(time.time()))
+        grant=dict(friends=[str(FRIEND)],groups=[str(GROUP),str(SETUP)])
+        rules=dict(ids,version=1,plugins=dict(skland=grant,netease=dict(grant,groups=[]),power=grant))
+        policy=Path("acl/policy.json")
+        roster=Path("presence/ids.json")
+        roster.write_text(json.dumps(live))
+        async with await asyncio.start_unix_server(plugin,td+"/plugin.sock"), websockets.serve(onebot,"127.0.0.1",31337):
+            proc=await asyncio.create_subprocess_exec("cirno")
+            try:
+                for _ in range(60):
+                    if len(peers)>=2:
+                        break
+                    await asyncio.sleep(.1)
+                assert peers
+                await asyncio.sleep(.6)
+                await check("/9 skd",False)
+                policy.write_text(json.dumps(rules))
+                await check("/9 skd",True)
+                await check("/9 电费",True,at=True)
+                await check("@琪露诺 /9 电费",True)
+                await check("/9 skd",True,actor=OWNER)
+                await check("/9 网易云签到",True,gid=None)
+                await check("/9 网易云签到",False)
+                await check("/9 skd",False,gid=77)
+                await check("/9 skd",False,actor=OWNER,gid=77)
+                await check("/9 skd",False,actor=66)
+                await check("/9 skd",False,gid=SETUP)
+                await check("/9 skd",False,sub="group",gid=None)
+                await check("/9 skd",False,mismatch=True)
+                await check("/9 电费 绑定",False)
+                await check("/9 skdlogout",False,gid=None)
+                await check("电费",False)
+                roster.write_text(json.dumps(dict(live,timestamp=1)))
+                await check("/9 电费",False)
+                roster.write_text(json.dumps(live))
+                rules["plugins"]["skland"]={}
+                policy.write_text(json.dumps(rules))
+                await check("/9 skd",False)
+                await check("/9 电费",True)
+                await check("/9 skdstatus",True,gid=None,actor=OWNER)
+                await asyncio.sleep(.3)
+                assert len(sends)==len(calls)==7
+                print("PASS",mid,"routing cases")
+            finally:
+                if proc.returncode is None:
+                    proc.terminate()
+                await proc.wait()
+
+
+if __name__=="__main__":
+    asyncio.run(run())

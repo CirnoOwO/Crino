@@ -4448,6 +4448,15 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     let is_group = event.is_group();
     let owner = ctx.cfg.is_owner(event.user_id);
     let guest_chat = ctx.cfg.owner_private_only && !owner;
+    // Plugin permissions are independent of chat. This path can only call a
+    // closed list of operations and always replies to the authenticated sender.
+    #[cfg(unix)]
+    if ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1
+        && (is_group || !owner) && !ctx.cfg.is_ignored_user(event.user_id)
+        && extensions::shared_plugin(&ctx.cfg, &bot, &event).await
+    {
+        return;
+    }
     if ctx.cfg.owner_private_only {
         let kind = event.original_json.get("message_type").and_then(Value::as_str);
         let valid = if is_group {

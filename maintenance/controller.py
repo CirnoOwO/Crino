@@ -21,7 +21,8 @@ RELEASES = ROOT / "releases"
 HERE = Path(__file__).resolve().parent
 STATE = ROOT / "state.json"
 JOURNAL = ROOT / "rollback.json"
-COMPOSE = APP / "compose.yaml"
+# Resolve the operator's link before atomic writes, including journal recovery.
+COMPOSE = (APP / "compose.yaml").resolve()
 BASE = "local/cirno:0.4-maint"
 DOCKER = ["sudo", "-n", "docker"]
 SAFE = ["--user", "1000:1000", "--read-only", "--cap-drop", "ALL",
@@ -249,12 +250,24 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def compose_env():
+    env = COMPOSE.with_name(".env")
+    if env.is_file():
+        return env
+    require(COMPOSE.parent == APP, "面板项目缺少 .env，请检查部署配置")
+    return None
+
+
 def run(*args, timeout=90, stdin="", log=None, follow=None):
     # Never interpret user or model output as a process argument or shell script.
+    cwd = APP
     if args and args[0] == "compose":
-        args = ("compose", "-f", COMPOSE, *args[1:])
+        cwd = COMPOSE.parent
+        env = compose_env()
+        options = ("--env-file", env) if env else ()
+        args = ("compose", "--project-directory", cwd, *options, "-f", COMPOSE, *args[1:])
     argv = [*DOCKER, *map(str, args)]
-    options = dict(cwd=APP, input=stdin, text=True, errors="replace", timeout=timeout)
+    options = dict(cwd=cwd, input=stdin, text=True, errors="replace", timeout=timeout)
     if follow and feed.sink is not None:
         result = feed.capture(argv, follow, **options)
     else:
@@ -301,7 +314,8 @@ def production():
     kovi = tomllib.loads((APP / "private/kovi.conf.toml").read_text())
     owner = kovi["config"]["main_admin"]
     require(cfg["owner_qq"] == [owner] and cfg["owner_private_only"] and owner > 0, "管理员配置不一致")
-    return digest({"compose": COMPOSE.read_text(), "environment": (APP/".env").read_text() if (APP/".env").exists() else "", "config": json.dumps(cfg, default=str),
+    env = compose_env()
+    return digest({"compose": COMPOSE.read_text(), "environment": env.read_text() if env else "", "config": json.dumps(cfg, default=str),
                    "kovi": json.dumps(kovi, default=str),
                    "bot": inspect("cirno", "{{.Image}}"), "plugins": inspect("cirno-plugins", "{{.Image}}")})
 
@@ -661,7 +675,8 @@ def render(compose, pending):
         start = headers[0].end()
         boundary = re.search(r"^ {0,3}\S", compose[start:], re.M)
         end = start + boundary.start() if boundary else len(compose)
-        block, count = re.subn(pattern, lambda _: replacement, compose[start:end], flags=re.M)
+        replace = replacement if callable(replacement) else lambda _: replacement
+        block, count = re.subn(pattern, replace, compose[start:end], flags=re.M)
         require(count == 1, "Compose 服务字段异常")
         compose = compose[:start] + block + compose[end:]
 
@@ -671,8 +686,11 @@ def render(compose, pending):
     if pending["plugin"]:
         require(re.fullmatch(r"[a-f0-9]+", pending["id"]), "插件版本异常")
         for before, after, mount in [("runtime","extensions","runtime"), ("code","plugins","plugins")]:
-            pattern = rf"\./(?:addons/{before}|maintenance/releases/[a-f0-9]+/{after}):/{mount}:ro"
-            patch("plugins", pattern, "./maintenance/releases/" + pending["id"] + f"/{after}:/{mount}:ro")
+            # The panel lives outside APP. Only accept our own two read-only mounts.
+            pattern = (rf"^(      - (?:\.|{re.escape(str(APP))})/)"
+                       rf"(?:addons/{before}|maintenance/releases/[a-f0-9]+/{after}):/{mount}:ro$")
+            target = f"maintenance/releases/{pending['id']}/{after}:/{mount}:ro"
+            patch("plugins", pattern, lambda m: m[1] + target)
     return compose
 
 
@@ -734,6 +752,114 @@ def publish_active():
     return ticket["message"]
 
 
+# Only committed robot images enter this ledger. Build time is not deployment order.
+def managed_image(pair):
+    return (isinstance(pair, list) and len(pair) == 2 and
+            all(isinstance(s, str) for s in pair) and
+            bool(re.fullmatch(r"local/cirno:maint-[0-9a-f]{12}", pair[0])) and
+            bool(re.fullmatch(r"sha256:[0-9a-f]{64}", pair[1])))
+
+
+def live_image():
+    return run("inspect", "-f", "{{.Config.Image}} {{.Image}}", "cirno", timeout=5).split()
+
+
+def rotate_images(history, current, previous):
+    stable, retired = history["stable"], history["retired"]
+    if (not isinstance(stable, list) or not isinstance(retired, list) or len(stable) > 3 or
+            not all(managed_image(p) for p in stable + retired + [current])):
+        raise ValueError("invalid image history")
+    order = []
+    for pair in [current, previous, *stable]:
+        if managed_image(pair) and not any(pair[0] == x[0] or pair[1] == x[1] for x in order):
+            order.append(pair)
+    queue = []
+    for pair in order[3:] + retired:
+        if not any(pair[0] == x[0] or pair[1] == x[1] for x in order[:3] + queue):
+            queue.append(pair)
+    return dict(stable=order[:3], retired=queue)
+
+
+def cleanup_images(history, version, *, dry_run=False):
+    """Only retire recorded, superseded releases. Never scan by tag age or prune globally."""
+    stable = history["stable"]
+    if len(stable) != 3 or not history["retired"]:
+        return []
+    if not all(managed_image(p) for p in stable + history["retired"]):
+        raise ValueError("invalid image identity")
+
+    def ready():
+        state = read(STATE)
+        return (not JOURNAL.exists() and not state.get("pending") and
+                state["active"] == version and live_image() == stable[0])
+
+    if not ready():
+        return []
+    inventory = dict(line.split() for line in run(
+        "image", "ls", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}",
+        "local/cirno", timeout=6).splitlines())
+    if any(inventory.get(tag) != ident for tag, ident in stable):
+        return []
+    manifest = COMPOSE.read_bytes()
+    configured = set(run("compose", "config", "--images", timeout=8).splitlines())
+    if stable[0][0] not in configured:
+        return []
+    ids = run("ps", "-aq", "--no-trunc", timeout=5).split()
+    if not ids:
+        return []
+    used = set(run("inspect", "--type", "container", "-f", "{{.Image}}", *ids, timeout=8).split())
+    removed = []
+    # Limit the impact of Docker errors or a large backlog on the maintenance worker.
+    deadline = time.monotonic() + 15
+    for pair in history["retired"][:32]:
+        tag, ident = pair
+        if time.monotonic() >= deadline:
+            break
+        if inventory.get(tag) != ident:
+            if not dry_run:
+                history["retired"].remove(pair)  # absent or retagged, never chase a replacement
+            continue
+        if (ident in used or any(tag == t or ident == i for t, i in stable) or
+                any(ref == ident or ref.endswith("@" + ident) or
+                    ref.split("@")[0].removeprefix("docker.io/") == tag for ref in configured)):
+            continue
+        try:
+            names = json.loads(run("image", "inspect", "-f", "{{json .RepoTags}}", ident, timeout=5))
+            if names != [tag]:
+                continue
+            if COMPOSE.read_bytes() != manifest or not ready():
+                break
+            if not dry_run:
+                # The immutable ID and absence of --force protect concurrent retags and container use.
+                run("image", "rm", "--no-prune", ident, timeout=6)
+                history["retired"].remove(pair)
+            removed.append(tag)
+        except (Failure, subprocess.TimeoutExpired):
+            print("Cirno image cleanup deferred", tag, flush=True)
+    return removed
+
+
+def retain_images(pending, previous):
+    """Best effort after journal commit. Publication and rollback do not depend on cleanup."""
+    current = [pending["image"], pending["image_id"]]
+    if not managed_image(current):
+        return
+    state = read(STATE)
+    if JOURNAL.exists() or state.get("pending") or state["active"] != pending["id"]:
+        return
+    path = STATE.with_name("image-history.json")
+    history = read(path) if path.exists() else dict(stable=[], retired=[])
+    history = rotate_images(history, current, previous)
+    save(path, history)  # Persist rollback choices before attempting any deletion.
+    if not history["retired"]:
+        return
+    count = len(history["retired"])
+    removed = cleanup_images(history, pending["id"])
+    if len(history["retired"]) != count:
+        save(path, history)
+    print("Cirno image retention", "removed", len(removed), "deferred", len(history["retired"]), flush=True)
+
+
 def deploy(state):
     pending = state["pending"]
     require(pending["expires"] >= time.time(), "确认码已过期")
@@ -746,6 +872,13 @@ def deploy(state):
     require(checked("候选镜像检查", run, "image","inspect","-f","{{.Id}}",pending["image"]) == pending["image_id"], "镜像已改变")
     health()
     previous = COMPOSE.read_text()
+    old_image = None
+    if pending["rust"] and managed_image([pending["image"], pending["image_id"]]):
+        try:
+            old_image = live_image()
+        except Exception as exc:
+            print("Cirno previous image unavailable", type(exc).__name__, flush=True)
+    require(production() == pending["production"], "健康检查期间线上配置或镜像已改变，需重测")
     new = render(previous, pending)
     services = (["plugins"] if pending["plugin"] else []) + (["cirno"] if pending["rust"] else [])
     save(JOURNAL, dict(compose=previous, services=services, active=state["active"], seen=state["seen"], publication=state.get("publication")))
@@ -767,6 +900,10 @@ def deploy(state):
         recover()
         return
     # Journal removal commits the deployment. No publication path before this point.
+    try:
+        retain_images(pending, old_image)
+    except Exception as exc:
+        print("Cirno image cleanup skipped", type(exc).__name__, flush=True)
     publish_active()
 
 

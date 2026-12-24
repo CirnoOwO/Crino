@@ -30,7 +30,12 @@ services:
             observations.append(current)
             if len(observations)>1 and current!=c.BASE:
                 raise c.Failure("injected health failure")
-        with patch.multiple(c,APP=root,COMPOSE=root/"compose.yaml",
+        panel = root / "panel"
+        panel.mkdir()
+        (panel / ".env").write_text("DRILL=1\n")
+        link = root / "compose.yaml"
+        link.symlink_to(panel / "compose.yaml")
+        with patch.multiple(c,APP=root,COMPOSE=link.resolve(),
                             STATE=root/"state.json", JOURNAL=root/"rollback.json",RELEASES=root,
                             production=lambda:"test",health=check):
             c.atomic(c.COMPOSE,doc)
@@ -44,7 +49,7 @@ services:
                     c.deploy(dict(active="initial",seen=[],pending=pending))
                 assert candidate in observations and observations[-1]==c.BASE
                 assert "已自动回滚" in c.read(c.STATE)["status"] and not c.JOURNAL.exists()
-                assert c.COMPOSE.read_text()==doc
+                assert link.is_symlink() and link.read_text()==doc and c.COMPOSE.read_text()==doc
                 print("PASS candidate started, injected health failure, restored previous image and canonical config")
             finally:
                 c.run("compose","down")

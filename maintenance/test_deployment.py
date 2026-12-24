@@ -40,6 +40,20 @@ class Diagnostics(unittest.TestCase):
             with self.assertRaisesRegex(c.DeployStep, "双连接检查超时"):
                 c.health()
 
+    def test_panel_edit_during_health_check_aborts_without_rollback(self):
+        c.COMPOSE.write_text("before")
+        pending = dict(id="abc", expires=time.time()+60, production="before",
+                       hash=c.digest({}), image="test", image_id="id", rust=True, plugin=False)
+        with patch.object(c, "production", side_effect=c.COMPOSE.read_text), \
+                patch.object(c, "snapshot", return_value={}), patch.object(c, "run", return_value="id"), \
+                patch.object(c, "health", side_effect=lambda: c.COMPOSE.write_text("panel edit")), \
+                patch.object(c, "switch") as switch:
+            with self.assertRaisesRegex(c.Failure, "需重测"):
+                c.deploy(dict(pending=pending))
+            switch.assert_not_called()
+            self.assertFalse(c.JOURNAL.exists())
+            self.assertEqual(c.COMPOSE.read_text(), "panel edit")
+
     def test_retry_preserves_final_diagnostic(self):
         with patch.object(c, "run"), patch.object(c.time, "sleep"), \
              patch.object(c, "health", side_effect=[c.DeployStep("first")]*7+[c.DeployStep("last")]):

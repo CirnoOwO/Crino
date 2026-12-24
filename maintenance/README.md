@@ -117,16 +117,26 @@
 
 ## 服务器维护
 
+### 自动保留回滚镜像
+
+机器人部署成功且回滚记录已解除后，控制器将当前镜像及最近两个不同的稳定镜像写入 `maintenance/image-history.json` 的 `stable` 列表，按成功部署顺序从新到旧排列。只更新插件时复用当前镜像，人设更新不轮换镜像。候选构建、取消和失败回滚均不会挤占名额。
+
+只有移出保留列表且完整 ID 与标签仍然匹配的旧版本才进入 `retired` 队列。删除前会核对所有容器、项目配置和运行版本。缺少回滚镜像、有待确认任务、正在恢复或记录异常时跳过清理。仍在使用的旧镜像或删除失败的记录会留待后续成功部署重试。日志中可搜索 `Cirno image`。首次安装未提供历史记录时，从当前和上一版开始积累，不按构建时间猜测。
+
+清理不影响其他项目、未登记的测试镜像、更新工具链、演练镜像、源码和数据卷。手工恢复时要同时核对旧版本对应的插件目录和配置。
+
+### 安装与检查
+
 在部署账户的 `~/cirno/maintenance` 下，`trusted` 存放控制器、监听器及固定测试脚本，`releases` 保存各次源码，`state.json` 记录当前版本和待确认差异。该目录包含私有数据，不能提交到 Git。定期检查磁盘余量和旧候选镜像。在线版的后续维护以当前 release 为准，本地源码不会自动同步。
 
 Linux 环境需要 Python 3.11、systemd、Docker Compose、既有 Codex 登录、离线 Rust 缓存与插件运行镜像。服务模板中的 `@USER@`、`@HOME@` 应替换成实际部署账户及主目录。首次启用应先准备与线上版本一致的源码和插件目录，复制可信脚本及 `deploy/smoke.py`、`deploy/Extensions.Dockerfile`、`extensions/test_plugins.py` 到 trusted，调用 controller.initialize() 一次。禁止在有未完成部署时重新初始化。
 
 ```sh
 cd ~/cirno/maintenance/trusted
-python3 -B -m unittest -v test_dialogue test_maintenance test_publisher test_persona test_redaction test_progress test_deployment test_stack
+python3 -B -m unittest -v test_dialogue test_maintenance test_publisher test_persona test_redaction test_progress test_deployment test_stack test_image_retention
 systemctl status cirno-maint.service
 sudo docker exec cirno python3 /app/probe.py
 sudo docker exec cirno-plugins python3 /runtime/health.py
 ```
 
-空闲时可在部署根目录用 `sudo docker compose stop maint-listener` 停止接收维护消息。主程序仍保留指令拦截。恢复使用 `sudo docker compose up -d maint-listener`。维护期间不要同时手动更换主程序或插件版本。
+使用 DPanel 时，先按[单项目运维说明](../deploy/STACK.md)进入清单实际所在的目录。空闲时可用 `sudo docker compose stop maint-listener` 停止接收维护消息。主程序仍保留指令拦截。恢复使用 `sudo docker compose up -d maint-listener`。维护期间不要同时手动更换主程序或插件版本。

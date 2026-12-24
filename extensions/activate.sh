@@ -3,10 +3,13 @@
 set -eu
 cd "$HOME/cirno"
 dock() { sudo -n docker "$@"; }
-dock compose -f compose.yaml config -q
+manifest=$(readlink -f "$PWD/compose.yaml")
+project=$(dirname "$manifest")
+compose() { dock compose --project-directory "$project" --env-file "$project/.env" -f "$manifest" "$@"; }
+compose config -q
 case "${1:-}" in
-    activate) dock compose -f compose.yaml up -d --no-deps --force-recreate --wait plugins ;;
-    stop) dock compose -f compose.yaml stop plugins; exit 0 ;;
+    activate) compose up -d --no-deps --force-recreate --wait plugins ;;
+    stop) compose stop plugins; exit 0 ;;
     *) echo 'Usage: plugins.sh activate|stop' >&2; exit 2 ;;
 esac
 dock exec cirno-plugins python3 /runtime/health.py
@@ -22,4 +25,4 @@ assert "森空岛" in json.loads(f.read(n))[0]["text"]
 s.sendall(b"1")
 print("Cirno plugin socket verified")'
 test "$(dock inspect -f '{{.RestartCount}}' cirno)" = 0
-dock compose ps
+compose ps

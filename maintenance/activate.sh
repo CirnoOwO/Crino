@@ -4,6 +4,9 @@ set -eu
 umask 077
 cd "$HOME/cirno"
 dock() { sudo -n docker "$@"; }
+manifest=$(readlink -f "$PWD/compose.yaml")
+project=$(dirname "$manifest")
+compose() { dock compose --project-directory "$project" --env-file "$project/.env" -f "$manifest" "$@"; }
 unit=cirno-maint.service
 src=maintenance/trusted
 test "$(id -u)" = 1000
@@ -29,7 +32,7 @@ PY
 )
 backup=$(mktemp -d "$HOME/cirno/backup-maint-XXXXXXXX")
 echo "Backup $(basename "$backup")"
-cp -p compose.yaml "$backup/"
+cp -p "$manifest" "$backup/"
 sed -e "s|@USER@|$(id -un)|g" -e "s|@HOME@|$HOME|g" "$src/$unit" > "$backup/$unit"
 systemd-analyze verify "$backup/$unit" 2>&1 | grep -F "$unit:" && exit 1
 started=0
@@ -39,9 +42,9 @@ undo() {
     if dock inspect cirno-maint-listener >/dev/null 2>&1; then
         dock rm -f cirno-maint-listener >/dev/null
     fi
-    cp -p "$backup/compose.yaml" .
+    cp -p "$backup/compose.yaml" "$manifest"
     if test "$started" = 1; then
-        dock compose up -d --no-deps --force-recreate cirno
+        compose up -d --no-deps --force-recreate cirno
         sleep 6
     fi
     dock exec cirno python3 /app/health.py
@@ -51,14 +54,12 @@ undo() {
 }
 trap undo EXIT
 trap 'exit 1' HUP INT TERM
-for f in compose.yaml; do
-    grep -q 'image: local/cirno:0.3-mentions$' "$f"
-    sed -i 's|image: local/cirno:0.3-mentions$|image: local/cirno:0.4-maint|' "$f"
-done
-dock compose config -q
-dock compose run -T --rm --no-deps cirno --check </dev/null
+grep -q 'image: local/cirno:0.3-mentions$' "$manifest"
+sed -i 's|image: local/cirno:0.3-mentions$|image: local/cirno:0.4-maint|' "$manifest"
+compose config -q
+compose run -T --rm --no-deps cirno --check </dev/null
 started=1
-dock compose up -d --no-deps --force-recreate cirno
+compose up -d --no-deps --force-recreate cirno
 sleep 6
 dock exec cirno python3 /app/health.py
 dock exec cirno python3 /app/probe.py
@@ -68,7 +69,7 @@ test "$(dock inspect -f '{{.Config.Image}}' cirno)" = local/cirno:0.4-maint
 sudo -n install -o root -g root -m 644 "$backup/$unit" "/etc/systemd/system/$unit"
 sudo -n systemctl daemon-reload
 sudo -n systemctl enable --now "$unit"
-dock compose up -d --no-deps maint-listener
+compose up -d --no-deps maint-listener
 for i in 1 2 3 4 5 6 7 8; do
     sleep 2
     if sudo -n journalctl -u "$unit" -b -n 4 --no-pager | grep -q 'private maintenance online'; then

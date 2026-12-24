@@ -99,12 +99,17 @@ impl CodexAppServerRunner {
             endpoint.timeout_secs,
             endpoint.idle_timeout_secs,
         );
+        // Drawing is a separate, authenticated QQ action. Chat must not invoke it implicitly.
+        let mut args = endpoint.args.clone();
+        if cfg.owner_private_only {
+            args.extend(["-c".into(), "features.image_generation=false".into()]);
+        }
         let mut rpc = StdioRpcProcess::spawn(
             cfg,
             input.request(),
             opts.cwd,
             &endpoint.bin,
-            &endpoint.args,
+            &args,
             "codex app-server",
         )?;
 

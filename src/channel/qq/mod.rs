@@ -6065,6 +6065,12 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             _ => return,
         }
     }
+    #[cfg(unix)]
+    if (!is_group || incoming.is_at_bot)
+        && extensions::drawing::handle(&ctx.cfg, &bot, &event, incoming.text.trim(), &mut cancel_rx).await
+    {
+        return;
+    }
     if is_group {
         if let Some(gid) = event.group_id {
             if let Some(limit) = ctx.cfg.group_context_limit(gid) {

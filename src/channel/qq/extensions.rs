@@ -1011,6 +1011,160 @@ pub(super) mod drawing {
     }
 }
 
+/// Image inputs for the container deployment, which has OneBot but no external qqcli.
+pub(super) mod vision {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
+
+    const LIMIT: usize = 8 * 1024 * 1024;
+
+    fn scoped(data: &Value, id: i32, group: Option<i64>, peer: i64, me: i64) -> bool {
+        if json_i64(data.get("message_id")) != Some(i64::from(id)) { return false; }
+        if let Some(gid) = group {
+            return gid > 0 && data["message_type"] == "group"
+                && json_i64(data.get("group_id")) == Some(gid);
+        }
+        let from = json_i64(data.pointer("/sender/user_id")).or_else(|| json_i64(data.get("user_id")));
+        data["message_type"] == "private" && data["group_id"].is_null()
+            && (from == Some(peer) || (from == Some(me) && json_i64(data.get("target_id")) == Some(peer)))
+    }
+
+    fn allowed_source(host: &str, path: &str) -> bool {
+        match host {
+            "multimedia.nt.qq.com.cn" | "multimedia.nt.qq.com" => path == "/download",
+            "gchat.qpic.cn" | "c2cpicdw.qpic.cn" | "p.qpic.cn" => true,
+            "gxh.vip.qq.com" => path.starts_with("/club/item/parcel/item/"),
+            _ => false,
+        }
+    }
+
+    fn cdn(raw: &str) -> Option<reqwest::Url> {
+        if raw.len() > 8192 { return None; }
+        let mut url = reqwest::Url::parse(raw).ok()?;
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty()
+            || url.password().is_some() || url.port().is_some() { return None; }
+        if !allowed_source(url.host_str()?, url.path()) { return None; }
+        url.set_scheme("https").ok()?;
+        Some(url)
+    }
+
+    async fn download(url: reqwest::Url) -> Option<Vec<u8>> {
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5)).build().ok()?;
+        let mut res = client.get(url).send().await.ok()?;
+        if !res.status().is_success() || res.content_length().is_some_and(|n| n > LIMIT as u64) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = res.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > LIMIT { return None; }
+            bytes.extend_from_slice(&chunk);
+        }
+        has_valid_image_magic(&bytes).then_some(bytes)
+    }
+
+    async fn bytes(data: &Value) -> Option<Vec<u8>> {
+        if let Some(raw) = data["base64"].as_str().or_else(|| data["file"].as_str()?.strip_prefix("base64://")) {
+            let raw = raw.strip_prefix("base64://").unwrap_or(raw);
+            if raw.len() > LIMIT.div_ceil(3) * 4 { return None; }
+            let b = STANDARD.decode(raw).ok()?;
+            return (b.len() <= LIMIT && has_valid_image_magic(&b)).then_some(b);
+        }
+        let url = ["url", "file"].iter().find_map(|key| cdn(data[*key].as_str()?))?;
+        download(url).await
+    }
+
+    async fn resolve(bot: &RuntimeBot, data: &Value) -> Option<Vec<u8>> {
+        if data["type"] == "flash" { return None; }
+        if let Some(b) = bytes(data).await { return Some(b); }
+        // Refresh expired QQ links through OneBot. Never open paths supplied by a message.
+        let id = data["file_id"].as_str().or_else(|| data["file"].as_str())?;
+        if id.is_empty() || id.len() > 512 || id.contains("..")
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-{}=".contains(&b)) { return None; }
+        let reply = tokio::time::timeout(Duration::from_secs(3),
+            bot.send_api_return("get_image", json!({"file":id,"file_id":id,"base64":true}))).await.ok()?.ok()?;
+        if reply.retcode != 0 { return None; }
+        bytes(&reply.data).await
+    }
+
+    async fn preview(raw: &[u8]) -> Option<(Vec<u8>, DownloadedMediaKind)> {
+        let path = std::env::var_os("CIRNO_PLUGIN_SOCKET")?;
+        let mut stream = UnixStream::connect(path).await.ok()?;
+        stream.write_all(b"image-preview-v1\n").await.ok()?;
+        stream.write_u32(raw.len() as u32).await.ok()?;
+        stream.write_all(raw).await.ok()?;
+        let total = stream.read_u32().await.ok()? as usize;
+        let sampled = stream.read_u32().await.ok()? as usize;
+        let size = stream.read_u32().await.ok()? as usize;
+        if !(1..=LIMIT).contains(&size) || !(1..=9).contains(&sampled) || sampled > total { return None; }
+        let mut jpeg = vec![0; size];
+        stream.read_exact(&mut jpeg).await.ok()?;
+        if !jpeg.starts_with(&[0xff, 0xd8, 0xff]) { return None; }
+        let kind = if total > 1 { DownloadedMediaKind::AnimatedImage { sampled, total } }
+                   else { DownloadedMediaKind::Image };
+        Some((jpeg, kind))
+    }
+
+    pub(in super::super) async fn collect(
+        bot: &RuntimeBot, event: &MsgEvent, id: i32, quote: Option<&QuotedMessage>,
+        dir: &Path, count: usize, deadline: tokio::time::Instant, cancel: &mut watch::Receiver<bool>,
+    ) -> Vec<DownloadedMedia> {
+        let mut result = Vec::new();
+        let work = async {
+            let fetched;
+            let data = if let Some(q) = quote {
+                let Some(raw) = q.raw_data.as_ref() else { return };
+                raw
+            } else if id == event.message_id {
+                &event.original_json
+            } else {
+                let Some(q) = fetch_quoted_message(bot, id, event.group_id).await else { return };
+                fetched = q;
+                let Some(raw) = fetched.raw_data.as_ref() else { return };
+                raw
+            };
+            if !scoped(data, id, event.group_id, event.user_id, event.self_id) { return; }
+            let Some(segments) = data["message"].as_array() else { return };
+            for (idx, seg) in segments.iter().filter(|s| s["type"] == "image").take(count).enumerate() {
+                let Some(raw) = resolve(bot, &seg["data"]).await else { continue };
+                let Ok(Some((jpeg, kind))) = tokio::time::timeout(Duration::from_secs(6), preview(&raw)).await else { continue };
+                if std::fs::create_dir_all(dir).is_err() { return; }
+                let path = dir.join(format!("{id}-{idx}.jpg"));
+                if std::fs::write(&path, jpeg).is_ok() {
+                    result.push(DownloadedMedia { path, kind });
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => {}
+            _ = tokio::time::timeout_at(deadline, work) => {}
+        }
+        result
+    }
+
+    #[test]
+    fn scoped_quote_and_cdn_only() {
+        let mut data = json!({"message_type":"group","message_id":"-42"});
+        data["group_id"] = json!(7);
+        assert!(scoped(&data,-42,Some(7),1,2));
+        assert!(!scoped(&data,-42,Some(8),1,2));
+        assert!(!scoped(&data,42,Some(7),1,2));
+        assert!(!scoped(&data,-42,None,1,2));
+        data = json!({"message_type":"private","message_id":5});
+        data["user_id"] = json!(3);
+        assert!(!scoped(&data,5,None,1,2));
+        assert!(scoped(&data,5,None,3,2));
+        assert!(allowed_source("gchat.qpic.cn", "/gchatpic_new/a/0"));
+        assert!(allowed_source("multimedia.nt.qq.com.cn", "/download"));
+        assert!(allowed_source("gxh.vip.qq.com", "/club/item/parcel/item/a.gif"));
+        assert!(!allowed_source("multimedia.nt.qq.com.cn", "/other"));
+        assert!(!allowed_source("gchat.qpic.cn.invalid", "/"));
+        assert!(!allowed_source("localhost", "/download"));
+    }
+}
+
 pub(super) mod emoji {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};

@@ -795,7 +795,7 @@ pub(super) mod drawing {
 
     // In groups without the maintenance listener, classify only the current
     // owner's text. The classifier cannot run tools, see history or draw.
-    async fn classify(text: &str) -> Option<bool> {
+    async fn classify(text: &str, src: &crate::runtime::usage::Source) -> Option<bool> {
         let job = Job::create()?;
         let schema = job.0.join("intent.json");
         fs::write(&schema, json!({
@@ -805,7 +805,7 @@ pub(super) mod drawing {
         let mut child = cli(&job)
             .args(["--disable", "image_generation", "--output-schema"])
             .arg(schema)
-            .arg("-")
+            .args(["--json", "-"])
             .stdout(Stdio::piped())
             .spawn().ok()?;
         let prompt = format!(
@@ -815,11 +815,8 @@ pub(super) mod drawing {
             serde_json::to_string(text).ok()?
         );
         child.stdin.take()?.write_all(prompt.as_bytes()).await.ok()?;
-        let out = child.wait_with_output().await.ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let result: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let answer = crate::runtime::usage::finish_cli(child, Some(src), "intent").await??;
+        let result: Value = serde_json::from_str(&answer).ok()?;
         match result.get("intent")?.as_str()? {
             "draw" => Some(true),
             "chat" => Some(false),
@@ -827,9 +824,9 @@ pub(super) mod drawing {
         }
     }
 
-    async fn generate(text: &str) -> Option<String> {
+    async fn generate(text: &str, src: &crate::runtime::usage::Source) -> Option<String> {
         let job = Job::create()?;
-        let mut child = cli(&job).args(["--json", "-"]).spawn().ok()?;
+        let mut child = cli(&job).args(["--json", "-"]).stdout(Stdio::piped()).spawn().ok()?;
         let prompt = format!(
             "Use only the built-in image_generation tool. Generate one original PNG. \
             You are Cirno (琪露诺), the blue-haired ice fairy with a large blue bow and ice wings. \
@@ -845,9 +842,7 @@ pub(super) mod drawing {
             .write_all(prompt.as_bytes())
             .await
             .ok()?;
-        if !child.wait().await.ok()?.success() {
-            return None;
-        }
+        crate::runtime::usage::finish_cli(child, Some(src), "draw").await?;
         output(&job.0)
     }
 
@@ -915,6 +910,12 @@ pub(super) mod drawing {
             }
             return false;
         }
+        let src = crate::runtime::usage::Source {
+            dir: cfg.state_dir.clone(),
+            bot: event.self_id,
+            gid: event.group_id,
+            uid: event.user_id,
+        };
         if route == MessageRoute::Unknown {
             if text.contains("维护") || matches!(text, "你好" | "早安" | "晚上好" | "谢谢" | "晚安") {
                 return false;
@@ -922,7 +923,7 @@ pub(super) mod drawing {
             let decision = tokio::select! {
                 biased;
                 _ = wait_cancelled(cancel) => return true,
-                result = tokio::time::timeout(Duration::from_secs(30), classify(text)) => result.ok().flatten(),
+                result = tokio::time::timeout(Duration::from_secs(30), classify(text, &src)) => result.ok().flatten(),
             };
             match decision {
                 Some(true) => {}
@@ -950,7 +951,7 @@ pub(super) mod drawing {
         let img = tokio::select! {
             biased;
             _ = wait_cancelled(cancel) => return true,
-            result = tokio::time::timeout(Duration::from_secs(360),generate(text)) => result.ok().flatten(),
+            result = tokio::time::timeout(Duration::from_secs(360),generate(text, &src)) => result.ok().flatten(),
         };
         if is_cancelled(cancel) {
             return true;

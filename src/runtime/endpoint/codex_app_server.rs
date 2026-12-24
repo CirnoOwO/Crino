@@ -215,7 +215,7 @@ async fn run_turn_session(
     CodexAppServerRunner::handshake(rpc, cancel_rx).await?;
 
     let cwd_str = opts.cwd.to_string_lossy().into_owned();
-    let (thread_id, is_new_session) = match opts.conversation_id {
+    let (thread_id, is_new_session, meta) = match opts.conversation_id {
         Some(existing_id) => {
             let mut params = json!({
                 "threadId": existing_id,
@@ -239,14 +239,14 @@ async fn run_turn_session(
             {
                 Ok(res) => {
                     let tid = extract_thread_id(&res).unwrap_or_else(|| existing_id.to_string());
-                    (tid, false)
+                    (tid, false, res)
                 }
                 Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
                 Err(AgentError::Failed(err)) => {
                     eprintln!(
                         "[codex] thread/resume failed for {existing_id} ({err}); falling back to thread/start"
                     );
-                    let tid = start_new_thread(
+                    let (tid, data) = start_new_thread(
                         rpc,
                         &cwd_str,
                         opts.model,
@@ -256,12 +256,12 @@ async fn run_turn_session(
                         cancel_rx,
                     )
                     .await?;
-                    (tid, true)
+                    (tid, true, data)
                 }
             }
         }
         None => {
-            let tid = start_new_thread(
+            let (tid, data) = start_new_thread(
                 rpc,
                 &cwd_str,
                 opts.model,
@@ -271,11 +271,24 @@ async fn run_turn_session(
                 cancel_rx,
             )
             .await?;
-            (tid, true)
+            (tid, true, data)
         }
     };
 
-    let (effective_prompt, injected_soul_hash) = opts.prompt(is_new_session);
+    // Append a delta only to the exact complete turn that received its base.
+    // A resumed thread may instead be empty, compacted, interrupted or switched.
+    let can_reuse = !is_new_session
+        && usage::ACTIVE.try_with(|ctx| {
+            ctx.previous.as_deref().is_some_and(|last| usage::confirms(&meta, &thread_id, last))
+        }).unwrap_or(false);
+    let force_context = !can_reuse
+        && usage::ACTIVE.try_with(|ctx| ctx.previous.is_some()).unwrap_or(false);
+    let (mut effective_prompt, injected_soul_hash) = opts.prompt(is_new_session || force_context);
+    let delta = can_reuse && injected_soul_hash.is_none()
+        && usage::ACTIVE.try_with(|ctx| ctx.shorten(&mut effective_prompt)).unwrap_or(false);
+    let model = meta["model"].as_str().or(opts.model).unwrap_or("default").to_owned();
+    let effort = meta["reasoningEffort"].as_str().unwrap_or("default").to_owned();
+    drop(meta);
     let mut input = vec![json!({
         "type": "text",
         "text": effective_prompt,
@@ -305,6 +318,8 @@ async fn run_turn_session(
     }
     let turn_req_id = rpc.send_request("turn/start", turn_params).await?;
 
+    let mut stats = usage::ChatLog { counter: Default::default(), model, effort, delta };
+    let mut compacted = false;
     let overall_deadline = opts.overall_deadline();
     let mut state = CodexTurnState {
         thread_id,
@@ -340,10 +355,16 @@ async fn run_turn_session(
                         }
                     }
                     RpcEvent::Notification { method, params } => {
-                        if method == "thread/tokenUsage/updated"
-                            && let Some(meter) = quota.as_deref_mut()
+                        if method == "thread/tokenUsage/updated" {
+                            stats.counter.update(&params, &state.thread_id, state.turn_id.as_deref());
+                            if let Some(meter) = quota.as_deref_mut() {
+                                meter.usage(&params, &state.thread_id, state.turn_id.as_deref())?;
+                            }
+                        }
+                        if method == "thread/compacted"
+                            || params.pointer("/item/type").and_then(Value::as_str) == Some("contextCompaction")
                         {
-                            meter.usage(&params, &state.thread_id, state.turn_id.as_deref())?;
+                            compacted = true;
                         }
                         if method == "account/rateLimits/updated"
                             && let Some(meter) = quota.as_deref_mut()
@@ -394,6 +415,9 @@ async fn run_turn_session(
         }
     }
 
+    if !compacted && let Some(id) = state.turn_id.as_ref() {
+        let _ = usage::ACTIVE.try_with(|ctx| ctx.next.set(id.clone()));
+    }
     let response = state.resolve_final_response();
     Ok(AgentReply {
         conversation_id: state.thread_id,
@@ -411,7 +435,7 @@ async fn start_new_thread(
     sandbox: &str,
     policy: &GuestPolicy,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<String, AgentError> {
+) -> Result<(String, Value), AgentError> {
     let mut params = json!({
         "cwd": cwd_str,
         "approvalPolicy": approval_policy,
@@ -430,12 +454,13 @@ async fn start_new_thread(
             Some((policy, handle_server_request)),
         )
         .await?;
-    extract_thread_id(&res).ok_or_else(|| {
+    let id = extract_thread_id(&res).ok_or_else(|| {
         AgentError::Failed(format!(
             "Codex thread/start 响应缺少 threadId: {}",
             truncate_diag(&res.to_string(), 200)
         ))
-    })
+    })?;
+    Ok((id, res))
 }
 
 async fn send_turn_interrupt(rpc: &mut StdioRpcProcess, thread_id: &str, turn_id: Option<&str>) {
@@ -740,6 +765,586 @@ pub fn format_model_list(payload: &Value, default_override: Option<&str>) -> Str
         )
     } else {
         format!("{header}\n{}", lines.join("\n"))
+    }
+}
+
+// The turn carries QQ metadata outside of the model prompt. Other runtimes and
+// non-QQ callers need no extra fields or knowledge of the transport.
+pub(crate) mod usage {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+    use std::{
+        collections::BTreeMap,
+        fs,
+        io::{BufRead, Write},
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex, OnceLock},
+    };
+    const DAY: u64 = 24 * 60 * 60;
+    const STORE: &str = "llm-usage";
+    static APPEND: Mutex<()> = Mutex::new(());
+    pub(crate) fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct Source {
+        pub dir: PathBuf,
+        pub bot: i64,
+        pub gid: Option<i64>,
+        pub uid: i64,
+    }
+    pub(crate) struct Turn {
+        pub source: Source,
+        pub previous: Option<String>,
+        pub short: Option<(String, String)>,
+        pub next: Arc<OnceLock<String>>,
+    }
+    impl Turn {
+        pub(super) fn shorten(&self, prompt: &mut String) -> bool {
+            let Some((full, compact)) = &self.short else { return false };
+            // Do not guess where caller-supplied context ends in a new wrapper.
+            if full.is_empty() || !prompt.ends_with(full) || compact.len() >= full.len() {
+                return false;
+            }
+            prompt.truncate(prompt.len() - full.len());
+            prompt.push_str(compact);
+            true
+        }
+    }
+    tokio::task_local! { pub(crate) static ACTIVE: Turn; }
+    pub(super) fn confirms(res: &Value, id: &str, expected: &str) -> bool {
+        let Some(last) = res
+            .pointer("/thread/turns")
+            .and_then(Value::as_array)
+            .and_then(|a| a.last())
+        else {
+            return false;
+        };
+        res.pointer("/thread/id").and_then(Value::as_str) == Some(id)
+            && last["status"] == "completed"
+            && last["id"] == expected
+            && last["items"].as_array().is_some_and(|a| {
+                a.iter().any(|v| v["type"] == "userMessage")
+                    && !a.iter().any(|v| v["type"] == "contextCompaction")
+            })
+    }
+    #[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub(crate) struct Usage {
+        pub input: u64,
+        pub cached: u64,
+        pub output: u64,
+    }
+    impl Usage {
+        fn parse(v: &Value, cli: bool) -> Option<Self> {
+            let (input, cached, output) = if cli {
+                ("input_tokens", "cached_input_tokens", "output_tokens")
+            } else {
+                ("inputTokens", "cachedInputTokens", "outputTokens")
+            };
+            let stats = Self {
+                input: v[input].as_u64()?,
+                cached: v[cached].as_u64()?,
+                output: v[output].as_u64()?,
+            };
+            (stats.input > 0 && stats.cached <= stats.input).then_some(stats)
+        }
+        fn add(&mut self, other: &Self) {
+            self.input = self.input.saturating_add(other.input);
+            self.cached = self.cached.saturating_add(other.cached);
+            self.output = self.output.saturating_add(other.output);
+        }
+    }
+    #[derive(Default)]
+    pub(super) struct Counter {
+        total: u64,
+        usage: Usage,
+        missing: bool,
+    }
+    impl Counter {
+        pub(super) fn update(&mut self, p: &Value, thread: &str, turn: Option<&str>) {
+            let Some(turn) = turn else { return };
+            if p["threadId"] != thread || p["turnId"] != turn {
+                return;
+            }
+            let v = &p["tokenUsage"];
+            let Some(total) = v["total"]["totalTokens"].as_u64() else {
+                self.missing = true;
+                return;
+            };
+            if total <= self.total {
+                return;
+            }
+            self.total = total;
+            if let Some(u) = Usage::parse(&v["last"], false).filter(|u| u.input <= total) {
+                self.usage.add(&u)
+            } else {
+                self.missing = true
+            }
+        }
+        fn value(&self) -> Option<Usage> {
+            (!self.missing && self.usage.input > 0).then(|| self.usage.clone())
+        }
+    }
+    pub(super) struct ChatLog {
+        pub counter: Counter,
+        pub model: String,
+        pub effort: String,
+        pub delta: bool,
+    }
+    impl Drop for ChatLog {
+        fn drop(&mut self) {
+            let _ = ACTIVE.try_with(|ctx| {
+                ctx.source.record(
+                    "chat",
+                    &self.model,
+                    &self.effort,
+                    self.counter.value(),
+                    self.delta,
+                )
+            });
+        }
+    }
+    // Accept the last agent message and the final structured usage only.
+    // Never persist CLI stdout, argument strings, prompts or responses.
+    pub(crate) fn cli_result(bytes: &[u8]) -> (Option<String>, Option<Usage>) {
+        let (mut text, mut usage) = (None, None);
+        for line in bytes.split(|b| *b == b'\n') {
+            let Ok(e) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            match e["type"].as_str() {
+                Some("item.completed") if e["item"]["type"] == "agent_message" => {
+                    text = e["item"]["text"].as_str().map(str::to_owned)
+                }
+                Some("turn.completed") => usage = Usage::parse(&e["usage"], true),
+                _ => {}
+            }
+        }
+        (text, usage)
+    }
+
+    // Drain the output even when a drawing event is large. Retain at most
+    // one bounded line, the final answer and the numeric usage event.
+    #[cfg(unix)]
+    pub(crate) async fn finish_cli(
+        mut child: tokio::process::Child,
+        source: Option<&Source>,
+        kind: &str,
+    ) -> Option<Option<String>> {
+        use tokio::io::AsyncReadExt;
+        let mut stdout = child.stdout.take()?;
+        let mut buf = [0u8; 8192];
+        let mut line = Vec::new();
+        let mut skip = false;
+        let (mut text, mut value) = (None, None);
+        loop {
+            let n = stdout.read(&mut buf).await.ok()?;
+            let mut rest = &buf[..n];
+            loop {
+                let pos = rest.iter().position(|b| *b == b'\n');
+                let len = pos.unwrap_or(rest.len());
+                skip |= line.len() + len > 64 * 1024;
+                if !skip {
+                    line.extend_from_slice(&rest[..len]);
+                }
+                if pos.is_none() && n > 0 {
+                    break;
+                }
+                if !skip && !line.is_empty() {
+                    let (answer, stats) = cli_result(&line);
+                    if answer.is_some() {
+                        text = answer;
+                    }
+                    if stats.is_some() {
+                        value = stats;
+                    }
+                }
+                line.clear();
+                skip = false;
+                if pos.is_none() {
+                    break;
+                }
+                rest = &rest[len + 1..];
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        let ok = child.wait().await.ok()?.success();
+        if let Some(src) = source {
+            src.record(kind, "gpt-6.3-astra", "low", value, false);
+        }
+        ok.then_some(text)
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Record {
+        at: u64,
+        bot: i64,
+        gid: Option<i64>,
+        uid: Option<i64>,
+        kind: String,
+        model: String,
+        effort: String,
+        value: Option<Usage>,
+        delta: bool,
+    }
+    fn clean_label(name: &str) -> &str {
+        if name.is_empty()
+            || name.len() > 48
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        {
+            return "default";
+        }
+        name
+    }
+    impl Source {
+        pub(crate) fn record(
+            &self,
+            kind: &str,
+            model: &str,
+            effort: &str,
+            value: Option<Usage>,
+            delta: bool,
+        ) {
+            let entry = Record {
+                at: now(),
+                bot: self.bot,
+                gid: self.gid,
+                uid: Some(self.uid),
+                kind: kind.to_string(),
+                model: clean_label(model).to_owned(),
+                effort: clean_label(effort).to_owned(),
+                value,
+                delta,
+            };
+            if append(&self.dir.join(STORE), &entry).is_err() {
+                eprintln!("[usage] counters unavailable")
+            }
+        }
+    }
+    fn dayfile(dir: &Path, day: u64) -> PathBuf {
+        dir.join(format!("calls-{day}.jsonl"))
+    }
+    fn append(dir: &Path, r: &Record) -> std::io::Result<()> {
+        let _guard = APPEND.lock().unwrap_or_else(|e| e.into_inner());
+        fs::create_dir_all(dir)?;
+        let path = dayfile(dir, r.at / DAY);
+        if !path.exists() {
+            prune(dir, r.at)
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut line = serde_json::to_vec(r)?;
+        line.push(b'\n');
+        opts.open(path)?.write_all(&line)
+    }
+    pub(crate) fn prune(dir: &Path, at: u64) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            let Some(n) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("calls-"))
+                .and_then(|n| n.strip_suffix(".jsonl"))
+                .and_then(|n| n.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if n < (at / DAY).saturating_sub(30) && path == dayfile(dir, n) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    #[derive(Default, Serialize)]
+    struct Rollup {
+        calls: u64,
+        missing: u64,
+        delta: u64,
+        #[serde(flatten)]
+        tokens: Usage,
+    }
+    impl Rollup {
+        fn apply(&mut self, r: &Record) {
+            self.calls += 1;
+            self.delta += u64::from(r.delta);
+            if let Some(v) = &r.value {
+                self.tokens.add(v)
+            } else {
+                self.missing += 1
+            }
+        }
+    }
+    #[derive(Default, Serialize)]
+    struct Report {
+        since: Option<u64>,
+        last: Option<u64>,
+        total: Rollup,
+        kinds: BTreeMap<String, Rollup>,
+        models: BTreeMap<String, Rollup>,
+        groups: BTreeMap<String, Rollup>,
+        members: BTreeMap<String, Rollup>,
+        timeline: BTreeMap<u64, Rollup>,
+        invalid: u64,
+    }
+    pub(crate) fn report(
+        state: &Path,
+        route: &Path,
+        bot: i64,
+        admin: i64,
+        live: &Value,
+        req: &Value,
+    ) -> Option<Value> {
+        let at = now();
+        let (span, step) = match req["period"].as_str()? {
+            "1h" => (3600, 300),
+            "24h" => (DAY, 3600),
+            "7d" => (7 * DAY, DAY),
+            "30d" => (30 * DAY, DAY),
+            _ => return None,
+        };
+        let begin = at.saturating_sub(span);
+        let groups = live["groups"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<HashSet<_>>();
+        let filter = req["filter"].as_str()?;
+        if !matches!(filter, "all" | "private" | "system") && !groups.contains(filter) {
+            return None;
+        }
+        let mut report = Report::default();
+        for (dir, system) in [(state.join(STORE), false), (route.join(STORE), true)] {
+            for day in begin / DAY..=at / DAY {
+                let path = dayfile(&dir, day);
+                let file = match fs::File::open(path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        report.invalid += 1;
+                        continue;
+                    }
+                };
+                for line in std::io::BufReader::new(file).lines() {
+                    let Some(r) = line
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Record>(&s).ok())
+                    else {
+                        report.invalid += 1;
+                        continue;
+                    };
+                    if r.at <= begin || r.at > at || r.bot != bot {
+                        continue;
+                    }
+                    if system != r.uid.is_none()
+                        || (system && r.gid.is_some())
+                        || r.uid.is_some_and(|id| id <= 0)
+                        || r.gid.is_some_and(|id| id <= 0)
+                        || clean_label(&r.model) != r.model || clean_label(&r.effort) != r.effort
+                        || !matches!(r.kind.as_str(), "chat" | "draw" | "intent" | "profile"
+                            | "privacy" | "research" | "maintenance")
+                        || r.value
+                            .as_ref()
+                            .is_some_and(|v| v.cached > v.input || v.input == 0)
+                    {
+                        report.invalid += 1;
+                        continue;
+                    }
+                    let group = if system {
+                        "system".to_owned()
+                    } else if let Some(n) = r.gid {
+                        n.to_string()
+                    } else {
+                        "private".to_owned()
+                    };
+                    if filter != "all" && group != filter {
+                        continue;
+                    }
+                    report.since = Some(report.since.map_or(r.at, |v| v.min(r.at)));
+                    report.last = Some(report.last.map_or(r.at, |v| v.max(r.at)));
+                    report.total.apply(&r);
+                    report.kinds.entry(r.kind.clone()).or_default().apply(&r);
+                    report
+                        .models
+                        .entry(format!("{} · {}", r.model, r.effort))
+                        .or_default()
+                        .apply(&r);
+                    let visible = matches!(group.as_str(), "private" | "system")
+                        || groups.contains(group.as_str());
+                    if visible {
+                        if let Some(uid) = r.uid {
+                            report.members.entry(uid.to_string()).or_default().apply(&r);
+                        }
+                    }
+                    report
+                        .groups
+                        .entry(if visible { group } else { "other".to_string() })
+                        .or_default()
+                        .apply(&r);
+                    report
+                        .timeline
+                        .entry((r.at - begin - 1) / step)
+                        .or_default()
+                        .apply(&r);
+                }
+            }
+        }
+        let quota = super::qq_quota::snapshot(state, at, admin, report.members.keys());
+        Some(json!({"report":report,"quota":quota,"now":at,"start":begin,"step":step}))
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn only_complete_resume() {
+            let mut meta = json!({"thread":{"id":"a","turns":[{"id":"b","status":"completed","items":[{"type":"userMessage"}]}]}});
+            assert!(confirms(&meta, "a", "b"));
+            assert!(!confirms(&meta, "a", "old"));
+            assert!(!confirms(&meta, "other", "b"));
+            meta["thread"]["turns"][0]["status"] = json!("interrupted");
+            assert!(!confirms(&meta, "a", "b"));
+            meta["thread"]["turns"][0]["status"] = json!("completed");
+            for list in [
+                json!([]),
+                json!([{"type":"agentMessage"}]),
+                json!([{"type":"userMessage"},{"type":"contextCompaction"}]),
+            ] {
+                meta["thread"]["turns"][0]["items"] = list;
+                assert!(!confirms(&meta, "a", "b"));
+            }
+            let turn = Turn {
+                source: Source {
+                    dir: PathBuf::new(),
+                    bot: 1,
+                    gid: None,
+                    uid: 2,
+                },
+                previous: None,
+                short: Some(("完整历史".to_string(), "增量".to_string())),
+                next: Arc::default(),
+            };
+            let mut msg = "前缀其他历史".to_owned();
+            assert!(!turn.shorten(&mut msg));
+            assert_eq!(msg, "前缀其他历史");
+            let mut msg = "前缀完整历史".to_owned();
+            assert!(turn.shorten(&mut msg));
+            assert_eq!(msg, "前缀增量");
+        }
+        #[test]
+        fn usage_events() {
+            let mut c = Counter::default();
+            let update = |id: &str, total: u64, cached: u64| json!({"threadId":"t","turnId":id,"tokenUsage":{"last":{"inputTokens":9,"cachedInputTokens":cached,"outputTokens":1},"total":{"totalTokens":total}}});
+            c.update(&update("a", 80, 3), "t", Some("b"));
+            c.update(&update("a", 80, 3), "w", Some("a"));
+            assert!(c.value().is_none());
+            for n in [90, 90, 89, 100] {
+                c.update(&update("a", n, 7), "t", Some("a"));
+            }
+            assert_eq!(
+                c.value().unwrap(),
+                Usage {
+                    input: 18,
+                    cached: 14,
+                    output: 2
+                }
+            );
+            c.update(&update("a", 110, 15), "t", Some("a"));
+            assert!(c.value().is_none());
+            let events = br#"{"type":"item.completed","item":{"type":"agent_message","text":"old"}}
+    {"type":"item.completed","item":{"type":"agent_message","text":"ok"}}
+    {"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":5,"output_tokens":1}}"#;
+            let (answer, stats) = cli_result(events);
+            assert_eq!(answer.as_deref(), Some("ok"));
+            assert_eq!(stats.unwrap().cached, 5);
+        }
+        #[test]
+        fn report_is_scoped() {
+            let dir = std::env::temp_dir().join(format!("usage-test-{}-{}", std::process::id(), now()));
+            let route = dir.join("route");
+            let base = dir.join(STORE);
+            let at = now();
+            let mut r = Record {
+                at,
+                bot: 2,
+                uid: Some(3),
+                gid: Some(5),
+                model: "example".into(),
+                effort: "low".into(),
+                kind: "chat".into(),
+                value: Some(Usage {
+                    input: 100,
+                    cached: 80,
+                    output: 20,
+                }),
+                delta: true,
+            };
+            append(&base, &r).unwrap();
+            r.uid = Some(4);
+            r.delta = false;
+            r.value = None;
+            append(&base, &r).unwrap();
+            r.value = Some(Usage {
+                input: 50,
+                cached: 10,
+                output: 3,
+            });
+            r.gid = None;
+            append(&base, &r).unwrap();
+            r.gid = Some(6);
+            r.uid = Some(9);
+            append(&base, &r).unwrap();
+            r.bot = 1;
+            append(&base, &r).unwrap();
+            r.bot = 2;
+            r.gid = None;
+            r.uid = None;
+            r.kind = "intent".into();
+            append(&route.join(STORE), &r).unwrap();
+            r.at = at - 3 * DAY;
+            append(&route.join(STORE), &r).unwrap();
+            r.at = at - 32 * DAY;
+            append(&base, &r).unwrap();
+            prune(&base, at);
+            assert!(!dayfile(&base, r.at / DAY).exists());
+            let live = json!({"groups":["5"]});
+            let get =
+                |f: &str, p: &str| report(&dir, &route, 2, 3, &live, &json!({"filter":f,"period":p}));
+            let data = get("all", "24h").unwrap();
+            assert_eq!(
+                data["report"]["total"],
+                json!({"input":250,"cached":110,"output":29,"missing":1,"delta":1,"calls":5})
+            );
+            assert!(data["report"]["members"]["9"].is_null());
+            assert_eq!(data["report"]["groups"]["other"]["calls"], 1);
+            assert_eq!(get("5", "1h").unwrap()["report"]["total"]["calls"], 2);
+            assert_eq!(get("system", "7d").unwrap()["report"]["total"]["calls"], 2);
+            assert_eq!(
+                get("private", "30d").unwrap()["report"]["total"]["input"],
+                50
+            );
+            assert!(get("all", "3m").is_none() && get("6", "7d").is_none());
+            assert!(data["quota"]["members"]["3"].is_null());
+            assert_eq!(data["quota"]["members"]["4"], data["quota"]["personal"]);
+            fs::OpenOptions::new()
+                .append(true)
+                .open(dayfile(&base, at / DAY))
+                .unwrap()
+                .write_all(b"invalid\n")
+                .unwrap();
+            assert_eq!(get("all", "1h").unwrap()["report"]["invalid"], 1);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
 
@@ -1051,6 +1656,42 @@ pub(crate) mod qq_quota {
             }
             Ok(())
         }
+    }
+
+    pub(super) fn snapshot<'a>(
+        dir: &Path,
+        at: u64,
+        admin: i64,
+        members: impl Iterator<Item = &'a String>,
+    ) -> Option<Value> {
+        let book = Ledger::load(&dir.join("qq-codex-guest-quota-v1.json")).ok()?;
+        let live = book.tokens.until > at;
+        let by_id: BTreeMap<_, _> = members
+            .filter_map(|id| {
+                let n = id.parse::<i64>().ok()?;
+                if n == admin {
+                    return None;
+                }
+                let used = if live {
+                    book.tokens.members.get(&n).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                Some((id, MEMBER.saturating_sub(used)))
+            })
+            .collect();
+        let spent = if live { book.tokens.used } else { 0 };
+        let week = if book.week.until > at {
+            book.week.used
+        } else {
+            0
+        };
+        Some(
+            json!({"personal":MEMBER,"pool":POOL,"remaining":POOL.saturating_sub(spent),
+            "until":book.tokens.until,"weekUntil":book.week.until,
+            "weekUsed":week as f64 / UNIT as f64,"weekLimit":WEEK_LIMIT / UNIT,
+            "pending":book.pending.is_some(),"members":by_id}),
+        )
     }
 
     pub(super) struct Meter {

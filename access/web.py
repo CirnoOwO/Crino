@@ -241,6 +241,36 @@ def exchange(packet):
     return response
 
 
+def quota(data,body):
+    if body.get("bot")!=data["bot"] or body.get("owner")!=data["owner"]:
+        raise Problem(409,"机器人身份已变化，请刷新")
+    op=body.get("op")
+    common={"bot","owner","op","revision"}
+    def integer(key,low=1,high=2**53-1):
+        return type(body.get(key)) is int and low<=body[key]<=high
+    if not integer("revision",0):
+        raise Problem(400,"请刷新额度后再试")
+    if op=="quota":
+        if (set(body)!=common|{"pool","personal","basis"} or not integer("pool")
+                or not integer("personal") or not integer("basis",1,100*100)):
+            raise Problem(400,"Token 须为正整数，周额度须在 0.01% 至 100% 之间")
+    elif op=="grant":
+        member=body.get("member")
+        if (set(body)!=common|{"member"} or not isinstance(member,str) or not member.isascii()
+                or not member.isdecimal() or len(member)>19 or not 0<int(member)<2**63
+                or str(int(member))!=member or member in (data["bot"],data["owner"])):
+            raise Problem(400,"请重新选择普通成员")
+    else:
+        raise Problem(400,"未知额度操作")
+    try:
+        response=exchange(json.dumps(body).encode()+b"\n")
+    except (OSError,ValueError):
+        raise Problem(503,"未收到额度操作结果，请先刷新核对，避免重复发卡")
+    if response.get("ok") is not True or response.get("revision")!=body["revision"]+1:
+        raise Problem(409,"额度操作结果未确认，请先刷新")
+    return dict(ok=True)
+
+
 def usage(data,body):
     if set(body)!={"bot","owner","filter","period"} or body["period"] not in ("1h","24h","7d","30d"):
         raise Problem(400,"用量查询格式不正确")
@@ -364,7 +394,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=="GET" and self.path in ASSETS:
             file,mime=ASSETS[self.path]
             return self.reply(200,(ROOT/file).read_bytes(),mime)
-        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/usage","/api/maintenance","/api/workbench"):
+        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/usage","/api/quota","/api/maintenance","/api/workbench"):
             raise Problem(404,"页面不存在")
         if (self.headers.get("Origin")!="https://"+self.server.authority or
             self.headers.get("X-Cirno")!="1" or self.headers.get_content_type()!="application/json"):
@@ -412,6 +442,8 @@ class Handler(BaseHTTPRequestHandler):
             rules=apply(data,body) if self.path=="/api/save" else current(data)
         if self.path=="/api/profiles":
             result=profiles(data,body)
+        elif self.path=="/api/quota":
+            result=quota(data,body)
         elif self.path=="/api/usage":
             result=usage(data,body)
         else:

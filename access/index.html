@@ -79,10 +79,24 @@
             <p id="chartPoint"></p>
           </section>
           <section class="panel allowance">
-            <h2>普通成员共享额度</h2>
-            <div id="limits"></div>
+            <div class="quotaHead"><h2>普通成员共享额度</h2><button id="editQuota" disabled>设置额度</button></div>
+            <div id="limits"></div><small id="personalCap"></small>
           </section>
         </div>
+        <section class="panel roster" aria-label="个人额度">
+          <div class="reportHead">
+            <div><h2>个人五小时额度 <span id="rosterCount"></span></h2>
+              <p>跨群合并 · 当前周期用过额度或持有重置卡的成员</p></div>
+            <label class="search"><svg><use href="#search"/></svg><input id="rosterSearch" type="search" aria-label="搜索昵称或 QQ 号" placeholder="搜索昵称或 QQ 号"></label>
+          </div>
+          <div class="tableScroll">
+            <table><thead><tr><th>成员</th><th>个人已用</th><th>个人剩余 / 上限</th><th>持有重置卡</th><th>操作</th></tr></thead>
+              <tbody id="rosterRows"></tbody>
+            </table>
+          </div>
+          <p id="rosterEmpty" class="empty" hidden></p>
+          <p>持卡人私聊或在普通群 @ 琪露诺发送「使用重置卡」。每次恢复个人额度，共享用量和刷新时间不变。</p>
+        </section>
         <section class="panel breakdown">
           <div class="reportHead">
             <div class="period" role="group" aria-label="用量分组">
@@ -132,6 +146,18 @@
     </section>
   </main>
 </div>
+<dialog id="quotaDialog" aria-labelledby="quotaTitle">
+  <form id="quotaForm" method="dialog">
+    <h2 id="quotaTitle">设置普通成员额度</h2>
+    <p>全群统一生效，管理员豁免。当前已用量和刷新时间保留。</p>
+    <label>全体五小时共享上限 · Token<input id="poolCap" required inputmode="numeric" maxlength="16" pattern="[0-9]+" autocomplete="off"></label>
+    <label>每人五小时上限 · Token<input id="personCap" required inputmode="numeric" maxlength="16" pattern="[0-9]+" autocomplete="off"></label>
+    <label>全体共享周上限 · 订阅周额度的百分比<input id="weekCap" required type="number" min="0.01" max="100" step="0.01" inputmode="decimal" autocomplete="off"></label>
+    <div id="quotaPreview" role="status"></div>
+    <div id="quotaError" role="alert"></div>
+    <div class="actions"><button type="button" id="cancelQuota">取消</button><button id="saveQuota" class="primary">保存并生效</button></div>
+  </form>
+</dialog>
 <dialog id="release">
   <form id="releaseForm" method="dialog" autocomplete="off">
     <h2>核对部署差异</h2>

@@ -200,7 +200,7 @@ function stopMeter(){
 function blankMeter(){
   series=null;
   $("meterBody").hidden=true;
-  for(const id of ["chartBars","chartTicks","numbers","limits","reportRows","reportHead","reportInfo","chartPoint","meterStatus","meterEmpty"]) $(id).replaceChildren();
+  for(const id of ["rosterCount","rosterRows","personalCap","chartBars","chartTicks","numbers","limits","reportRows","reportHead","reportInfo","chartPoint","meterStatus","meterEmpty"]) $(id).replaceChildren();
 }
 function clearMeter(){
   stopMeter();
@@ -257,6 +257,113 @@ document.addEventListener("visibilitychange",()=>{
   if(document.hidden) stopMeter();
   else loadMeter(true);
 });
+let editingQuota=null;
+const quotaPercent=n=>n.toLocaleString("zh-CN",{maximumFractionDigits:4})+"%";
+function clearQuota(){
+  editingQuota=null;
+  $("quotaDialog").close();
+  $("quotaForm").reset();
+  $("quotaPreview").textContent=$("quotaError").textContent="";
+  $("rosterSearch").value="";
+}
+function quotaPayload(q){
+  return {bot:directory.bot,owner:directory.owner,revision:q.revision};
+}
+function readCaps(){
+  const pool=Number($("poolCap").value),personal=Number($("personCap").value);
+  const percent=$("weekCap").valueAsNumber, basis=Math.round(percent*100);
+  if(![pool,personal].every(n=>Number.isSafeInteger(n)&&n>0) ||
+      !Number.isInteger(basis) || basis<1 || basis>100*100 || Math.abs(basis-percent*100)>1e-7) return null;
+  return {pool,personal,basis};
+}
+function previewCaps(){
+  const q=editingQuota, caps=readCaps();
+  if(!q) return;
+  const preview=$("quotaPreview");
+  if(!caps){
+    preview.textContent="Token 请输入正整数，周额度支持 0.01% 至 100%，最多两位小数。";
+    return;
+  }
+  const left=Math.max(0,caps.pool-q.spent), week=Math.max(0,caps.basis/100-q.weekUsed);
+  preview.textContent="按当前用量估算，保存后全体五小时还剩 "+fmtNum(left)+" Token，本周还剩 "+quotaPercent(week)+"。";
+  if(!left||!week) preview.textContent+="有共享额度已用尽，普通成员将暂停调用。";
+  else if(caps.personal>caps.pool) preview.textContent+="个人可用量仍受共享余额限制。";
+}
+$("editQuota").onclick=()=>{
+  const q=series?.quota;
+  if(!Number.isSafeInteger(q?.revision)) return;
+  editingQuota={...q,...quotaPayload(q)};
+  $("poolCap").value=q.pool;
+  $("personCap").value=q.personal;
+  $("weekCap").value=q.weekLimit;
+  $("quotaError").textContent="";
+  previewCaps();
+  $("quotaDialog").showModal();
+};
+$("quotaForm").oninput=previewCaps;
+$("cancelQuota").onclick=()=>$("quotaDialog").close();
+$("quotaDialog").onclose=()=>{ editingQuota=null; };
+$("quotaForm").onsubmit=async e=>{
+  e.preventDefault();
+  const q=editingQuota, caps=readCaps();
+  if(!q || !caps || $("saveQuota").disabled) return;
+  stopMeter();
+  $("saveQuota").disabled=true;
+  $("quotaError").textContent="";
+  try{
+    await request("quota",{bot:q.bot,owner:q.owner,revision:q.revision,op:"quota",...caps});
+    $("quotaDialog").close();
+    notify("额度已保存，下一次调用按新规则检查");
+  }catch(err){
+    $("quotaError").textContent=err.message;
+    if(!$("quotaDialog").open && policy) notify(err.message);
+  }finally{
+    $("saveQuota").disabled=false;
+    await loadMeter(true);
+  }
+};
+function roster(){
+  const q=series?.quota, rows=$("rosterRows"), empty=$("rosterEmpty");
+  rows.replaceChildren();
+  const friends=new Map(directory.friends.map(f=>[f.id,f]));
+  const needle=$("rosterSearch").value.trim().toLowerCase();
+  const all=Object.entries(q?.roster||{}).sort((a,b)=>a[1].remaining-b[1].remaining || b[1].cards-a[1].cards);
+  for(const [id,v] of all){
+    const friend=friends.get(id);
+    const name=v.name||friend?.name||"群成员";
+    if(![id,name,friend?.remark,friend?.name].some(s=>s?.toLowerCase().includes(needle))) continue;
+    const tr=node("tr"), who=node("th");
+    who.scope="row";
+    who.append(node("span","",name),node("small","",id+(friend?.remark?" · "+friend.remark:"")));
+    tr.append(who);
+    const put=(title,value,cls="")=>{
+      const cell=node("td",cls,value);
+      cell.dataset.label=title;
+      tr.append(cell);
+      return cell;
+    };
+    put("个人已用",fmtNum(v.used));
+    put("剩余 / 上限",fmtNum(v.remaining)+" / "+fmtNum(q.personal),v.remaining?"hit":"depleted");
+    put("持有重置卡",fmtNum(v.cards)+" 张");
+    const grant=node("button","giveCard","发重置卡");
+    grant.onclick=()=>{
+      const body={...quotaPayload(q),op:"grant",member:id};
+      ask("发放一张重置卡",name+"（"+id+"）当前持有 "+v.cards+" 张。\n\n卡片绑定该账号，跨群可用，未使用可留到下一周期。仅在本人使用时恢复个人额度，不发送 QQ 消息。","确认发卡",async()=>{
+        stopMeter();
+        try{
+          await request("quota",body);
+          notify("已向 "+name+" 发放 1 张重置卡");
+        }finally{await loadMeter(true);}
+      });
+    };
+    put("操作","").append(grant);
+    rows.append(tr);
+  }
+  $("rosterCount").textContent=needle?rows.childElementCount+" / "+all.length:all.length+" 人";
+  empty.hidden=!!rows.childElementCount;
+  empty.textContent=!q?.roster?"暂时无法读取个人额度":all.length?"没有匹配的成员":"当前周期暂无用量或持卡记录";
+}
+$("rosterSearch").oninput=roster;
 function showMeter(){
   const {report:r,now,quota:q}=series, t=r.total;
   $("meterBody").hidden=false;
@@ -275,13 +382,16 @@ function showMeter(){
   trendMeter();
   const limits=$("limits");
   limits.replaceChildren();
+  $("editQuota").disabled=!Number.isSafeInteger(q?.revision);
+  $("personalCap").textContent=q ? "每人五小时上限（Token） "+fmtNum(q.personal) : "";
+  roster();
   if(q){
     for(const [text,remaining,max,reset,unit] of [
       ["五小时",q.remaining,q.pool,q.until,""],
       ["本周",Math.max(0,q.weekLimit-q.weekUsed),q.weekLimit,q.weekUntil,"%"]
     ]){
       const row=node("div","limit"), line=node("div"), bar=node("progress");
-      line.append(node("span","",text+"剩余"),node("b","",fmtNum(remaining)+unit+" / "+fmtNum(max)+unit));
+      line.append(node("span","",text+"剩余"),node("b","",unit?quotaPercent(remaining)+" / "+quotaPercent(max):fmtNum(remaining)+" / "+fmtNum(max)));
       bar.max=max;
       bar.value=remaining;
       bar.setAttribute("aria-label",text+"剩余");
@@ -367,7 +477,7 @@ function tableMeter(){
       if(groups.has(key)) sub="群号 "+key;
     }
     if(members){
-      title=friends.get(key)||(key===directory.owner?"管理员":"群成员");
+      title=friends.get(key)||quota?.roster?.[key]?.name||(key===directory.owner?"管理员":"群成员");
       sub="QQ "+key;
     }
     if(!(title+" "+sub).toLowerCase().includes(needle)) continue;
@@ -631,6 +741,7 @@ function clearStream(){
 }
 function reset() {
   clearMeter();
+  clearQuota();
   clearProfiles();
   active="skland";
   clearTimeout(expiry);

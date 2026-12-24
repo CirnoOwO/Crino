@@ -351,3 +351,31 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
   #releaseForm{padding:15px}
   #releaseForm .actions button{padding:0 7px}
 }
+
+.quotaHead{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+#editQuota,.giveCard{height:32px;border-color:#cfddfa;color:var(--blue);background:#f6f9ff;padding:0 11px;font-size:13px}
+#personalCap{display:block;color:var(--muted);font-size:12px;margin-top:9px;overflow-wrap:anywhere}
+#limits b{overflow-wrap:anywhere;text-align:right}
+#limits .limit{min-width:0}
+.roster{margin-bottom:16px}
+#rosterRows th{max-width:280px;overflow-wrap:anywhere}
+#rosterRows small{display:block;color:var(--muted);font-weight:400}
+#rosterRows td{overflow-wrap:anywhere}
+#rosterCount{font-size:13px;font-weight:500;color:var(--muted);margin-left:5px}
+.depleted,#quotaError{color:rgb(179,64,66)}
+#quotaDialog{padding:0}
+#quotaForm{width:100%;padding:24px;border:none}
+#quotaForm label{margin-top:14px;font-size:13px}
+#quotaForm input{font-size:16px;font-variant-numeric:tabular-nums}
+#quotaPreview{margin:15px 0;background:#f1f6ff;border-radius:10px;padding:11px 13px;font-size:13px;color:rgb(49,85,130)}
+#quotaError:not(:empty){margin-bottom:10px}
+@media(max-width:760px){
+  #rosterRows{display:block}
+  #rosterRows tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));text-align:left;gap:8px;border-top:1px solid var(--line);padding:12px 0}
+  #meter #rosterRows td,#meter #rosterRows th{display:block;border:0;padding:0;max-width:none}
+  #rosterRows th{grid-column:1/-1}
+  #meter #rosterRows td:last-child:before{display:none}
+  #rosterRows td:last-child{align-self:end}
+  #limits b{text-align:left}
+  #quotaForm{padding:16px}
+}

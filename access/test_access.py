@@ -189,6 +189,34 @@ class Access(unittest.TestCase):
                 web.profiles(self.data,body)
             self.assertEqual(stale.exception.status,409)
 
+    def test_quota_edits(self):
+        base=dict(bot="1",owner="2",revision=0)
+        edit=dict(base,op="quota",personal=12,pool=90,basis=1250)
+        with patch.object(web,"exchange",return_value={"ok":True,"revision":1}) as exchange:
+            for bad in (dict(personal=True),dict(personal=0),dict(pool=-1),dict(pool=2**53),
+                        dict(basis=101*100),dict(basis=0),dict(basis=1.2),dict(owner="4"),
+                        dict(extra=2),dict(revision=-1),dict(op="exec")):
+                with self.assertRaises(web.Problem):
+                    web.quota(self.data,edit|bad)
+            exchange.assert_not_called()
+            self.assertTrue(web.quota(self.data,edit)["ok"])
+            self.assertEqual(web.json.loads(exchange.call_args.args[0]),edit)
+            exchange.return_value={"ok":True,"revision":0}
+            with self.assertRaises(web.Problem):
+                web.quota(self.data,edit)
+
+    def test_issue_card(self):
+        grant=dict(bot="1",owner="2",op="grant",member="3",revision=3)
+        with patch.object(web,"exchange",return_value={"ok":True,"revision":4}) as exchange:
+            for member in ("0","1","2","03",None,False,"+3","３"):
+                with self.assertRaises(web.Problem):
+                    web.quota(self.data,grant|dict(member=member))
+            with self.assertRaises(web.Problem):
+                web.quota(self.data,grant|dict(count=2))
+            exchange.assert_not_called()
+            self.assertTrue(web.quota(self.data,grant)["ok"])
+            self.assertEqual(web.json.loads(exchange.call_args.args[0]),grant)
+
     def test_usage_scope(self):
         body=dict(filter="4",period="1h",bot="1",owner="2")
         with patch.object(web,"exchange") as exchange:

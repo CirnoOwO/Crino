@@ -170,6 +170,75 @@ access_token="dummy"
                 print("OneBot sockets",len(peers),flush=True)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--quota-cards" in sys.argv:
+                    setup=json.loads(Path("mentions.json").read_text())["group"]
+                    room,member=setup-1,OWNER+2
+                    Path("presence").mkdir()
+                    async def quota(op="usage",**more):
+                        Path("presence/ids.json").write_text(json.dumps(dict(bot=str(BOT),owner=str(OWNER),
+                            groups=[str(room)],timestamp=int(time.time()))))
+                        req=dict(op=op,bot=str(BOT),owner=str(OWNER))
+                        if op=="usage":
+                            req.update(filter="all",period="1h")
+                        r,w=await asyncio.open_unix_connection("state/profile-ipc/admin.sock")
+                        w.write(json.dumps(req|more).encode()+b"\n")
+                        await w.drain()
+                        resp=json.loads(await asyncio.wait_for(r.read(),5))
+                        w.close()
+                        return resp.get("quota",resp)
+                    assert (await quota())["revision"]==0
+                    now=int(time.time())
+                    ledger=Path("state/qq-codex-guest-quota-v1.json")
+                    if "--live-model" in sys.argv:
+                        await send(221,"只回答一个汉字：雪",member,"group","normal",gid=room)
+                        assert "雪" in await group_reply(150,room)
+                        current=await quota()
+                        assert current["roster"][str(member)]["name"]=="Tester"
+                        assert current["spent"]>0
+                        print("PASS model usage and nickname",flush=True)
+                    else:
+                        ledger.write_text(json.dumps(dict(tokens=dict(used=50,until=now+900,
+                            members={str(member):50}),week=dict(used=100*100,until=now+900))))
+                    start=await quota()
+                    new=dict(personal=1,pool=start["spent"]+600,basis=1550,revision=0)
+                    assert (await quota("quota",**new))["ok"]
+                    assert "error" in await quota("quota",**new)
+                    result=await quota()
+                    assert result["remaining"]==600 and result["weekLimit"]==15.5
+                    assert result["roster"][str(member)]["remaining"]==0
+                    await send(222,"测试个人上限",member,"group","normal",gid=room)
+                    assert "个人额度" in await group_reply(20,room)
+                    assert "error" in await quota("grant",member=str(OWNER),revision=1)
+                    assert (await quota("grant",member=str(member),revision=1))["ok"]
+                    assert "error" in await quota("grant",member=str(member),revision=1)
+                    await send(223,"使用重置卡",member,"group","normal",mention=None,gid=room)
+                    await send(224,"使用重置卡",member,"group","normal",gid=setup)
+                    await send(225,"使用重置卡",member,"private","group")
+                    await asyncio.sleep(.6)
+                    assert replies.empty() and (await quota())["revision"]==2
+                    await send(226,"使用重置卡",member+1,"group","normal",gid=room)
+                    assert "没有重置卡" in await group_reply(5,room)
+                    await send(227,"使用重置卡",member,"group","normal",gid=room)
+                    assert "已用一张" in await group_reply(5,room)
+                    after=await quota()
+                    assert after["roster"][str(member)]["remaining"]==1
+                    for k in ("spent","remaining","until","weekUsed","weekUntil"):
+                        assert after[k]==result[k]
+                    assert (await quota("grant",member=str(member),revision=3))["ok"]
+                    await send(228,"使用重置卡",member)
+                    action,params=await asyncio.wait_for(replies.get(),5)
+                    assert params.get("user_id")==member and "留着" in str(params)
+                    assert (await quota())["revision"]==4
+                    book=json.loads(ledger.read_text())
+                    book["tokens"]["members"][str(member)]+=1
+                    book["tokens"]["used"]+=1
+                    ledger.write_text(json.dumps(book))
+                    await send(229,"使用重置卡",member)
+                    action,params=await asyncio.wait_for(replies.get(),5)
+                    assert params.get("user_id")==member and "已用一张" in str(params)
+                    assert (await quota())["revision"]==5
+                    print("PASS quota RPC, stale edits, permissions, group and private cards",flush=True)
+                    return
                 if "--cache-bench" in sys.argv:
                     room=json.loads(Path("mentions.json").read_text())["group"]-1
                     async def speak(mid,text,member=None):

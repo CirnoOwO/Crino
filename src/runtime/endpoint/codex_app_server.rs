@@ -1631,6 +1631,11 @@ pub(crate) mod qq_quota {
                     || !(active || rule.wallets.get(&uid).is_some_and(|w| w.cards > 0)) {
                     return Err("请重新选择当前周期成员或持卡人");
                 }
+                // Usage can change between opening the dialog and confirming the grant.
+                if let Some(room) = book.tokens.rooms.get(&uid)
+                    && req["target"] != "private" && req["target"] != room.to_string() {
+                    return Err("最近使用额度的群已变化，请刷新后再发卡");
+                }
                 let wallet = rule.wallets.entry(uid).or_default();
                 wallet.cards = wallet.cards.checked_add(1).ok_or(BAD_RULE)?;
                 if active && let Some(name) = book.tokens.names.get(&uid) {
@@ -1641,6 +1646,25 @@ pub(crate) mod qq_quota {
         }
         rule.commit(dir, at)?;
         Ok(json!({"ok":true, "revision":rule.revision}))
+    }
+
+    pub(crate) fn balance(dir: &Path, uid: i64, at: u64) -> Result<String, &'static str> {
+        let _lock = RULE_LOCK.lock().map_err(|_| BUSY)?;
+        let book = Ledger::load(&dir.join(BOOK_FILE)).map_err(|_| "咦，暂时查不到额度，稍后再试吧！")?;
+        let rule = &book.rules;
+        let live = book.tokens.until > at;
+        let left = rule.personal.saturating_sub(if live { book.personal_used(uid) } else { 0 });
+        let pool = rule.pool.saturating_sub(if live { book.tokens.used } else { 0 });
+        let cards = rule.wallets.get(&uid).map_or(0, |w| w.cards);
+        let week = rule.weekly.saturating_sub(if book.week.until > at { book.week.used } else { 0 });
+        let next = if live { reset_time(book.tokens.until, at) } else { "下次使用时开始计时".into() };
+        let mut text = format!("咱查好啦！你的五小时额度还剩 {left} / {} Token，重置卡 {cards} 张。\n五小时共享剩余 {pool} Token，{next}。\n本周共享预计剩余 {}%，{}。",
+            rule.personal, week as f64 / UNIT as f64, reset_time(book.week.until, at));
+        if book.pending.is_some() { text.push_str("还有用量待结算哦。"); }
+        if cards > 0 && left < rule.personal && pool > 0 && week > 0 {
+            text.push_str("想恢复个人额度就发「使用重置卡」吧！⑨");
+        }
+        Ok(text)
     }
 
     pub(crate) fn redeem(dir: &Path, uid: i64, at: u64) -> Result<String, &'static str> {
@@ -1668,13 +1692,15 @@ pub(crate) mod qq_quota {
     }
 
     tokio::task_local! {
-        pub(crate) static GUEST_NAME: String;
+        pub(crate) static GUEST_NAME: (String, Option<i64>);
     }
 
     #[derive(Default, Debug, Serialize, Deserialize)]
     struct Tokens {
         #[serde(default)]
         names: BTreeMap<i64, String>,
+        #[serde(default)]
+        rooms: BTreeMap<i64, i64>,
         until: u64,
         used: u64,
         members: BTreeMap<i64, u64>,
@@ -1836,6 +1862,7 @@ pub(crate) mod qq_quota {
             let name = book.tokens.names.get(&uid).or_else(|| wallet.map(|w| &w.name));
             roster.insert(uid.to_string(), json!({"used":used,
                 "remaining":rule.personal.saturating_sub(used), "name":name,
+                "lastGroup":book.tokens.rooms.get(&uid).map(i64::to_string),
                 "cards":wallet.map_or(0, |w| w.cards)}));
         }
         Some(json!({"personal":rule.personal,"pool":rule.pool,"remaining":rule.pool.saturating_sub(spent),
@@ -1906,9 +1933,20 @@ pub(crate) mod qq_quota {
             if is_cancelled(cancel_rx) {
                 return Err(AgentError::Cancelled);
             }
-            self.ledger.tokens.reserve(self.uid, at);
-            if let Ok(name) = GUEST_NAME.try_with(Clone::clone) && !name.is_empty() {
-                self.ledger.tokens.names.insert(self.uid, name);
+            let book = &mut self.ledger;
+            if book.tokens.until <= at {
+                let mut rooms = std::mem::take(&mut book.tokens.rooms);
+                rooms.retain(|id, _| book.rules.wallets.get(id).is_some_and(|w| w.cards > 0));
+                book.tokens.reserve(self.uid, at);
+                book.tokens.rooms = rooms;
+            } else {
+                book.tokens.reserve(self.uid, at);
+            }
+            if let Ok((name, room)) = GUEST_NAME.try_with(Clone::clone) {
+                if !name.is_empty() { book.tokens.names.insert(self.uid, name); }
+                if let Some(gid) = room.filter(|g| *g > 0) {
+                    book.tokens.rooms.insert(self.uid, gid);
+                }
             }
             self.ledger.pending = Some((self.uid, sample));
             self.ledger.save(&self.path)?;
@@ -2028,6 +2066,18 @@ pub(crate) mod qq_quota {
         }
 
         #[test]
+        fn weekly_turn_deltas() {
+            let mut b = Ledger::default();
+            b.pending = Some((2, sample(24, 900)));
+            b.reconcile(sample(24, 900), 10).unwrap();
+            b.reconcile(sample(25, 900), 11).unwrap();
+            assert_eq!(b.week.used, 0);
+            b.pending = Some((2, sample(25, 900)));
+            b.reconcile(sample(26, 900), 12).unwrap();
+            assert_eq!(b.week.used, UNIT);
+        }
+
+        #[test]
         fn bound_cards_never_refund_the_pool() {
             let dir = std::env::temp_dir().join(format!("cards-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
@@ -2046,11 +2096,17 @@ pub(crate) mod qq_quota {
             grant(0,"2").unwrap();
             assert!(grant(0,"2").is_err());
             grant(1,"2").unwrap();
+            let answer = balance(&dir, 2, 20).unwrap();
+            assert!(answer.contains("还剩 0 /") && answer.contains("重置卡 2 张"));
+            assert!(answer.contains("11%"));
+            assert!(balance(&dir, 3, 20).unwrap().contains("重置卡 0 张"));
+            assert!(balance(&dir, 2, PERIOD + 1).unwrap().contains(&format!("{MEMBER} / {MEMBER}")));
             assert!(redeem(&dir, 3, 20).is_err());
             redeem(&dir, 2, 20).unwrap();
             assert!(redeem(&dir, 2, 20).is_err());
             book = Ledger::load(&path).unwrap();
             book.check(2, 20).unwrap();
+            assert!(balance(&dir, 2, 20).unwrap().contains(&format!("{MEMBER} / {MEMBER}")));
             assert_eq!(book.tokens.used, MEMBER);
             assert_eq!(book.week.used, 4 * UNIT);
             assert_eq!(book.tokens.until, 1 + PERIOD);

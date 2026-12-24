@@ -1559,6 +1559,7 @@ mod agy_plugin {
                         }
                     });
                     if let Some(ctx) = CTX.get().cloned() {
+                        memory::start_cleanup(&ctx.cfg, Arc::clone(&bot));
                         #[cfg(target_os = "linux")]
                         restart::on_start(Arc::clone(&ctx), Arc::clone(&bot));
                         if ctx.cfg.owner_private_only {
@@ -6533,8 +6534,106 @@ mod memory {
         Ok(serde_json::json!({"ok":true}))
     }
 
+    // Keep only the names of quota holders in memory. Cached data is display-only.
     #[cfg(unix)]
-    async fn serve_profiles(dir: PathBuf, admin: i64, live_path: PathBuf) -> std::io::Result<()> {
+    #[derive(Default)]
+    struct RosterCache {
+        ids: Vec<String>,
+        groups: Vec<i64>,
+        until: u64,
+        names: HashMap<String, Vec<Value>>,
+    }
+
+    #[cfg(unix)]
+    fn ordinary_groups(live: &Value) -> Vec<i64> {
+        let Some(setup) = extensions::mention_policy().and_then(|p| p["group"].as_i64()) else {
+            return Vec::new();
+        };
+        live["groups"].as_array().into_iter().flatten()
+            .filter_map(|v| web_id(v).ok()).filter(|g| *g != setup).collect()
+    }
+
+    #[cfg(unix)]
+    async fn roster_names(bot: &RuntimeBot, live: &Value, answer: &mut Value, cache: &mut RosterCache) {
+        let Some(rows) = answer.pointer_mut("/quota/roster").and_then(Value::as_object_mut) else { return };
+        let ids: Vec<_> = rows.keys().cloned().collect();
+        let groups = ordinary_groups(live);
+        let now = now_unix_secs();
+        if ids != cache.ids || groups != cache.groups || now >= cache.until {
+            *cache = RosterCache { ids, groups, until: now + 300, names: HashMap::new() };
+            if rows.is_empty() { return; }
+            let refresh = async {
+                for &gid in &cache.groups {
+                    let args = serde_json::json!({"group_id":gid});
+                    let Ok(reply) = bot.send_api_return("get_group_member_list", args).await else {
+                        cache.until = now + 30;
+                        continue;
+                    };
+                    let Some(list) = reply.data.as_array().filter(|_| reply.retcode == 0) else {
+                        cache.until = now + 30;
+                        continue;
+                    };
+                    for item in list {
+                        let Some(uid) = json_i64(item.get("user_id")) else { continue };
+                        let key = uid.to_string();
+                        if !rows.contains_key(&key) { continue; }
+                        let label = ["card", "nickname"].iter()
+                            .filter_map(|k| item[*k].as_str().map(str::trim))
+                            .find(|n| !n.is_empty()).unwrap_or("未设置群昵称")
+                            .chars().filter(|c| !c.is_control()).take(80).collect::<String>();
+                        cache.names.entry(key).or_default().push(serde_json::json!({
+                            "id":gid.to_string(), "name":label
+                        }));
+                    }
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(4), refresh).await.is_err() {
+                cache.until = now + 30;
+            }
+        }
+        for (uid, row) in rows {
+            row["groups"] = serde_json::json!(cache.names.get(uid).cloned().unwrap_or_default());
+        }
+    }
+
+    #[cfg(unix)]
+    async fn card_route(bot: &RuntimeBot, live: &Value, req: &Value) -> Result<(i64, Option<i64>)> {
+        let uid = web_id(&req["member"])?;
+        let stale = "好友或群成员信息已变化，请刷新名单后再发卡";
+        let friends = bot.send_api_return("get_friend_list", serde_json::json!({})).await.map_err(|_| stale)?;
+        let list = friends.data.as_array().filter(|_| friends.retcode == 0).ok_or(stale)?;
+        let friend = list.iter().any(|f| json_i64(f.get("user_id")) == Some(uid));
+        if friend != (req["target"] == "private") { return Err(stale); }
+        if friend { return Ok((uid, None)); }
+        let gid = web_id(&req["target"]).map_err(|_| "请先选择通知群")?;
+        if !ordinary_groups(live).contains(&gid) { return Err(stale); }
+        let args = serde_json::json!({"group_id":gid, "no_cache":true});
+        let check = bot.send_api_return("get_group_member_list", args).await.map_err(|_| stale)?;
+        if check.retcode != 0 || !check.data.as_array().is_some_and(|members|
+            members.iter().any(|m| json_i64(m.get("user_id")) == Some(uid))) {
+            return Err(stale);
+        }
+        Ok((uid, Some(gid)))
+    }
+
+    #[cfg(unix)]
+    async fn card_notice(bot: &RuntimeBot, uid: i64, group: Option<i64>) -> bool {
+        use serde_json::json;
+        let note = json!({"type":"text","data":{"text":" 锵锵！咱给你送来了一张重置卡！发「查询额度」查看，发「使用重置卡」恢复个人五小时额度。群里记得先 @ 咱哦！⑨"}});
+        let (action, params) = match group {
+            None => ("send_private_msg", json!({"user_id":uid,"message":[note]})),
+            Some(gid) => {
+                let uid = uid.to_string();
+                ("send_group_msg", json!({"group_id":gid,"message":[
+                    {"type":"at","data":{"qq":uid}},note]}))
+            }
+        };
+        matches!(tokio::time::timeout(Duration::from_secs(3), bot.send_api_return(action, params)).await,
+            Ok(Ok(r)) if r.retcode == 0 && json_i64(r.data.get("message_id")).is_some_and(|mid| mid != 0))
+    }
+
+    #[cfg(unix)]
+    async fn serve_profiles(dir: PathBuf, admin: i64, live_path: PathBuf, bot: Arc<RuntimeBot>) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let ipc = dir.join("profile-ipc");
@@ -6549,8 +6648,11 @@ mod memory {
         }
         let listener = tokio::net::UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let mut cache = RosterCache::default();
         loop {
             let (mut conn, _) = listener.accept().await?;
+            let bot = &bot;
+            let cache = &mut cache;
             let root = dir.join("qq-memory");
             let live = live_path.clone();
             let _ = tokio::time::timeout(Duration::from_secs(8), async move {
@@ -6563,15 +6665,27 @@ mod memory {
                     return None;
                 }
                 let req = serde_json::from_str::<Value>(&line).ok()?;
-                let answer = tokio::task::spawn_blocking(move || -> Result<Value> {
-                    let ids = serde_json::from_slice(&fs::read(&live).map_err(|_| UNAVAILABLE)?)
-                        .map_err(|_| UNAVAILABLE)?;
+                let ids: Value = serde_json::from_slice(&fs::read(&live).ok()?).ok()?;
+                let recipient = if req["op"] == "grant" {
+                    let route = tokio::time::timeout(Duration::from_secs(3), card_route(bot, &ids, &req)).await
+                        .unwrap_or(Err("通讯录核对超时，尚未发卡"));
+                    match route {
+                        Ok(target) => Some(target),
+                        Err(e) => return conn.write_all(serde_json::json!({"error":e}).to_string().as_bytes()).await.ok(),
+                    }
+                } else { None };
+                let contact = ids.clone();
+                let mut answer = tokio::task::spawn_blocking(move || -> Result<Value> {
                     let route = live.parent().and_then(Path::parent).ok_or(UNAVAILABLE)?;
                     admin_api(&root, route, admin, &ids, &req)
                 })
                 .await
                 .ok()?
                 .unwrap_or_else(|e| serde_json::json!({"error":e}));
+                if let Some((uid, group)) = recipient && answer["ok"] == true {
+                    answer["notified"] = Value::Bool(card_notice(bot, uid, group).await);
+                }
+                roster_names(bot, &contact, &mut answer, cache).await;
                 conn.write_all(answer.to_string().as_bytes()).await.ok()
             })
             .await;
@@ -6938,7 +7052,7 @@ mod memory {
             }
         }
     }
-    pub(super) fn start_cleanup(cfg: &AppConfig) {
+    pub(super) fn start_cleanup(cfg: &AppConfig, bot: Arc<RuntimeBot>) {
         if !enabled(cfg) {
             return;
         }
@@ -6952,7 +7066,7 @@ mod memory {
                 let dir = cfg.state_dir.clone();
                 let admin = *cfg.owner_qq.iter().next().expect("single owner");
                 tokio::spawn(async move {
-                    if serve_profiles(dir, admin, live).await.is_err() {
+                    if serve_profiles(dir, admin, live, bot).await.is_err() {
                         eprintln!("[profile] admin socket unavailable");
                     }
                 });
@@ -7932,10 +8046,24 @@ mod repeater {
     }
 }
 
-fn use_card(ctx: &AppCtx, event: &MsgEvent) {
-    let result = crate::runtime::qq_quota::redeem(
-        &ctx.cfg.state_dir, event.user_id, crate::runtime::usage::now(),
-    );
+fn quota_command(text: &str) -> bool {
+    text.trim() == "使用重置卡" || matches!(text.trim().trim_end_matches(['?', '？', '。', '！', '!']),
+        "查询额度" | "查额度" | "我的额度" | "剩余额度" | "查看额度" | "额度查询" |
+        "查询剩余额度" | "我的剩余额度" | "查询重置卡" | "重置卡数量" | "我的重置卡" |
+        "还有多少额度" | "我还有多少额度" | "我有几张重置卡")
+}
+
+fn quota_reply(ctx: &AppCtx, event: &MsgEvent, text: &str) {
+    if ctx.cfg.is_owner(event.user_id) {
+        send_reply(event, "你是咱的好伙伴，管理员免限额，重置卡 0 张，不用担心啦！⑨");
+        return;
+    }
+    let op = if text.trim() == "使用重置卡" {
+        crate::runtime::qq_quota::redeem
+    } else {
+        crate::runtime::qq_quota::balance
+    };
+    let result = op(&ctx.cfg.state_dir, event.user_id, crate::runtime::usage::now());
     send_reply(event, &result.unwrap_or_else(str::to_owned));
 }
 
@@ -7946,10 +8074,10 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     let is_group = event.is_group();
     let owner = ctx.cfg.is_owner(event.user_id);
     let guest_chat = ctx.cfg.owner_private_only && !owner;
-    // A non-owner friend may redeem only their own card. No general DM access.
+    // A non-owner friend may query or redeem only their own quota. No general DM access.
     if guest_chat && !is_group && !ctx.cfg.is_ignored_user(event.user_id)
         && event.sub_type == "friend" && event.group_id.is_none() && event.user_id > 0
-        && memory::plain(&event) && parse_incoming_segments(&event).text.trim() == "使用重置卡"
+        && memory::plain(&event) && quota_command(&parse_incoming_segments(&event).text)
     {
         let raw = &event.original_json;
         if raw["post_type"] == "message" && raw["message_type"] == "private"
@@ -7959,7 +8087,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             && json_i64(raw.pointer("/sender/user_id")) == Some(event.user_id)
             && json_i64(raw.get("message_id")) == Some(i64::from(event.message_id))
         {
-            use_card(&ctx, &event);
+            quota_reply(&ctx, &event, &parse_incoming_segments(&event).text);
         }
         return;
     }
@@ -8049,12 +8177,12 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     if command_text.starts_with("/维护") || command_text.starts_with("确认部署") {
         return;
     }
-    if guest_chat && is_group && incoming.is_at_bot && command_text.trim() == "使用重置卡" {
+    if ctx.cfg.owner_private_only && (!is_group || incoming.is_at_bot) && quota_command(command_text) {
         if memory::Scope::new(&ctx.cfg, &event).authentic(&event)
             && event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "reply")
                 || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id)))
         {
-            use_card(&ctx, &event);
+            quota_reply(&ctx, &event, command_text);
         }
         return;
     }
@@ -10983,7 +11111,7 @@ async fn run_ask_core(
     let alias = event.sender.nickname.as_deref().unwrap_or("").trim().chars()
         .filter(|c| !c.is_control()).take(64).collect::<String>();
     let ask_res = crate::runtime::qq_quota::GUEST_NAME.scope(
-        alias, crate::runtime::usage::ACTIVE.scope(turn, ask),
+        (alias, event.group_id), crate::runtime::usage::ACTIVE.scope(turn, ask),
     ).await;
 
     if let Some(handle) = hb_handle {
@@ -11684,7 +11812,6 @@ async fn run_qq_channel(cfg: AppConfig) {
         repeater: repeater::Tracker::default(),
         loop_guard: GroupLoopGuard::new(),
     });
-    memory::start_cleanup(&ctx.cfg);
     let _ = CTX.set(ctx);
 
     let kovi_config = kovi::load_local_conf().expect("Failed to load kovi config");

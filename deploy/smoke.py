@@ -210,11 +210,13 @@ access_token="dummy"
                         ledger.write_text(json.dumps(dict(tokens=dict(used=50,until=now+900,
                             members={str(member):50}),week=dict(used=100*100,until=now+900))))
                     start=await quota()
-                    new=dict(personal=1,pool=start["spent"]+600,basis=1550,revision=0)
+                    assert start["weekUnit"]=="tokens" and start["weekLimit"]==60*1000*1000
+                    assert start["weekUsed"]==start["spent"]>0
+                    new=dict(personal=1,pool=start["spent"]+600,weekTokens=start["weekUsed"]+700,revision=0)
                     assert (await quota("quota",**new))["ok"]
                     assert "error" in await quota("quota",**new)
                     result=await quota()
-                    assert result["remaining"]==600 and result["weekLimit"]==15.5
+                    assert result["remaining"]==600 and result["weekLimit"]==new["weekTokens"]
                     assert result["roster"][str(member)]["remaining"]==0
                     await send(222,"测试个人上限",member,"group","normal",gid=room)
                     assert "个人额度" in await group_reply(20,room)
@@ -244,7 +246,7 @@ access_token="dummy"
                     assert replies.empty()
                     await send(804,"查询额度",member,"group","normal",gid=room,quote=True)
                     answer=await group_reply(5,room)
-                    assert "还剩 0 / 1" in answer and "重置卡 1 张" in answer and "共享预计" in answer
+                    assert "还剩 0 / 1" in answer and "重置卡 1 张" in answer and "本周共享剩余 700 /" in answer
                     await send(805,"@琪露诺 我的额度？",member+1,"group","normal",mention=None,gid=room)
                     answer=await group_reply(5,room)
                     assert "重置卡 0 张" in answer and "还剩 1 / 1" in answer
@@ -289,6 +291,18 @@ access_token="dummy"
                     action,params=await asyncio.wait_for(replies.get(),5)
                     assert params.get("user_id")==member and "已用一张" in str(params)
                     assert (await quota())["revision"]==5
+                    current=await quota()
+                    cap=current["weekUsed"]
+                    assert (await quota("quota",personal=800,pool=cap+900,weekTokens=cap,revision=5))["ok"]
+                    await send(808,"测试周上限",member+1,"group","normal",gid=room)
+                    assert "这周的共享额度用完" in await group_reply(8,room)
+                    await send(809,"查询额度",member,"group","normal",gid=room)
+                    assert "本周共享剩余 0 /" in await group_reply(5,room)
+                    assert (await quota("quota",personal=800,pool=cap+900,weekTokens=cap+50,revision=6))["ok"]
+                    await send(810,"查询额度",member,"group","normal",gid=room)
+                    assert "本周共享剩余 50 /" in await group_reply(5,room)
+                    assert (await quota())["weekUntil"]==start["weekUntil"]
+                    print("PASS token weekly lockout, live changes and reset clock",flush=True)
                     print("PASS quota RPC, stale edits, permissions, group and private cards",flush=True)
                     return
                 if "--cache-bench" in sys.argv:

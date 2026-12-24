@@ -251,9 +251,9 @@ def quota(data,body):
     if not integer("revision",0):
         raise Problem(400,"请刷新额度后再试")
     if op=="quota":
-        if (set(body)!=common|{"pool","personal","basis"} or not integer("pool")
-                or not integer("personal") or not integer("basis",1,100*100)):
-            raise Problem(400,"Token 须为正整数，周额度须在 0.01% 至 100% 之间")
+        if (set(body)!=common|{"pool","personal","weekTokens"} or not integer("pool")
+                or not integer("personal") or not integer("weekTokens")):
+            raise Problem(400,"三项额度均需填写正整数 Token，请刷新后重试")
     elif op=="grant":
         member=body.get("member")
         target=body.get("target")

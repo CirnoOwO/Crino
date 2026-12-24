@@ -191,13 +191,17 @@ class Access(unittest.TestCase):
 
     def test_quota_edits(self):
         base=dict(bot="1",owner="2",revision=0)
-        edit=dict(base,op="quota",personal=12,pool=90,basis=1250)
+        edit=dict(base,op="quota",personal=12,pool=90,weekTokens=60*1000*1000)
         with patch.object(web,"exchange",return_value={"ok":True,"revision":1}) as exchange:
             for bad in (dict(personal=True),dict(personal=0),dict(pool=-1),dict(pool=2**53),
-                        dict(basis=101*100),dict(basis=0),dict(basis=1.2),dict(owner="4"),
+                        dict(weekTokens=2**53),dict(weekTokens=0),dict(weekTokens=1.2),dict(weekTokens=True),dict(owner="4"),
                         dict(extra=2),dict(revision=-1),dict(op="exec")):
                 with self.assertRaises(web.Problem):
                     web.quota(self.data,edit|bad)
+            legacy=edit.copy()
+            legacy.pop("weekTokens")
+            with self.assertRaises(web.Problem):
+                web.quota(self.data,legacy|dict(basis=1500))
             exchange.assert_not_called()
             self.assertTrue(web.quota(self.data,edit)["ok"])
             self.assertEqual(web.json.loads(exchange.call_args.args[0]),edit)

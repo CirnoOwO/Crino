@@ -258,7 +258,6 @@ document.addEventListener("visibilitychange",()=>{
   else loadMeter(true);
 });
 let editingQuota=null;
-const quotaPercent=n=>n.toLocaleString("zh-CN",{maximumFractionDigits:4})+"%";
 function clearQuota(){
   editingQuota=null;
   $("quotaDialog").close();
@@ -273,21 +272,20 @@ function quotaPayload(q){
 }
 function readCaps(){
   const pool=Number($("poolCap").value),personal=Number($("personCap").value);
-  const percent=$("weekCap").valueAsNumber, basis=Math.round(percent*100);
-  if(![pool,personal].every(n=>Number.isSafeInteger(n)&&n>0) ||
-      !Number.isInteger(basis) || basis<1 || basis>100*100 || Math.abs(basis-percent*100)>1e-7) return null;
-  return {pool,personal,basis};
+  const weekTokens=$("weekCap").valueAsNumber;
+  if(![pool,personal,weekTokens].every(n=>Number.isSafeInteger(n)&&n>0)) return null;
+  return {pool,personal,weekTokens};
 }
 function previewCaps(){
   const q=editingQuota, caps=readCaps();
   if(!q) return;
   const preview=$("quotaPreview");
   if(!caps){
-    preview.textContent="Token 请输入正整数，周额度支持 0.01% 至 100%，最多两位小数。";
+    preview.textContent="所有上限都需要填写正整数 Token。";
     return;
   }
-  const left=Math.max(0,caps.pool-q.spent), week=Math.max(0,caps.basis/100-q.weekUsed);
-  preview.textContent="按当前用量估算，保存后全体五小时还剩 "+fmtNum(left)+" Token，本周还剩 "+quotaPercent(week)+"。";
+  const left=Math.max(0,caps.pool-q.spent), week=Math.max(0,caps.weekTokens-q.weekUsed);
+  preview.textContent="按当前用量，保存后全体五小时还剩 "+fmtNum(left)+" Token，本周还剩 "+fmtNum(week)+" Token。";
   if(!left||!week) preview.textContent+="有共享额度已用尽，普通成员将暂停调用。";
   else if(caps.personal>caps.pool) preview.textContent+="个人可用量仍受共享余额限制。";
 }
@@ -421,19 +419,19 @@ function showMeter(){
   $("personalCap").textContent=q ? "每人五小时上限（Token） "+fmtNum(q.personal) : "";
   roster();
   if(q){
-    for(const [text,remaining,max,reset,unit] of [
-      ["五小时",q.remaining,q.pool,q.until,""],
-      ["本周",Math.max(0,q.weekLimit-q.weekUsed),q.weekLimit,q.weekUntil,"%"]
+    for(const [text,remaining,max,reset] of [
+      ["五小时",q.remaining,q.pool,q.until],
+      ["本周",Math.max(0,q.weekLimit-q.weekUsed),q.weekLimit,q.weekUntil]
     ]){
       const row=node("div","limit"), line=node("div"), bar=node("progress");
-      line.append(node("span","",text+"剩余"+(unit?"（估算）":"")),node("b","",unit?quotaPercent(remaining)+" / "+quotaPercent(max):fmtNum(remaining)+" / "+fmtNum(max)));
+      line.append(node("span","",text+"剩余"),node("b","",fmtNum(remaining)+" / "+fmtNum(max)));
       bar.max=max;
       bar.value=remaining;
       bar.setAttribute("aria-label",text+"剩余");
       row.append(line,bar,node("small","",reset>now?shortDate(reset)+" 刷新":"等待新周期"));
       limits.append(row);
     }
-    limits.append(node("small","","按普通成员调用前后的订阅用量差估算，取整、延迟和并发会影响周余额。"));
+    limits.append(node("small","","本周已用 "+fmtNum(q.weekUsed)+" Token · 与五小时额度同步扣减。"));
     if(q.pending) limits.append(node("small","","有调用待结算"));
   } else limits.append(node("p","","暂时无法读取额度"));
   const chat=r.kinds.chat, lines=[];

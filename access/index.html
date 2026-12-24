@@ -153,7 +153,7 @@
     <p>全群统一生效，管理员豁免。当前已用量和刷新时间保留。</p>
     <label>全体五小时共享上限 · Token<input id="poolCap" required inputmode="numeric" maxlength="16" pattern="[0-9]+" autocomplete="off"></label>
     <label>每人五小时上限 · Token<input id="personCap" required inputmode="numeric" maxlength="16" pattern="[0-9]+" autocomplete="off"></label>
-    <label>全体共享周上限 · 订阅周额度的百分比<input id="weekCap" required type="number" min="0.01" max="100" step="0.01" inputmode="decimal" autocomplete="off"></label>
+    <label>全体共享周上限（Token）<input id="weekCap" required type="number" min="1" step="1" inputmode="numeric" autocomplete="off"></label>
     <div id="quotaPreview" role="status"></div>
     <div id="quotaError" role="alert"></div>
     <div class="actions"><button type="button" id="cancelQuota">取消</button><button id="saveQuota" class="primary">保存并生效</button></div>

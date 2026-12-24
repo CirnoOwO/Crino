@@ -30,11 +30,6 @@ p,footer{color:var(--muted)}
 p{margin-top:5px}
 nav,#lists{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
 nav i{position:absolute;right:10px;top:7px}
-.icon.memory{background:#eee7ff;color:#7452c7}
-.panel.guide{padding:20px 24px 25px}
-.guide h2{font-size:17px}
-.guide strong{display:block;margin-top:18px}
-.guide p{line-height:1.8}
 @media(max-width:960px){nav{grid-template-columns:repeat(2,minmax(0,1fr))}}
 nav button{text-align:left;justify-content:flex-start;gap:14px;border-radius:14px;height:88px;padding:14px 20px;border-color:var(--line);position:relative}
 nav button[aria-pressed=true]{background:#f5f9ff;border-color:#4079e7;box-shadow:0 0 0 1px #4079e7,0 4px 12px #1846a00a}
@@ -165,7 +160,7 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 
 .icon.usage{color:#255ec2;background:#e6efff}
 @media(min-width:1020px){
-  nav{grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
+  nav{grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
   nav .icon{width:36px;height:36px}
   nav small{font-size:12px}
 }

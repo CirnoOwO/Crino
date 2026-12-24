@@ -4,7 +4,6 @@ const plugins = {
   skland: ["森空岛","leaf","/9 skd","森空岛账号签到与状态"],
   netease: ["网易云","music","/9 网易云签到","网易云账号签到与状态"],
   power: ["重庆大学电费","bolt","/9 电费","电费余额、用电详情与历史"],
-  memory: ["群共享记忆","book"]
 };
 const scopes = {friends:"好友", groups:"群聊"};
 let directory, policy, draft, active="skland", busy=false, toastTimer, expiry;
@@ -836,11 +835,11 @@ function counts() {
   $("save").disabled=!diff.length;
   $("save").querySelector("span").textContent=diff.length?"保存更改 ("+diff.length+")":"保存更改";
   $("undo").hidden=!diff.length;
-  $("notice").textContent=active==="memory"?"关闭后暂停读写，原有群约定保留。重新开启后可继续使用。":"勾选好友即允许其私聊使用该插件。管理员私聊始终可用，不计入勾选数。";
+  $("notice").textContent="勾选好友即允许其私聊使用该插件。管理员私聊始终可用，不计入勾选数。";
   for(const key in plugins) {
     const tab=$(key);
     tab.setAttribute("aria-pressed",key===active);
-    tab.querySelector("small").textContent=key==="memory"?"已开启 "+draft[key].groups.length+" 个群":draft[key].friends.length+" 好友 · "+draft[key].groups.length+" 群聊";
+    tab.querySelector("small").textContent=draft[key].friends.length+" 好友 · "+draft[key].groups.length+" 群聊";
     tab.querySelector("i").textContent=diff.some(x=>x.key===key)?"未保存":"";
   }
   for(const scope in scopes) {
@@ -926,24 +925,15 @@ function render() {
   $("portrait").hidden=!profiles;
   $("meter").hidden=!metering;
   $("lists").hidden=$("save").hidden=$("notice").parentElement.hidden=readOnly;
-  document.querySelector(".heading h1").textContent=metering?"模型用量":"插件与记忆";
-  document.querySelector(".heading p").textContent=metering?"查看 Token 消耗、输入缓存命中率和普通成员剩余额度":"管理插件白名单、群共享记忆与人物画像";
-  if(!readOnly && active!=="memory") $("example").textContent="群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
-  const memory=active==="memory";
-  $("example").parentElement.parentElement.hidden=memory||readOnly;
-  $("memoryInfo").hidden=!memory;
+  document.querySelector(".heading h1").textContent=metering?"模型用量":"插件管理";
+  document.querySelector(".heading p").textContent=metering?"查看 Token 消耗、输入缓存命中率和普通成员剩余额度":"管理插件白名单与人物画像，查看模型用量";
+  if(!readOnly) $("example").textContent="群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
+  $("example").parentElement.parentElement.hidden=readOnly;
   stopMeter();
   if(readOnly) {
     $("lists").replaceChildren();
     if(profiles) profilePanel();
     else startMeter();
-  } else if(memory) {
-    const help=node("section","panel guide");
-    help.append(node("h2","","在群里使用"),node("p","","管理员可直接 @琪露诺 开启群共享记忆 或 关闭群共享记忆。刷新名单即可查看最新状态。"),
-      node("strong","","成员贡献约定"),node("p","","@琪露诺 我们群约定每周五晚上八点读书。"),
-      node("strong","","查看与删除"),node("p","","@琪露诺 查看群记忆"),node("p","","@琪露诺 删除群记忆 1（仅管理员）"),
-      node("strong","","人物画像"),node("p","","发送「查看画像」查看自己在本群的资料。群内回复所有人可见，请勿发送隐私信息。"));
-    $("lists").replaceChildren(panel("groups"),help);
   } else $("lists").replaceChildren(...Object.keys(scopes).map(panel));
   $("sync").textContent="通讯录更新于 "+new Date(directory.timestamp*1000).toLocaleTimeString("zh-CN",{hour12:false});
   counts();
@@ -952,7 +942,6 @@ function load(data) {
   clearProfiles();
   directory=data.directory;
   policy=data.policy;
-  policy.plugins.memory={groups:policy.memory_groups||[],friends:[]};
   draft=structuredClone(policy.plugins);
   $("login").hidden=true;
   $("console").hidden=false;
@@ -989,12 +978,10 @@ $("save").onclick=()=>{
   const diff=changes();
   if(!diff.length) return;
   const rows=diff.map(x=>(x.add?"新增":"移除")+" · "+plugins[x.key][0]+" · "+scopes[x.scope]+" · "+x.who);
-  const grants=[...new Set(diff.filter(x=>x.add && x.key!=="memory").map(x=>plugins[x.key][3]))];
-  if(diff.some(x=>x.key==="memory")) rows.unshift("开启后本群所有成员都能贡献和查看群约定。关闭只暂停共享，不删除数据。\n");
+  const grants=[...new Set(diff.filter(x=>x.add).map(x=>plugins[x.key][3]))];
   if(grants.length) rows.unshift("使用你的绑定。获授权的好友可以使用或查看"+grants.join("、")+"。结果只私发给触发人。\n");
   ask("确认 "+diff.length+" 项更改",rows.join("\n"),"确认保存",async()=>{
-    const {memory,...grants}=draft;
-    load(await request("save",{revision:policy.revision,bot:policy.bot,owner:policy.owner,plugins:grants,memory_groups:memory.groups}));
+    load(await request("save",{revision:policy.revision,bot:policy.bot,owner:policy.owner,plugins:draft}));
     notify("设置已保存");
   });
 };

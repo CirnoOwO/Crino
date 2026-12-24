@@ -117,38 +117,20 @@ class Access(unittest.TestCase):
             web.apply(self.data,self.body)
         self.assertFalse(web.POLICY.exists())
 
-    def test_memory_policy_upgrade(self):
+    def test_legacy_policy_preserves_grants(self):
         import json
-        legacy=copy.deepcopy(self.body)
-        del legacy["memory_groups"],legacy["memory_epochs"]
-        legacy["plugins"]["power"]["groups"]=["4"]
+        self.body["plugins"]["power"]["groups"]=["4"]
+        legacy=dict(self.body,memory_groups=["4"],memory_epochs={"4":1})
         web.POLICY.write_text(json.dumps(legacy))
-        self.assertEqual(web.current(self.data)["memory_groups"],[])
-        self.data["groups"].append(dict(id="5",name="Other"))
-        one=web.apply(self.data,dict(legacy,memory_groups=["5"]))
-        request=dict(group="4",actor="2",bot="1",enabled=True)
-        web.toggle(self.data,request)
-        with self.assertRaises(web.Problem):
-            web.apply(self.data,one)
-        web.toggle(self.data,request)
-        both=web.current(self.data)
-        self.assertEqual(both["memory_groups"],["4","5"])
-        self.assertEqual(both["memory_epochs"],{"5":1,"4":2})
-        self.assertEqual(both["plugins"],legacy["plugins"])
-        web.toggle(self.data,dict(request,enabled=False))
-        off=web.current(self.data)
-        self.assertEqual(off["memory_groups"],["5"])
-        self.assertEqual(off["memory_epochs"],{"5":1,"4":3})
-        self.assertEqual(off["plugins"],legacy["plugins"])
+        self.assertEqual(web.current(self.data),self.body)
+        saved=web.apply(self.data,self.body)
+        self.assertEqual(saved["plugins"],self.body["plugins"])
+        self.assertEqual(saved["revision"],1)
+        self.assertEqual(set(json.loads(web.POLICY.read_text())),set(self.body))
 
-    def test_memory_denied(self):
-        request=dict(group="4",actor="2",bot="1",enabled=True)
-        for bad in [dict(actor="3"),dict(bot="9"),dict(group="7"),dict(enabled=1)]:
-            with self.assertRaises(web.Problem):
-                web.toggle(self.data,request|bad)
-        for value in [["7"],[4],"4",None]:
-            with self.assertRaises(web.Problem):
-                web.apply(self.data,dict(self.body,memory_groups=value))
+    def test_retired_fields_cannot_be_saved(self):
+        with self.assertRaises(web.Problem):
+            web.apply(self.data,dict(self.body,memory_groups=["4"]))
         self.assertFalse(web.POLICY.exists())
 
     def test_expired(self):

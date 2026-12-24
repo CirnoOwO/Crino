@@ -180,6 +180,20 @@ access_token="dummy"
                 print("OneBot sockets",len(peers),flush=True)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--retired-notes" in sys.argv:
+                    room=json.loads(Path("mentions.json").read_text())["group"]-1
+                    root=Path("state/qq-memory")/str(BOT)/f"group-{room}"
+                    root.mkdir(parents=True,exist_ok=True)
+                    old=root/"shared.json"
+                    old.write_text("invalid legacy file")
+                    for mid,body in enumerate(("开启群共享记忆","查看群记忆","群里记住 每周读书","删除群记忆 1","关闭群共享记忆"),301):
+                        await send(mid,body,OWNER,"group","normal",gid=room)
+                        assert "移除" in await group_reply(5,room)
+                    assert old.read_text()=="invalid legacy file"
+                    assert not list(Path("state").rglob("calls-*.jsonl"))
+                    assert not list(root.glob("profile-*.json"))
+                    print("PASS retired commands ignored legacy data without model calls",flush=True)
+                    return
                 if "--quota-cards" in sys.argv:
                     setup=json.loads(Path("mentions.json").read_text())["group"]
                     room,member=setup-1,OWNER+2

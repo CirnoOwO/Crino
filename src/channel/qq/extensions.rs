@@ -698,7 +698,7 @@ pub(super) mod drawing {
     }
 
     // Each run gets an empty output tree. Never accept filenames supplied by a chat or model.
-    struct Job(PathBuf);
+    pub(in crate::channel::qq) struct Job(pub(in crate::channel::qq) PathBuf);
     impl Drop for Job {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -706,7 +706,7 @@ pub(super) mod drawing {
     }
 
     impl Job {
-        fn create() -> Option<Self> {
+        pub(in crate::channel::qq) fn create() -> Option<Self> {
             let auth = std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".codex")))?
@@ -759,7 +759,7 @@ pub(super) mod drawing {
         image
     }
 
-    fn cli(job: &Job) -> Command {
+    pub(in crate::channel::qq) fn cli(job: &Job) -> Command {
         let mut cmd = Command::new("codex");
         cmd
             .args([

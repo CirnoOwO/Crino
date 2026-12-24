@@ -27,18 +27,66 @@ pub fn mention_policy() -> Option<Value> {
     (policy.get("group")?.as_i64()? > 0).then_some(policy)
 }
 
-pub fn text_mention(policy: &Value, setup: bool, text: &str) -> Option<String> {
+// Keep public names and token boundaries in sync with maintenance/listener.py.
+// Match the leading address only. Never treat a longer nickname or number as a mention.
+fn named_body<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
+    if name.is_empty() { return None; }
+    let prefix = rest.get(..name.len())?;
+    if prefix != name && !(name == "Cirno" && prefix.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    let tail = &rest[name.len()..];
+    let separator = |c: char| c.is_whitespace() || "，,：:".contains(c);
+    if !tail.is_empty() && !tail.starts_with(separator) && !tail.starts_with('/') {
+        return None;
+    }
+    Some(tail.trim_start_matches(separator))
+}
+
+pub fn public_body(text: &str) -> Option<&str> {
     let rest = text.trim_start().strip_prefix(['@', '＠'])?;
-    policy.get("aliases")?.as_array()?.iter().find_map(|alias| {
-        let name = alias.as_str()?;
-        if name.is_empty() || (!setup && name != "琪露诺") { return None; }
-        let tail = rest.strip_prefix(name)?;
-        let separator = |c: char| c.is_whitespace() || "，,：:".contains(c);
-        if !tail.is_empty() && !tail.starts_with(separator) && !tail.starts_with('/') {
-            return None;
+    ["琪露诺", "Cirno", "9", "⑨"].into_iter().find_map(|name| named_body(rest, name))
+}
+
+pub fn text_mention<'a>(policy: &Value, setup: bool, text: &'a str) -> Option<&'a str> {
+    if setup {
+        let rest = text.trim_start().strip_prefix(['@', '＠'])?;
+        if let Some(body) = policy["aliases"].as_array().and_then(|names| {
+            names.iter().find_map(|name| named_body(rest, name.as_str()?))
+        }) {
+            return Some(body);
         }
-        Some(tail.trim_start_matches(separator).to_owned())
-    })
+    }
+    public_body(text)
+}
+
+fn addressed_body(text: &str, group: Option<i64>) -> Option<&str> {
+    if let Some(gid) = group
+        && let Some(policy) = mention_policy()
+    {
+        return text_mention(&policy, policy["group"].as_i64() == Some(gid), text);
+    }
+    public_body(text)
+}
+
+#[test]
+fn mention_names() {
+    let policy = serde_json::json!({"aliases":["TestBot"]});
+    for name in ["琪露诺", "Cirno", "cirno", "CIRNO", "9", "⑨"] {
+        for prefix in ["@", "＠"] {
+            for sep in [" ", "，", ":", "：", "\u{2005}", ""] {
+                let text = format!("  {prefix}{name}{sep}/9 电费");
+                for setup in [true, false] {
+                    assert_eq!(text_mention(&policy, setup, &text), Some("/9 电费"));
+                }
+            }
+        }
+    }
+    for text in ["@91 你好", "@9号 你好", "@⑨⑨ 你好", "@CirnoBot hi", "提到 @9", "@琪露诺酱 hi"] {
+        assert!(public_body(text).is_none());
+    }
+    assert_eq!(text_mention(&policy, true, "@TestBot hi"), Some("hi"));
+    assert!(text_mention(&policy, false, "@TestBot hi").is_none());
 }
 
 fn consent_prefix(text: &str) -> bool {
@@ -178,18 +226,25 @@ pub(crate) mod restart {
         if !request.allowed(cfg) { return None; }
 
         let mut at = false;
+        let mut reply = false;
         let mut body = String::new();
         for segment in raw.get("message")?.as_array()? {
             let data = segment.get("data")?;
             match segment.get("type")?.as_str()? {
-                "at" if !at && body.trim().is_empty() && json_i64(data.get("qq")) == Some(bot) => {
+                "reply" if !reply && !at && body.trim().is_empty() => {
+                    i32::try_from(json_i64(data.get("id"))?).ok()?;
+                    reply = true;
+                }
+                "at" if !at && json_i64(data.get("qq")) == Some(bot) => {
                     at = true;
                 }
                 "text" => body.push_str(data.get("text")?.as_str()?),
                 _ => return None,
             }
         }
-        if (at && body.trim() == "重启") || (!at && group.is_none() && private_mention(&body)) {
+        let typed = addressed_body(&body, group);
+        if ((at || typed.is_some()) && typed.unwrap_or(&body).trim() == "重启")
+            || (!at && group.is_none() && private_mention(&body)) {
             Some(request)
         } else {
             None
@@ -415,7 +470,15 @@ pub(crate) mod restart {
                 plain["message"] = json!([{"type":"text","data":{"text":"重启"}}]);
                 assert!(parse(&cfg, &plain).is_none());
                 plain["message"][0]["data"]["text"] = json!("@琪露诺 重启");
-                assert_eq!(parse(&cfg, &plain).is_some(), group.is_none());
+                assert!(parse(&cfg, &plain).is_some());
+                for name in ["Cirno", "cirno", "9", "⑨"] {
+                    let mut quoted = plain.clone();
+                    quoted["message"][0]["data"]["text"] = json!(format!("@{name} 重启"));
+                    quoted["message"].as_array_mut().unwrap().insert(0,json!({"type":"reply","data":{"id":"5"}}));
+                    assert!(parse(&cfg, &quoted).is_some());
+                    quoted["message"][1]["data"]["text"] = json!("重启");
+                    assert!(parse(&cfg, &quoted).is_none());
+                }
             }
             let mut disabled = cfg.clone();
             disabled.allow_owner_group_mentions = false;
@@ -468,9 +531,6 @@ pub(super) mod drawing {
     // only decline a request, never authorize image generation.
     fn guest_request(raw: &str) -> bool {
         let mut s = raw.trim().trim_start_matches(['，', ',', ' ']);
-        if let Some(rest) = s.strip_prefix("@琪露诺") {
-            s = rest.trim_start_matches(['，', ',', ' ']);
-        }
         if s.is_empty()
             || s.starts_with(['/', '#'])
             || [
@@ -1245,7 +1305,7 @@ pub(super) mod emoji {
             let data = seg.get("data")?;
             match seg.get("type")?.as_str()? {
                 "text" => body.push_str(data.get("text")?.as_str()?),
-                "at" if group.is_some() && !at && json_i64(data.get("qq")) == Some(bot_id) => at = true,
+                "at" if !at && json_i64(data.get("qq")) == Some(bot_id) => at = true,
                 "reply" if group.is_some() && quote.is_none() => {
                     quote = Some(i32::try_from(json_i64(data.get("id"))?).ok()?);
                 }
@@ -1253,9 +1313,10 @@ pub(super) mod emoji {
                 _ => return None,
             }
         }
-        let body = body.trim();
+        let typed = public_body(&body);
+        let body = typed.unwrap_or(&body).trim();
         if let Some(gid) = group {
-            if !at || body != "添加表情" { return None; }
+            if !(at || typed.is_some()) || body != "添加表情" { return None; }
             return Some(Source::Quote(gid, quote?));
         }
         let tail = body.strip_prefix("公开添加表情").or_else(|| body.strip_prefix("发布表情"))?;
@@ -1375,7 +1436,7 @@ pub(super) mod emoji {
         if cfg.owner_qq.len() != 1 || !cfg.is_owner(event.user_id) || is_cancelled(cancel) { return false; }
         let text = event.message.iter().filter(|s| s.kind == "text")
             .filter_map(|s| s.data.get("text").and_then(Value::as_str)).collect::<String>();
-        let text = text.trim();
+        let text = public_body(&text).unwrap_or(&text).trim();
         if event.is_group() {
             if text != "添加表情" { return false; }
         } else if !(text == "添加表情" || text.starts_with("公开添加表情") || text.starts_with("发布表情")) {
@@ -1440,6 +1501,16 @@ pub(super) mod emoji {
                 let mut missing = raw.clone();
                 missing["message"].as_array_mut().unwrap().remove(index);
                 assert!(publish_source(&missing, &owners, 2, Some(5)).is_none());
+            }
+            for name in ["琪露诺", "Cirno", "cirno", "9", "⑨"] {
+                let mut typed = raw.clone();
+                typed["message"].as_array_mut().unwrap().remove(1);
+                typed["message"][1]["data"]["text"] = json!(format!("@{name} 添加表情"));
+                assert_eq!(publish_source(&typed, &owners, 2, Some(5)), Some(Source::Quote(3,4)));
+                assert!(publish_source(&typed, &owners, 2, Some(3)).is_none());
+                assert!(publish_source(&typed, &HashSet::from([8]), 2, Some(5)).is_none());
+                typed["message"].as_array_mut().unwrap().remove(0);
+                assert!(publish_source(&typed, &owners, 2, Some(5)).is_none());
             }
             raw["message"][2]["data"]["text"] = json!("请添加表情");
             assert!(publish_source(&raw, &owners, 2, Some(5)).is_none());
@@ -1698,14 +1769,16 @@ pub async fn shared_plugin(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent) 
         || !raw["anonymous"].is_null() { return false; }
     let mut at = false;
     let mut body = String::new();
+    let mut quoted = false;
     for part in event.message.iter() {
         match part.kind.as_str() {
             "text" => body.push_str(part.data["text"].as_str().unwrap_or_default()),
-            "at" if event.is_group() && !at && json_i64(part.data.get("qq"))==Some(event.self_id) => at=true,
+            "at" if !at && json_i64(part.data.get("qq"))==Some(event.self_id) => at=true,
+            "reply" if !quoted && json_i64(part.data.get("id")).and_then(|id| i32::try_from(id).ok()).is_some() => quoted=true,
             _ => return false,
         }
     }
-    let mut text = body.trim().to_owned();
+    let mut text = body.trim();
     if let Some(gid) = event.group_id {
         if gid<=0 || !event.is_group() || raw["message_type"]!="group" || event.sub_type!="normal"
             || json_i64(raw.get("group_id"))!=Some(gid) { return false; }
@@ -1713,13 +1786,17 @@ pub async fn shared_plugin(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent) 
         let Some(policy) = mention_policy() else { return false; };
         let setup = policy["group"].as_i64()==Some(gid);
         if setup && sender!=owner { return false; }
-        if !at && !text.starts_with("/9") {
-            let Some(rest) = text_mention(&policy,setup,&text) else { return false; };
+        if let Some(rest) = text_mention(&policy,setup,text) {
             text=rest;
+        } else if !at && (quoted || !text.starts_with("/9")) {
+            return false;
         }
     } else if event.is_group() || event.sub_type!="friend" || raw["message_type"]!="private"
         || !raw["group_id"].is_null() { return false; }
-    let Some(cmd) = route(&text) else { return false; };
+    else if let Some(rest) = public_body(text) {
+        text=rest;
+    } else if quoted && !at { return false; }
+    let Some(cmd) = route(text) else { return false; };
     let Some(kind) = shared_kind(cmd) else { return true; };
     if !allowed_plugin(event,owner,kind) { return true; }
     let request = serde_json::json!({"owner":owner.to_string(),"id":event.message_id,"command":cmd});

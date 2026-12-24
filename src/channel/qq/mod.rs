@@ -4057,6 +4057,8 @@ mod friend_requests {
                 _ => return None,
             }
         }
+        #[cfg(unix)]
+        let body = extensions::public_body(&body).unwrap_or(&body);
         let mut words = body.split_whitespace();
         let verb = words.next()?;
         let (approve, number) = match verb {
@@ -5896,29 +5898,34 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         #[cfg(not(unix))]
         if guest_chat { return; }
         #[cfg(unix)]
-        if guest_chat || !incoming.is_at_bot {
-            let Some(policy) = extensions::mention_policy() else { return; };
+        if let Some(policy) = extensions::mention_policy() {
             let setup = policy["group"].as_i64() == event.group_id;
-            if setup {
-                if !owner { return; }
-            } else if policy["public_mentions"].as_bool() != Some(true) {
+            if (setup && !owner) || (!setup && !owner && policy["public_mentions"].as_bool() != Some(true)) {
                 return;
             }
-            if !incoming.is_at_bot {
-                // QQ may insert an @ to the original author ahead of the typed bot name.
-                let prefix = if !setup && incoming.reply_msg_id.is_some() {
-                    event.message.iter().filter(|s| s.kind == "text")
-                        .filter_map(|s| s.data.get("text").and_then(Value::as_str)).collect::<String>()
-                } else {
-                    incoming.text.clone()
-                };
-                if let Some(body) = extensions::text_mention(&policy, setup, &prefix) {
-                    incoming.text = body;
-                    incoming.is_at_bot = true;
-                }
+            // In a public reply QQ may prepend an @ to the quoted author.
+            // A real bot mention or an explicit name is still required.
+            let body = if !setup && incoming.reply_msg_id.is_some() && !incoming.is_at_bot {
+                event.message.iter().filter(|s| s.kind == "text")
+                    .filter_map(|s| s.data.get("text").and_then(Value::as_str)).collect::<String>()
+            } else {
+                incoming.text.clone()
+            };
+            if let Some(rest) = extensions::text_mention(&policy, setup, &body) {
+                incoming.text = rest.to_owned();
+                incoming.is_at_bot = true;
             }
+        } else if guest_chat {
+            return;
         }
         if !incoming.is_at_bot { return; }
+    }
+    #[cfg(unix)]
+    if ctx.cfg.owner_private_only && !is_group
+        && let Some(rest) = extensions::public_body(&incoming.text)
+    {
+        incoming.text = rest.to_owned();
+        incoming.is_at_bot = true;
     }
 
     // Reserved for the independent maintenance listener, even when it is offline.
@@ -5941,7 +5948,10 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         return;
     }
 
-    if notes_enabled && memory::plain(&event)
+    if notes_enabled && (memory::plain(&event) || (incoming.is_at_bot
+        && incoming.reply_msg_id.is_some() && event.message.iter().filter(|s| s.kind == "reply").count() == 1
+        && event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "reply")
+            || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id)))))
         && let Some(reply) = memory::Scope::new(&ctx.cfg, &event).command(&incoming.text).await
     {
         if !is_cancelled(&cancel_rx) {

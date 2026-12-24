@@ -361,6 +361,12 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 #rosterRows th{max-width:280px;overflow-wrap:anywhere}
 #rosterRows small{display:block;color:var(--muted);font-weight:400}
 #rosterRows td{overflow-wrap:anywhere}
+#rosterRows .roomName{white-space:normal;margin-top:3px;line-height:1.55}
+#rosterRows .recentGroup{color:#1c5aa6}
+#grantResult{background:#eef5ff;color:#194a88;padding:10px 12px;border-radius:8px;overflow-wrap:anywhere}
+#grantResult.warn{background:#fff5e3;color:#8a4509}
+#noticeGroup{display:block;width:100%;margin-top:12px;border:1px solid var(--line);border-radius:8px;color:inherit;background:white;padding:10px;font:inherit}
+#rosterRows button:disabled{cursor:not-allowed;opacity:.6}
 #rosterCount{font-size:13px;font-weight:500;color:var(--muted);margin-left:5px}
 .depleted,#quotaError{color:rgb(179,64,66)}
 #quotaDialog{padding:0}

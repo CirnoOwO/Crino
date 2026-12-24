@@ -206,7 +206,7 @@ class Access(unittest.TestCase):
                 web.quota(self.data,edit)
 
     def test_issue_card(self):
-        grant=dict(bot="1",owner="2",op="grant",member="3",revision=3)
+        grant=dict(bot="1",owner="2",op="grant",member="3",revision=3,target="private")
         with patch.object(web,"exchange",return_value={"ok":True,"revision":4}) as exchange:
             for member in ("0","1","2","03",None,False,"+3","３"):
                 with self.assertRaises(web.Problem):
@@ -214,8 +214,18 @@ class Access(unittest.TestCase):
             with self.assertRaises(web.Problem):
                 web.quota(self.data,grant|dict(count=2))
             exchange.assert_not_called()
-            self.assertTrue(web.quota(self.data,grant)["ok"])
+            self.assertEqual(web.quota(self.data,grant),dict(ok=True,notified=False))
             self.assertEqual(web.json.loads(exchange.call_args.args[0]),grant)
+
+    def test_notice_route(self):
+        grant=dict(bot="1",owner="2",op="grant",member="5",revision=3,target="4")
+        with patch.object(web,"exchange",return_value=dict(ok=True,revision=4,notified=True)) as rpc:
+            for bad in (dict(target="private"),dict(target="6"),dict(target=None),dict(member="3")):
+                with self.assertRaises(web.Problem):
+                    web.quota(self.data,grant|bad)
+            rpc.assert_not_called()
+            self.assertTrue(web.quota(self.data,grant)["notified"])
+            rpc.assert_called_once()
 
     def test_usage_scope(self):
         body=dict(filter="4",period="1h",bot="1",owner="2")

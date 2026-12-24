@@ -256,7 +256,11 @@ def quota(data,body):
             raise Problem(400,"Token 须为正整数，周额度须在 0.01% 至 100% 之间")
     elif op=="grant":
         member=body.get("member")
-        if (set(body)!=common|{"member"} or not isinstance(member,str) or not member.isascii()
+        target=body.get("target")
+        friend=any(x["id"]==member for x in data["friends"])
+        if (target!="private" if friend else target not in [g["id"] for g in data["groups"]]):
+            raise Problem(409,"请刷新名单后核对通知对象")
+        if (set(body)!=common|{"member","target"} or not isinstance(member,str) or not member.isascii()
                 or not member.isdecimal() or len(member)>19 or not 0<int(member)<2**63
                 or str(int(member))!=member or member in (data["bot"],data["owner"])):
             raise Problem(400,"请重新选择普通成员")
@@ -268,6 +272,8 @@ def quota(data,body):
         raise Problem(503,"未收到额度操作结果，请先刷新核对，避免重复发卡")
     if response.get("ok") is not True or response.get("revision")!=body["revision"]+1:
         raise Problem(409,"额度操作结果未确认，请先刷新")
+    if op=="grant":
+        return dict(ok=True,notified=response.get("notified") is True)
     return dict(ok=True)
 
 

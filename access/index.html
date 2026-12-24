@@ -87,15 +87,16 @@
           <div class="reportHead">
             <div><h2>个人五小时额度 <span id="rosterCount"></span></h2>
               <p>跨群合并 · 当前周期用过额度或持有重置卡的成员</p></div>
-            <label class="search"><svg><use href="#search"/></svg><input id="rosterSearch" type="search" aria-label="搜索昵称或 QQ 号" placeholder="搜索昵称或 QQ 号"></label>
+            <label class="search"><svg><use href="#search"/></svg><input id="rosterSearch" type="search" aria-label="搜索群名、昵称或 QQ 号" placeholder="群名、昵称或 QQ 号"></label>
           </div>
           <div class="tableScroll">
-            <table><thead><tr><th>成员</th><th>个人已用</th><th>个人剩余 / 上限</th><th>持有重置卡</th><th>操作</th></tr></thead>
+            <table><thead><tr><th>成员 / 群名片</th><th>个人已用</th><th>个人剩余 / 上限</th><th>持有重置卡</th><th>操作</th></tr></thead>
               <tbody id="rosterRows"></tbody>
             </table>
           </div>
+          <p id="grantResult" role="status" hidden></p>
           <p id="rosterEmpty" class="empty" hidden></p>
-          <p>持卡人私聊或在普通群 @ 琪露诺发送「使用重置卡」。每次恢复个人额度，共享用量和刷新时间不变。</p>
+          <p>好友私聊或在普通群 @ 琪露诺发送「查询额度」「使用重置卡」。群内查询结果公开。用卡只恢复个人额度。</p>
         </section>
         <section class="panel breakdown">
           <div class="reportHead">

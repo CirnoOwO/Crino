@@ -29,6 +29,7 @@ async def run():
         assert "--dialogue" in sys.argv and "--plugins" not in sys.argv
         os.environ["CIRNO_QQ_MEMORY"] = "1"
 
+    friends=[]
     async def adapter(ws):
         peers.add(ws)
         try:
@@ -36,6 +37,13 @@ async def run():
                 obj = json.loads(line)
                 action, args = obj["action"], obj["params"]
                 data = {}
+                if "--quota-cards" in sys.argv:
+                    if action=="get_friend_list":
+                        data=friends
+                    if action=="get_group_member_list":
+                        user=dict(card="冰湖",nickname="小雪")
+                        user["user_id"]=member
+                        data=[user]
                 if action == "get_group_msg_history":
                     history_calls.append(args["group_id"])
                     data = dict(messages=history[-args["count"]:])
@@ -52,7 +60,9 @@ async def run():
                 elif action.startswith("send") or action.startswith("set_"):
                     replies.put_nowait((action, args))
                     data = {"message_id": 123}
-                await ws.send(json.dumps(dict(status="ok", retcode=0, echo=obj["echo"], data=data)))
+                failed="--quota-cards" in sys.argv and action=="send_private_msg" and "送来了一张" in str(args)
+                await ws.send(json.dumps(dict(status="failed" if failed else "ok",
+                    retcode=1 if failed else 0, echo=obj["echo"], data=data)))
         except websockets.exceptions.ConnectionClosed:
             pass
         finally:
@@ -209,8 +219,42 @@ access_token="dummy"
                     await send(222,"测试个人上限",member,"group","normal",gid=room)
                     assert "个人额度" in await group_reply(20,room)
                     assert "error" in await quota("grant",member=str(OWNER),revision=1)
-                    assert (await quota("grant",member=str(member),revision=1))["ok"]
-                    assert "error" in await quota("grant",member=str(member),revision=1)
+                    record=result["roster"][str(member)]
+                    assert record["groups"]==[dict(id=str(room),name="冰湖")]
+                    if "--live-model" in sys.argv:
+                        assert record["lastGroup"]==str(room)
+                    else:
+                        assert record["lastGroup"] is None
+                    grant=dict(member=str(member),revision=1)
+                    for bad in ("private",str(setup),str(room-1)):
+                        assert "error" in await quota("grant",**grant,target=bad)
+                    success=await quota("grant",**grant,target=str(room))
+                    assert success["ok"] and success["notified"]
+                    action,params=await asyncio.wait_for(replies.get(),5)
+                    assert action=="send_group_msg" and params["group_id"]==room
+                    at=params["message"][0]
+                    assert at["type"]=="at" and at["data"]["qq"]==str(member)
+                    assert "送来了一张" in str(params) and "Token" not in str(params)
+                    assert "error" in await quota("grant",**grant,target=str(room))
+                    before=ledger.read_bytes()
+                    await send(801,"查询额度",member,"group","normal",mention=None,gid=room)
+                    await send(802,"查询额度",member,"private","group")
+                    await send(803,"查询额度",member,"group","normal",gid=setup)
+                    await asyncio.sleep(.4)
+                    assert replies.empty()
+                    await send(804,"查询额度",member,"group","normal",gid=room,quote=True)
+                    answer=await group_reply(5,room)
+                    assert "还剩 0 / 1" in answer and "重置卡 1 张" in answer and "共享预计" in answer
+                    await send(805,"@琪露诺 我的额度？",member+1,"group","normal",mention=None,gid=room)
+                    answer=await group_reply(5,room)
+                    assert "重置卡 0 张" in answer and "还剩 1 / 1" in answer
+                    await send(806,"查询额度",member)
+                    _,params=await asyncio.wait_for(replies.get(),5)
+                    assert params["user_id"]==member and "重置卡 1 张" in str(params)
+                    await send(807,"查询额度")
+                    assert "管理员免限额" in await receive()
+                    assert before==ledger.read_bytes() and (await quota())["revision"]==2
+                    print("PASS quota lookup, member labels, group notices and authorization",flush=True)
                     await send(223,"使用重置卡",member,"group","normal",mention=None,gid=room)
                     await send(224,"使用重置卡",member,"group","normal",gid=setup)
                     await send(225,"使用重置卡",member,"private","group")
@@ -224,7 +268,15 @@ access_token="dummy"
                     assert after["roster"][str(member)]["remaining"]==1
                     for k in ("spent","remaining","until","weekUsed","weekUntil"):
                         assert after[k]==result[k]
-                    assert (await quota("grant",member=str(member),revision=3))["ok"]
+                    contact={}
+                    contact["user_id"]=member
+                    friends.append(contact)
+                    assert "error" in await quota("grant",member=str(member),target=str(room),revision=3)
+                    receipt=await quota("grant",member=str(member),revision=3,target="private")
+                    assert receipt["ok"] and not receipt["notified"]
+                    action,params=await asyncio.wait_for(replies.get(),5)
+                    assert action=="send_private_msg" and params["user_id"]==member and "送来了一张" in str(params)
+                    assert (await quota())["roster"][str(member)]["cards"]==1
                     await send(228,"使用重置卡",member)
                     action,params=await asyncio.wait_for(replies.get(),5)
                     assert params.get("user_id")==member and "留着" in str(params)

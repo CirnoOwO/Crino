@@ -263,6 +263,8 @@ function clearQuota(){
   editingQuota=null;
   $("quotaDialog").close();
   $("quotaForm").reset();
+  $("grantResult").hidden=true;
+  $("grantResult").textContent="";
   $("quotaPreview").textContent=$("quotaError").textContent="";
   $("rosterSearch").value="";
 }
@@ -330,11 +332,19 @@ function roster(){
   const all=Object.entries(q?.roster||{}).sort((a,b)=>a[1].remaining-b[1].remaining || b[1].cards-a[1].cards);
   for(const [id,v] of all){
     const friend=friends.get(id);
-    const name=v.name||friend?.name||"群成员";
-    if(![id,name,friend?.remark,friend?.name].some(s=>s?.toLowerCase().includes(needle))) continue;
+    const groups=(v.groups||[]).map(g=>({...g,room:directory.groups.find(r=>r.id===g.id)?.name}))
+      .filter(g=>g.room).sort((a,b)=>Number(b.id===v.lastGroup)-Number(a.id===v.lastGroup));
+    const recent=groups.find(g=>g.id===v.lastGroup);
+    const name=friend?.name||v.name||groups[0]?.name||"暂无昵称";
+    if(![id,name,v.name,friend?.remark,...groups.flatMap(g=>[g.room,g.name])].some(s=>s?.toLowerCase().includes(needle))) continue;
     const tr=node("tr"), who=node("th");
     who.scope="row";
     who.append(node("span","",name),node("small","",id+(friend?.remark?" · "+friend.remark:"")));
+    for(const g of groups){
+      who.append(node("small","roomName"+(g===recent?" recentGroup":""),
+        (g===recent?"最近 · ":"")+g.room+" ｜ "+g.name));
+    }
+    if(!groups.length&&!friend) who.append(node("small","roomName","暂未匹配共同群"));
     tr.append(who);
     const put=(title,value,cls="")=>{
       const cell=node("td",cls,value);
@@ -346,15 +356,40 @@ function roster(){
     put("剩余 / 上限",fmtNum(v.remaining)+" / "+fmtNum(q.personal),v.remaining?"hit":"depleted");
     put("持有重置卡",fmtNum(v.cards)+" 张");
     const grant=node("button","giveCard","发重置卡");
+    const missing=!friend && (v.lastGroup?!recent:!groups.length);
+    grant.disabled=missing;
+    if(missing) grant.textContent=v.lastGroup?"最近群不可用":"未找到通知群";
     grant.onclick=()=>{
-      const body={...quotaPayload(q),op:"grant",member:id};
-      ask("发放一张重置卡",name+"（"+id+"）当前持有 "+v.cards+" 张。\n\n卡片绑定该账号，跨群可用，未使用可留到下一周期。仅在本人使用时恢复个人额度，不发送 QQ 消息。","确认发卡",async()=>{
+      const target=friend?"private":recent?.id;
+      const dest=friend?"将私聊通知好友。":recent?"将仅在最近使用额度的群「"+recent.room+"」@ "+recent.name+"。":"旧记录缺少来源，请指定一个共同群。";
+      const body={...quotaPayload(q),op:"grant",member:id,target};
+      const output=$("grantResult");
+      ask("发放一张重置卡",name+"（"+id+"）当前持有 "+v.cards+" 张。\n卡片绑定本人，跨群可用。用卡只恢复个人五小时额度。\n\n"+dest+
+        (friend?"":"群内不显示余额或持卡总数。"),"确认发卡",async()=>{
+        if(!body.target) throw Error("请选择通知群");
         stopMeter();
+        output.hidden=true;
         try{
-          await request("quota",body);
-          notify("已向 "+name+" 发放 1 张重置卡");
+          const result=await request("quota",body);
+          const where=friend?"好友私聊":"「"+groups.find(g=>g.id===body.target).room+"」";
+          output.className=result.notified?"":"warn";
+          output.textContent="已向 "+name+" 发放 1 张重置卡。"+where+(result.notified?"通知已发送。":"通知未确认，请勿重复发卡。");
+          output.hidden=false;
+          notify(result.notified?"已发卡，通知已发送":"已发卡，通知未确认，请勿重复发卡");
         }finally{await loadMeter(true);}
       });
+      if(!target){
+        const select=node("select");
+        select.id="noticeGroup";
+        select.setAttribute("aria-label","通知群");
+        select.add(new Option("请选择通知群",""));
+        for(const g of groups) select.add(new Option(g.room+" ｜ "+g.name+"（"+g.id+"）",g.id));
+        const confirm=$("proceed");
+        confirm.disabled=true;
+        select.onchange=()=>{body.target=select.value;confirm.disabled=!select.value;};
+        $("dialogText").append(select);
+        select.focus();
+      }
     };
     put("操作","").append(grant);
     rows.append(tr);
@@ -391,19 +426,20 @@ function showMeter(){
       ["本周",Math.max(0,q.weekLimit-q.weekUsed),q.weekLimit,q.weekUntil,"%"]
     ]){
       const row=node("div","limit"), line=node("div"), bar=node("progress");
-      line.append(node("span","",text+"剩余"),node("b","",unit?quotaPercent(remaining)+" / "+quotaPercent(max):fmtNum(remaining)+" / "+fmtNum(max)));
+      line.append(node("span","",text+"剩余"+(unit?"（估算）":"")),node("b","",unit?quotaPercent(remaining)+" / "+quotaPercent(max):fmtNum(remaining)+" / "+fmtNum(max)));
       bar.max=max;
       bar.value=remaining;
       bar.setAttribute("aria-label",text+"剩余");
       row.append(line,bar,node("small","",reset>now?shortDate(reset)+" 刷新":"等待新周期"));
       limits.append(row);
     }
+    limits.append(node("small","","按普通成员调用前后的订阅用量差估算，取整、延迟和并发会影响周余额。"));
     if(q.pending) limits.append(node("small","","有调用待结算"));
   } else limits.append(node("p","","暂时无法读取额度"));
   const chat=r.kinds.chat, lines=[];
   if(chat) lines.push("聊天 "+fmtNum(chat.calls)+" 轮，其中 "+fmtNum(chat.delta)+" 轮使用增量上下文。");
   lines.push("用量单位为 Token，命中率按已缓存输入占总输入的比例计算。未返回用量的调用只计次数。");
-  lines.push("额度展示所有普通成员当前的跨群余额，管理员免限额。周额度以订阅周额度为基准。");
+  lines.push("额度展示所有普通成员当前的跨群余额，管理员免限额。额度账本独立于报表，包含统计启用前的本期用量。");
   lines.push("仅统计启用以来的记录。系统任务单独归类，绘图只计 CLI 返回的 Token。");
   $("reportInfo").textContent=lines.join(" ");
   tableMeter();
@@ -930,6 +966,7 @@ function load(data) {
 function ask(title,details,action,fn) {
   $("dialogTitle").textContent=title;
   $("dialogText").textContent=details;
+  $("proceed").disabled=false;
   $("proceed").textContent=action;
   $("proceed").onclick=()=>{$("confirm").close(); run(fn);};
   $("confirm").showModal();

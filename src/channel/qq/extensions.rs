@@ -963,36 +963,153 @@ pub(super) mod emoji {
 
     fn sampled(seed: u64) -> bool { seed % 8 == 0 }
 
-    pub(in super::super) async fn reaction(event: &MsgEvent, reply: &str, cancel: &watch::Receiver<bool>) -> Option<Message> {
+    // Match visible group text while leaving the actual reply untouched.
+    fn group_text(reply: &str) -> Option<String> {
+        let mut visible = String::new();
+        for part in parse_at_parts(reply) {
+            match part {
+                MsgPart::Text(text) => visible.push_str(&text.replace("[[split]]", "")),
+                MsgPart::At(_) => {}
+                MsgPart::Image(_) | MsgPart::Sticker(_) | MsgPart::Poke(_) => return None,
+            }
+        }
+        Some(visible)
+    }
+
+    struct Reaction<'a> {
+        message: &'a Message,
+        reply: &'a str,
+        seed: u64,
+        cancel: &'a watch::Receiver<bool>,
+        rate: &'a StdMutex<Frequency>,
+    }
+
+    impl Reaction<'_> {
+        async fn prepare<F: Future<Output = Option<Value>>>(
+            &self,
+            key: (bool, i64),
+            lookup: impl Fn(Value, u64) -> F,
+        ) -> Option<Message> {
+            if is_cancelled(self.cancel) || (!key.0 && !sampled(self.seed))
+                || !self.rate.lock().ok()?.available(key, Instant::now()) { return None; }
+            let visible;
+            let reply = if key.0 {
+                visible = group_text(self.reply)?;
+                visible.as_str()
+            } else {
+                self.reply
+            };
+            if reply.trim().is_empty() || reply.chars().count() > 150
+                || reply.contains(['`', '[']) || reply.contains("://") { return None; }
+            let incoming = self.message.iter().filter(|s| s.kind == "text")
+                .filter_map(|s| s.data.get("text").and_then(Value::as_str)).collect::<String>();
+            if incoming.chars().count() > 180 || incoming.trim_start().starts_with('/')
+                || ["不要发表情", "别发表情", "严肃", "去世", "自杀", "急救", "报警", "密码", "验证码", "添加表情", "发布表情"]
+                    .iter().any(|w| incoming.contains(*w) || reply.contains(*w)) { return None; }
+            let list = lookup(json!({"op":"list"}), 1).await;
+            let Some(items) = list.as_ref().and_then(|v| v.get("items")).and_then(Value::as_array) else {
+                if key.0 { eprintln!("[emoji] group catalog unavailable or malformed"); }
+                return None;
+            };
+            if is_cancelled(self.cancel) { return None; }
+            let Some(path) = choose(items, &incoming, reply, self.seed >> 3) else {
+                if key.0 && !items.iter().any(|item| entry(item).is_some()) {
+                    eprintln!("[emoji] group catalog has no usable entries");
+                }
+                return None;
+            };
+            let result = lookup(json!({"op":"get","path":path}), 2).await;
+            let Some(encoded) = result.as_ref().and_then(|v| v.get("image"))
+                .and_then(Value::as_str).filter(|s| image_bytes(s).is_some()) else {
+                if key.0 { eprintln!("[emoji] group image unavailable or invalid"); }
+                return None;
+            };
+            if is_cancelled(self.cancel) { return None; }
+            let mut msg = Message::new();
+            msg.push(Segment { kind: "image".into(), data: json!({
+                "file":format!("base64://{encoded}"), "sub_type":1, "summary":"[动画表情]"
+            }) });
+            Some(msg)
+        }
+
+        async fn send_group<F, S>(
+            &self,
+            gid: i64,
+            lookup: impl Fn(Value, u64) -> F,
+            send: impl FnOnce(&'static str, Value) -> S,
+        ) -> bool
+        where
+            F: Future<Output = Option<Value>>,
+            S: Future<Output = Option<i64>>,
+        {
+            if gid <= 0 { return false; }
+            let key = (true, gid);
+            let Some(msg) = self.prepare(key, lookup).await else { return false; };
+            let params = json!({"group_id":gid,"message":message_to_onebot_segments(&msg)});
+            drop(msg);
+            let reserved = Instant::now();
+            if is_cancelled(self.cancel)
+                || !self.rate.lock().is_ok_and(|mut rate| rate.reserve(key, reserved)) {
+                return false;
+            }
+            // Reserve before awaiting OneBot so concurrent turns cannot send twice.
+            let result = tokio::time::timeout(
+                Duration::from_secs(10), send("send_group_msg", params),
+            ).await;
+            match result {
+                Ok(Some(0)) => {
+                    eprintln!("[emoji] group image acknowledged");
+                    return true;
+                }
+                Ok(Some(code)) => eprintln!("[emoji] group image rejected, retcode={code}"),
+                Ok(None) => eprintln!("[emoji] group image transport error"),
+                Err(_) => eprintln!("[emoji] group image acknowledgment timed out"),
+            }
+            // Do not resend this turn. Allow a later turn to try again.
+            if let Ok(mut rate) = self.rate.lock()
+                && rate.last.get(&key) == Some(&reserved)
+            {
+                rate.last.remove(&key);
+            }
+            false
+        }
+    }
+
+    pub(in super::super) async fn reaction(
+        bot: &RuntimeBot,
+        event: &MsgEvent,
+        reply: &str,
+        cancel: &watch::Receiver<bool>,
+    ) {
         use std::hash::{Hash, Hasher};
         static RATE: OnceLock<StdMutex<Frequency>> = OnceLock::new();
-        if is_cancelled(cancel) || reply.trim().is_empty() || reply.chars().count() > 150
-            || reply.contains(['`', '[']) || reply.contains("://")
-            || (!event.is_group() && event.sub_type != "friend") { return None; }
-        let key = if event.is_group() { (true, event.group_id?) } else { (false, event.user_id) };
+        let key = if event.is_group() {
+            let Some(gid) = event.group_id else { return; };
+            (true, gid)
+        } else if event.sub_type == "friend" {
+            (false, event.user_id)
+        } else {
+            return;
+        };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (key, event.message_id, event.time).hash(&mut hasher);
-        let seed = hasher.finish();
-        if !sampled(seed) { return None; }
-        let rate = RATE.get_or_init(Default::default);
-        if !rate.lock().ok()?.available(key, Instant::now()) { return None; }
-        let incoming = event.message.iter().filter(|s| s.kind == "text")
-            .filter_map(|s| s.data.get("text").and_then(Value::as_str)).collect::<String>();
-        if incoming.chars().count() > 180 || incoming.trim_start().starts_with('/')
-            || ["不要发表情", "别发表情", "严肃", "去世", "自杀", "急救", "报警", "密码", "验证码", "添加表情", "发布表情"]
-                .iter().any(|w| incoming.contains(*w) || reply.contains(*w)) { return None; }
-        let list = catalog(json!({"op":"list"}), 1).await?;
-        let path = choose(list.get("items")?.as_array()?, &incoming, reply, seed >> 3)?;
-        if is_cancelled(cancel) { return None; }
-        let result = catalog(json!({"op":"get","path":path}), 2).await?;
-        let encoded = result.get("image")?.as_str()?;
-        image_bytes(encoded)?;
-        if is_cancelled(cancel) || !rate.lock().ok()?.reserve(key, Instant::now()) { return None; }
-        let mut msg = Message::new();
-        msg.push(Segment { kind: "image".into(), data: json!({
-            "file":format!("base64://{encoded}"), "sub_type":1, "summary":"[动画表情]"
-        }) });
-        Some(msg)
+        let turn = Reaction {
+            message: &event.message,
+            reply,
+            seed: hasher.finish(),
+            cancel,
+            rate: RATE.get_or_init(Default::default),
+        };
+        if key.0 {
+            turn.send_group(key.1, catalog, |api, params| async move {
+                bot.send_api_return(api, params).await.ok().map(|resp| resp.retcode as i64)
+            }).await;
+        } else if let Some(msg) = turn.prepare(key, catalog).await
+            && !is_cancelled(cancel)
+            && turn.rate.lock().is_ok_and(|mut rate| rate.reserve(key, Instant::now()))
+        {
+            dispatch_event_reply(event, msg);
+        }
     }
 
     #[derive(Debug, PartialEq)]
@@ -1272,22 +1389,114 @@ pub(super) mod emoji {
             }
         }
 
+        async fn roundtrip(request: Value, response: &[u8]) -> Option<Value> {
+            let (client, server) = UnixStream::pair().unwrap();
+            let mock = async {
+                let mut server = BufReader::new(server);
+                let mut line = String::new();
+                server.read_line(&mut line).await.unwrap();
+                assert!(line.ends_with('\n'));
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), request);
+                server.get_mut().write_all(response).await.unwrap();
+                server.get_mut().shutdown().await.unwrap();
+            };
+            let (result, _) = tokio::join!(exchange_line(client, &request), mock);
+            result
+        }
+
+        async fn mock_catalog(request: Value, _: u64) -> Option<Value> {
+            let response = if request == json!({"op":"list"}) {
+                json!({"ok":true,"items":[
+                    {"title":"模拟开心","path":"mock/joy"},
+                    {"title":"模拟晚安","path":"mock/night"}
+                ]})
+            } else {
+                assert_eq!(request, json!({"op":"get","path":"mock/joy"}));
+                json!({"ok":true,"image":STANDARD.encode(b"GIF89a-test")})
+            };
+            roundtrip(request, format!("{response}\n").as_bytes()).await
+        }
+
+        #[tokio::test]
+        async fn group_send() {
+            let (_tx, rx) = watch::channel(false);
+            let rate = StdMutex::new(Frequency::default());
+            let mut message = Message::new();
+            message.push_at("2");
+            message.push_text("成功啦");
+            let turn = Reaction {
+                message: &message, reply: "[at:1] 好耶[[split]]一起庆祝！",
+                seed: 7, cancel: &rx, rate: &rate,
+            };
+            assert!(!sampled(turn.seed));
+            assert!(turn.send_group(3, mock_catalog, |api, data| async move {
+                assert_eq!(api, "send_group_msg");
+                assert_eq!(data, json!({"group_id":3,"message":[{
+                    "type":"image","data":{
+                        "file":format!("base64://{}", STANDARD.encode(b"GIF89a-test")),
+                        "sub_type":1,"summary":"[动画表情]"
+                    }
+                }]}));
+                Some(0)
+            }).await);
+            assert!(!turn.send_group(3, |_, _| async { panic!("cooldown") },
+                |_, _| async { panic!("duplicate send") }).await);
+            assert!(turn.send_group(4, mock_catalog, |_, data| async move {
+                assert_eq!(data["group_id"], 4);
+                Some(0)
+            }).await);
+            assert!(turn.prepare((false, 1), |_, _| async { panic!("private sampling") }).await.is_none());
+        }
+
+        #[tokio::test]
+        async fn group_retry() {
+            let (_tx, rx) = watch::channel(false);
+            let rate = StdMutex::new(Frequency::default());
+            let mut message = Message::new();
+            message.push_at("2");
+            message.push_text("好耶");
+            let turn = Reaction {
+                message: &message, reply: "一起庆祝！", seed: 1, cancel: &rx, rate: &rate,
+            };
+            for code in [Some(1), None] {
+                assert!(!turn.send_group(3, mock_catalog, |_, _| async move { code }).await);
+                assert!(rate.lock().unwrap().available((true, 3), Instant::now()));
+            }
+            assert!(turn.send_group(3, mock_catalog, |_, _| async { Some(0) }).await);
+        }
+
+        #[tokio::test]
+        async fn group_guards() {
+            let (tx, rx) = watch::channel(false);
+            let rate = StdMutex::new(Frequency::default());
+            let mut message = Message::new();
+            message.push_at("2");
+            message.push_text("你好");
+            let turn = Reaction {
+                message: &message, reply: "好耶", seed: 3, cancel: &rx, rate: &rate,
+            };
+            let no_send = |_: &'static str, _: Value| async { panic!("unexpected image") };
+            for reply in ["[at:1]", "好耶[sticker:test]", "好耶[image:/test.png]", "好耶[poke]",
+                "好耶[未知标记]", "不要发表情", "验证码", "`好耶`", "[[noreply]]"] {
+                let guarded = Reaction { reply, ..turn };
+                assert!(!guarded.send_group(3, |_, _| async { panic!("unexpected lookup") }, no_send).await);
+            }
+            let neutral = Reaction { reply: "天气晴朗", ..turn };
+            assert!(!neutral.send_group(3, mock_catalog, no_send).await);
+            assert!(!turn.send_group(3, |_, _| async { None }, no_send).await);
+            assert!(!turn.send_group(3, |req, seconds| async move {
+                if req["op"] == "list" { mock_catalog(req, seconds).await }
+                else { Some(json!({"ok":true,"image":"invalid"})) }
+            }, no_send).await);
+            assert!(!turn.send_group(3, |req, seconds| {
+                if req["op"] == "get" { tx.send(true).unwrap(); }
+                mock_catalog(req, seconds)
+            }, no_send).await);
+            assert!(rate.lock().unwrap().last.is_empty());
+        }
+
         #[tokio::test]
         async fn catalog_read_and_failure_frames() {
-            async fn roundtrip(request: Value, response: &[u8]) -> Option<Value> {
-                let (client, server) = UnixStream::pair().unwrap();
-                let mock = async {
-                    let mut server = BufReader::new(server);
-                    let mut line = String::new();
-                    server.read_line(&mut line).await.unwrap();
-                    assert!(line.ends_with('\n'));
-                    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), request);
-                    server.get_mut().write_all(response).await.unwrap();
-                    server.get_mut().shutdown().await.unwrap();
-                };
-                let (result, _) = tokio::join!(exchange_line(client, &request), mock);
-                result
-            }
             let list = json!({"ok":true,"items":[{"title":"测试标签","path":"mock/new"}]});
             let got = roundtrip(json!({"op":"list"}), format!("{list}\n").as_bytes()).await.unwrap();
             let path = choose(got["items"].as_array().unwrap(), "测试标签", "", 0).unwrap();

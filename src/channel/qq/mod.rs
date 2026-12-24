@@ -8949,10 +8949,8 @@ async fn run_ask_core(
                     #[cfg(unix)]
                     if !is_backgrounded && !is_side_branch && !loop_guidance.strip_quote_and_at_sender
                         && !is_cancelled(&cancel_rx)
-                        && let Some(msg) = extensions::emoji::reaction(&event, &final_text, &cancel_rx).await
-                        && !is_cancelled(&cancel_rx)
                     {
-                        dispatch_event_reply(&event, msg);
+                        extensions::emoji::reaction(&bot, &event, &final_text, &cancel_rx).await;
                     }
                     if event.is_group() && !full_access {
                         if let Some(gid) = event.group_id {

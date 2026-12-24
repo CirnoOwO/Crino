@@ -6423,6 +6423,11 @@ mod memory {
         {
             return Err("群聊或机器人身份已变化");
         }
+        if matches!(req["op"].as_str(), Some("quota" | "grant")) {
+            return crate::runtime::qq_quota::configure(
+                root.parent().ok_or(UNAVAILABLE)?, now, admin, bot, req,
+            );
+        }
         if req["op"] == "usage" {
             return crate::runtime::usage::report(
                 root.parent().ok_or(UNAVAILABLE)?, route, bot, admin, live, req,
@@ -7927,6 +7932,13 @@ mod repeater {
     }
 }
 
+fn use_card(ctx: &AppCtx, event: &MsgEvent) {
+    let result = crate::runtime::qq_quota::redeem(
+        &ctx.cfg.state_dir, event.user_id, crate::runtime::usage::now(),
+    );
+    send_reply(event, &result.unwrap_or_else(str::to_owned));
+}
+
 async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEvent>) {
     if event.user_id == event.self_id {
         return;
@@ -7934,6 +7946,23 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     let is_group = event.is_group();
     let owner = ctx.cfg.is_owner(event.user_id);
     let guest_chat = ctx.cfg.owner_private_only && !owner;
+    // A non-owner friend may redeem only their own card. No general DM access.
+    if guest_chat && !is_group && !ctx.cfg.is_ignored_user(event.user_id)
+        && event.sub_type == "friend" && event.group_id.is_none() && event.user_id > 0
+        && memory::plain(&event) && parse_incoming_segments(&event).text.trim() == "使用重置卡"
+    {
+        let raw = &event.original_json;
+        if raw["post_type"] == "message" && raw["message_type"] == "private"
+            && raw["anonymous"].is_null() && raw["group_id"].is_null()
+            && json_i64(raw.get("self_id")) == Some(event.self_id)
+            && json_i64(raw.get("user_id")) == Some(event.user_id)
+            && json_i64(raw.pointer("/sender/user_id")) == Some(event.user_id)
+            && json_i64(raw.get("message_id")) == Some(i64::from(event.message_id))
+        {
+            use_card(&ctx, &event);
+        }
+        return;
+    }
     #[cfg(unix)]
     ctx.repeater.observe(&ctx, &event);
     // Plugin permissions are independent of chat. This path can only call a
@@ -8018,6 +8047,15 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     // Keep them out of normal chat even if quote lookup fails or the listener is offline.
     let command_text = incoming.text.trim_start();
     if command_text.starts_with("/维护") || command_text.starts_with("确认部署") {
+        return;
+    }
+    if guest_chat && is_group && incoming.is_at_bot && command_text.trim() == "使用重置卡" {
+        if memory::Scope::new(&ctx.cfg, &event).authentic(&event)
+            && event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "reply")
+                || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id)))
+        {
+            use_card(&ctx, &event);
+        }
         return;
     }
     let notes_enabled = memory::enabled(&ctx.cfg);
@@ -10942,7 +10980,11 @@ async fn run_ask_core(
                 cancel_rx.clone(),
             ),
         );
-    let ask_res = crate::runtime::usage::ACTIVE.scope(turn, ask).await;
+    let alias = event.sender.nickname.as_deref().unwrap_or("").trim().chars()
+        .filter(|c| !c.is_control()).take(64).collect::<String>();
+    let ask_res = crate::runtime::qq_quota::GUEST_NAME.scope(
+        alias, crate::runtime::usage::ACTIVE.scope(turn, ask),
+    ).await;
 
     if let Some(handle) = hb_handle {
         handle.abort();

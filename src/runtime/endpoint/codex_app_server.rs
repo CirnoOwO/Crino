@@ -1548,8 +1548,133 @@ pub(crate) mod qq_quota {
         Ok((Sample::parse(&payload, at).ok_or_else(unavailable)?, at))
     }
 
+    const RULES_FILE: &str = "guest-rules.json";
+    const BOOK_FILE: &str = "qq-codex-guest-quota-v1.json";
+    static RULE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const BAD_RULE: &str = "额度规则无效，请核对输入";
+    const BUSY: &str = "无法保存额度，请刷新后重试";
+
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    struct Wallet {
+        cards: u32,
+        until: u64,
+        baseline: u64,
+        name: String,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Rules {
+        revision: u64,
+        personal: u64,
+        pool: u64,
+        weekly: u32,
+        wallets: BTreeMap<i64, Wallet>,
+    }
+
+    impl Default for Rules {
+        fn default() -> Self {
+            Self { revision: 0, personal: MEMBER, pool: POOL, weekly: WEEK_LIMIT,
+                   wallets: BTreeMap::new() }
+        }
+    }
+
+    impl Rules {
+        fn valid(&self) -> bool {
+            let max = (1_u64 << 53) - 1;
+            (1..=max).contains(&self.personal) && (1..=max).contains(&self.pool)
+                && (UNIT / 100..=100 * UNIT).contains(&self.weekly)
+        }
+
+        fn load(dir: &Path) -> Result<Self, AgentError> {
+            match fs::read(dir.join(RULES_FILE)) {
+                Ok(bytes) => serde_json::from_slice::<Self>(&bytes).ok()
+                    .filter(Self::valid).ok_or_else(unavailable),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+                Err(_) => Err(unavailable()),
+            }
+        }
+
+        fn commit(&mut self, dir: &Path, at: u64) -> Result<(), &'static str> {
+            self.revision = self.revision.checked_add(1).ok_or(BUSY)?;
+            self.wallets.retain(|_, w| w.cards > 0 || w.until > at);
+            persist(self, &dir.join(RULES_FILE)).map_err(|_| BUSY)
+        }
+    }
+
+    fn number(req: &Value, key: &str) -> Result<u64, &'static str> {
+        req[key].as_u64().ok_or(BAD_RULE)
+    }
+
+    pub(crate) fn configure(dir: &Path, at: u64, admin: i64, bot: i64, req: &Value)
+        -> Result<Value, &'static str>
+    {
+        let _lock = RULE_LOCK.lock().map_err(|_| BUSY)?;
+        let mut book = Ledger::load(&dir.join(BOOK_FILE)).map_err(|_| BUSY)?;
+        let rule = &mut book.rules;
+        if number(req, "revision")? != rule.revision {
+            return Err("规则或卡片已变化，请刷新后再操作");
+        }
+        match req["op"].as_str() {
+            Some("quota") => {
+                rule.personal = number(req, "personal")?;
+                rule.pool = number(req, "pool")?;
+                let points = number(req, "basis")?;
+                if !(1..=u64::from(UNIT)).contains(&points) { return Err(BAD_RULE); }
+                rule.weekly = points as u32 * (UNIT / 100);
+                if !rule.valid() { return Err(BAD_RULE); }
+            }
+            Some("grant") => {
+                let id = req["member"].as_str().ok_or(BAD_RULE)?;
+                let uid = id.parse::<i64>().map_err(|_| BAD_RULE)?;
+                let active = book.tokens.until > at && book.tokens.members.contains_key(&uid);
+                if uid <= 0 || uid == admin || uid == bot || id != uid.to_string()
+                    || !(active || rule.wallets.get(&uid).is_some_and(|w| w.cards > 0)) {
+                    return Err("请重新选择当前周期成员或持卡人");
+                }
+                let wallet = rule.wallets.entry(uid).or_default();
+                wallet.cards = wallet.cards.checked_add(1).ok_or(BAD_RULE)?;
+                if active && let Some(name) = book.tokens.names.get(&uid) {
+                    wallet.name = name.clone();
+                }
+            }
+            _ => return Err(BAD_RULE),
+        }
+        rule.commit(dir, at)?;
+        Ok(json!({"ok":true, "revision":rule.revision}))
+    }
+
+    pub(crate) fn redeem(dir: &Path, uid: i64, at: u64) -> Result<String, &'static str> {
+        let _lock = RULE_LOCK.lock().map_err(|_| BUSY)?;
+        let mut book = Ledger::load(&dir.join(BOOK_FILE)).map_err(|_| BUSY)?;
+        if uid <= 0 || !book.rules.wallets.get(&uid).is_some_and(|w| w.cards > 0) {
+            return Err("你还没有重置卡哦，等管理员发给你吧！⑨");
+        }
+        if book.tokens.until <= at || book.personal_used(uid) == 0 {
+            return Err("个人额度还是满的，重置卡给你留着啦！");
+        }
+        if book.tokens.used >= book.rules.pool
+            || (book.week.until > at && book.week.used >= book.rules.weekly) {
+            return Err("大家的共享额度已用完，等刷新再用吧，没扣卡哦！");
+        }
+        if book.pending.is_some_and(|(id, _)| id == uid) && GUEST_TURNS.try_lock().is_err() {
+            return Err("这次用量还在结算，等一下再用吧，没扣卡哦！");
+        }
+        let wallet = book.rules.wallets.get_mut(&uid).ok_or(BUSY)?;
+        wallet.cards -= 1;
+        wallet.until = book.tokens.until;
+        wallet.baseline = book.tokens.members[&uid];
+        book.rules.commit(dir, at)?;
+        Ok("锵锵！已用一张重置卡，个人五小时额度恢复啦！共享额度和刷新时间不变哦。⑨".into())
+    }
+
+    tokio::task_local! {
+        pub(crate) static GUEST_NAME: String;
+    }
+
     #[derive(Default, Debug, Serialize, Deserialize)]
     struct Tokens {
+        #[serde(default)]
+        names: BTreeMap<i64, String>,
         until: u64,
         used: u64,
         members: BTreeMap<i64, u64>,
@@ -1575,6 +1700,8 @@ pub(crate) mod qq_quota {
 
     #[derive(Debug, Default, Serialize, Deserialize)]
     struct Ledger {
+        #[serde(skip)]
+        rules: Rules,
         #[serde(default)]
         tokens: Tokens,
         week: Window,
@@ -1582,11 +1709,17 @@ pub(crate) mod qq_quota {
     }
 
     impl Ledger {
+        fn personal_used(&self, uid: i64) -> u64 {
+            let credit = self.rules.wallets.get(&uid).filter(|w| w.until == self.tokens.until)
+                .map_or(0, |w| w.baseline);
+            self.tokens.members.get(&uid).copied().unwrap_or(0).saturating_sub(credit)
+        }
+
         fn limit(&self, uid: i64, at: u64) -> Option<String> {
-            let week = self.week.until > at && self.week.used >= WEEK_LIMIT;
-            let shared = self.tokens.until > at && self.tokens.used >= POOL;
+            let week = self.week.until > at && self.week.used >= self.rules.weekly;
+            let shared = self.tokens.until > at && self.tokens.used >= self.rules.pool;
             let personal = self.tokens.until > at
-                && self.tokens.members.get(&uid).copied().unwrap_or(0) >= MEMBER;
+                && self.personal_used(uid) >= self.rules.personal;
             let reason = match (week, shared, personal) {
                 (true, false, false) => WEEK,
                 (true, _, _) => BOTH,
@@ -1629,33 +1762,39 @@ pub(crate) mod qq_quota {
         }
 
         fn load(path: &Path) -> Result<Self, AgentError> {
-            match fs::read(path) {
-                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-                Err(_) => Err(unavailable()),
-            }
+            let mut book: Self = match fs::read(path) {
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable())?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+                Err(_) => return Err(unavailable()),
+            };
+            book.rules = Rules::load(path.parent().ok_or_else(unavailable)?)?;
+            Ok(book)
         }
 
         fn save(&self, path: &Path) -> Result<(), AgentError> {
-            let bytes = serde_json::to_vec(self).map_err(|_| unavailable())?;
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| unavailable())?
-                .as_nanos();
-            let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), stamp));
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-                .map_err(|_| unavailable())?;
-            let result = file.write_all(&bytes).and_then(|_| file.sync_all());
-            drop(file);
-            if result.and_then(|_| fs::rename(&temp, path)).is_err() {
-                let _ = fs::remove_file(&temp);
-                return Err(unavailable());
-            }
-            Ok(())
+            persist(self, path)
         }
+    }
+
+    fn persist(value: &impl Serialize, path: &Path) -> Result<(), AgentError> {
+        let bytes = serde_json::to_vec(value).map_err(|_| unavailable())?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| unavailable())?
+            .as_nanos();
+        let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), stamp));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|_| unavailable())?;
+        let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        if result.and_then(|_| fs::rename(&temp, path)).is_err() {
+            let _ = fs::remove_file(&temp);
+            return Err(unavailable());
+        }
+        Ok(())
     }
 
     pub(super) fn snapshot<'a>(
@@ -1664,7 +1803,7 @@ pub(crate) mod qq_quota {
         admin: i64,
         members: impl Iterator<Item = &'a String>,
     ) -> Option<Value> {
-        let book = Ledger::load(&dir.join("qq-codex-guest-quota-v1.json")).ok()?;
+        let book = Ledger::load(&dir.join(BOOK_FILE)).ok()?;
         let live = book.tokens.until > at;
         let by_id: BTreeMap<_, _> = members
             .filter_map(|id| {
@@ -1673,11 +1812,11 @@ pub(crate) mod qq_quota {
                     return None;
                 }
                 let used = if live {
-                    book.tokens.members.get(&n).copied().unwrap_or(0)
+                    book.personal_used(n)
                 } else {
                     0
                 };
-                Some((id, MEMBER.saturating_sub(used)))
+                Some((id, book.rules.personal.saturating_sub(used)))
             })
             .collect();
         let spent = if live { book.tokens.used } else { 0 };
@@ -1686,12 +1825,24 @@ pub(crate) mod qq_quota {
         } else {
             0
         };
-        Some(
-            json!({"personal":MEMBER,"pool":POOL,"remaining":POOL.saturating_sub(spent),
+        let rule = &book.rules;
+        let mut roster = BTreeMap::new();
+        for &uid in book.tokens.members.keys().filter(|_| live)
+            .chain(rule.wallets.iter().filter(|(_, w)| w.cards > 0).map(|(id, _)| id))
+        {
+            if uid == admin || uid <= 0 { continue; }
+            let wallet = rule.wallets.get(&uid);
+            let used = if live { book.personal_used(uid) } else { 0 };
+            let name = book.tokens.names.get(&uid).or_else(|| wallet.map(|w| &w.name));
+            roster.insert(uid.to_string(), json!({"used":used,
+                "remaining":rule.personal.saturating_sub(used), "name":name,
+                "cards":wallet.map_or(0, |w| w.cards)}));
+        }
+        Some(json!({"personal":rule.personal,"pool":rule.pool,"remaining":rule.pool.saturating_sub(spent),
+            "spent":spent,"revision":rule.revision,"roster":roster,
             "until":book.tokens.until,"weekUntil":book.week.until,
-            "weekUsed":week as f64 / UNIT as f64,"weekLimit":WEEK_LIMIT / UNIT,
-            "pending":book.pending.is_some(),"members":by_id}),
-        )
+            "weekUsed":week as f64 / UNIT as f64,"weekLimit":rule.weekly as f64 / UNIT as f64,
+            "pending":book.pending.is_some(),"members":by_id}))
     }
 
     pub(super) struct Meter {
@@ -1721,7 +1872,7 @@ pub(crate) mod qq_quota {
                 return Err(AgentError::Cancelled);
             }
             fs::create_dir_all(&cfg.state_dir).map_err(|_| unavailable())?;
-            let path = cfg.state_dir.join("qq-codex-guest-quota-v1.json");
+            let path = cfg.state_dir.join(BOOK_FILE);
             let ledger = Ledger::load(&path)?;
             // If the week rolled over during a short lockout, read its
             // new deadline before denying the turn. begin() checks again
@@ -1747,6 +1898,7 @@ pub(crate) mod qq_quota {
         ) -> Result<(), AgentError> {
             let (sample, at) = read_sample(rpc, cancel_rx).await?;
             self.ledger.reconcile(sample, at)?;
+            self.ledger.rules = Rules::load(self.path.parent().ok_or_else(unavailable)?)?;
             if let Err(err) = self.ledger.check(self.uid, at) {
                 self.ledger.save(&self.path)?;
                 return Err(err);
@@ -1755,6 +1907,9 @@ pub(crate) mod qq_quota {
                 return Err(AgentError::Cancelled);
             }
             self.ledger.tokens.reserve(self.uid, at);
+            if let Ok(name) = GUEST_NAME.try_with(Clone::clone) && !name.is_empty() {
+                self.ledger.tokens.names.insert(self.uid, name);
+            }
             self.ledger.pending = Some((self.uid, sample));
             self.ledger.save(&self.path)?;
             self.started = true;
@@ -1815,7 +1970,7 @@ pub(crate) mod qq_quota {
             self.ledger.pending = Some((self.uid, sample));
             self.ledger.save(&self.path)?;
             // Allow the answer that reaches a token threshold to finish.
-            if self.ledger.week.used >= WEEK_LIMIT {
+            if self.ledger.week.used >= self.ledger.rules.weekly {
                 self.ledger.check(self.uid, at)?;
             }
             Ok(())
@@ -1836,6 +1991,81 @@ pub(crate) mod qq_quota {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn live_rule_changes() {
+            let dir = std::env::temp_dir().join(format!("live-rules-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let mut book = Ledger::default();
+            book.tokens.reserve(2, 10);
+            book.tokens.charge(2, RESERVE, 40);
+            book.week = sample(5, 300).week;
+            let path = dir.join(BOOK_FILE);
+            book.save(&path).unwrap();
+            let set = |rev, personal, pool, basis| configure(&dir, 20, 1, 9, &json!({
+                "op":"quota","revision":rev,"personal":personal,"pool":pool,"basis":basis
+            }));
+            for (m, p, w) in [(0, 80, 999), (20, 0, 100), (10, 80, 0), (10, 80, 101 * 100)] {
+                assert!(set(0, m, p, w).is_err());
+            }
+            set(0, 40, 80, 501).unwrap();
+            assert!(set(0, 50, 90, 600).is_err());
+            blocked(&Ledger::load(&path).unwrap(), 2, 20, PERSONAL);
+            set(1, 60, 40, 501).unwrap();
+            blocked(&Ledger::load(&path).unwrap(), 3, 20, SHORT);
+            set(2, 60, 80, 500).unwrap();
+            blocked(&Ledger::load(&path).unwrap(), 2, 20, WEEK);
+            set(3, 60, 80, 501).unwrap();
+            // An in-flight turn settling its old ledger must not revert new rules.
+            book.save(&path).unwrap();
+            Ledger::load(&path).unwrap().check(2,20).unwrap();
+            let status = snapshot(&dir, 20, 1, std::iter::empty()).unwrap();
+            assert_eq!(status["weekLimit"], 5.01);
+            assert_eq!(status["until"], 10 + PERIOD);
+            assert_eq!(status["remaining"], 40);
+            assert_eq!(status["roster"]["2"]["remaining"], 20);
+            assert_eq!(status["weekUntil"], 300);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn bound_cards_never_refund_the_pool() {
+            let dir = std::env::temp_dir().join(format!("cards-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let mut book = Ledger::default();
+            let path = dir.join(BOOK_FILE);
+            book.tokens.reserve(2, 1);
+            book.tokens.charge(2, RESERVE, MEMBER);
+            book.tokens.names.insert(2, "小雪".to_owned());
+            book.week = sample(4, 300).week;
+            book.save(&path).unwrap();
+            let grant = |rev, id: &str| configure(&dir, 20, 1, 9,
+                &json!({"op":"grant","revision":rev,"member":id}));
+            for bad in ["1","9","3","02"] {
+                assert!(grant(0, bad).is_err());
+            }
+            grant(0,"2").unwrap();
+            assert!(grant(0,"2").is_err());
+            grant(1,"2").unwrap();
+            assert!(redeem(&dir, 3, 20).is_err());
+            redeem(&dir, 2, 20).unwrap();
+            assert!(redeem(&dir, 2, 20).is_err());
+            book = Ledger::load(&path).unwrap();
+            book.check(2, 20).unwrap();
+            assert_eq!(book.tokens.used, MEMBER);
+            assert_eq!(book.week.used, 4 * UNIT);
+            assert_eq!(book.tokens.until, 1 + PERIOD);
+            book.tokens.charge(2, 0, 10);
+            assert_eq!(book.personal_used(2), 10);
+            book.save(&path).unwrap();
+            let view = snapshot(&dir, 2+PERIOD, 1, std::iter::empty()).unwrap();
+            assert_eq!(view["roster"]["2"]["cards"], 1);
+            assert_eq!(view["roster"]["2"]["name"], "小雪");
+            assert_eq!(view["roster"]["2"]["remaining"], MEMBER);
+            book.tokens.reserve(2, PERIOD + 2);
+            assert_eq!(book.personal_used(2), RESERVE);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
         fn sample(percent: u32, end: u64) -> Sample {
             Sample {
                 week: Window {

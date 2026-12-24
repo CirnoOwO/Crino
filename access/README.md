@@ -24,10 +24,10 @@
 
 ## 部署
 
-在主服务部署目录下建立独立的 access 目录，与 private 和 maintenance 同级。复制 compose.yaml 到该目录，复制 directory.py、web.py、index.html、ui.css、app.js 到其 code 子目录。预先创建 private、shared 子目录和 maintenance/route 下的 acl、presence 两个目录，仅运行用户可读写。主容器应只读挂载 route 目录并配置 CIRNO_DECISION_SOCKET 指向其中的决策套接字。调整 Compose 文件以适配本机运行用户、SnowLuma 容器名和带 Python 3.11 及 websockets 的基础镜像。
+在主服务部署目录下建立独立的 access 目录，与 private 和 maintenance 同级。沿用根目录的统一 Compose，复制 directory.py、web.py、index.html、ui.css、app.js 到其 code 子目录。预先创建 private、shared 子目录和 maintenance/route 下的 acl、presence 两个目录，仅运行用户可读写。主容器应只读挂载 route 目录并配置 CIRNO_DECISION_SOCKET 指向其中的决策套接字。调整 Compose 文件以适配本机运行用户、SnowLuma 容器名和带 Python 3.11 及 websockets 的基础镜像。
 
 - 在 access/private 放置 lan.crt 和 lan.key，证书的 IP SAN 应匹配管理地址。login.json 需要 host（局域网 IPv4 地址）、port（端口号）、network（允许的局域网 CIDR）、user（独立用户名）、salt 和 hash。使用随机 16 字节盐和 hashlib.scrypt 计算 UTF-8 密码摘要，参数 n=2**15、r=8、p=1、maxmem=64*1024*1024、dklen=64。盐和摘要均以十六进制保存。私密文件权限设为 0600，不要放到源码树。
-- 在部署的 access 目录执行 `docker compose -p cirno-access up -d`。修改登录信息或证书后重启 web。网关容器重建后重建 directory 以加入新的网络命名空间。
+- 在部署根目录执行 `sudo docker compose up -d directory web`。修改登录信息或证书后重启 web。网关容器重建后重建 directory 以加入新的网络命名空间。
 - directory 通过本机 OneBot 读取机器人身份、好友和群列表，仅在内存保留名称。web 通过本地套接字读取列表，不挂载 OneBot 凭据。名单写入 maintenance/route/acl/policy.json，当前关系写入 maintenance/route/presence/ids.json。两者含个人标识，不要提交。
 - 紧急关闭共享时将 policy.json 移出 acl 并停用管理台。仅停止网页不会立即撤销已保存的授权。
 

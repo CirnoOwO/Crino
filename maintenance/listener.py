@@ -1,10 +1,8 @@
 """Only this small container sees OneBot. No Docker socket or code checkout."""
 import asyncio
 import json
-import os
 import re
 import secrets
-import sys
 import time
 import tomllib
 from pathlib import Path
@@ -163,7 +161,7 @@ def checked_quote(data, req, bot):
         return {"time":data["time"], "plan":plan}
 
 
-async def serve(ws, owner, stream, group=None, names=("琪露诺",)):
+async def serve(ws, owner, stream, group=None, names=("琪露诺",), *, emit, natural=False):
     await ws.send(json.dumps(dict(action="get_login_info", params={}, echo="maint-login")))
     async with asyncio.timeout(12):
         while True:
@@ -173,9 +171,9 @@ async def serve(ws, owner, stream, group=None, names=("琪露诺",)):
                 if type(bot) is not int or bot <= 0 or bot == owner:
                     raise ValueError("login")
                 break
-    print(json.dumps({"ready": True, "group_enabled": bool(group)}), flush=True)
+    emit({"ready": True, "group_enabled": bool(group)})
 
-    async def outgoing():
+    async def forward():
         while line := await stream.readline():
             reply = json.loads(line)
             if isinstance(reply, str):
@@ -187,14 +185,19 @@ async def serve(ws, owner, stream, group=None, names=("琪露诺",)):
             if isinstance(text, str) and 0 < len(text) <= 2000:
                 params["message"] = [dict(type="text", data=dict(text=text))]
                 await ws.send(json.dumps(dict(action=action, params=params, echo="maint-reply")))
-        await ws.close()
+
+    async def outgoing():
+        try:
+            await forward()
+        finally:
+            await ws.close()
 
     lookups = {}
     def expired(tag):
         # Resolve the routing decision even when OneBot never returns get_msg.
         item = lookups.pop(tag,None)
         if item:
-            print(json.dumps(item[1] | {"quote":None},ensure_ascii=False),flush=True)
+            emit(item[1] | {"quote": None})
 
     task = asyncio.create_task(outgoing())
     try:
@@ -202,7 +205,7 @@ async def serve(ws, owner, stream, group=None, names=("琪露诺",)):
             try:
                 event = json.loads(line)
                 if event.get("echo") == "maint-reply" and event.get("retcode") != 0:
-                    print('{"undelivered":true}', flush=True)
+                    emit({"undelivered": True})
                 now = time.time()
                 tag = event.get("echo")
                 if isinstance(tag,str) and tag in lookups:
@@ -210,36 +213,61 @@ async def serve(ws, owner, stream, group=None, names=("琪露诺",)):
                     timer.cancel()
                     req["quote"] = checked_quote(event.get("data"),req,bot) if event.get("retcode")==0 else None
                 else:
-                    req = request(event, owner, bot, now, group, os.getenv("CIRNO_NATURAL")=="1", names)
+                    req = request(event, owner, bot, now, group, natural, names)
                     if req and "reply_id" in req:
                         tag = "plan-" + secrets.token_hex(12)
                         lookups[tag] = (asyncio.get_running_loop().call_later(5,expired,tag),req)
                         await ws.send(json.dumps(dict(action="get_msg",params=dict(message_id=req["reply_id"]),echo=tag)))
                         continue
                 if req:
-                    print(json.dumps(req, ensure_ascii=False), flush=True)
+                    emit(req)
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
     finally:
         for timer,_ in lookups.values():
             timer.cancel()
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
-async def main():
+async def session(ready):
     import websockets
     config = tomllib.loads(Path("/kovi.toml").read_text())
     owner = config["config"]["main_admin"]
     if type(owner) is not int or owner <= 0:
         raise ValueError("admin")
     headers = {"Authorization": "Bearer " + config["server"]["access_token"]}
-    stream = asyncio.StreamReader()
-    await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stream), sys.stdin)
-    async with websockets.connect("ws://127.0.0.1:3001/", extra_headers=headers,
-                                  max_size=16*1024*1024, open_timeout=8, close_timeout=2) as ws:
-        path = Path("/maintenance.toml")
-        policy = tomllib.loads(path.read_text()) if path.is_file() else {}
-        await serve(ws, owner, stream, allowed_group(path), aliases(policy))
+    path = Path("/maintenance.toml")
+    policy = tomllib.loads(path.read_text())
+    stream, writer = await asyncio.open_unix_connection("/control/listener.sock")
+
+    def emit(event):
+        writer.write((json.dumps(event) + "\n").encode())
+        if event.get("ready"):
+            ready.touch()
+
+    try:
+        async with websockets.connect("ws://127.0.0.1:3001/", extra_headers=headers,
+                                      max_size=16*1024*1024, open_timeout=8, close_timeout=2) as ws:
+            await serve(ws, owner, stream, allowed_group(path), aliases(policy),
+                        emit=emit, natural=policy.get("natural") is True)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def main():
+    ready = Path("/tmp/ready")
+    ready.unlink(missing_ok=True)
+    while True:
+        try:
+            await session(ready)
+        except Exception as exc:
+            # Never log frames, headers, or exception text to Docker.
+            print("maintenance reconnect", type(exc).__name__, flush=True)
+        finally:
+            ready.unlink(missing_ok=True)
+        await asyncio.sleep(3)
 
 
 if __name__ == "__main__":

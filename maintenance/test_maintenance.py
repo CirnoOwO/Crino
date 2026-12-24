@@ -160,7 +160,7 @@ class Maintenance(unittest.TestCase):
             switch.assert_not_called()
 
     def test_plugin_paths(self):
-        doc="    image: local/cirno:0.4-maint\n      - ./addons/runtime:/runtime:ro\n      - ./addons/code:/plugins:ro"
+        doc="  cirno:\n    image: local/cirno:0.4-maint\n  plugins:\n      - ./addons/runtime:/runtime:ro\n      - ./addons/code:/plugins:ro"
         p=dict(rust=False,plugin=True,id="abcdef")
         doc=c.render(c.render(doc,p),p | dict(id="deadbeef"))
         self.assertEqual(doc.count("deadbeef"),2)
@@ -180,9 +180,10 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
                 yield json.dumps(e)
             await asyncio.sleep(.02)
         ws.__aiter__.side_effect=events
-        with patch("builtins.print") as output,patch("listener.time.time",return_value=101):
-            await listener.serve(ws,11,incoming,55)
-        items=[json.loads(call.args[0]) for call in output.call_args_list]
+        output=[]
+        with patch("listener.time.time",return_value=101):
+            await listener.serve(ws,11,incoming,55,emit=output.append)
+        items=output
         self.assertEqual([ev.get("group_id") for ev in items[1:]], [55,None])
         sent=[json.loads(call.args[0]) for call in ws.send.await_args_list]
         self.assertEqual([i["action"] for i in sent],["get_login_info","send_group_msg","send_private_msg"])
@@ -201,9 +202,10 @@ class Bridge(unittest.IsolatedAsyncioTestCase):
                 yield json.dumps(e)
             await asyncio.sleep(.02)
         ws.__aiter__.side_effect=events
-        with patch("builtins.print") as output,patch("listener.time.time",return_value=101):
-            await listener.serve(ws,11,incoming)
-        self.assertEqual(output.call_count,2)
+        output=[]
+        with patch("listener.time.time",return_value=101):
+            await listener.serve(ws,11,incoming,emit=output.append)
+        self.assertEqual(len(output),2)
         sent=[json.loads(call.args[0]) for call in ws.send.await_args_list]
         self.assertEqual([i["action"] for i in sent],["get_login_info","send_private_msg"])
         self.assertEqual(sent[1]["params"]["user_id"],11)

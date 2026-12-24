@@ -3,6 +3,7 @@ set -eu
 cd "$HOME/cirno"
 dock() { sudo -n docker "$@"; }
 rollback() {
+    dock compose -f compose.yaml stop maint-listener directory web emoji
     dock update --restart=no cirno >/dev/null 2>&1 || true
     if dock inspect cirno >/dev/null 2>&1; then
         dock stop -t 15 cirno >/dev/null
@@ -34,7 +35,7 @@ dock stop -t 25 astrbot >/dev/null
 if dock compose config --services | grep -qx plugins; then
     dock compose up -d plugins
 fi
-dock compose up -d --force-recreate cirno
+dock compose up -d --no-deps --force-recreate cirno
 for i in 1 2 3 4 5 6 7 8; do
     sleep 2
     if dock exec cirno python3 /app/health.py && dock logs cirno 2>&1 | grep -Eq 'owner friend messages only|owner-only QQ'; then

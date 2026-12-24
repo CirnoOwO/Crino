@@ -1,21 +1,37 @@
 name: cirno
+x-base: &base
+  image: local/cirno:0.4-maint
+  user: "1000:1000"
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 96
+  cpus: 1
+  mem_limit: 256m
+  entrypoint: ["python3", "-B", "-u"]
+  tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777"]
+
 services:
   cirno:
-    image: local/cirno:0.1-codex
+    image: local/cirno:0.4-maint
     container_name: cirno
-    network_mode: container:snowluma
+    entrypoint: ["python3", "-B", "/app/health.py", "--start"]
+    network_mode: service:snowluma
     restart: unless-stopped
     init: true
     read_only: true
     environment:
       RUST_LOG: error
       CIRNO_QQ_MEMORY: "1"
+      CIRNO_DECISION_SOCKET: /maintenance-route/decision.sock
+      CIRNO_PLUGIN_SOCKET: /ipc/plugins.sock
     healthcheck:
       test: ["CMD", "python3", "/app/health.py"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      start_period: 90s
     user: "1000:1000"
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -27,6 +43,8 @@ services:
       - ./private/kovi.conf.toml:/app/kovi.conf.toml:ro
       - ./private/persona:/app/persona:ro
       - ./data:/app/data
+      - ./maintenance/route:/maintenance-route:ro
+      - ./addons/ipc:/ipc:ro
       - ./health.py:/app/health.py:ro
       - ./probe.py:/app/probe.py:ro
     mem_limit: 1536m
@@ -36,3 +54,158 @@ services:
       options:
         max-size: "5m"
         max-file: "3"
+  plugins:
+    image: ${CIRNO_PLUGIN_IMAGE:-local/cirno-plugins:runtime}
+    container_name: cirno-plugins
+    entrypoint: ["python3", "-B", "-u", "/runtime/server.py"]
+    command: []
+    working_dir: /runtime
+    user: "1000:1000"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      HOME: /tmp
+      TZ: Asia/Shanghai
+      PYTHONPATH: /runtime:/plugins
+    volumes:
+      - ./addons/runtime:/runtime:ro
+      - ./addons/code:/plugins:ro
+      - ./addons/settings:/settings:ro
+      - ./addons/data:/state
+      - ./addons/ipc:/ipc
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m,mode=1777
+    shm_size: 256m
+    mem_limit: 1g
+    cpus: 1.25
+    pids_limit: 180
+    healthcheck:
+      test: ["CMD", "python3", "-B", "/runtime/health.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      options:
+        max-size: "3m"
+        max-file: "2"
+
+  directory:
+    container_name: cirno-access-directory-1
+    <<: *base
+    network_mode: service:snowluma
+    command: ["/app-access/directory.py"]
+    volumes:
+      - ./access/code:/app-access:ro
+      - ./private/kovi.conf.toml:/kovi.toml:ro
+      - ./maintenance/route/presence:/presence
+      - ./access/shared:/shared
+  web:
+    container_name: cirno-access-web-1
+    <<: *base
+    network_mode: host
+    command: ["/app-access/web.py"]
+    volumes:
+      - ./access/code:/app-access:ro
+      - ./access/private:/private:ro
+      - ./access/shared:/shared:ro
+      - ./maintenance/route/acl:/rules
+
+  maint-listener:
+    <<: *base
+    container_name: cirno-maint-listener
+    network_mode: service:snowluma
+    command: ["/listener.py"]
+    mem_limit: 192m
+    volumes:
+      - ./private/kovi.conf.toml:/kovi.toml:ro
+      - ./private/maintenance.toml:/maintenance.toml:ro
+      - ./maintenance/trusted/listener.py:/listener.py:ro
+      - ./maintenance/control:/control:ro
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 45s
+
+  emoji:
+    image: ${CIRNO_PLUGIN_IMAGE:-local/cirno-plugins:runtime}
+    container_name: cirno-emoji
+    networks: [catalog]
+    entrypoint: ["python"]
+    command: ["-B", "/config/gateway.py"]
+    user: "1000:1000"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=256m,mode=1777"]
+    mem_limit: 512m
+    cpus: 2
+    pids_limit: 240
+    volumes:
+      - ./private/emoji:/config:ro
+      - ./maintenance/route/emoji:/ipc
+    healthcheck:
+      test: ["CMD", "test", "-S", "/ipc/catalog.sock"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  snowluma:
+    image: ${CIRNO_QQ_IMAGE:?set QQ image}
+    container_name: snowluma
+    restart: unless-stopped
+    cap_add: [SYS_PTRACE]
+    security_opt: ["seccomp=unconfined"]
+    shm_size: 1g
+    ulimits:
+      core: 0
+    volumes:
+      - type: bind
+        source: ${CIRNO_QQ_STATE:?set existing state path}
+        target: /state
+        bind:
+          create_host_path: false
+      - qq-login:/app/.config/QQ
+      - qq-config:/app/napcat/config
+    networks:
+      astrbot: {}
+      egress: {}
+      private_ui:
+        ipv4_address: ${CIRNO_UI_ADDRESS:?set private gateway address}
+
+  qq-web:
+    <<: *base
+    container_name: cirno-qq-web
+    network_mode: host
+    depends_on: [snowluma]
+    command: ["/proxy.py"]
+    volumes:
+      - ./private/qq-web/proxy.py:/proxy.py:ro
+
+networks:
+  catalog:
+    external: true
+    name: ${CIRNO_EMOJI_NETWORK:?set catalog network}
+  astrbot:
+    external: true
+    name: ${CIRNO_QQ_NETWORK:?set existing gateway network}
+  egress:
+    external: true
+    name: ${CIRNO_EGRESS_NETWORK:?set existing outbound network}
+  private_ui:
+    external: true
+    name: ${CIRNO_UI_NETWORK:?set existing management network}
+volumes:
+  qq-login:
+    external: true
+    name: ${CIRNO_LOGIN_VOLUME:?set existing login volume}
+  qq-config:
+    external: true
+    name: ${CIRNO_CONFIG_VOLUME:?set existing config volume}

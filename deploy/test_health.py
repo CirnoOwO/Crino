@@ -3,7 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from health import connection_count
+from unittest.mock import patch
+from health import connection_count, gateway_ready, start
 
 
 class Connections(unittest.TestCase):
@@ -18,6 +19,22 @@ class Connections(unittest.TestCase):
         self.rows = ["header", "0: local 0100007F:0BB9 01 x x x x x 1",
                      "1: local 0100007F:0BB9 01 x x x x x 2"]
         self.tcp.write_text("\n".join(self.rows))
+
+    def test_gateway_must_listen_on_expected_loopback(self):
+        self.assertFalse(gateway_ready(self.root))
+        for address in ("0100007F:0BBB", "00000000:0BB9", "0100007F:0BB9"):
+            self.tcp.write_text("header\n1: " + address + " remote 0A\n")
+            self.assertEqual(gateway_ready(self.root), address == "0100007F:0BB9")
+
+    def test_wait_for_gateway_only_when_starting(self):
+        with patch("health.gateway_ready", side_effect=[False, True]) as ready, \
+                patch("health.time.sleep") as sleep, patch("health.os.execvp") as execute:
+            start([])
+            execute.assert_called_once_with("cirno", ["cirno"])
+            sleep.assert_called_once_with(1)
+            start(["--check"])
+            self.assertEqual(ready.call_count, 2)
+            execute.assert_called_with("cirno", ["cirno", "--check"])
 
     def process(self, pid, comm, binary):
         proc = self.root / str(pid)

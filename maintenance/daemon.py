@@ -3,12 +3,14 @@ import concurrent.futures
 import fcntl
 from functools import partial
 import json
-import subprocess
+import os
+import socket
+import struct
 import threading
 import dialogue
 import time
 
-from controller import (APP, BASE, DOCKER, HERE, JOURNAL, ROOT, SAFE, STATE, Failure,
+from controller import (JOURNAL, ROOT, STATE, Failure,
                         busy_control, command, production, publish_active, read, recover, run, save)
 
 
@@ -74,24 +76,42 @@ def busy_reply(event, decide):
 
 
 def listen(pool, running, decisions):
-    policy = APP / "private/maintenance.toml"
-    mount = ["-v", f"{policy}:/maintenance.toml:ro"] if policy.is_file() else []
-    args = [*DOCKER, "run", "--rm", "-i", "--name", "cirno-maint-listener", *SAFE,
-            "--memory", "192m", "--network", "container:snowluma",
-            "-v", f"{APP}/private/kovi.conf.toml:/kovi.toml:ro",
-            *(["-e","CIRNO_NATURAL=1"] if decisions else []), *mount, "-v", f"{HERE}/listener.py:/listener.py:ro", "--entrypoint", "python3",
-            BASE, "-B", "-u", "/listener.py"]
+    # Never put this channel inside route/ (visible to the chat process).
+    directory = ROOT / "control"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_uid != os.getuid():
+        raise PermissionError("control")
+    directory.chmod(0o700)
+    path = directory / "listener.sock"
+    path.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(path))
+        path.chmod(0o600)
+        server.listen(1)
+        try:
+            while True:
+                conn, _ = server.accept()
+                with conn:
+                    peer = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                    if struct.unpack("3i", peer)[1] != os.getuid():
+                        continue
+                    dispatch(conn, pool, running, decisions)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def dispatch(conn, pool, running, decisions):
     lock = threading.Lock()
-    with subprocess.Popen(args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+    with conn.makefile("r", encoding="utf8") as events:
         def respond(text, *, group):
             try:
                 with lock:
                     payload = {"group_id": group, "text": text[:1800]} if group else text[:1800]
-                    print(json.dumps(payload), file=proc.stdin, flush=True)
+                    conn.sendall((json.dumps(payload) + "\n").encode())
             except (ValueError, OSError):
                 print("reply lost, check status", flush=True)
 
-        for line in proc.stdout:
+        for line in events:
             event = json.loads(line)
             if event.get("ready"):
                 print("OneBot verified, private maintenance online", flush=True)
@@ -133,7 +153,7 @@ def restore(reply):
 def main():
     with (ROOT / "lock").open("a") as lock, concurrent.futures.ThreadPoolExecutor(1) as pool:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for name in ("listener", "model", "build", "python", "smoke"):
+        for name in ("model", "build", "python", "smoke"):
             try:
                 run("rm", "-f", "cirno-maint-" + name, timeout=20)
             except Failure:

@@ -14,7 +14,7 @@ class Diagnostics(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         paths = patch.multiple(c, STATE=root/"state", JOURNAL=root/"journal",
-                               COMPOSE=root/"compose", ALT=root/"alt")
+                               COMPOSE=root/"compose")
         paths.start()
         self.addCleanup(paths.stop)
 

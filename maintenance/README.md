@@ -2,6 +2,8 @@
 
 默认只接受唯一管理员的 QQ 好友私聊纯文本。可选开通一个维护群。临时会话、转发、过期事件和机器人自己的消息不进入维护流程。不要把账号、令牌或密码写入需求。普通私聊仍是只读会话。
 
+监听器是 [统一 Compose](../deploy/STACK.md) 的 maint-listener 服务。宿主机控制器只监听私有 Unix 套接字，控制目录 maintenance/control 须由部署账户创建，权限 700，仅监听器可挂载。不要将它放进 route 目录。
+
 ## 直接说需求
 
 启用自然语言维护后，管理员好友私聊可以直接描述想改的功能。在指定维护群里，每条消息都要 @ 机器人，可用 QQ 提及或在开头输入「@琪露诺 」并用空格、逗号或冒号隔开正文。管理员可以引用当前澄清问题、建议或方案并 @ 它继续讨论，引用内容须与本群机器人的有效草稿一致。部署确认仍须在测试通过后另发。其他群不处理维护需求。
@@ -99,10 +101,10 @@ Linux 环境需要 Python 3.11、systemd、Docker Compose、既有 Codex 登录�
 
 ```sh
 cd ~/cirno/maintenance/trusted
-python3 -B -m unittest -v test_dialogue test_maintenance test_publisher test_persona test_redaction test_progress
+python3 -B -m unittest -v test_dialogue test_maintenance test_publisher test_persona test_redaction test_progress test_deployment test_stack
 systemctl status cirno-maint.service
 sudo docker exec cirno python3 /app/probe.py
 sudo docker exec cirno-plugins python3 /runtime/health.py
 ```
 
-空闲时可用 `sudo systemctl disable --now cirno-maint.service` 关闭维护通道。主程序仍保留指令拦截。恢复使用 `sudo systemctl enable --now cirno-maint.service`。维护期间不要同时手动更换主程序或插件版本。
+空闲时可在部署根目录用 `sudo docker compose stop maint-listener` 停止接收维护消息。主程序仍保留指令拦截。恢复使用 `sudo docker compose up -d maint-listener`。维护期间不要同时手动更换主程序或插件版本。

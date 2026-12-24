@@ -12,7 +12,7 @@ test ! -e maintenance/rollback.json
 test "$(dock inspect -f '{{.Config.Image}}' cirno)" = local/cirno:0.3-mentions
 test "$(dock inspect -f '{{.State.Running}}' astrbot)" = false
 dock image inspect local/cirno:0.4-maint >/dev/null
-cmp -s compose.plugins.yaml compose.yaml
+mkdir -p -m 700 maintenance/control
 procs=$(dock top cirno -eo pid,comm)
 test "$(echo "$procs" | awk 'NR>1{print $2}' | sort | tr '\n' ' ')" = 'cirno docker-init '
 plugin=$(dock inspect -f '{{.Id}} {{.State.StartedAt}}' cirno-plugins)
@@ -29,7 +29,7 @@ PY
 )
 backup=$(mktemp -d "$HOME/cirno/backup-maint-XXXXXXXX")
 echo "Backup $(basename "$backup")"
-cp -p compose.yaml compose.plugins.yaml "$backup/"
+cp -p compose.yaml "$backup/"
 sed -e "s|@USER@|$(id -un)|g" -e "s|@HOME@|$HOME|g" "$src/$unit" > "$backup/$unit"
 systemd-analyze verify "$backup/$unit" 2>&1 | grep -F "$unit:" && exit 1
 started=0
@@ -39,7 +39,7 @@ undo() {
     if dock inspect cirno-maint-listener >/dev/null 2>&1; then
         dock rm -f cirno-maint-listener >/dev/null
     fi
-    cp -p "$backup/compose.yaml" "$backup/compose.plugins.yaml" .
+    cp -p "$backup/compose.yaml" .
     if test "$started" = 1; then
         dock compose up -d --no-deps --force-recreate cirno
         sleep 6
@@ -51,7 +51,7 @@ undo() {
 }
 trap undo EXIT
 trap 'exit 1' HUP INT TERM
-for f in compose.yaml compose.plugins.yaml; do
+for f in compose.yaml; do
     grep -q 'image: local/cirno:0.3-mentions$' "$f"
     sed -i 's|image: local/cirno:0.3-mentions$|image: local/cirno:0.4-maint|' "$f"
 done
@@ -68,6 +68,7 @@ test "$(dock inspect -f '{{.Config.Image}}' cirno)" = local/cirno:0.4-maint
 sudo -n install -o root -g root -m 644 "$backup/$unit" "/etc/systemd/system/$unit"
 sudo -n systemctl daemon-reload
 sudo -n systemctl enable --now "$unit"
+dock compose up -d --no-deps maint-listener
 for i in 1 2 3 4 5 6 7 8; do
     sleep 2
     if sudo -n journalctl -u "$unit" -b -n 4 --no-pager | grep -q 'private maintenance online'; then

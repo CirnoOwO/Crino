@@ -1,6 +1,6 @@
 # Cirno 运行与恢复
 
-安装私聊插件请参阅 [插件版运行手册](../extensions/README.md) 和 `compose.plugins.yaml`。以下介绍基础版的部署与恢复。
+日常运维、迁移和新增插件请先看 [统一 Compose](STACK.md) 和 [插件运行手册](../extensions/README.md)。以下的 AstrBot 切换脚本仅用于旧系统首次迁移，不用于日常升级。
 
 ## 日常使用
 
@@ -30,7 +30,7 @@ sudo docker exec cirno codex login status
 
 健康检查确认 Kovi 的 API 与事件连接都存在。probe 另查 QQ 登录、收发健康和管理员是否为好友，不发消息。需要端到端检查时，由管理员在 QQ 私聊发送 `/9` 和一个普通问题。重新登录可以执行 `sudo docker exec -it cirno codex login --device-auth`，只在官方页面输入设备码。
 
-容器共享 SnowLuma 的网络命名空间，使用回环地址上的 3001 端口，没有开放新端口。如果重建了 SnowLuma，确认 QQ 在线后，在运行目录执行 `sudo docker compose up -d --force-recreate cirno`，再核对上述两项检查。修改挂载的 TOML 文件后也可用此命令重新加载。放开访问前先配置明确的允许列表，关闭私聊限制会恢复原框架的权限规则，空列表允许全部，管理员可绕过列表。
+容器共享 SnowLuma 的网络命名空间，使用回环地址上的 3001 端口，没有开放新端口。如果重建了 SnowLuma，确认 QQ 在线后，在运行目录执行 `sudo docker compose up -d --no-deps --force-recreate cirno directory maint-listener`，再核对上述两项检查。修改挂载的 TOML 文件后也可用此命令重新加载。放开访问前先配置明确的允许列表，关闭私聊限制会恢复原框架的权限规则，空列表允许全部，管理员可绕过列表。
 
 ## 回退
 

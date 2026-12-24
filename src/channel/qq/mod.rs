@@ -5950,11 +5950,14 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         return;
     }
     #[cfg(unix)]
-    if owner && ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1
-        && extensions::maintenance_claimed(&event, &incoming.text).await
-    {
-        return;
-    }
+    let route = if owner && ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1 {
+        match extensions::message_route(&event, &incoming.text).await {
+            extensions::MessageRoute::Maintenance => return,
+            hint => hint,
+        }
+    } else {
+        extensions::MessageRoute::Unknown
+    };
     if is_cancelled(&cancel_rx) {
         return;
     }
@@ -6067,7 +6070,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
     #[cfg(unix)]
     if (!is_group || incoming.is_at_bot)
-        && extensions::drawing::handle(&ctx.cfg, &bot, &event, incoming.text.trim(), &mut cancel_rx).await
+        && extensions::drawing::handle(&ctx.cfg, &bot, &event, incoming.text.trim(), route, &mut cancel_rx).await
     {
         return;
     }

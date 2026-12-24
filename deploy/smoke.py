@@ -23,7 +23,7 @@ async def run():
     lookups = []
     history_calls = []
     history = []
-    if "--room-history" in sys.argv or "--profiles" in sys.argv:
+    if "--room-history" in sys.argv or "--profiles" in sys.argv or "--profile-model" in sys.argv:
         assert "--dialogue" in sys.argv and "--plugins" not in sys.argv
         os.environ["CIRNO_QQ_MEMORY"] = "1"
 
@@ -166,6 +166,76 @@ access_token="dummy"
                 print("OneBot sockets",len(peers),flush=True)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--profile-model" in sys.argv:
+                    setup=json.loads(Path("mentions.json").read_text())["group"]
+                    room=setup-1
+                    member=OWNER+2
+                    Path("presence").mkdir()
+                    async def rpc(op="list",**extra):
+                        Path("presence/ids.json").write_text(json.dumps(dict(bot=str(BOT),owner=str(OWNER),
+                            groups=[str(room),str(room-1)],timestamp=int(time.time()))))
+                        args=dict(op=op,bot=str(BOT),owner=str(OWNER),group=str(room))|extra
+                        reader,writer=await asyncio.open_unix_connection("state/profile-ipc/admin.sock")
+                        writer.write(json.dumps(args,ensure_ascii=False).encode()+b"\n")
+                        await writer.drain()
+                        data=json.loads(await asyncio.wait_for(reader.read(),5))
+                        writer.close()
+                        return data
+                    async def row(after=None):
+                        for _ in range(140):
+                            rows=(await rpc())["rows"]
+                            if rows and (after is None or rows[0]["updated"]>after):
+                                return rows[0]
+                            if rows and "失败" in rows[0]["status"]:
+                                raise AssertionError("model failure")
+                            await asyncio.sleep(1)
+                        raise AssertionError("summary timed out")
+                    for i in range(19):
+                        await send(700+i,"今天有阳光呀",member,"group","normal",mention=None,gid=room)
+                    await asyncio.sleep(1)
+                    assert (await rpc())["rows"]==[]
+                    first="每逢周末我都会带着相机出去拍鸟，摄影是我最爱的长期爱好"
+                    await send(719,first,member,"group","normal",mention=None,gid=room)
+                    one=await row(0)
+                    assert "摄影" in str(one["fields"]) or "拍鸟" in str(one["fields"])
+                    assert first not in next(Path("state").rglob("profile-"+str(member)+".json")).read_text()
+                    assert one["id"]==str(member) and not one["count"]
+                    assert (await rpc(group=str(room-1)))["rows"]==[]
+                    assert "error" in await rpc(group="private")
+                    assert "error" in await rpc(owner=str(member))
+                    assert not history_calls and replies.empty()
+                    print("PASS first model summary, group and account isolation",flush=True)
+                    ref=dict(id=str(member),rev=one["rev"])
+                    assert (await rpc("save",**ref,locked={"称呼":"雪团"}))["ok"]
+                    assert "error" in await rpc("delete",**ref)
+                    for i in range(10):
+                        await send(720+i,"现在我的另一个长期爱好是弹钢琴",member,"group","normal",mention=None,gid=room)
+                    await asyncio.sleep(5)
+                    two=await row()
+                    assert two["count"]==10 and two["updated"]==one["updated"]
+                    assert (await rpc("update",id=str(member),rev=two["rev"]))["ok"]
+                    three=await row(two["updated"])
+                    assert "钢琴" in str(three["fields"]) and three["fields"]["称呼"]=="雪团"
+                    assert "摄影" in str(three["fields"]) or "拍鸟" in str(three["fields"])
+                    assert not three["count"]
+                    print("PASS model merge, cooldown, manual update, override, optimistic conflict",flush=True)
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(),8)
+                    await asyncio.sleep(.5)
+                    proc=await asyncio.create_subprocess_exec("cirno")
+                    for _ in range(70):
+                        if len(peers)>=2: break
+                        await asyncio.sleep(.1)
+                    await asyncio.sleep(.6)
+                    four=await row()
+                    assert four["fields"]==three["fields"] and not four["count"]
+                    await send(760,"查看画像",member,"group","normal",gid=room)
+                    answer=await group_reply(10,room)
+                    assert "雪团" in answer and "钢琴" in answer
+                    assert (await rpc("delete",id=str(member),rev=four["rev"]))["ok"]
+                    assert not (await rpc())["rows"]
+                    print("PASS restart, QQ view and admin deletion",flush=True)
+                    return
                 if "--profiles" in sys.argv:
                     import secrets
                     target=OWNER+3

@@ -114,6 +114,66 @@ class Access(unittest.TestCase):
             with self.assertRaises(web.Problem):
                 web.contacts()
 
+    def test_profile_scope(self):
+        request=dict(group="4",owner="2",bot="1",op="list")
+        with patch("web.socket.socket") as socket:
+            for bad in [dict(group="private"),dict(group="6"),dict(bot="9"),dict(owner="3"),
+                        dict(op="raw"),dict(path="test"),dict(op="save",id="3",rev="v",locked={"未知":"a"}),
+                        dict(op="delete",id="../3",rev="v"),dict(op="delete",id="3")]:
+                with self.assertRaises(web.Problem):
+                    web.profiles(self.data,request|bad)
+            socket.assert_not_called()
+
+    def test_profile_ops(self):
+        import json
+        req=dict(group="4",owner="2",bot="1",op="list")
+        with patch("web.socket.socket") as socket:
+            conn=socket.return_value.__enter__.return_value
+            stream=conn.makefile.return_value.__enter__.return_value
+            stream.read.return_value=b'{"rows":[]}'
+            self.assertEqual(web.profiles(self.data,req),dict(rows=[]))
+            conn.connect.assert_called_once_with("/profiles/admin.sock")
+            stream.read.return_value=b'{"ok":true}'
+            for op in ("save","delete","update"):
+                body=dict(req,op=op,id="3",rev="v")
+                if op=="save":
+                    body["locked"]={"称呼":"小雪"}
+                self.assertTrue(web.profiles(self.data,body)["ok"])
+                self.assertEqual(json.loads(conn.sendall.call_args.args[0]),body)
+            stream.read.return_value=b'{"error":"conflict"}'
+            with self.assertRaises(web.Problem) as stale:
+                web.profiles(self.data,body)
+            self.assertEqual(stale.exception.status,409)
+
+    def test_remember(self):
+        config=dict(hash=secrets.token_hex(32))
+        key=secrets.token_urlsafe(32)
+        with patch.object(web,"DEVICES",web.POLICY.with_name("devices.json")):
+            web.change_device(key,config,True)
+            self.assertNotIn(key,web.DEVICES.read_text())
+            web.SESSIONS.clear()
+            self.assertEqual(web.valid_session(key,"local",config),(True,None))
+            with self.assertRaises(web.Problem):
+                web.valid_session(key+"x","local",config)
+            with self.assertRaises(web.Problem):
+                web.valid_session(key,"local",dict(hash=secrets.token_hex(32)))
+            web.change_device(key,config,False)
+            with self.assertRaises(web.Problem):
+                web.valid_session(key,"local",config)
+
+    def test_temporary_session(self):
+        with patch.object(web,"DEVICES",web.POLICY.with_name("devices.json")):
+            key=secrets.token_urlsafe(32)
+            config=dict(hash=secrets.token_hex(32))
+            web.SESSIONS[key]=("local",time.monotonic()+10)
+            self.assertFalse(web.valid_session(key,"local",config)[0])
+            with self.assertRaises(web.Problem):
+                web.valid_session(key,"elsewhere",config)
+            web.SESSIONS.clear()
+            with self.assertRaises(web.Problem):
+                web.valid_session(key,"local",config)
+            self.assertFalse(web.DEVICES.exists())
+
     def test_login(self):
         salt=secrets.token_bytes(16)
         sample=secrets.token_hex(16)

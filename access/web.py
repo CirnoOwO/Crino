@@ -132,6 +132,47 @@ def apply(data,body):
         return write_policy(old,groups,plugins=clean)
 
 
+def profiles(data,body):
+    group=body.get("group")
+    op=body.get("op")
+    if body.get("bot")!=data["bot"] or body.get("owner")!=data["owner"]:
+        raise Problem(409,"登录身份已变化，请重新登录")
+    if not isinstance(group,str) or group not in {g["id"] for g in data["groups"]}:
+        raise Problem(403,"只能管理当前群聊的画像")
+    needed={"op","group","bot","owner"}
+    if op not in ("list","update","save","delete"):
+        raise Problem(400,"未知操作")
+    if op!="list":
+        needed.update(("id","rev"))
+        uid=body.get("id")
+        if (not isinstance(uid,str) or len(uid)>19 or not uid.isascii() or not uid.isdecimal()
+            or uid.startswith("0") or uid==data["bot"] or not isinstance(body.get("rev"),str)):
+            raise Problem(400,"无效的成员或画像版本")
+    if op=="save":
+        needed.add("locked")
+        edits=body.get("locked")
+        if not isinstance(edits,dict) or any(
+                k not in ("称呼","兴趣","偏好","常聊话题","互动风格")
+                or not isinstance(v,str) or not 1<=len(v.strip())<=24 for k,v in edits.items()):
+            raise Problem(400,"请检查更正字段，限制为 24 字")
+    packet=json.dumps(body,ensure_ascii=False).encode()+b"\n"
+    if set(body)!=needed or len(packet)>3072:
+        raise Problem(400,"画像请求格式不正确")
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+        conn.settimeout(10)
+        conn.connect("/profiles/admin.sock")
+        conn.sendall(packet)
+        with conn.makefile("rb") as stream:
+            response=json.loads(stream.read(8*1024*1024))
+    if "error" in response:
+        raise Problem(409,str(response["error"]))
+    if op=="list":
+        return dict(rows=response["rows"])
+    if response.get("ok") is not True:
+        raise Problem(503,"暂时无法核对画像操作结果，请刷新")
+    return dict(ok=True)
+
+
 def login(ip,body,config):
     now=time.monotonic()
     with LOCK:
@@ -154,13 +195,66 @@ def login(ip,body,config):
         return key
 
 
+DEVICES=Path("/sessions/devices.json")
+# Browser retention is renewed only on authenticated HTTPS requests.
+REMEMBER_AGE=365*24*60*60
+
+
+def device_id(key,config):
+    if not key or len(key)>128 or not key.isascii():
+        return None
+    return hmac.new(bytes.fromhex(config["hash"]),key.encode(),hashlib.sha256).hexdigest()
+
+
+def devices():
+    if not DEVICES.exists():
+        return []
+    data=json.loads(DEVICES.read_text())
+    if not isinstance(data,list) or any(not isinstance(i,str) or len(i)!=64 for i in data):
+        raise Problem(503,"无法读取设备登录记录")
+    return data
+
+
+def change_device(key,config,enable):
+    digest=device_id(key,config)
+    if digest is None:
+        return
+    with LOCK:
+        data=devices()
+        if (digest in data)==enable:
+            return
+        if enable:
+            data.append(digest)
+        else:
+            data.remove(digest)
+        temp=DEVICES.with_suffix(".new")
+        with temp.open("w") as f:
+            if hasattr(os,"fchmod"):
+                os.fchmod(f.fileno(),0o600)
+            json.dump(data,f)
+            f.flush()
+            os.fsync(f.fileno())
+        temp.replace(DEVICES)
+
+
+def valid_session(key,ip,config):
+    with LOCK:
+        user,until=SESSIONS.get(key,(None,0))
+        if user==ip and time.monotonic()<until:
+            return False,until
+        digest=device_id(key,config)
+        if digest and digest in devices():
+            return True,None
+        raise Problem(401,"请先登录")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version="Cirno"
     sys_version=""
     def log_message(self,*args):
         pass
 
-    def reply(self,code,data,mime="application/json",cookie=None):
+    def reply(self,code,data,mime="application/json",session_key=None,remember=False):
         if isinstance(data,dict):
             data=json.dumps(data,ensure_ascii=False).encode()
         self.send_response(code)
@@ -170,8 +264,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
         self.send_header("Content-Security-Policy","default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
-        if cookie is not None:
-            self.send_header("Set-Cookie",f"__Host-cirno={cookie}; Path=/; Max-Age={3600 if cookie else 0}; HttpOnly; Secure; SameSite=Strict")
+        if session_key is not None:
+            self.send_header("Set-Cookie",f"__Host-cirno={session_key}; Path=/; Max-Age={(REMEMBER_AGE if remember else 3600) if session_key else 0}; HttpOnly; Secure; SameSite=Strict")
         self.end_headers()
         self.wfile.write(data)
 
@@ -181,7 +275,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=="GET" and self.path in ASSETS:
             file,mime=ASSETS[self.path]
             return self.reply(200,(ROOT/file).read_bytes(),mime)
-        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save"):
+        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles"):
             raise Problem(404,"页面不存在")
         if (self.headers.get("Origin")!="https://"+self.server.authority or
             self.headers.get("X-Cirno")!="1" or self.headers.get_content_type()!="application/json"):
@@ -193,23 +287,37 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body,dict):
             raise Problem(400,"请求格式错误")
         ip=self.client_address[0]
-        if self.path=="/api/login":
-            return self.reply(200,{},cookie=login(ip,body,self.server.config))
         session=SimpleCookie(self.headers.get("Cookie","")).get("__Host-cirno")
         key=session.value if session else ""
-        with LOCK:
-            user,until=SESSIONS.get(key,(None,0))
-            if ip!=user or time.monotonic()>=until:
-                raise Problem(401,"请先登录")
-            if self.path=="/api/logout":
+        config=self.server.config
+        if self.path=="/api/login":
+            remember=body.get("remember") is True
+            new=login(ip,body,config)
+            with LOCK:
+                if remember:
+                    SESSIONS.pop(new,None)
+                    change_device(new,config,True)
                 SESSIONS.pop(key,None)
-                return self.reply(200,{},cookie="")
+                change_device(key,config,False)
+            return self.reply(200,{},session_key=new,remember=remember)
+        with LOCK:
+            remember,until=valid_session(key,ip,config)
+            if self.path=="/api/logout":
+                if remember:
+                    change_device(key,config,False)
+                SESSIONS.pop(key,None)
+                return self.reply(200,{},session_key="")
         data=contacts(self.path=="/api/save" or body.get("refresh") is True)
         with LOCK:
-            if SESSIONS.get(key)!=(ip,until) or time.monotonic()>=until:
+            if valid_session(key,ip,config)!=(remember,until):
                 raise Problem(401,"请重新登录")
             rules=apply(data,body) if self.path=="/api/save" else current(data)
-        self.reply(200,dict(directory=data,policy=rules,remaining=max(1,int(until-time.monotonic()))))
+        if self.path=="/api/profiles":
+            result=profiles(data,body)
+        else:
+            result=dict(directory=data,policy=rules,remember=remember,
+                        remaining=None if remember else max(1,int(until-time.monotonic())))
+        self.reply(200,result,session_key=key if remember else None,remember=remember)
 
     def do_GET(self):
         try:

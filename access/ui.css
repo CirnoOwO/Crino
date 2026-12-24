@@ -90,6 +90,8 @@ form .mark{height:50px;width:50px;border-radius:15px;margin-bottom:20px}
 form .mark svg{width:34px;height:34px}
 form label{display:block;font-weight:500;margin-top:20px}
 form input{display:block;border:1px solid #cfd9e7;border-radius:8px;padding:10px;margin-top:6px;width:100%}
+form label.remember{display:flex;align-items:center;gap:8px;margin-top:16px;color:var(--muted)}
+.remember input{margin:0;width:17px;height:17px;accent-color:var(--blue)}
 form button{width:100%;margin-top:24px;height:44px}
 #loginError,#error{color:#b03540}
 #loginError:not(:empty){margin-top:12px}
@@ -112,4 +114,51 @@ form button{width:100%;margin-top:24px;height:44px}
   nav button{padding:9px 7px}nav strong{font-size:14px}nav small{font-size:11px}
   .entry{padding:10px 14px;gap:9px}.search{margin:10px 14px}.listhead{padding:0 14px}
   footer{display:block}footer button{margin-top:8px}
+}
+
+.icon.portraits{color:#0a767e;background:#dcf6f5}
+@media(min-width:961px){nav{grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}nav button{padding:12px;gap:9px}nav strong{font-size:16px}}
+@media(max-width:960px){nav button:last-child{grid-column:span 2}}
+#portrait{padding-bottom:24px}
+.profileBar,.tools{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.profileBar{margin:22px 0 15px}.profileBar button{flex-shrink:0}
+.profileBar h2{font-size:19px}
+.profileGrid{display:grid;grid-template-columns:minmax(245px,32%) minmax(0,1fr);gap:18px;align-items:start}
+.profileGrid .entries,.profileRows{max-height:58vh;overflow:auto;scrollbar-width:thin}
+.profileGrid .listhead h2{min-width:0;overflow-wrap:anywhere}
+.profileGrid .counts{flex-shrink:0}
+.profileGroup,.profileMember{width:100%;height:auto;text-align:left;justify-content:flex-start;gap:12px;padding:13px 20px;border:none;border-radius:0;min-height:64px}
+.profileGroup svg{color:#899bb7}
+.profileGroup[aria-pressed=true],.profileMember[aria-expanded=true]{background:#eff5ff;color:#1d55b4;box-shadow:inset 3px 0 #3877ed}
+.profileGroup[aria-pressed=true] svg{color:inherit}
+.who,.meta{display:grid;min-width:0;gap:2px}
+.who b,.meta b{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.meta{margin-left:auto;text-align:right;font-size:13px;color:#2a668d;flex-shrink:0}
+.who small,.meta small{font-size:12px;color:var(--muted);font-weight:400}
+.personCard+.personCard{border-top:1px solid var(--line)}
+.fold{color:var(--blue);font-size:20px}
+.profileDetails{padding:12px 22px 20px}
+.profileDetails p,.profileBar p{font-size:13px}
+.traits{display:grid;grid-template-columns:86px 1fr;gap:10px;margin:16px 0}
+.traits dt{color:var(--muted)}.traits dd{margin:0;overflow-wrap:anywhere}
+.pin{display:inline-block;color:#0a7365;background:#dcf8eb;padding:0 6px;border-radius:5px;margin-left:8px}
+.tools{justify-content:flex-start;flex-wrap:wrap;gap:8px}
+.tools button{height:35px;font-size:13px}
+button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8cd}
+.editLine{display:flex;align-items:center;gap:8px;margin-top:12px}
+.editLine label{display:flex;align-items:center;gap:6px;width:86px;flex-shrink:0}
+.editLine input[type=text]{min-width:0;width:100%;padding:7px 9px;border:1px solid #cfd9e7;border-radius:6px}
+.editLine input:disabled{background:#f3f6fa;color:var(--muted)}
+@media(max-width:760px){
+ .profileGrid{grid-template-columns:1fr;gap:13px}
+ .profileGrid .entries{max-height:175px}
+ .profileRows{max-height:none}
+ .profileGroup,.profileMember{padding:10px 13px;gap:8px}
+ .profileMember .avatar{display:none}
+ .profileDetails{padding:8px 13px 15px}
+ .tools button,.profileBar button{padding:0 9px}
+ .meta small{font-size:10px}
+ .meta{font-size:12px}
+ .profileBar p{font-size:12px}
+ .profileBar{margin-top:16px}
 }

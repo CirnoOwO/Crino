@@ -28,7 +28,160 @@ function notify(text) {
   $("toast").hidden=false;
   toastTimer=setTimeout(()=>$("toast").hidden=true,2600);
 }
+const labels=["称呼","兴趣","偏好","常聊话题","互动风格"];
+let room="", selected="", rows=[], query="", groupQuery="";
+function clearProfiles(){
+  room=selected=query=groupQuery="";
+  rows=[];
+  $("portrait").replaceChildren();
+}
+function memberName(row){
+  const f=directory.friends.find(item=>item.id===row.id);
+  return row.fields["称呼"] || (f && label(f)) || "未设置称呼";
+}
+function stamp(t){
+  return t ? new Date(t*1000).toLocaleString("zh-CN",{hour12:false}) : "尚未总结";
+}
+function apiBody(op,extra={}){
+  return {op,group:room,bot:directory.bot,owner:directory.owner,...extra};
+}
+async function fetchProfiles(group){
+  const current=directory;
+  const data=await request("profiles",apiBody("list",{group}));
+  if(!policy || current!==directory) return;
+  if(group!==room) selected=query="";
+  room=group;
+  rows=data.rows.sort((a,b)=>b.last-a.last);
+  profilePanel();
+}
+function profilePanel(){
+  const panel=$("portrait");
+  panel.replaceChildren();
+  const bar=node("div","profileBar");
+  const intro=node("div");
+  intro.append(node("h2","","群成员画像"),node("p","","只展示已建档成员。每人每群独立，私聊资料不在这里显示。"));
+  const refresh=node("button","","刷新画像");
+  refresh.prepend(icon("refreshIcon"));
+  refresh.disabled=!room;
+  refresh.onclick=()=>run(()=>fetchProfiles(room));
+  bar.append(intro,refresh);
+  const work=node("div","profileGrid");
+  const left=node("section","panel groupPicker"), right=node("section","panel members");
+  panel.append(bar,work);
+  work.append(left,right);
+  function search(box,placeholder,value,onchange){
+    const wrap=node("label","search"), input=node("input");
+    input.type="search";
+    input.placeholder=placeholder;
+    input.setAttribute("aria-label",placeholder);
+    input.value=value;
+    input.oninput=()=>onchange(input.value);
+    wrap.append(icon("search"),input);
+    box.append(wrap);
+  }
+  function heading(box,text,count){
+    const head=node("div","listhead"), title=node("h2","",text);
+    title.append(node("span","counts",String(count)));
+    head.append(title);
+    box.append(head);
+  }
+  const groups=node("div","entries");
+  heading(left,"选择群聊",directory.groups.length);
+  search(left,"搜索群名或群号",groupQuery,v=>{groupQuery=v; drawGroups();});
+  left.append(groups);
+  function drawGroups(){
+    groups.replaceChildren();
+    for(const g of directory.groups){
+      if(!(label(g)+" "+g.id).toLowerCase().includes(groupQuery.trim().toLowerCase())) continue;
+      const btn=node("button","profileGroup"), who=node("span","who");
+      who.append(node("b","",label(g)),node("small","","群号 "+g.id));
+      btn.append(icon("people"),who);
+      btn.setAttribute("aria-pressed",room===g.id);
+      btn.onclick=()=>run(()=>fetchProfiles(g.id));
+      groups.append(btn);
+    }
+    if(!groups.childElementCount) groups.append(node("div","empty","没有符合条件的群聊"));
+    groups.querySelector('[aria-pressed="true"]')?.scrollIntoView({block:"nearest"});
+  }
+  drawGroups();
+  const g=directory.groups.find(x=>x.id===room);
+  if(!g){
+    right.append(node("div","empty","选择一个群聊，查看该群成员画像。"));
+    return;
+  }
+  heading(right,label(g)+" · "+g.id,rows.length+" 人");
+  search(right,"搜索称呼、QQ 号或画像关键词",query,v=>{query=v; drawMembers();});
+  const entries=node("div","profileRows");
+  right.append(entries);
+  function drawMembers(){
+    entries.replaceChildren();
+    for(const r of rows){
+      const name=memberName(r);
+      if(![name,r.id,...Object.values(r.fields)].join(" ").toLowerCase().includes(query.trim().toLowerCase())) continue;
+      const card=node("article","personCard"), btn=node("button","profileMember");
+      btn.setAttribute("aria-expanded",String(r.id===selected));
+      const title=node("span","who");
+      title.append(node("b","",name),node("small","","QQ "+r.id));
+      const meta=node("span","meta");
+      meta.append(node("b","",r.status+" · "+r.count+" 条待处理"),node("small","",r.updated?"总结于 "+stamp(r.updated):"尚未生成模型摘要"));
+      btn.append(node("span","avatar t2",Array.from(name)[0]),title,meta,node("span","fold",r.id===selected?"−":"+"));
+      btn.onclick=()=>{selected=selected===r.id?"":r.id;drawMembers();};
+      card.append(btn);
+      if(r.id===selected) details(card,r,name);
+      entries.append(card);
+    }
+    if(!entries.childElementCount) entries.append(node("div","empty",rows.length?"没有匹配的成员":"本群暂无画像。首次有效对话或七天内满 20 条有效文字后建档。"));
+  }
+  drawMembers();
+  function details(card,r,name){
+    const content=node("div","profileDetails");
+    const tools=node("div","tools");
+    const info=node("p","", "最近发言 "+stamp(r.last)+" · "+(r.updated?"63astra Low":"本地初始资料"));
+    const table=node("dl","traits");
+    for(const k of labels){
+      const dt=node("dt","",k),dd=node("dd","",r.fields[k]||"暂无");
+      if(k in r.locked) dd.append(node("small","pin","已锁定"));
+      table.append(dt,dd);
+    }
+    const update=node("button","","立即总结"),edit=node("button","primary","更正画像"),del=node("button","danger","删除画像");
+    update.disabled=!r.count || ["总结中","排队中"].includes(r.status);
+    const who=label(g)+" · "+g.id+"\n"+name+" · "+r.id;
+    const action=async(op,extra={})=>{
+      await request("profiles",apiBody(op,{id:r.id,rev:r.rev,...extra}));
+      if(op==="delete") selected="";
+      await fetchProfiles(room);
+      notify(op==="update"?"已排队，稍后刷新查看结果":op==="delete"?"画像已删除":"更正已保存");
+    };
+    update.onclick=()=>ask("立即总结画像？",who+"\n将使用近期的 "+r.count+" 条待处理发言，额外消耗模型额度。","立即总结",()=>action("update"));
+    del.onclick=()=>ask("删除这份群画像？",who+"\n将清空该成员在本群的画像和待处理片段。新发言仍可重新建档。该群下次聊天会开启新会话。","确认删除",()=>action("delete"));
+    edit.onclick=()=>{
+      const controls=[];
+      ask("更正画像",who+"\n勾选需要锁定的字段，取消勾选可恢复自动更新。保存后该群下次聊天会开启新会话。","确认保存",async()=>{
+        const locked=Object.fromEntries(controls.filter(x=>x.lock.checked).map(x=>[x.k,x.text.value.trim()]));
+        await action("save",{locked});
+      });
+      for(const k of labels){
+        const line=node("div","editLine"),labelEl=node("label"),lock=node("input"),text=node("input");
+        lock.type="checkbox";lock.checked=k in r.locked;
+        labelEl.append(lock,k);
+        text.type="text";text.value=r.fields[k]||"";text.placeholder="最多 24 字";
+        text.setAttribute("aria-label",k);
+        text.maxLength=24;
+        text.disabled=!lock.checked;
+        lock.onchange=()=>{text.disabled=!lock.checked;if(lock.checked) text.focus();};
+        controls.push({k,lock,text});
+        line.append(labelEl,text);
+        $("dialogText").append(line);
+      }
+    };
+    tools.append(edit,update,del);
+    content.append(info,table,tools);
+    card.append(content);
+  }
+}
 function reset() {
+  clearProfiles();
+  active="skland";
   clearTimeout(expiry);
   $("confirm").close();
   for(const id of ["dialogText","lists","plugins","sync","notice","error","loginError"]) $(id).replaceChildren();
@@ -161,11 +314,24 @@ function render() {
     tab.onclick=()=>{active=key; render(); $(key).focus({preventScroll:true});};
     $("plugins").append(tab);
   }
-  if(active!=="memory") $("example").textContent="群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
+  const profiles=active==="portraits";
+  const tab=node("button"), glyph=node("span","icon portraits"), info=node("span");
+  glyph.append(icon("person"));
+  info.append(node("strong","","人物画像"),node("small","","按群管理"));
+  tab.id="portraits";
+  tab.append(glyph,info);
+  tab.setAttribute("aria-pressed",profiles);
+  tab.onclick=()=>{active="portraits"; render(); $("portraits").focus({preventScroll:true});};
+  $("plugins").append(tab);
+  $("portrait").hidden=!profiles;
+  $("lists").hidden=profiles;
+  $("save").hidden=profiles;
+  $("notice").parentElement.hidden=profiles;
+  if(!profiles && active!=="memory") $("example").textContent="群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
   const memory=active==="memory";
-  $("example").parentElement.parentElement.hidden=memory;
+  $("example").parentElement.parentElement.hidden=memory||profiles;
   $("memoryInfo").hidden=!memory;
-  if(memory) {
+  if(profiles) { $("lists").replaceChildren(); profilePanel(); } else if(memory) {
     const help=node("section","panel guide");
     help.append(node("h2","","在群里使用"),node("p","","管理员可直接 @琪露诺 开启群共享记忆 或 关闭群共享记忆。刷新名单即可查看最新状态。"),
       node("strong","","成员贡献约定"),node("p","","@琪露诺 我们群约定每周五晚上八点读书。"),
@@ -177,6 +343,7 @@ function render() {
   counts();
 }
 function load(data) {
+  clearProfiles();
   directory=data.directory;
   policy=data.policy;
   policy.plugins.memory={groups:policy.memory_groups||[],friends:[]};
@@ -184,7 +351,7 @@ function load(data) {
   $("login").hidden=true;
   $("console").hidden=false;
   clearTimeout(expiry);
-  expiry=setTimeout(reset,Math.max(1,data.remaining || 3600)*1000);
+  if(!data.remember) expiry=setTimeout(reset,Math.max(1,data.remaining || 3600)*1000);
   render();
 }
 function ask(title,details,action,fn) {
@@ -202,7 +369,7 @@ $("cancel").onclick=()=>$("confirm").close();
 $("signin").onsubmit=event=>{
   event.preventDefault();
   run(async()=>{
-    await request("login",{user:$("user").value,password:$("password").value});
+    await request("login",{user:$("user").value,password:$("password").value,remember:$("remember").checked});
     $("password").value="";
     load(await request("data"));
   });

@@ -113,6 +113,8 @@ services:
       - ./access/private:/private:ro
       - ./access/shared:/shared:ro
       - ./maintenance/route/acl:/rules
+      - ./data/state/profile-ipc:/profiles:ro
+      - ./access/sessions:/sessions
 
   maint-listener:
     <<: *base

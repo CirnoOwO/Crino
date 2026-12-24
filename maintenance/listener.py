@@ -55,6 +55,11 @@ PLAN_PREFIX = "我打算这样改：\n"
 ADVICE_PREFIX = "我建议这样改：\n"
 
 
+def profile_command(text):
+    simple=text.removeprefix("/9").strip().rstrip("。！!")
+    return simple in {"查看画像","我的画像","查看我的画像","查看人物画像","删除画像","删除我的画像","删除人物画像","画像帮助"} or simple.startswith("更正画像")
+
+
 def memory_command(text):
     # Match the local QQ commands before sending any text to intent classification.
     simple=text.rstrip("。！？!?")
@@ -111,7 +116,7 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         text = body
     elif kind == "group" and not ats:
         return
-    if quote is None and memory_command(text):
+    if profile_command(text) or (quote is None and memory_command(text)):
         return
     if quote is not None:
         # Quoted answers must first resolve to the bot's active question or plan.

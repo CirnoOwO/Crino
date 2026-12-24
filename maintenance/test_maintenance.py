@@ -29,6 +29,14 @@ class Maintenance(unittest.TestCase):
         for text in ["记住了吗？", "请修改群记忆功能"]:
             self.assertIsNotNone(listener.request(group_message(text),11,22,105,55,True))
 
+    def test_profiles_outside_maintenance(self):
+        for t in ["查看画像","更正画像 称呼 小雪","删除画像","画像帮助","/9 我的画像"]:
+            e=group_message(t)
+            self.assertIsNone(listener.request(e,11,22,105,55,True))
+            e["message"].insert(0,dict(type="reply",data=dict(id="3")))
+            self.assertIsNone(listener.request(e,11,22,105,55,True))
+        self.assertTrue(listener.request(group_message("请改进人物画像系统"),11,22,105,55,True))
+
     def test_owner_group_gate(self):
         e=group_message()
         self.assertEqual(listener.request(e,11,22,105,55),dict(id=1,group_id=55,text="/维护 状态"))

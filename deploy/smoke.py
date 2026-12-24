@@ -23,7 +23,7 @@ async def run():
     lookups = []
     history_calls = []
     history = []
-    if "--room-history" in sys.argv:
+    if "--room-history" in sys.argv or "--profiles" in sys.argv:
         assert "--dialogue" in sys.argv and "--plugins" not in sys.argv
         os.environ["CIRNO_QQ_MEMORY"] = "1"
 
@@ -63,7 +63,8 @@ async def run():
                  font=0, sender=dict(user_id=uid, nickname="Tester"), message=msg)
         if kind == "group":
             o["group_id"] = gid
-            if mention is not None:
+            for mention in (mention if isinstance(mention,tuple) else (mention,)):
+                if mention is None: continue
                 msg.insert(0, {"type":"at", "data":{"qq":str(mention)}})
             if quote:
                 msg.insert(0, {"type":"reply","data":{"id":str(505 if quote is True else quote)}})
@@ -165,6 +166,66 @@ access_token="dummy"
                 print("OneBot sockets",len(peers),flush=True)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--profiles" in sys.argv:
+                    import secrets
+                    target=OWNER+3
+                    room=json.loads(Path("mentions.json").read_text())["group"]-1
+                    async def ask(mid,text,uid=target,where=room,quote=False,other=None):
+                        await send(mid,text,uid,"group","normal",gid=where,quote=quote,mention=(BOT,other))
+                        return await group_reply(165,where)
+                    for i in range(19):
+                        await send(300+i,"摄影镜头怎么选呀",target,"group","normal",mention=None,gid=room)
+                    await send(318,"摄影镜头怎么选呀",target,"group","normal",mention=None,gid=room)
+                    await send(322,"密码已修改",target,"group","normal",mention=None,gid=room)
+                    await asyncio.sleep(1)
+                    assert "尚未建立" in await ask(323,"查看画像")
+                    await send(324,"我喜欢摄影",target,"group","normal",mention=None,gid=room)
+                    await asyncio.sleep(.7)
+                    summary=await ask(325,"查看画像")
+                    assert "兴趣：摄影" in summary and "常聊话题：摄影" in summary
+                    assert "尚未建立" in await ask(326,"查看画像",where=room-1)
+                    assert "尚未建立" in await ask(327,"查看画像",uid=OWNER+1)
+                    assert "管理员" in await ask(328,"删除画像")
+                    assert "管理员" in await ask(329,"更正画像 称呼 小云")
+                    assert "管理员" in await ask(330,"查看画像",uid=OWNER+1,other=target)
+                    assert "无法确认" in await ask(331,"删除画像",uid=OWNER,quote=509)
+                    assert "无法确认" in await ask(332,"删除画像",uid=OWNER,quote=True,other=OWNER+1)
+                    assert not history_calls
+                    print("PASS activity threshold, dedup, isolation, rights and target checks",flush=True)
+                    nick="".join(secrets.choice("橙青茶雪山蓝云森冬柚风梦花枣星夜") for _ in range(4))
+                    assert "已更正" in await ask(333,"更正画像 称呼 "+nick,uid=OWNER,quote=True)
+                    assert nick in await ask(334,"查看画像")
+                    await send(335,"查看画像")
+                    assert "尚未建立" in await receive()
+                    await send(336,"请叫我小霜，我喜欢画画")
+                    assert await receive(165)
+                    await send(337,"查看画像")
+                    private=await receive()
+                    assert "小霜" in private and "画画" in private and nick not in private
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(),6)
+                    await asyncio.sleep(.5)
+                    proc=await asyncio.create_subprocess_exec("cirno")
+                    for _ in range(70):
+                        if len(peers)>=2: break
+                        await asyncio.sleep(.1)
+                    assert peers
+                    await asyncio.sleep(.6)
+                    await send(338,"查看画像")
+                    assert "小霜" in await receive()
+                    assert nick in await ask(339,"我的画像")
+                    print("PASS direct chat, correction, persistence across restart",flush=True)
+                    prompt="根据本轮人物画像，应该怎么称呼"
+                    for i,(who,quote,other) in enumerate([(target,False,None),(OWNER,True,None),(OWNER+1,False,target)]):
+                        question=prompt+("我" if i==0 else "我引用的群友" if i==1 else "我提及的群友")+"？只回答称呼。"
+                        reply=await ask(340+i,question,who,quote=quote,other=other)
+                        assert nick in reply and "小霜" not in reply, "profile attribution"
+                        print("PASS live profile reference",i,flush=True)
+                    assert "已清空" in await ask(350,"删除画像",uid=OWNER,other=target)
+                    assert "尚未建立" in await ask(351,"查看画像")
+                    assert nick not in await ask(352,prompt+"我？不知道就说不知道。")
+                    print("PASS admin removal, new thread",flush=True)
+                    return
                 if "--room-history" in sys.argv:
                     setup=json.loads(Path("mentions.json").read_text())["group"]
                     import secrets

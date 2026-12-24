@@ -529,6 +529,20 @@ class Dialogue(unittest.TestCase):
         self.assertNotIn("draft",c.read(c.STATE))
         self.generate.assert_not_called()
 
+    def test_draw_keeps_draft(self):
+        self.send("给电费增加图表")
+        state=c.read(c.STATE)
+        for group in (55,None):
+            self.ask.return_value=dict(intent="draw",plan="")
+            self.assertFalse(self.send("给你自己画个新头像呗",group))
+            self.assertEqual(self.router.decision((group or 0,self.index)),b"D")
+            self.ask.return_value=dict(intent="chat",plan="")
+            self.assertFalse(self.send("你会画头像吗",group))
+            self.assertEqual(self.router.decision((group or 0,self.index)),b"C")
+        self.assertEqual(c.read(c.STATE),state)
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
     def test_normal_and_plugin(self):
         self.ask.return_value=dict(intent="chat",plan="")
         self.assertFalse(self.send("帮我解释一下相对论"))
@@ -551,7 +565,7 @@ class Dialogue(unittest.TestCase):
         (c.APP/"private").mkdir()
         (c.APP/"private/maintenance.toml").write_text("natural = true\ngroup_id = 55\n")
         routing=d.start()
-        for mid,taken in [(40,True),(41,False)]:
+        for mid,taken,code in [(40,True,b"1"),(41,False,b"0"),(42,"draw",b"D"),(43,"chat",b"C")]:
             req=dict(group_id=55,id=mid)
             finish=routing.begin(req)
             self.assertIsNone(routing.begin(req))
@@ -560,7 +574,8 @@ class Dialogue(unittest.TestCase):
                 sock.settimeout(3)
                 sock.connect(str(c.ROOT/"route/decision.sock"))
                 sock.sendall(f"55 {mid}\n".encode())
-                self.assertEqual(sock.recv(1),b"1" if taken else b"0")
+                self.assertEqual(sock.recv(1),code)
+            self.assertEqual(routing.decision((99,mid)),b"0")
         self.assertFalse(routing.claimed((99,40)))
         self.assertEqual(c.read(c.STATE)["seen"],[])
 

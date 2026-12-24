@@ -105,7 +105,10 @@ access_token="dummy"
             async def decide(reader, writer):
                 key = (await reader.readline()).decode().strip()
                 decisions.append(key)
-                writer.write(b"1" if key.endswith((" 70", " 71", " 75", " 76", " 77", " 83", " 103", " 104")) else b"0")
+                if "--drawing" in sys.argv and key.endswith((" 41", " 42")):
+                    writer.write(b"0" if "--art-ordinary" in sys.argv else b"D")
+                else:
+                    writer.write(b"1" if key.endswith((" 70", " 71", " 75", " 76", " 77", " 83", " 103", " 104")) else b"0")
                 await writer.drain()
                 writer.close()
             decision_server = await asyncio.start_unix_server(decide, os.environ["CIRNO_DECISION_SOCKET"])
@@ -154,14 +157,15 @@ access_token="dummy"
                 if "--drawing" in sys.argv:
                     import base64
                     async def picture(gid=None):
+                        prompt="给你自己画个新头像呗"
                         if gid is None:
-                            await send(41,"帮我画一张白底蓝色冰晶插画，不要文字")
+                            await send(41,prompt)
                             read=receive
                         else:
-                            await send(42,"帮我画一张白底蓝色冰晶插画，不要文字",kind="group",subtype="normal",gid=gid)
+                            await send(42,prompt,kind="group",subtype="normal",gid=gid)
                             async def read(timeout=8):
                                 return await group_reply(timeout,gid)
-                        assert "帮你画" in await read()
+                        assert "帮你画" in await read(40)
                         text=await read(390)
                         if "--live-art" not in sys.argv:
                             assert "没能画" in text
@@ -177,10 +181,15 @@ access_token="dummy"
                         data=base64.b64decode(segment["data"]["file"].removeprefix("base64://"),validate=True)
                         assert data.startswith(b"\x89PNG") and len(data)>1024
                         print("PASS generated PNG sent to mock OneBot",len(data),flush=True)
-                    await send(40,"帮我画只猫",uid=OWNER+1,kind="group",subtype="normal",gid=55)
+                    await send(40,"给你自己画个新头像呗",uid=OWNER+1,kind="group",subtype="normal",gid=55)
                     assert "没对大家开放" in await group_reply(gid=55)
                     assert replies.empty()
-                    await picture(55 if "--art-group" in sys.argv else None)
+                    target = None
+                    if "--art-ordinary" in sys.argv:
+                        target = 55
+                    elif "--art-group" in sys.argv:
+                        target = json.loads(Path("mentions.json").read_text())["group"]
+                    await picture(target)
                     assert replies.empty()
                     return
                 if "--memory" in sys.argv:

@@ -927,6 +927,7 @@ struct AppCtx {
     notified_first_private: StdMutex<HashSet<i64>>,
     group_join_queue: StdMutex<GroupJoinQueue>,
     group_context: GroupContextBuffer,
+    repeater: repeater::Tracker,
     loop_guard: GroupLoopGuard,
 }
 
@@ -4786,6 +4787,7 @@ fn apply_typing_signal_to_deadline(
 fn handle_notice(ctx: Arc<AppCtx>, event: Arc<NoticeEvent>) {
     if let Some(key) = parse_recall_notice_fields(&event.notice_type, &event.original_json) {
         if let RecallScope::Group(gid) = key.scope {
+            ctx.repeater.recall(gid,key.message_id);
             ctx.group_context.remove_message(gid, key.message_id);
         }
         if ctx.recalls.mark_recalled(key) {
@@ -5596,6 +5598,253 @@ mod memory {
     }
 }
 
+// Local QQ echo. Only a matching pair of plain messages can trigger a reply.
+mod repeater {
+    use super::*;
+
+    const COOLDOWN: Duration = Duration::from_secs(10);
+    const GAP: Duration = Duration::from_secs(5 * 60);
+
+    fn plain(message: &Message) -> Option<String> {
+        let mut body = String::new();
+        for segment in message.iter() {
+            if segment.kind != "text" {
+                return None;
+            }
+            body.push_str(segment.data.get("text")?.as_str()?);
+            if body.len() > 1024 {
+                return None;
+            }
+        }
+        let text = body.trim();
+        let lower = text.to_ascii_lowercase();
+        if text.is_empty()
+            || text.starts_with(['/', '／', '#', '！', '!'])
+            || text.contains(['@', '＠', '[', ']', '\n', '\r'])
+            || text.chars().any(char::is_control)
+            || text.chars().filter(|c| c.is_numeric()).count() >= 5
+            || [
+                "密码",
+                "验证码",
+                "密钥",
+                "口令",
+                "账号",
+                "群号",
+                "令牌",
+                "确认部署",
+                "取消维护",
+                "继续维护",
+                "维护状态",
+                "重启",
+                "http:",
+                "https:",
+                "token",
+                "cookie",
+                "secret",
+                "sk-",
+                "github_pat",
+            ]
+            .iter()
+            .any(|s| lower.contains(*s))
+        {
+            return None;
+        }
+        #[cfg(unix)]
+        if extensions::route(text).is_some() {
+            return None;
+        }
+        Some(text.to_owned())
+    }
+
+    #[derive(Default)]
+    struct Room {
+        last: Option<(String, i64, i32)>,
+        answered: bool,
+        sent: Option<Instant>,
+        seen: VecDeque<(i32, Instant)>,
+    }
+
+    impl Room {
+        fn observe(
+            &mut self,
+            id: i32,
+            sender: i64,
+            text: Option<String>,
+            now: Instant,
+        ) -> Option<String> {
+            while self
+                .seen
+                .front()
+                .is_some_and(|(_, t)| now.saturating_duration_since(*t) >= GAP)
+            {
+                self.seen.pop_front();
+            }
+            if self.seen.iter().any(|(seen, _)| *seen == id) {
+                return None;
+            }
+            if self.seen.is_empty() {
+                self.last = None;
+            }
+            if self.seen.len() >= 512 {
+                self.seen.pop_front();
+            }
+            self.seen.push_back((id, now));
+            let Some(body) = text else {
+                self.last = None;
+                return None;
+            };
+            let previous = self.last.replace((body, sender, id));
+            let current = &self.last.as_ref()?.0;
+            let Some((_, other, _)) = previous.filter(|(value, _, _)| value == current) else {
+                self.answered = false;
+                return None;
+            };
+            if other == sender || self.answered {
+                return None;
+            }
+            // Never revive a suppressed run when the cooldown expires.
+            self.answered = true;
+            if self
+                .sent
+                .is_some_and(|t| now.saturating_duration_since(t) < COOLDOWN)
+            {
+                return None;
+            }
+            self.sent = Some(now);
+            Some(current.clone())
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Tracker(StdMutex<HashMap<(i64, i64), Room>>);
+
+    impl Tracker {
+        pub(super) fn recall(&self, gid: i64, id: i64) {
+            let mut rooms = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            for ((_, g), room) in rooms.iter_mut() {
+                if *g == gid
+                    && !room.answered
+                    && room
+                        .last
+                        .as_ref()
+                        .is_some_and(|(_, _, mid)| i64::from(*mid) == id)
+                {
+                    room.last = None;
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        pub(super) fn observe(&self, ctx: &AppCtx, event: &MsgEvent) {
+            let Some(gid) = event.group_id else { return };
+            if !event.is_group()
+                || !ctx.cfg.owner_private_only
+                || !ctx.cfg.allow_owner_group_mentions
+                || ctx.cfg.owner_qq.len() != 1
+                || !memory::Scope::new(&ctx.cfg, event).authentic(event)
+            {
+                return;
+            }
+            let Some(policy) = extensions::mention_policy() else {
+                return;
+            };
+            if policy["group"].as_i64() == Some(gid) || policy["public_mentions"] != true {
+                return;
+            }
+            let text = if ctx.cfg.is_ignored_user(event.user_id) {
+                None
+            } else {
+                plain(&event.message)
+            };
+            let now = Instant::now();
+            let mut rooms = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            rooms.retain(|_, room| {
+                room.seen
+                    .back()
+                    .is_some_and(|(_, t)| now.saturating_duration_since(*t) < GAP)
+            });
+            let key = recall_key_from_msg(event);
+            let mut recalls = ctx.recalls.inner.lock().unwrap_or_else(|e| e.into_inner());
+            RecallTracker::prune_expired(&mut recalls, now);
+            if recalls.recently_recalled.contains_key(&key) {
+                return;
+            }
+            let room = rooms.entry((event.self_id, gid)).or_default();
+            if let Some(body) = room.observe(event.message_id, event.user_id, text, now) {
+                event.reply(Message::from(body));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn only_plain_messages() {
+            for text in ["+1", " 冰湖 ", "冰湖"] {
+                assert_eq!(plain(&Message::from(text)).as_deref(), Some(text.trim()));
+            }
+            for text in [
+                "",
+                "/9 电费",
+                "@琪露诺 你好",
+                "/维护 状态",
+                "确认部署 示例",
+                "验证码是零",
+                "[CQ:face]",
+                "重启",
+            ] {
+                assert!(plain(&Message::from(text)).is_none())
+            }
+            let mut mentioned = Message::from("+1");
+            mentioned.push_at("2");
+            assert!(plain(&mentioned).is_none());
+            assert!(plain(&prepend_reply_segment(Message::from("+1"), 42)).is_none());
+        }
+
+        #[test]
+        fn cooldown_and_duplicate_events_are_group_scoped() {
+            let now = Instant::now();
+            let mut a = Room::default();
+            let mut b = Room::default();
+            let plus = || Some("+1".to_owned());
+            assert!(a.observe(1, 1, plus(), now).is_none());
+            assert!(a.observe(2, 1, plus(), now).is_none());
+            assert!(b.observe(2, 2, plus(), now).is_none());
+            assert!(a.observe(2, 2, plus(), now).is_none());
+            assert_eq!(a.observe(3, 2, plus(), now), plus());
+            assert_eq!(b.observe(3, 1, plus(), now), plus());
+            assert!(a.observe(4, 3, plus(), now + COOLDOWN).is_none());
+            assert!(a.observe(5, 3, None, now + COOLDOWN).is_none());
+            assert!(a.observe(6, 2, plus(), now + COOLDOWN).is_none());
+            assert_eq!(a.observe(7, 1, plus(), now + COOLDOWN), plus());
+        }
+
+        #[test]
+        fn timing_and_breaks() {
+            let mut room = Room::default();
+            let now = Instant::now();
+            let mut send = |id, who, text: &str, secs| {
+                room.observe(
+                    id,
+                    who,
+                    Some(text.to_owned()),
+                    now + Duration::from_secs(secs),
+                )
+            };
+            assert_eq!(send(1, 1, "冰湖", 0), None);
+            assert_eq!(send(2, 2, "冰湖", 95).as_deref(), Some("冰湖"));
+            assert_eq!(send(3, 3, "冰湖", 167), None);
+            assert_eq!(send(4, 3, "雪山", 168), None);
+            assert_eq!(send(5, 2, "雪山", 169).as_deref(), Some("雪山"));
+            assert_eq!(send(6, 2, "冰湖", 170), None);
+            assert_eq!(send(7, 1, "冰湖", 171), None);
+            assert_eq!(send(8, 2, "冰湖", 190), None);
+            assert_eq!(send(9, 1, "冰湖", 500), None);
+        }
+    }
+}
+
 async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEvent>) {
     if event.user_id == event.self_id {
         return;
@@ -5603,6 +5852,8 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     let is_group = event.is_group();
     let owner = ctx.cfg.is_owner(event.user_id);
     let guest_chat = ctx.cfg.owner_private_only && !owner;
+    #[cfg(unix)]
+    ctx.repeater.observe(&ctx, &event);
     // Plugin permissions are independent of chat. This path can only call a
     // closed list of operations and always replies to the authenticated sender.
     #[cfg(unix)]
@@ -9241,6 +9492,7 @@ async fn run_qq_channel(cfg: AppConfig) {
         notified_first_private: StdMutex::new(HashSet::new()),
         group_join_queue: StdMutex::new(group_join_queue),
         group_context: GroupContextBuffer::new(),
+        repeater: repeater::Tracker::default(),
         loop_guard: GroupLoopGuard::new(),
     });
     let _ = CTX.set(ctx);

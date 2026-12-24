@@ -10,8 +10,8 @@ TEST_WORDS = frozenset("""
 accepts account across active admin admins after all allowed also always ambiguous an and applies are as at
 authenticated authority backend before both budget by call calls can cancel cancelled cannot
 catalog change changes charge charging chat check checks claim code commands config confirmation
-consent context cross current data default denied deployment direct disabled does do duplicate
-duration each empty enabled error event every exempts expired extra failed failure failures
+consent context cooldown cross current data default denied deployment direct disabled does do duplicate
+duration each empty enabled error event events every exempts expired extra failed failure failures
 file files first for from group groups guest guests handles has id idle if image images
 impersonation in incremental independent independently input invalid is keeps last limit
 limits load login matches message messages missing model name never new no normal not

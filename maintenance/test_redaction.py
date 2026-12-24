@@ -35,6 +35,16 @@ class Redaction(unittest.TestCase):
             self.assertNotIn(VALUE,output)
         return files[PATH],diff,prompts,stream.getvalue()
 
+    def test_retry_unsafe_fixture(self):
+        number="42"*3
+        unsafe='mentioned.push_at("'+number+'");'
+        safe='mentioned.push_at("2");'
+        result,diff,prompts,log=self.simulate("old",read(1,1),edits(edit("old",unsafe)),edits(edit("old",safe)))
+        self.assertEqual(result,safe)
+        self.assertIn("隐私预检",prompts[-1])
+        for text in [diff,log,*prompts]:
+            self.assertNotIn(number,text)
+
     def test_neighbor_edits_and_diff(self):
         result,diff,prompts,log = self.simulate(TEXT, read(1,4), edits(edit("old","new")))
         self.assertIn(LINE,result)

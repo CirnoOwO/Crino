@@ -103,6 +103,25 @@ def plugin_patch(name, original, current):
                    for line in lines)
 
 
+def scan_changes(path, prev, content, denied, findings):
+    # Scan every replacement line, independent of Git's diff heuristics.
+    lines = content.splitlines(keepends=True)
+    matcher = difflib.SequenceMatcher(None, prev.splitlines(keepends=True), lines, autojunk=False)
+    for op, _, _, start, end in matcher.get_opcodes():
+        if op in ("replace", "insert"):
+            scan("".join(lines[start:end]), denied, path=path, first=start+1,
+                 lines=lines,findings=findings)
+
+
+def preflight(old, new):
+    """Check new source before testing. Publication independently checks the final release."""
+    findings = []
+    denied = private_literals() if (c.APP/"private/kovi.conf.toml").is_file() else ()
+    for path, content in new.items():
+        if content != old[path] and path.endswith(".rs"):
+            scan_changes(path,old[path],content,denied,findings)
+
+
 def plan(initial, old, new, denied):
     """Map the last published release to the successful release, never a directory upload."""
     require(initial.keys() == old.keys() == new.keys())
@@ -121,13 +140,7 @@ def plan(initial, old, new, denied):
                 scan(content, denied, path=path)
         else:
             path, prev, content = name, old[name], new[name]
-            # Scan every replacement line, independent of Git's diff heuristics.
-            lines = content.splitlines(keepends=True)
-            matcher = difflib.SequenceMatcher(None, prev.splitlines(keepends=True), lines, autojunk=False)
-            for op, _, _, start, end in matcher.get_opcodes():
-                if op in ("replace", "insert"):
-                    scan("".join(lines[start:end]), denied, path=path, first=start+1,
-                         lines=lines,findings=findings)
+            scan_changes(path, prev, content, denied, findings)
         files[path] = (prev, content)
     # Do not contact the model if any file in the batch failed a hard check.
     if findings:

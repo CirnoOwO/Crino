@@ -56,6 +56,18 @@ class Review(unittest.TestCase):
         self.assertIs(ask.call_args.kwargs["web"],False)
         self.assertFalse(ask.call_args.kwargs["output"]["additionalProperties"])
 
+    def test_cooldown_name(self):
+        name="_".join(("cooldown","and","duplicate","events","are","group","scoped"))
+        source="#[test]\nfn "+name+"() {\n}\n"
+        with patch.object(c,"ask",return_value={"case_1":"false_positive"}) as ask:
+            self.check(source)
+            ask.assert_called_once()
+            self.assertNotIn(name,ask.call_args.args[0])
+            ask.reset_mock()
+            self.assertRaises(p.Blocked,self.check,source.replace("events","opaque"))
+            self.assertRaises(p.Blocked,self.check,source+'msg.push_at("'+"42"*3+'");')
+            ask.assert_not_called()
+
     def test_mixed_batch_never_leaves_host(self):
         old={"src/a.rs":"","src/z.rs":""}
         with patch.object(c,"ask") as ask:

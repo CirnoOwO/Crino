@@ -255,6 +255,39 @@ access_token="dummy"
                     print("PASS guest reply gate and cross-group quote rejection",flush=True)
                     print("PASS maintenance gate before chat and after owner/mention checks",flush=True)
                 assert replies.empty(), "unexpected reply to blocked event"
+                if "--dialogue" in sys.argv:
+                    async def post(mid,who,body,room=61):
+                        await send(mid,body,OWNER+who,"group","normal",mention=None,gid=room)
+                        await asyncio.sleep(.15)
+                    await post(301,1,"冰湖")
+                    await post(302,1,"冰湖")
+                    await post(303,2,"冰湖",62)
+                    assert replies.empty()
+                    await post(304,2,"冰湖")
+                    assert await group_reply(5,61)=="冰湖"
+                    await post(305,3,"冰湖")
+                    await post(306,1,"雪山")
+                    await post(307,2,"雪山")
+                    await post(308,1,"+1",63)
+                    assert replies.empty()
+                    await post(309,2,"+1",63)
+                    assert await group_reply(5,63)=="+1"
+                    await post(310,1,"旧句",64)
+                    for peer in list(peers):
+                        await peer.send(json.dumps(dict(time=int(time.time()),self_id=BOT,
+                            post_type="notice",notice_type="group_recall",message_id=310,
+                            **dict(zip(("user_id","operator_id","group_id"),(OWNER+1,OWNER+1,64))))))
+                    await asyncio.sleep(.3)
+                    await post(311,2,"旧句",64)
+                    await post(312,1,"/9 skd",65)
+                    await post(313,2,"/9 skd",65)
+                    await post(314,1,"隔开",66)
+                    await post(315,3,"不同",66)
+                    await post(316,2,"隔开",66)
+                    await post(317,1,"不应复读",setup)
+                    await post(318,2,"不应复读",setup)
+                    assert replies.empty() and not any(key.split()[-1] in {str(i) for i in range(301,319)} for key in decisions)
+                    print("PASS local group echo, isolation, cooldown, recall and command exclusion",flush=True)
                 await send(5,"/9")
                 assert "琪露诺" in await receive()
                 print("PASS private owner, blocked guests, no mention, all, other @, quote, group plugins, temp, self",flush=True)

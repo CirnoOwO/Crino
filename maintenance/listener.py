@@ -16,8 +16,11 @@ def allowed_group(path):
     return None
 
 
+PUBLIC_NAMES = ("琪露诺", "Cirno", "9", "⑨")
+
+
 def aliases(policy):
-    names = {"琪露诺"}
+    names = set(PUBLIC_NAMES)
     extra = policy.get("text_aliases", [])
     if isinstance(extra, list):
         names.update(s for s in extra if isinstance(s, str) and 1 <= len(s) <= 40
@@ -28,10 +31,11 @@ def aliases(policy):
 def strip_mention(text, names):
     if text.startswith(("@", "＠")):
         for name in names:
-            if text[1:].startswith(name):
+            prefix = text[1:1+len(name)]
+            if prefix == name or (name == "Cirno" and prefix.isascii() and prefix.lower() == "cirno"):
                 rest = text[1+len(name):]
                 if not rest or rest[0].isspace() or rest[0] in "，,：:/":
-                    return rest.lstrip().lstrip("，,：:").lstrip()
+                    return re.sub(r"^[\s，,：:]+", "", rest)
     return None
 
 
@@ -67,7 +71,7 @@ def memory_command(text):
     return False
 
 
-def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺",)):
+def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAMES):
     if (event.get("post_type") != "message"
             or event.get("self_id") != bot or event.get("user_id") != owner or owner == bot
             or event.get("sender", {}).get("user_id") != owner
@@ -79,12 +83,12 @@ def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺
         return
     kind = event.get("message_type")
     quote = None
+    ats = [s for s in parts if s.get("type") == "at"]
+    if ats and (len(ats) != 1 or str(ats[0].get("data", {}).get("qq")) != str(bot)):
+        return
     if kind == "group":
         if (not group or type(event.get("group_id")) is not int or event["group_id"] != group
                 or event.get("sub_type") != "normal" or event.get("anonymous") is not None):
-            return
-        ats = [s for s in parts if s.get("type") == "at"]
-        if ats and (len(ats) != 1 or str(ats[0].get("data", {}).get("qq")) != str(bot)):
             return
         replies = [s for s in parts if s.get("type") == "reply"]
         if replies:
@@ -97,13 +101,16 @@ def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺
         parts = [s for s in parts if s.get("type") not in ("at", "reply")]
     elif kind != "private" or event.get("sub_type") != "friend" or event.get("group_id") is not None:
         return
+    elif ats:
+        parts = [s for s in parts if s.get("type") != "at"]
     if any(x.get("type") != "text" for x in parts):
         return
     text = "".join(x["data"]["text"] for x in parts).strip()
-    if kind == "group" and not ats:
-        text = strip_mention(text, names)
-        if not text:
-            return
+    body = strip_mention(text, names if kind == "group" else PUBLIC_NAMES)
+    if body is not None:
+        text = body
+    elif kind == "group" and not ats:
+        return
     if quote is None and memory_command(text):
         return
     if quote is not None:
@@ -169,7 +176,7 @@ def checked_quote(data, req, bot):
         return {"time":data["time"], "plan":plan}
 
 
-async def serve(ws, owner, stream, group=None, names=("琪露诺",), *, emit, natural=False):
+async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natural=False):
     await ws.send(json.dumps(dict(action="get_login_info", params={}, echo="maint-login")))
     async with asyncio.timeout(12):
         while True:

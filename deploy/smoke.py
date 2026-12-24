@@ -342,6 +342,35 @@ access_token="dummy"
                         await send(85+n,label,kind="group",subtype="normal",mention=None)
                         assert "群聊" in await group_reply()
                     print("PASS text aliases, owner and group isolation, quoted consent routing",flush=True)
+                    rooms=json.loads(Path("mentions.json").read_text())["group"]
+                    mid=410
+                    for room in (rooms,rooms-1):
+                        for quoted in (False,True):
+                            for name in ("琪露诺","Cirno","cirno","9","⑨",None):
+                                mid+=1
+                                body=f"@{name} /9" if name else "/9"
+                                await send(mid,body,kind="group",subtype="normal",gid=room,
+                                           mention=None if name else BOT,quote=quoted)
+                                assert "群聊" in await group_reply(gid=room)
+                    print("PASS 24 owner mentions with and without quotes across both group types",flush=True)
+                    for quoted in (False,True):
+                        for name in ("琪露诺","Cirno","cirno","9","⑨",None):
+                            mid+=1
+                            prompt="给你自己画个新头像呗"
+                            body=f"@{name} {prompt}" if name else prompt
+                            await send(mid,body,uid=OWNER+1,kind="group",subtype="normal",gid=rooms-1,
+                                       mention=None if name else BOT,quote=quoted)
+                            assert "没对大家开放" in await group_reply(gid=rooms-1)
+                            mid+=1
+                            await send(mid,body,uid=OWNER+1,kind="group",subtype="normal",gid=rooms,
+                                       mention=None if name else BOT,quote=quoted)
+                    print("PASS 12 public mention forms with drawing and setup restrictions",flush=True)
+                    for text in ("@91 /9","@CirnoBot /9","@⑨⑨ /9","说过 @9 /9","/9"):
+                        mid+=1
+                        await send(mid,text,kind="group",subtype="normal",mention=None,quote=True)
+                    await asyncio.sleep(.3)
+                    assert replies.empty(), "unaddressed reply"
+                    print("PASS alias boundaries",flush=True)
                 if "--plugins" in sys.argv:
                     mid = int(time.time()) - 1000
                     await send(mid, "/skd", OWNER+1)

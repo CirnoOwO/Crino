@@ -73,6 +73,24 @@ class Dialogue(unittest.TestCase):
         self.assertIsNone(parse("@琪露诺 同意",sender=dict(user_id=44)))
         self.assertIsNone(listener.request(group_message("@琪露诺 同意",44),11,22,105,55,True,names))
 
+    def test_mention_forms(self):
+        ref=dict(type="reply",data=dict(id="5"))
+        for alias in ("琪露诺","Cirno","cirno","CIRNO","9","⑨"):
+            for prefix in ("@"+alias+" ", "＠"+alias+"：", "@"+alias+"\u2005"):
+                typed=dict(type="text",data=dict(text=prefix+"继续维护"))
+                for quoted in ([],[ref]):
+                    e=group_message("继续维护")
+                    expected=listener.request(e|dict(message=quoted+e["message"]),11,22,105,55,True)
+                    self.assertIsNotNone(expected)
+                    for parts in ([typed],[e["message"][0],typed]):
+                        self.assertEqual(listener.request(e|dict(message=quoted+parts),11,22,105,55,True),expected)
+                self.assertEqual(listener.request(message()|dict(message=[typed]),11,22,105,55,True)["text"],"继续维护")
+                self.assertEqual(listener.strip_mention(prefix.strip()+"/维护",listener.PUBLIC_NAMES),"/维护")
+        for bad in ("@91 同意","@9号 同意","@⑨⑨ 同意","@CirnoBot 同意","提及 @9 同意"):
+            self.assertIsNone(listener.strip_mention(bad,listener.PUBLIC_NAMES))
+        self.assertIsNone(listener.request(group_message("@9 同意",44),11,22,105,55,True))
+        self.assertIsNone(listener.request(group_message()|dict(message=[ref,dict(type="text",data=dict(text="继续维护"))]),11,22,105,55,True))
+
     def test_quote_only_current_proposal(self):
         self.send("给电费插件加个趋势图")
         state=c.read(c.STATE)

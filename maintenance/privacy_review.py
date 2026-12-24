@@ -25,7 +25,7 @@ valid verified version weekly when window with without wrong
 """.split())
 TEST_FN = re.compile(r"(?:async )?fn ([a-z]+(?:_[a-z]+)+)\(\) \{")
 FIXTURE = re.compile(r'(?<!\w)(user_id|group_id|qq)"\s*:\s*(?:"[0-9]{1,2}"|[0-9]{1,2})(?=\s*[,}])')
-REFERENCE = re.compile(r'(?<!\w)(user_id|group_id|qq)"\s*:\s*(gid|uid|self\.owner|bot_id|user_id|group_id)(?=\s*[,}])')
+REFERENCE = re.compile(r'(?<!\w)(user_id|group_id|qq)"\s*:\s*(gid|uid|self\.owner|event\.user_id|event\.group_id|bot_id|user_id|group_id)(?=\s*[,}])')
 DECLARATIONS = {
     "let account = crate::runtime::QQ_QUOTA_ACCOUNT": "Rust binding to a named task-local variable",
     "pub(crate) static QQ_QUOTA_ACCOUNT: Option<i64>;": "Rust task-local declaration, optional integer type",

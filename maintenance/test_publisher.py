@@ -56,6 +56,16 @@ class Review(unittest.TestCase):
         self.assertIs(ask.call_args.kwargs["web"],False)
         self.assertFalse(ask.call_args.kwargs["output"]["additionalProperties"])
 
+    def test_event_fields(self):
+        source='let v = json!({"user_id":event.user_id,"group_id":event.group_id});\n'
+        with patch.object(c,"ask",return_value={"case_1":"false_positive","case_2":"false_positive"}) as ask:
+            self.check(source)
+            self.assertNotIn("event.",ask.call_args.args[0])
+            ask.reset_mock()
+            for bad in ("event.user_id_other","event.user_id + 1","12"*4):
+                self.assertRaises(p.Blocked,self.check,source.replace("event.user_id",bad))
+            ask.assert_not_called()
+
     def test_cooldown_name(self):
         name="_".join(("cooldown","and","duplicate","events","are","group","scoped"))
         source="#[test]\nfn "+name+"() {\n}\n"

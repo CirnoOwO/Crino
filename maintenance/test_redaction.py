@@ -42,6 +42,7 @@ class Redaction(unittest.TestCase):
         result,diff,prompts,log=self.simulate("old",read(1,1),edits(edit("old",unsafe)),edits(edit("old",safe)))
         self.assertEqual(result,safe)
         self.assertIn("隐私预检",prompts[-1])
+        self.assertIn("候选 src/main.rs 第 1 行",prompts[-1])
         for text in [diff,log,*prompts]:
             self.assertNotIn(number,text)
 

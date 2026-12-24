@@ -151,6 +151,38 @@ access_token="dummy"
                 print("OneBot sockets",len(peers),flush=True)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--drawing" in sys.argv:
+                    import base64
+                    async def picture(gid=None):
+                        if gid is None:
+                            await send(41,"帮我画一张白底蓝色冰晶插画，不要文字")
+                            read=receive
+                        else:
+                            await send(42,"帮我画一张白底蓝色冰晶插画，不要文字",kind="group",subtype="normal",gid=gid)
+                            async def read(timeout=8):
+                                return await group_reply(timeout,gid)
+                        assert "帮你画" in await read()
+                        text=await read(390)
+                        if "--live-art" not in sys.argv:
+                            assert "没能画" in text
+                            print("PASS clean unavailable response")
+                            return
+                        if "画好啦" not in text:
+                            raise AssertionError("drawing unavailable")
+                        action,params=await asyncio.wait_for(replies.get(),12)
+                        assert action==("send_group_msg" if gid else "send_private_msg")
+                        assert params.get("group_id")==gid and (gid or params.get("user_id")==OWNER)
+                        segment,=params["message"]
+                        assert segment["type"]=="image"
+                        data=base64.b64decode(segment["data"]["file"].removeprefix("base64://"),validate=True)
+                        assert data.startswith(b"\x89PNG") and len(data)>1024
+                        print("PASS generated PNG sent to mock OneBot",len(data),flush=True)
+                    await send(40,"帮我画只猫",uid=OWNER+1,kind="group",subtype="normal",gid=55)
+                    assert "没对大家开放" in await group_reply(gid=55)
+                    assert replies.empty()
+                    await picture(55 if "--art-group" in sys.argv else None)
+                    assert replies.empty()
+                    return
                 if "--memory" in sys.argv:
                     import secrets
                     value="".join(secrets.choice("橙青茶雪山蓝云森冬柚风梦花枣星夜") for _ in range(6))

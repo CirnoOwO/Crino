@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 import listener
+import watch
 from test_maintenance import group_message
 import unittest
 from pathlib import Path
@@ -56,9 +57,48 @@ class Progress(unittest.TestCase):
         self.assertIn("pending",c.read(c.STATE))
         c.deploy.assert_not_called()
 
-    def test_pause_resume_and_scope(self):
-        with patch.object(c,"ask",side_effect=[read_line(1)]*4):
+    def legacy_pause(self):
+        job=c.Work(55)
+        job.data.update(rounds=4,ranges=[[PATH,0,1]],recent=[[PATH,0,1]])
+        state=c.read(c.STATE)
+        state.update(status="已暂停",paused=dict(group=55,task="更新提示语",work=job.data,
+                     since=int(time.time()),production="baseline",hash=c.digest(c.snapshot(c.RELEASES/"base"))))
+        c.save(c.STATE,state)
+
+    def test_auto_replan(self):
+        with patch.object(c,"ask",side_effect=[read_line(1)]*8+[change()]) as ask:
             self.start()
+        prompts=[call.args[0] for call in ask.call_args_list]
+        self.assertTrue(any("首个阻塞点" in msg for msg in prompts))
+        self.assertTrue(any("替代方案" in msg for msg in prompts))
+        self.assertNotIn("paused",c.read(c.STATE))
+        self.assertIn("pending",c.read(c.STATE))
+        monitor=c.read(c.ROOT/"progress.json")
+        self.assertEqual((monitor["phase"],monitor["rounds"],monitor["retry"]),("ready",9,2))
+        self.assertEqual(set(monitor),{"phase","rounds","lines","retry","updated"})
+        c.deploy.assert_not_called()
+
+    def test_watch(self):
+        c.save(c.ROOT/"progress.json",dict(phase="rust",rounds=5,lines=20,retry=1))
+        c.save(c.STATE,dict(status="正在生成修改",task="private"))
+        self.assertIn("轮次 5",watch.line(c.ROOT))
+        self.assertNotIn("private",watch.line(c.ROOT))
+        self.legacy_pause()
+        c.save(c.ROOT/"progress.json",dict(phase="ready",rounds=5))
+        self.assertIn("等待管理员确认部署",watch.line(c.ROOT))
+        c.save(c.STATE,dict(status="已取消，未部署"))
+        self.assertIn("已取消",watch.line(c.ROOT))
+        c.save(c.STATE,dict(status="部署成功，健康检查通过"))
+        self.assertIn("已上线",watch.line(c.ROOT))
+
+    def test_model_retry(self):
+        with patch.object(c,"ask",side_effect=[c.Failure("步骤超时：model")]*4+[read_line(1),change()]):
+            self.start()
+        self.assertIn("pending",c.read(c.STATE))
+        c.deploy.assert_not_called()
+
+    def test_pause_resume_and_scope(self):
+        self.legacy_pause()
         saved=c.read(c.STATE)
         self.assertIn("paused",saved)
         self.assertNotIn("pending",saved)
@@ -76,8 +116,7 @@ class Progress(unittest.TestCase):
         c.deploy.assert_not_called()
 
     def test_resume_baseline_check(self):
-        with patch.object(c,"ask",return_value=dict(reads=[],edits=[])):
-            self.start()
+        self.legacy_pause()
         (c.RELEASES/"base"/PATH).write_text("different")
         self.send("继续维护")
         self.assertIn("变化",self.out[-1])
@@ -174,13 +213,25 @@ class Progress(unittest.TestCase):
         self.assertEqual(c.verify.call_count,2)
         c.deploy.assert_not_called()
 
-    def test_failed_stage_pauses(self):
+    def test_terminal_failure(self):
         (c.ROOT/"rust.log").write_text("error")
         c.verify.side_effect=c.Failure("步骤未通过：rust")
-        with patch.object(c,"ask",side_effect=[read_line(1),change("one"),change("two"),change("three")]):
+        with patch.object(c,"ask",side_effect=[read_line(1)]+[change("fix"+str(i)) for i in range(c.NO_PROGRESS)]):
             self.start()
-        self.assertIn("暂停",c.read(c.STATE)["status"])
+        self.assertIn("仍受阻",self.out[-1])
+        self.assertIn("rust",self.out[-1])
+        self.assertNotIn("paused",c.read(c.STATE))
         self.assertNotIn("pending",c.read(c.STATE))
+        self.assertEqual(c.read(c.ROOT/"progress.json")["phase"],"failed")
+        c.deploy.assert_not_called()
+
+    def test_retry_beyond_three_failures(self):
+        (c.ROOT/"rust.log").write_text("error")
+        c.verify.side_effect=[c.Failure("步骤未通过：rust")]*4+[("img","id")]
+        with patch.object(c,"ask",side_effect=[read_line(1)]+[change("fix"+str(i)) for i in range(5)]):
+            self.start()
+        self.assertIn("pending",c.read(c.STATE))
+        c.deploy.assert_not_called()
 
     def test_fewer_errors_allow_more_repairs(self):
         attempts = iter([4, 4, 3, 2, 1, 0])

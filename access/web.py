@@ -32,6 +32,44 @@ class Problem(Exception):
 FEED=Path("/private") / "maintenance.json"
 
 
+BRIDGE=FEED.with_name("workbench.sock")
+
+
+def bridge(packet):
+    try:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+            sock.settimeout(5)
+            sock.connect(str(BRIDGE))
+            sock.sendall(json.dumps(packet,ensure_ascii=False).encode()+b"\n")
+            with sock.makefile("rb") as stream:
+                result=json.loads(stream.readline(256*1024))
+        if not isinstance(result,dict):
+            raise ValueError()
+        return result
+    except (OSError,ValueError):
+        raise Problem(503,"维护连接中断，请先核对任务状态再操作")
+
+
+def workbench(body,ip,key,config):
+    fields={"review":set(),"start":set(),"cancel":set(),"resume":set(),"say":{"text"},
+            "revise":{"text"},"deploy":{"password","candidate","review"}}
+    op=body.get("op")
+    if (not isinstance(op,str) or op not in fields or
+            set(body)!=fields[op]|{"op","room","revision"} or
+            any(not isinstance(v,str) or len(v)>1200 for v in body.values())):
+        raise Problem(400,"维护操作参数有误")
+    packet=body.copy()
+    if op=="deploy":
+        confirmation=packet.pop("password")
+        with LOCK:
+            verify_password(ip,config["user"],confirmation,config,403)
+            valid_session(key,ip,config)
+    result=bridge(packet)
+    if result.get("error"):
+        raise Problem(409,result["error"])
+    return result
+
+
 def maintenance(body):
     if body:
         raise Problem(400,"只支持读取维护进度")
@@ -42,7 +80,7 @@ def maintenance(body):
         rows=[]
         for row in data["events"][-180:]:
             kind=row["kind"]
-            if kind in ("cli","answer","test","read","edit","status","error","usage"):
+            if kind in ("web","onebot","assistant","cli","answer","test","read","edit","status","error","usage"):
                 rows.append(dict(at=int(row["at"]),kind=kind,text=str(row["text"])[:1600]))
         phase=data["phase"]
         if phase not in ("idle","start","model","privacy","repair","retry","check","plugins",
@@ -219,21 +257,26 @@ def usage(data,body):
     return {k:result[k] for k in ("report","quota","start","step","now")}
 
 
-def login(ip,body,config):
+def verify_password(ip,user,password,config,status):
     now=time.monotonic()
     with LOCK:
         attempts=[at for at in ATTEMPTS.get(ip,[]) if now-at<300]
         if len(attempts)>=8:
             raise Problem(429,"尝试过多，请 5 分钟后再试")
         ATTEMPTS[ip]=attempts+[now]
-        password=body.get("password")
         if not isinstance(password,str) or len(password)>256:
             raise Problem(400,"请输入密码")
         digest=hashlib.scrypt(password.encode(),salt=bytes.fromhex(config["salt"]),
                               n=2**15,r=8,p=1,maxmem=64*1024*1024)
-        if not hmac.compare_digest(digest.hex(),config["hash"]) or body.get("user")!=config["user"]:
-            raise Problem(401,"用户名或密码有误")
+        if not hmac.compare_digest(digest.hex(),config["hash"]) or user!=config["user"]:
+            raise Problem(status,"用户名或密码有误")
         ATTEMPTS.pop(ip,None)
+
+
+def login(ip,body,config):
+    verify_password(ip,body.get("user"),body.get("password"),config,401)
+    now=time.monotonic()
+    with LOCK:
         key=secrets.token_urlsafe(32)
         while len(SESSIONS)>=32:
             SESSIONS.pop(next(iter(SESSIONS)))
@@ -321,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=="GET" and self.path in ASSETS:
             file,mime=ASSETS[self.path]
             return self.reply(200,(ROOT/file).read_bytes(),mime)
-        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/usage","/api/maintenance"):
+        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/usage","/api/maintenance","/api/workbench"):
             raise Problem(404,"页面不存在")
         if (self.headers.get("Origin")!="https://"+self.server.authority or
             self.headers.get("X-Cirno")!="1" or self.headers.get_content_type()!="application/json"):
@@ -354,7 +397,14 @@ class Handler(BaseHTTPRequestHandler):
                 SESSIONS.pop(key,None)
                 return self.reply(200,{},session_key="")
         if self.path=="/api/maintenance":
-            return self.reply(200,maintenance(body))
+            data=maintenance(body)
+            try:
+                data["desk"]=bridge(dict(op="view"))
+            except Problem:
+                data["desk"]=None
+            return self.reply(200,data)
+        if self.path=="/api/workbench":
+            return self.reply(200,workbench(body,ip,key,config))
         data=contacts(self.path=="/api/save" or body.get("refresh") is True)
         with LOCK:
             if valid_session(key,ip,config)!=(remember,until):

@@ -9,9 +9,10 @@ import struct
 import threading
 import dialogue
 import feed
+import workbench
 import time
 
-from controller import (JOURNAL, ROOT, STATE, Failure,
+from controller import (JOB_LOCK, JOURNAL, ROOT, STATE, Failure,
                         busy_control, command, production, publish_active, read, recover, run, save)
 
 
@@ -24,18 +25,35 @@ def execute(event, reply, decide=None):
             decide(True)
         return
 
+    raw_reply = reply
+
+    def reply(message):
+        workbench.record("assistant", message)
+        raw_reply(message)
+
     def mark():
+        if not any(state.get(k) for k in ("draft","pending","paused")) and (
+                (event.get("natural") and event["text"] not in dialogue.PROGRESS)
+                or event["text"].startswith("/维护 修改 ")):
+            feed.emit("conversation")
+        workbench.record("web" if event.get("web") else "onebot", event["text"])
         state["seen"] = (state["seen"] + [key])[-256:]
         save(STATE, state)
 
     try:
-        if event.get("natural"):
+        if event.get("web") and event.get("revise"):
+            mark()
+            result = dialogue.revise_candidate(state, event)
+        elif event.get("natural"):
             def reserve(taken):
                 if decide(taken):
                     mark()
                     return True
                 return False
             result = dialogue.route(state,event,reply,reserve)
+            if not result and event.get("web"):
+                workbench.record("web", event["text"])
+                result = "我没识别到维护需求。请说明要修改的功能或补充条件。"
         else:
             mark()
             result = command(state, event["text"], reply, group=group)
@@ -58,6 +76,8 @@ def execute(event, reply, decide=None):
 
 def busy_reply(event, decide):
     text = event["text"].strip().rstrip("。！!？? ")
+    if decide and text.startswith(("补充：","补充:")) and decide(True):
+        return workbench.supplement(text[3:].strip(),event.get("group_id"),"onebot")
     control = text in dialogue.PROGRESS + dialogue.STOP + ("/维护 状态","/维护 取消")
     if decide:
         if not (control or dialogue.quoted_resume(event) or dialogue.CHANGE.search(text) or text.startswith("确认部署")
@@ -76,7 +96,7 @@ def busy_reply(event, decide):
     return "正在处理维护任务，请等待结果。其他操作未执行。"
 
 
-def listen(pool, running, decisions):
+def listen(pool, running, decisions, hub):
     # Never put this channel inside route/ (visible to the chat process).
     directory = ROOT / "control"
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -96,12 +116,15 @@ def listen(pool, running, decisions):
                     peer = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
                     if struct.unpack("3i", peer)[1] != os.getuid():
                         continue
-                    dispatch(conn, pool, running, decisions)
+                    try:
+                        dispatch(conn, pool, running, decisions, hub)
+                    finally:
+                        hub.attach(None)
         finally:
             path.unlink(missing_ok=True)
 
 
-def dispatch(conn, pool, running, decisions):
+def dispatch(conn, pool, running, decisions, hub=None):
     lock = threading.Lock()
     with conn.makefile("r", encoding="utf8") as events:
         def respond(text, *, group):
@@ -110,16 +133,20 @@ def dispatch(conn, pool, running, decisions):
                     payload = {"group_id": group, "text": text[:1800]} if group else text[:1800]
                     conn.sendall((json.dumps(payload) + "\n").encode())
             except (ValueError, OSError):
+                feed.emit("add","error","QQ 连接已断开，回复未送达")
                 print("reply lost, check status", flush=True)
 
         for line in events:
             event = json.loads(line)
             if event.get("ready"):
+                if hub:
+                    hub.attach(respond)
                 print("OneBot verified, private maintenance online", flush=True)
                 if event.get("group_enabled"):
                     print("Owner mention maintenance enabled", flush=True)
                 continue
             if event.get("undelivered"):
+                feed.emit("add","error","QQ 未确认送达，请在原会话查看状态")
                 print("maintenance send not acknowledged", flush=True)
                 continue
             # Bind this request's destination even if another chat sends a command while it runs.
@@ -129,16 +156,18 @@ def dispatch(conn, pool, running, decisions):
                 decide = decisions.begin(event) if decisions else None
                 if not decide:
                     continue
-            if not running[0].done() or JOURNAL.exists() and decide:
-                message = busy_reply(event,decide)
-                if message:
-                    send(message)
-            elif JOURNAL.exists():
-                send("正在恢复上个版本，暂时锁定维护。")
-                running[0] = pool.submit(restore, send)
-            else:
-                running[0] = pool.submit(execute, event, send, decide)
-                running[0].add_done_callback(lambda _, reply=send: restore(reply) if JOURNAL.exists() else None)
+            with JOB_LOCK:
+                if not running[0].done() or JOURNAL.exists() and decide:
+                    message = busy_reply(event,decide)
+                    if message:
+                        workbench.record("assistant", message)
+                        send(message)
+                elif JOURNAL.exists():
+                    send("正在恢复上个版本，暂时锁定维护。")
+                    running[0] = pool.submit(restore, send)
+                else:
+                    running[0] = pool.submit(execute, event, send, decide)
+                    running[0].add_done_callback(lambda _, reply=send: restore(reply) if JOURNAL.exists() else None)
 
 
 def restore(reply):
@@ -170,11 +199,13 @@ def main():
         feed.start(ROOT.parent, read(STATE))
         decisions = dialogue.start()
         running = [pool.submit(lambda: None)]
+        hub = workbench.Hub(pool, running, execute, restore, decisions.group if decisions else None)
+        workbench.start(hub)
         while True:
             try:
                 if running[0].done():
                     production()
-                listen(pool, running, decisions)
+                listen(pool, running, decisions, hub)
             except Exception as exc:
                 print("listener interrupted", type(exc).__name__, flush=True)
             time.sleep(5)

@@ -43,6 +43,32 @@ class Access(unittest.TestCase):
             web.os.utime(web.FEED,(1,1))
             self.assertFalse(web.maintenance({})["connected"])
 
+    def test_web_actions(self):
+        salt=secrets.token_bytes(16)
+        pw=secrets.token_urlsafe(16)
+        config=dict(user="tester",salt=salt.hex(),hash=hashlib.scrypt(pw.encode(),salt=salt,n=2**15,
+                    r=8,p=1,maxmem=64*1024*1024).hex())
+        ip="local"
+        credentials={"user":"tester"}
+        credentials["password"]=pw
+        key=web.login(ip,credentials,config)
+        valid=credentials.copy()
+        valid.pop("user")
+        invalid=valid.copy()
+        invalid["password"]=secrets.token_urlsafe(16)
+        payload=dict(op="deploy",revision="base",room="private",candidate="c",review="checked")
+        with patch.object(web,"bridge",return_value=dict(accepted=True)) as bridge:
+            for update in (invalid,valid|dict(code="bad"),{},dict(op="exec")):
+                with self.assertRaises(web.Problem):
+                    web.workbench(payload|update,ip,key,config)
+            bridge.assert_not_called()
+            web.workbench(payload|valid,ip,key,config)
+            bridge.assert_called_once_with(payload)
+            web.SESSIONS.clear()
+            with self.assertRaises(web.Problem):
+                web.workbench(payload|valid,ip,key,config)
+            self.assertEqual(bridge.call_count,1)
+
     def test_directory(self):
         self.assertEqual(self.data["friends"][1],dict(id="3",name="AB",remark="hello"))
         for value in (-1,0,2**63,"abc"):

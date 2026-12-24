@@ -92,7 +92,7 @@ form label{display:block;font-weight:500;margin-top:20px}
 form input{display:block;border:1px solid #cfd9e7;border-radius:8px;padding:10px;margin-top:6px;width:100%}
 form label.remember{display:flex;align-items:center;gap:8px;margin-top:16px;color:var(--muted)}
 .remember input{margin:0;width:17px;height:17px;accent-color:var(--blue)}
-form button{width:100%;margin-top:24px;height:44px}
+#signin button{width:100%;margin-top:24px;height:44px}
 #loginError,#error{color:#b03540}
 #loginError:not(:empty){margin-top:12px}
 #error{margin-bottom:14px}
@@ -311,4 +311,43 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
   .feedRow time{grid-column:2;grid-row:1;font-size:12px}
   .feedRow .kind{grid-column:1;grid-row:1}
   .feedRow .content{grid-column:1/-1}
+}
+
+/* The composer stays below the scrolling CLI timeline. */
+#maintenance #timeline{height:clamp(260px,calc(100dvh - 540px),760px)}
+.feedRow:is(.web,.onebot) .content{background:#e9f2ff;border-radius:14px 0 14px 14px;padding:9px 15px;justify-self:end;max-width:88%;font-family:inherit;font-size:14px}
+.feedRow.assistant .content{font-family:inherit;font-size:14px}
+.feedRow.assistant .kind{background:#eaf2ff;color:var(--blue)}
+#planCard{margin:12px 20px 0;padding:11px 16px;border-radius:10px;background:#f2f7ff}
+#planTitle{font-size:13px;color:#2459b6}
+#planText{margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:145px;overflow:auto}
+#composer{padding:12px 14px;margin:14px 20px 0;width:auto;box-shadow:0 3px 14px #183a700c;border-color:#d4deec}
+#composer:focus-within{border-color:#70a2ec}
+#prompt{width:100%;display:block;font:inherit;border:none;outline:none;resize:vertical;min-height:44px;max-height:220px;color:inherit}
+#prompt:disabled{background:white}
+.deskLabel{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.deskBar,.deskButtons{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+.deskBar{margin-top:6px}
+.deskButtons{margin-left:auto}
+#room,.deskButtons button{height:35px;min-width:0;border-radius:9px;font-size:13px;padding:0 12px}
+#room{background:#f5f8fd;color:rgb(57,84,118);border:1px solid var(--line)}
+#deskHint{font-size:12px;color:var(--muted)}
+#stopJob{color:#ae3945}
+#deskError,#deployError{color:#af273a;font-size:13px;padding:5px 0}
+#release{width:min(820px,95%);padding:0;max-height:94dvh}
+#releaseForm{width:100%;box-shadow:none;border:none;padding:22px}
+#releaseForm label{margin:12px 0;display:block}
+#releaseForm #reviewCheck{display:inline-block;width:16px;height:16px;margin:0 7px 0 0;vertical-align:middle}
+#patchView{overflow:auto;max-height:40dvh;min-height:90px;font:13px/1.65 Consolas,monospace;background:#f6f8fb;color:rgb(65,80,107);border-radius:9px;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+#patchView .plus{color:rgb(5,116,82);background:#dcf9e9}
+#patchView .minus{color:#ab303e;background:#ffe8eb}
+@media(max-width:600px){
+  #composer,#planCard{margin:9px 9px 0;padding:10px}
+  #maintenance #timeline{height:clamp(220px,calc(100dvh - 565px),540px)}
+  #deskHint{flex:1;min-width:108px}
+  #room,.deskButtons button{font-size:12px;padding:0 9px}
+  #prompt{font-size:16px}
+  .deskButtons{gap:5px;width:100%;justify-content:flex-end}
+  #releaseForm{padding:15px}
+  #releaseForm .actions button{padding:0 7px}
 }

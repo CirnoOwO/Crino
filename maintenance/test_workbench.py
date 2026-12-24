@@ -1,0 +1,160 @@
+"""Two transports, one worker and one consumable candidate. No live QQ or deployments."""
+import concurrent.futures
+import json
+import socket
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import controller as c
+import daemon
+import dialogue
+import feed
+import test_progress
+import workbench
+
+
+class Desk(unittest.TestCase):
+    def setUp(self):
+        fixture=test_progress.Progress()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.listener=fixture
+        pool=concurrent.futures.ThreadPoolExecutor(1)
+        self.addCleanup(pool.shutdown)
+        self.running=[pool.submit(lambda:None)]
+        self.running[0].result()
+        self.hub=workbench.Hub(pool,self.running,daemon.execute,daemon.restore,55)
+        (c.APP/"access"/"private").mkdir(parents=True)
+        self.out=[]
+        self.hub.attach(lambda msg,group:self.out.append((group,msg)))
+        for ctx in (patch.object(feed,"sink",feed.Feed(c.APP/"access"/"private"/"maintenance.json")),
+                    patch("publisher.private_literals",return_value=["not-public"])):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def view(self):
+        return self.hub.handle(dict(op="view"))
+
+    def send(self,op,room=None,**fields):
+        view=self.view()
+        result=self.hub.handle(dict(op=op,room=room or view["room"],revision=view["revision"],**fields))
+        self.assertNotIn("error",result)
+        self.running[0].result(3)
+        return result
+
+    def start(self):
+        with patch.object(dialogue,"classify",return_value=dict(intent="propose",plan="修复提示")):
+            self.send("say",text="修改提示")
+        self.assertTrue(self.view()["ready"])
+
+    def pending(self):
+        self.start()
+        with patch.object(c,"ask",side_effect=[test_progress.read_line(1),test_progress.change()]):
+            self.send("start")
+        self.assertEqual(self.view()["mode"],"pending")
+
+    def test_two_sides(self):
+        with patch.object(dialogue,"classify",return_value=dict(intent="propose",plan="修复帮助")):
+            self.listener.send("机器人增加帮助功能",55)
+        first=self.view()
+        self.assertEqual(first["room"],"group")
+        self.assertIn("error",self.hub.handle(dict(op="start",room="private",revision=first["revision"])))
+        with patch.object(dialogue,"classify",return_value=dict(intent="revise",plan="增加简短帮助")):
+            self.send("say",text="补充：只要简短帮助")
+        self.assertIn("增加简短帮助",self.view()["plan"])
+        self.assertTrue(all(g==55 for g,_ in self.out))
+        self.assertIn("error",self.hub.handle(dict(op="start",room="group",revision=first["revision"])))
+        with patch.object(c,"ask",side_effect=[test_progress.read_line(1),test_progress.change()]):
+            self.listener.send("同意",55)
+        self.assertEqual(self.view()["mode"],"pending")
+        rows=feed.sink.data["events"]
+        self.assertTrue({"web","onebot","assistant"}<={r["kind"] for r in rows})
+        self.assertNotIn(c.read(c.STATE)["pending"]["code"],json.dumps(rows))
+        self.send("cancel")
+        self.assertEqual(self.view()["mode"],"idle")
+
+    def test_consumed_once(self):
+        self.pending()
+        self.assertTrue(all(g is None for g,_ in self.out))
+        view=self.view()
+        packet=dict(op="deploy",candidate=view["candidate"],room="private",revision=view["revision"])
+        self.assertIn("error",self.hub.handle(packet))
+        review=self.send("review")
+        self.assertIn("+updated",review["diff"])
+        packet.update(review=review["review"])
+        code=c.read(c.STATE)["pending"]["code"]
+        self.assertNotIn(code,json.dumps([review,view]))
+        self.assertTrue(self.hub.handle(packet)["accepted"])
+        self.assertIn("error",self.hub.handle(packet))
+        self.running[0].result(3)
+        self.listener.send(workbench.CONFIRM+" "+code,None)
+        c.deploy.assert_called_once()
+
+    def test_expired(self):
+        self.pending()
+        view=self.view()
+        review=self.send("review")
+        with patch.object(time,"time",return_value=view["expires"]+5):
+            result=self.hub.handle(dict(op="deploy",room="private",review=review["review"],
+                                   revision=view["revision"],candidate=view["candidate"]))
+            self.assertIn("error",result)
+        c.deploy.assert_not_called()
+
+    def test_qq_first(self):
+        self.pending()
+        view=self.view()
+        review=self.send("review")
+        self.listener.send(workbench.CONFIRM+" "+c.read(c.STATE)["pending"]["code"],None)
+        self.assertIn("error",self.hub.handle(dict(op="deploy",room="private",revision=view["revision"],
+                                           candidate=view["candidate"],review=review["review"])))
+        c.deploy.assert_called_once()
+
+    def test_revise(self):
+        self.pending()
+        with patch.object(dialogue,"classify",side_effect=ValueError):
+            self.send("revise",text="补充测试")
+        self.assertIn("pending",c.read(c.STATE))
+        with patch.object(dialogue,"classify",return_value=dict(intent="revise",plan="增加边界测试")):
+            self.send("revise",text="补充边界测试")
+        self.assertNotIn("pending",c.read(c.STATE))
+        self.assertEqual(self.view()["mode"],"draft")
+
+    def test_during_tests(self):
+        self.start()
+        calls=[]
+        def verify(*args,**kwargs):
+            if not calls:
+                view=self.view()
+                self.assertEqual(view["mode"],"working")
+                result=self.hub.handle(dict(op="say",room="private",revision=view["revision"],text="补充新的约束"))
+                self.assertTrue(result["accepted"])
+            calls.append(True)
+            return "img","id"
+        with patch.object(c,"verify",side_effect=verify),patch.object(c,"ask",side_effect=[
+                test_progress.read_line(1),test_progress.change(),test_progress.change("final")]) as ask:
+            self.send("start")
+        self.assertEqual(len(calls),2)
+        self.assertIn("补充新的约束",ask.call_args.args[0])
+        self.assertIn("+final",self.send("review")["diff"])
+
+    def test_guard(self):
+        v=self.view()
+        for text in ("确认部署 abcd",workbench.CONFIRM+" abcd","示例密钥",""):
+            self.assertIn("error",self.hub.handle(dict(op="say",room="private",revision=v["revision"],text=text)))
+        self.hub.attach(None)
+        self.assertIn("error",self.hub.handle(dict(op="say",room="private",revision=v["revision"],text="优化帮助")))
+        self.assertFalse(self.out)
+        self.assertNotIn("not-public",workbench.redacted("not-public"))
+
+    def test_socket(self):
+        server=workbench.start(self.hub)
+        try:
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.connect(server.server_address)
+                sock.sendall(b'{"op":"view"}\n')
+                self.assertEqual(json.loads(sock.recv(4096))["mode"],"idle")
+        finally:
+            server.shutdown()
+            server.server_close()

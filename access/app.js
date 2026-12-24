@@ -403,8 +403,146 @@ const phases={idle:"等待新任务",start:"核对需求和资料",model:"生成
   repair:"正在自动修正",retry:"正在调整方案",check:"复核候选",plugins:"插件测试",rust:"Rust 测试与构建",
   smoke:"模拟 QQ 测试",ready:"等待 QQ 确认部署",deploy:"部署和健康检查",online:"已上线",
   failed:"任务未完成",cancel:"已取消"};
-const eventLabels={cli:"CLI",status:"进度",read:"读取",edit:"修改",answer:"Codex",test:"验证",usage:"用量",error:"异常"};
+const eventLabels={web:"网页",onebot:"QQ",assistant:"琪露诺",cli:"CLI",status:"进度",read:"读取",edit:"修改",answer:"Codex",test:"验证",usage:"用量",error:"异常"};
 let streamSeq=0, streamTimer, lastEvents=[], following=true;
+let desk=null, sending=false, review=null, writing=null;
+const modeNames={draft:"讨论方案",pending:"等待确认部署",paused:"任务已暂停",locked:"维护已锁定",busy:"正在处理"};
+function deskError(message=""){
+  $("deskError").hidden=!message;
+  $("deskError").textContent=message;
+}
+function clearReview(){
+  review=null;
+  $("releaseForm").reset();
+  $("deployPass").value="";
+  $("deployError").textContent="";
+  $("versionInfo").textContent="";
+  $("patchView").replaceChildren();
+  if($("release").open) $("release").close();
+}
+function showDesk(data){
+  const next=data?.desk;
+  if(review && review.revision!==next?.revision){
+    clearReview();
+    deskError("候选或任务状态已变化，请重新核对。");
+  }
+  if(next?.mode==="idle" && desk?.mode!=="idle") $("room").value="private";
+  desk=next;
+  const mode=desk?.mode, frozen=sending || !desk?.online || !data?.connected;
+  const pending=mode==="pending", draftMode=mode==="draft";
+  const canType=["idle","working","draft"].includes(mode) || (pending && desk.revisable);
+  if(modeNames[mode]) $("stageName").textContent=modeNames[mode];
+  if(mode==="draft") $("stageStats").textContent="等待"+(desk.ready?"确认或补充":"补充需求");
+  if(!desk?.online) linkState("维护通道未连接");
+  $("room").options[1].disabled=!desk?.allowGroup;
+  if(desk && mode!=="idle" && mode!=="busy") $("room").value=desk.room;
+  $("room").disabled=frozen || mode!=="idle";
+  $("planCard").hidden=!(draftMode||pending);
+  $("planTitle").textContent=draftMode?(desk.ready?"当前方案":"需要补充") : pending?"候选 "+desk.candidate:"";
+  $("planText").textContent=draftMode?desk.plan:pending?"测试或核验已通过，请先核对差异。":"";
+  if(desk?.expires) $("planTitle").textContent+=" · "+shortDate(desk.expires)+" 到期";
+  $("prompt").disabled=frozen||!canType;
+  $("prompt").hidden=$("submitText").hidden=$("promptLabel").hidden=!canType;
+  $("prompt").placeholder=mode==="working"?"补充要求，当前步骤结束后将重新生成并测试…":
+    pending?"补充要求将重新讨论方案，原候选会在新方案生成后作废…":
+    draftMode?"继续讨论，也可以补充约束或修改方案…":"描述要修改的功能，也可以先讨论方案…";
+  $("submitText").disabled=frozen||!canType;
+  $("submitText").textContent=pending?"提交修改":mode==="working"?"补充要求":"发送";
+  $("submitText").classList.toggle("primary",!pending && !desk?.ready);
+  $("approve").hidden=!(pending||mode==="paused"||(draftMode && desk.ready));
+  $("approve").disabled=$("stopJob").disabled=frozen;
+  $("approve").textContent=pending?"核对差异并部署":mode==="paused"?"继续维护":"同意并开工";
+  $("stopJob").hidden=!["draft","working","paused","pending"].includes(mode);
+  $("deskHint").textContent=mode==="busy"?"正在处理，请稍候":mode==="locked"?"暂时无法操作":
+    $("room").value==="group"?"方案、进度和确认码对群成员可见":"同步到 QQ 私聊";
+}
+function clearDesk(){
+  clearReview();
+  sending=false;
+  writing=null;
+  $("room").value="private";
+  $("prompt").value="";
+  deskError();
+  showDesk(null);
+}
+$("room").onchange=()=>{
+  $("deskHint").textContent=$("room").value==="group"?"方案、进度和确认码对群成员可见":"同步到 QQ 私聊";
+};
+$("prompt").oninput=()=>{
+  if(!$("prompt").value.trim()) writing=null;
+  else if(!writing) writing=desk?.revision;
+};
+$("prompt").onkeydown=e=>{
+  if(e.key==="Enter" && !e.shiftKey && !e.isComposing){
+    e.preventDefault();
+    $("composer").requestSubmit();
+  }
+};
+async function act(op,fields={}){
+  if(!desk || sending) return;
+  const version=desk.revision, room=$("room").value;
+  sending=true;
+  stopStream();
+  deskError();
+  $("composer").inert=$("releaseForm").inert=true;
+  try{
+    const result=await request("workbench",{op,revision:version,room,...fields});
+    if(!policy || $("maintenance").hidden) return;
+    if(op==="review"){
+      if(result.candidate!==desk.candidate || !result.diff) throw Error("候选已改变，请刷新后核对");
+      review={revision:version,review:result.review,candidate:result.candidate};
+      $("versionInfo").textContent="候选 "+result.candidate+" · "+shortDate(result.expires)+" 到期";
+      const frag=document.createDocumentFragment();
+      for(const line of result.diff.split("\n"))
+        frag.append(node("span",line.startsWith("+")?"plus":line.startsWith("-")?"minus":"",line+"\n"));
+      $("patchView").replaceChildren(frag);
+      $("release").showModal();
+      $("patchView").scrollTop=0;
+    }else{
+      if(op==="say"||op==="revise"){
+        $("prompt").value="";
+        writing=null;
+      }
+      clearReview();
+      setFollow(true);
+      notify("已提交，正在同步进度");
+    }
+  }catch(e){
+    if($("release").open) $("deployError").textContent=e.message;
+    else deskError(e.message);
+  }finally{
+    $("deployPass").value="";
+    $("composer").inert=$("releaseForm").inert=false;
+    sending=false;
+    await pollStream();
+  }
+}
+$("composer").onsubmit=e=>{
+  e.preventDefault();
+  const text=$("prompt").value.trim();
+  if(!desk || !text || $("prompt").disabled) return;
+  if(writing && writing!==desk.revision){
+    writing=desk.revision;
+    return deskError("任务在输入时发生变化，请核对会话和内容后再次发送。");
+  }
+  if(desk.mode==="pending" && !confirm("新方案生成后，当前候选将作废，需要重新测试。继续吗？")) return;
+  act(desk.mode==="pending"?"revise":"say",{text});
+};
+$("approve").onclick=()=>{
+  if($("prompt").value.trim()) return deskError("还有未发送的补充，请先发送或清空。");
+  act(desk.mode==="pending"?"review":desk.mode==="paused"?"resume":"start");
+};
+$("stopJob").onclick=()=>{
+  if(confirm("确认取消当前维护？未上线的修改将不会部署。")) act("cancel");
+};
+$("quitRelease").onclick=clearReview;
+$("release").oncancel=()=>clearReview();
+$("releaseForm").onsubmit=e=>{
+  e.preventDefault();
+  if(!review || review.revision!==desk?.revision) return clearReview();
+  $("deployError").textContent="";
+  act("deploy",{candidate:review.candidate,review:review.review,password:$("deployPass").value});
+};
 function linkState(text,ok=false){
   $("linkState").textContent=text;
   $("linkState").classList.toggle("live",ok);
@@ -456,9 +594,9 @@ async function pollStream(){
   const seq=streamSeq;
   try{
     const data=await request("maintenance");
-    if(seq===streamSeq) displayStream(data);
+    if(seq===streamSeq){ displayStream(data); showDesk(data); }
   }catch(err){
-    if(seq===streamSeq) linkState("连接中断，正在重试");
+    if(seq===streamSeq){ showDesk(null); linkState("连接中断，正在重试"); }
   }
   if(seq===streamSeq) streamTimer=setTimeout(pollStream,2000);
 }
@@ -474,6 +612,7 @@ function openArea(maint){
     pollStream();
   }else{
     stopStream();
+    clearReview();
     if(policy && active==="usage") loadMeter(true);
   }
 }
@@ -481,6 +620,7 @@ $("maintTab").onclick=()=>openArea(true);
 $("pluginsTab").onclick=()=>openArea(false);
 function clearStream(){
   stopStream();
+  clearDesk();
   lastEvents=[];
   $("timeline").replaceChildren();
   $("stageName").textContent="等待维护状态";

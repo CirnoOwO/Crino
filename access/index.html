@@ -101,7 +101,7 @@
     </div>
     <section id="maintenance" hidden>
       <div class="heading">
-        <div><h1>维护工作台</h1><p>查看最近一次维护的进度与结果。发起任务和确认部署仍在 QQ 完成。</p></div>
+        <div><h1>维护工作台</h1><p>与 QQ 共用同一项任务。讨论方案、补充要求，测试通过后核对部署。</p></div>
         <div id="linkState" role="status">正在连接</div>
       </div>
       <div class="panel stream">
@@ -112,11 +112,37 @@
           <button id="follow" aria-pressed="true"><svg><use href="#down"/></svg>跟随最新</button>
         </div>
         <div id="timeline" tabindex="0" role="log" aria-label="维护活动" aria-live="off"></div>
-        <div class="streamBottom"><span>Codex CLI · 只读 · 已过滤敏感内容</span><span id="eventTime"></span></div>
+        <div id="planCard" hidden><strong id="planTitle"></strong><div id="planText"></div></div>
+        <form id="composer">
+          <div id="deskError" role="alert" hidden></div>
+          <label for="prompt" class="deskLabel" id="promptLabel">维护需求</label>
+          <textarea id="prompt" rows="2" maxlength="1200" placeholder="描述要修改的功能，也可以先讨论方案…" required></textarea>
+          <div class="deskBar">
+            <select id="room" aria-label="同步 QQ 会话"><option value="private">管理员私聊</option><option value="group">设置群</option></select>
+            <span id="deskHint"></span>
+            <div class="deskButtons">
+              <button id="stopJob" type="button" hidden>取消维护</button>
+              <button id="approve" type="button" class="primary" hidden></button>
+              <button id="submitText" type="submit" class="primary" disabled>发送</button>
+            </div>
+          </div>
+        </form>
+        <div class="streamBottom"><span>Codex CLI · 敏感内容已过滤</span><span id="eventTime"></span></div>
       </div>
     </section>
   </main>
 </div>
+<dialog id="release">
+  <form id="releaseForm" method="dialog" autocomplete="off">
+    <h2>核对部署差异</h2>
+    <p id="versionInfo"></p>
+    <pre id="patchView" tabindex="0"></pre>
+    <label><input id="reviewCheck" type="checkbox" required>我已核对候选及差异，确认上线此版本</label>
+    <label>管理台密码<input type="password" id="deployPass" maxlength="256" required autocomplete="off"></label>
+    <div role="alert" id="deployError"></div>
+    <div class="actions"><button type="button" id="quitRelease">返回</button><button class="primary" id="publishNow">确认部署</button></div>
+  </form>
+</dialog>
 <dialog id="confirm"><h2 id="dialogTitle"></h2><div id="dialogText"></div><div class="actions"><button id="cancel">取消</button><button id="proceed" class="primary">确认保存</button></div></dialog>
 <div id="toast" role="status" hidden></div>
 </body>

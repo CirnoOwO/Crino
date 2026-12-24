@@ -55,6 +55,10 @@ class UnmatchedEdit(Failure):
     pass
 
 
+class Revised(Exception):
+    pass
+
+
 class Stalled(Failure):
     pass
 
@@ -75,6 +79,7 @@ class Work:
     def __init__(self, group=None, saved=None):
         self.group = group
         self.cancelled = False
+        self.additions = []
         self.started = int(time.time())
         self.notices = set()
         self.stage = "核对需求和资料"
@@ -534,6 +539,8 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
             work.progress(False,"生成请求未完成。缩小本轮读取范围，重新给出结构化结果。")
             continue
         work.check()
+        if work.additions:
+            raise Revised
         if response["edits"]:
             visible = {p for p,_,_ in work.data["ranges"]}
             require(all(e["file"] in visible for e in response["edits"]), "未核对源码")
@@ -825,7 +832,21 @@ def prepare(state, task, notify, *, group=None, resume=None):
         while True:
             work.check()
             require(shutil.disk_usage(ROOT).free > 1800 * 1024 ** 2, "磁盘不足，未开始构建")
-            result, diff, summary = generate(files, task, work=work)
+            with JOB_LOCK:
+                if work.additions:
+                    task += "".join("\n管理员补充："+note for note in work.additions)
+                    work.additions.clear()
+                    for key in ("notes", "failed", "feedback"):
+                        work.data.pop(key, None)
+                    work.data.update(feedback="", failed="", failures=0)
+                    work.stale, work.retry, announced = 0, "", False
+                    notify(work.reported("正在合并补充要求，重新生成并测试完整修改。"))
+            try:
+                result, diff, summary = generate(files, task, work=work)
+            except Revised:
+                continue
+            if work.additions:
+                continue
             work.check("准备测试")
             changed = [p for p in result if files[p] != result[p]]
             feed.emit("files", "edit", changed)
@@ -846,14 +867,19 @@ def prepare(state, task, notify, *, group=None, resume=None):
                     stage = str(exc).removeprefix("步骤未通过：")
                     if stage not in ("plugins","rust","smoke"):
                         raise
+                    if work.additions:
+                        continue
                     test_feedback(work,stage,result,diff)
                     continue
                 require(production()==baseline and digest(snapshot(tree))==digest(result), "测试期间版本变化")
                 with JOB_LOCK:
                     work.check()
+                    if work.additions:
+                        continue
                     tree.rename(RELEASES/tag)
                     state.update(status="测试通过，等待确认",pending=dict(id=tag,rust=rust,plugin=plugin,
                         group_id=group,summary=summary,diff=diff,changed=changed,production=baseline,
+                        requirement=task,
                         hash=digest(result),image=image,image_id=image_id,code=secrets.token_hex(5),
                         expires=int(time.time())+1800))
                     save(STATE,state)

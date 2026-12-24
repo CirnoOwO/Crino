@@ -63,6 +63,7 @@ class Feed:
     def __init__(self, path):
         self.path = path
         self.lock = threading.RLock()
+        self.observed = None
         self.reset()
 
     def reset(self):
@@ -102,10 +103,17 @@ class Feed:
             del rows[:-LIMIT]
             self.write()
 
+    def conversation(self):
+        with self.lock:
+            self.reset()
+            self.write()
+
     def stage(self, phase, rounds, lines, retry):
         with self.lock:
             if phase == "start":
+                discussion = [r for r in self.data["events"] if r["kind"] in ("web","onebot","assistant")]
                 self.reset()
+                self.data["events"] = discussion[-32:]
             self.data.update(rounds=rounds, lines=lines, retry=retry)
             title = watch.LABELS[phase]
             if phase == "model":
@@ -116,7 +124,14 @@ class Feed:
         status = state.get("status", "")
         pending = state.get("pending")
         with self.lock:
+            publication = state.get("publication") or {}
+            marker = (status, (pending or {}).get("id"), publication.get("message"), publication.get("done"))
+            if self.observed == marker:
+                return
+            self.observed = marker
             self.expires = (pending or {}).get("expires", 0)
+            if state.get("draft"):
+                return
             if pending:
                 phase = "ready" if self.expires > time.time() else "idle"
             elif status == "确认已消费，等待部署结果":

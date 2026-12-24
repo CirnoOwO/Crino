@@ -100,6 +100,31 @@ def matches_candidate(quote, pending, when):
             and pending["expires"]-1800-2 <= when <= min(pending["expires"],time.time()+5))
 
 
+def revise_candidate(state, event):
+    """Keep the tested version until a replacement plan is actually available."""
+    pending = state.get("pending") or {}
+    if (not pending.get("requirement") or pending.get("group_id") != event.get("group_id")
+            or pending["expires"] <= time.time()):
+        return "候选已失效，未修改。"
+    text = event["text"]
+    try:
+        answer = classify(text,dict(task=pending["requirement"],plan=pending["summary"],ready=True))
+        plan, intent = answer["plan"].strip(), answer["intent"]
+        if (intent not in ("propose","revise","clarify","suggest") or not plan or
+                len(plan)>520 or is_private(plan) or "/维护" in plan):
+            raise ValueError()
+    except Exception:
+        return "未能合并这条要求，原候选保留。请具体说明修改内容。"
+    task = pending["requirement"]+"\n补充："+text
+    if len(task)>6000:
+        return "累计需求过长，请取消后重新提交。原候选保留。"
+    state.pop("pending")
+    state.update(status="等待确认方案",draft=dict(group=event.get("group_id"),task=task,
+                 plan=plan,ready=intent!="clarify",expires=int(time.time())+TTL))
+    c.save(c.STATE,state)
+    return "上个候选已作废，需重新测试。\n"+(plan+QUESTION_END if intent=="clarify" else PLAN_PREFIX+plan)
+
+
 def route(state, event, notify, decide):
     """decide(True) reserves the message before any persistent change or reply."""
     group, text = event.get("group_id"), event["text"].strip()
@@ -260,12 +285,12 @@ def route(state, event, notify, decide):
             elif not plan or len(plan)>520 or is_private(plan) or "/维护" in plan:
                 result = "请换个说法描述想改的功能。没有开始修改。"
             else:
-                task = text if not local or (intent=="propose" and local["ready"] and "reply_id" not in event) else local["task"]+"\n补充："+text
+                task = text if not local or (not event.get("web") and intent=="propose" and local["ready"] and "reply_id" not in event) else local["task"]+"\n补充："+text
                 if len(task)>3000:
                     task = local["task"][:1200]+"\n前轮方案："+local["plan"]+"\n补充："+text
                 proposal = dict(group=group,task=task,plan=plan,ready=intent!="clarify",
                                 expires=int(time.time())+TTL)
-                if (local and local["ready"] and intent=="revise" and AMEND.search(text) and not DISCUSS.search(text)
+                if (not event.get("web") and local and local["ready"] and intent=="revise" and AMEND.search(text) and not DISCUSS.search(text)
                         and not re.search(r"[?？]|暂不|先不|别开始|不要开始|先别|先等等|先讨论|再确认|先确认|不着急|先看看|先给|先看|不要动|别改|别做|不确定|不要做|不要改|先等|等等|只讨论|可否|可以吗|行吗|能否",text)):
                     start = True
                 elif proposal["ready"]:

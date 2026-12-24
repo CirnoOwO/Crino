@@ -1,0 +1,206 @@
+"""Authenticated admin console bridge. Only fixed maintenance actions enter the QQ worker."""
+import json
+import os
+import secrets
+import socket
+import socketserver
+import struct
+import threading
+import time
+
+import controller as c
+import dialogue
+import feed
+
+CONFIRM = "/维护 确认"
+
+
+def record(kind, text):
+    if not feed.sink:
+        return
+    if text.startswith(("确认部署", "/维护 确认")):
+        text = "确认部署"
+    if text.startswith(("候选 ", "人设来源 GitHub main", "差异 ")):
+        return  # Separate, authenticated candidate review. Never log confirmation codes.
+    if not feed.sink.safe(text):
+        text = "已隐藏可能含敏感信息的消息"
+    feed.emit("add", kind, text)
+
+
+def supplement(text, group, source):
+    with c.JOB_LOCK:
+        work = c.ACTIVE_JOB
+        if not work or work.cancelled or work.group != group:
+            return "请在原会话补充正在运行的任务。"
+        if (not text or len(text)>1200 or dialogue.is_private(text) or
+                sum(map(len, work.additions))+len(text)>3000 or len(work.additions)>=8):
+            return "未接收补充，请检查长度、隐私或等待当前步骤完成。"
+        work.additions.append(text)
+        record(source, text)
+        return "已接收补充。当前步骤结束后会合并要求，重新生成并测试。"
+
+
+def redacted(diff):
+    import publisher
+    denied = publisher.private_literals()
+    lines = []
+    for line in c.source_view(diff)[0].splitlines():
+        try:
+            publisher.scan(line, denied)
+            lines.append(line)
+        except publisher.Blocked:
+            lines.append("[隐私检查已隐藏此行]")
+    return "\n".join(lines)
+
+
+class Hub:
+    def __init__(self, pool, running, execute, restore, group):
+        self.pool, self.running = pool, running
+        self.execute, self.restore = execute, restore
+        self.group = group
+        self.send = self.last = self.reviewed = None
+        self.revision = secrets.token_urlsafe(18)
+
+    def attach(self, send):
+        with c.JOB_LOCK:
+            self.send = send
+
+    def view(self, state):
+        work = c.ACTIVE_JOB
+        draft, pending = state.get("draft"), state.get("pending")
+        now = time.time()
+        group = None
+        item = {}
+        if c.JOURNAL.exists():
+            mode = "locked"
+        elif work:
+            group = work.group
+            mode = "busy" if work.cancelled else "working"
+        elif not self.running[0].done():
+            mode = "busy"
+        elif pending and pending["expires"]>now:
+            mode, group = "pending", pending.get("group_id")
+            item.update(candidate=pending["id"], expires=pending["expires"],
+                        revisable=bool(pending.get("requirement")))
+        elif draft and draft["expires"]>now:
+            mode, group = "draft", draft["group"]
+            item.update(plan=draft["plan"] if feed.sink.safe(draft["plan"]) else "方案已隐藏，请在 QQ 核对",
+                        ready=draft["ready"], expires=draft["expires"])
+        elif state.get("paused"):
+            mode, group = "paused", state["paused"]["group"]
+        else:
+            mode = "idle"
+        if group is not None and group != self.group:
+            mode, item = "locked", {}
+        signature = (mode, group, draft, pending, state.get("active"), work)
+        if signature != self.last:
+            self.last, self.reviewed = signature, None
+            self.revision = secrets.token_urlsafe(18)
+        return dict(mode=mode, revision=self.revision, online=bool(self.send),
+                    room="group" if group else "private", allowGroup=bool(self.group), **item)
+
+    def reply(self, group, text):
+        # Resolve the listener at send time, including after a QQ reconnect.
+        send = self.send
+        if send:
+            send(text, group=group)
+        else:
+            feed.emit("add", "error", "QQ 连接已断开，请重连后查看维护状态")
+
+    def handle(self, packet):
+        with c.JOB_LOCK:
+            state = c.read(c.STATE)
+            view = self.view(state)
+            op = packet.get("op")
+            if op == "view":
+                return view
+            if packet.get("revision") != self.revision:
+                return dict(error="任务已变化，请核对最新状态后再操作")
+            mode = view["mode"]
+            if op == "review" and mode == "pending":
+                pending = state["pending"]
+                self.reviewed = self.reviewed or secrets.token_urlsafe(20)
+                return dict(candidate=pending["id"], diff=redacted(pending["diff"]),
+                            review=self.reviewed, expires=pending["expires"])
+            if not self.send:
+                return dict(error="QQ 维护连接暂不可用，未执行操作")
+            room = packet.get("room")
+            if room not in ("private","group") or (room=="group" and not self.group):
+                return dict(error="请选择可用的会话")
+            if mode!="idle" and view["room"] != room:
+                return dict(error="请在原会话操作")
+            group = self.group if room=="group" else None
+            text = packet.get("text", "")
+            if op in ("say", "revise"):
+                if not isinstance(text, str) or not 0<len(text.strip())<=1200:
+                    return dict(error="请输入不超过 1200 字的需求")
+                text = text.strip()
+                if (text.startswith(("/", "确认部署")) or dialogue.is_private(text)
+                        or any(ord(ch)<32 and ch!="\n" for ch in text)):
+                    return dict(error="请用自然语言描述需求，勿填写凭据、确认码或指令")
+            if mode=="working" and op in ("say","cancel"):
+                if op=="say":
+                    result = supplement(text, group, "web")
+                else:
+                    result = c.busy_control("取消维护", group)
+                self.revision = secrets.token_urlsafe(18)
+                record("assistant", result)
+                self.reply(group, result)
+                return dict(accepted=True)
+            if mode in ("busy","locked","working"):
+                return dict(error="该步骤暂时不能操作，请稍后再试")
+            natural = False
+            revise = False
+            if op=="deploy" and mode=="pending":
+                if (not self.reviewed or packet.get("review")!=self.reviewed
+                        or packet.get("candidate")!=view["candidate"]):
+                    return dict(error="请重新核对本次候选差异")
+                text = " ".join((CONFIRM, state["pending"]["code"]))
+            elif op=="revise" and mode=="pending" and view["revisable"]:
+                revise = True
+            elif op=="cancel" and mode in ("draft","paused","pending"):
+                text = "/维护 取消"
+            elif op=="resume" and mode=="paused":
+                text = "/维护 继续"
+            elif op=="start" and mode=="draft" and view["ready"]:
+                text, natural = "同意", True
+            elif op=="say" and mode in ("idle","draft"):
+                natural = True
+            else:
+                return dict(error="操作与当前进度不匹配")
+            event = {"id":"web-"+secrets.token_hex(12), "text":text,
+                     "web":True, "natural":natural, "revise":revise}
+            if group:
+                event["group_id"] = group
+            self.revision, self.reviewed = secrets.token_urlsafe(18), None
+            send = lambda msg: self.reply(group, msg)
+            self.running[0] = self.pool.submit(self.execute, event, send, (lambda v:v is True) if natural else None)
+            self.running[0].add_done_callback(lambda _: self.restore(send) if c.JOURNAL.exists() else None)
+            return dict(accepted=True)
+
+
+def start(hub):
+    path = c.APP / "access" / "private" / "workbench.sock"
+    if path.exists() and not path.is_socket():
+        raise PermissionError("workbench")
+    path.unlink(missing_ok=True)
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            peer = self.request.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize("3i"))
+            if struct.unpack("3i",peer)[1]!=os.getuid():
+                return
+            self.request.settimeout(4)
+            try:
+                line = self.rfile.readline(16*1024)
+                if not line.endswith(b"\n"):
+                    return
+                answer = hub.handle(json.loads(line))
+                self.wfile.write(json.dumps(answer,ensure_ascii=False).encode()+b"\n")
+            except Exception:
+                return
+
+    server = socketserver.UnixStreamServer(str(path),Handler)
+    path.chmod(0o600)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    return server

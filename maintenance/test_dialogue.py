@@ -137,6 +137,67 @@ class Dialogue(unittest.TestCase):
         self.generate.assert_not_called()
         self.deploy.assert_not_called()
 
+    def pause_for_quote(self, group=55):
+        state=dict(active="base",seen=[],status="连续三轮未取得新进展，已暂停")
+        work=c.Work(group).data
+        work["rounds"]=11
+        work["ranges"]=[["src/main.rs",0,1]]
+        state["paused"]=dict(group=group,since=int(time.time()),work=work,task="测试任务",
+                             production="live",hash=c.digest(c.snapshot(c.RELEASES/"base")))
+        c.save(c.STATE,state)
+        return c.describe(state)
+
+    def test_resume_reply(self):
+        for typed in (False,True):
+            body=self.pause_for_quote()
+            self.assertTrue(self.quoted("继续维护！",body,typed=typed))
+            work=self.generate.call_args.kwargs["work"]
+            self.assertEqual(work.data["rounds"],11)
+            self.assertIn(("src/main.rs",0),work.seen)
+            self.assertIn("已继续维护。",self.replies)
+            self.assertIn("pending",c.read(c.STATE))
+            self.assertNotIn("paused",c.read(c.STATE))
+            count=self.generate.call_count
+            self.assertTrue(self.quoted("继续维护",body,typed=typed))
+            self.assertEqual(self.generate.call_count,count)
+            self.assertIn("pending",c.read(c.STATE))
+        self.ask.assert_not_called()
+        self.deploy.assert_not_called()
+
+    def test_stale_control_reply(self):
+        for command in ("继续维护","停止维护"):
+            body=self.pause_for_quote()
+            saved=c.read(c.STATE)["paused"]
+            for bad in [dict(sender=33),dict(gid=56),dict(when=1),dict(when=int(time.time())+60)]:
+                self.assertTrue(self.quoted(command,body,**bad))
+            for other in ("你好",body.replace("11 轮","8 轮"),"已继续维护。"):
+                self.assertTrue(self.quoted(command,other,typed=True))
+            self.assertEqual(saved,c.read(c.STATE)["paused"])
+            self.assertTrue(self.quoted(command,self.pause_for_quote(None)))
+            self.assertIn("paused",c.read(c.STATE))
+        self.ask.assert_not_called()
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
+    def test_stop_reply(self):
+        for typed in (False,True):
+            body=self.pause_for_quote()
+            self.assertTrue(self.quoted("停止维护",body,typed=typed))
+            self.assertNotIn("paused",c.read(c.STATE))
+            self.assertEqual(self.replies[-1],"已取消暂停的任务。")
+        self.ask.assert_not_called()
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
+    def test_resume_checks_source(self):
+        body=self.pause_for_quote()
+        (c.RELEASES/"base/src/main.rs").write_text("changed")
+        self.assertTrue(self.quoted("继续维护",body))
+        self.assertIn("已变化",self.replies[-1])
+        self.assertIn("paused",c.read(c.STATE))
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
     def test_cancel_quote_scope(self):
         body="连续三轮未取得新进展，已暂停（已运行 5 轮）。可在原会话发送「继续维护」或「取消维护」。"
         state=c.read(c.STATE)

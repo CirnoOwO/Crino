@@ -124,7 +124,11 @@ def request(event, owner, bot, now, group=None, natural=False, names=("琪露诺
 
 
 def quoted_cancel(req):
-    return "reply_id" in req and req["text"].strip().rstrip("。！! ") == "取消维护"
+    return "reply_id" in req and req["text"].strip().rstrip("。！! ") in ("取消维护", "停止维护")
+
+
+def quoted_resume(req):
+    return "reply_id" in req and req["text"].strip().rstrip("。！! ") == "继续维护"
 
 
 def checked_quote(data, req, bot):
@@ -139,6 +143,10 @@ def checked_quote(data, req, bot):
     if not isinstance(parts,list) or not all(s.get("type")=="text" for s in parts):
         return None
     text = "".join(s["data"]["text"] for s in parts)
+    if quoted_resume(req):
+        if len(text) <= 700 and "，已暂停（已运行 " in text:
+            return dict(time=data["time"], status=text)
+        return None
     cancel = quoted_cancel(req)
     if cancel and len(text) <= 700 and (
             text.startswith(("已收到，Codex 正在隔离副本中准备修改。","已继续维护。","正在离线测试 ","维护进度 · "))

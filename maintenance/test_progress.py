@@ -131,6 +131,27 @@ class Progress(unittest.TestCase):
         self.assertNotIn("pending",c.read(c.STATE))
         c.deploy.assert_not_called()
 
+    def test_busy_reply_controls(self):
+        job=c.Work(55)
+        ref=dict(time=job.started,status=job.reported("已继续维护。"))
+        claimed=[]
+        def decide(value):
+            claimed.append(value)
+            return value
+        with patch.object(c,"ACTIVE_JOB",job):
+            msg=group_message("继续维护")
+            msg["message"].insert(0,dict(type="reply",data=dict(id="7")))
+            event=listener.request(msg,11,22,105,55,True)
+            event["quote"]=ref
+            self.assertIn("正在处理",daemon.busy_reply(event,decide))
+            self.assertFalse(job.cancelled)
+            event["text"]="停止维护"
+            self.assertIn("未取消",daemon.busy_reply(dict(event,quote=None),decide))
+            self.assertFalse(job.cancelled)
+            self.assertIn("取消请求",daemon.busy_reply(event,decide))
+            self.assertTrue(job.cancelled)
+        self.assertEqual(claimed,[True]*3)
+
     def test_cancel_during_test(self):
         def cancel(*args,**kwargs):
             c.busy_control("/维护 取消",55)

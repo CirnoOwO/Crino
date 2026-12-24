@@ -59,7 +59,7 @@ def busy_reply(event, decide):
     text = event["text"].strip().rstrip("。！!？? ")
     control = text in dialogue.PROGRESS + dialogue.STOP + ("/维护 状态","/维护 取消")
     if decide:
-        if not (control or dialogue.CHANGE.search(text) or text.startswith("确认部署")
+        if not (control or dialogue.quoted_resume(event) or dialogue.CHANGE.search(text) or text.startswith("确认部署")
                 or dialogue.approved(text)):
             decide(False)
             return None

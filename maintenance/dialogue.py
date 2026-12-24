@@ -7,7 +7,8 @@ import time
 import tomllib
 
 import controller as c
-from listener import ADVICE_PREFIX, PLAN_PREFIX, QUESTION_END, aliases, consent_note, deploy_code, quoted_cancel
+from listener import (ADVICE_PREFIX, PLAN_PREFIX, QUESTION_END, aliases, consent_note,
+                      deploy_code, quoted_cancel, quoted_resume)
 
 TTL = 60 * 60
 PROGRESS = ("维护状态","维护进度","维护进度怎么样","改得怎么样了","查看维护状态","维护到哪了","查看进度","查看维护进度")
@@ -126,20 +127,27 @@ def route(state, event, notify, decide):
     cancel = False
     note = consent_note(text)
     supplement = None
-    if quoted_cancel(event):
-        # Always claim an explicit cancellation, including failed OneBot lookups.
+    resume = quoted_resume(event)
+    if resume or quoted_cancel(event):
+        # Claim explicit controls even when OneBot cannot resolve the reference.
         # A chat reply must never be mistaken for a maintenance acknowledgement.
         if not decide(True):
             return
         quote = event.get("quote") or {}
         paused = state.get("paused")
         when = quote.get("time",0)
+        current_pause = (group and paused and paused["group"] == group
+                         and paused.get("since",float("inf")) <= when <= time.time()+5
+                         and quote.get("status") == c.describe(state))
+        if current_pause:
+            return c.command(state,"/维护 继续" if resume else "/维护 取消",notify,group=group)
+        if resume:
+            if not paused:
+                return "当前没有暂停的维护任务。"
+            return "未能核对当前暂停通知，未继续。请在原会话 @ 我发送「维护状态」，再引用最新暂停通知。"
         if not (paused or pending or draft):
             return "当前没有可取消的维护任务。"
         if group and when <= time.time()+5:
-            if (paused and paused["group"] == group and paused.get("since",float("inf")) <= when
-                    and quote.get("status") == c.describe(state)):
-                return c.command(state,"/维护 取消",notify,group=group)
             if local and quote.get("plan") == local["plan"] and local["expires"]-TTL-2 <= when:
                 return c.command(state,"/维护 取消",notify,group=group)
             if same and matches_candidate(quote,pending,when):

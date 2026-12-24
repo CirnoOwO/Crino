@@ -179,7 +179,227 @@ function profilePanel(){
     card.append(content);
   }
 }
+// Usage is fetched only while this tab is visible. Never persist the report in the browser.
+let period="24h", grouping="kinds", series=null, meterTimer, meterSeq=0;
+const fmtNum=n=>n.toLocaleString("zh-CN");
+const ratio=v=>v.input?(v.cached/v.input*100).toFixed(1)+"%":"—";
+const times={ "1h":"最近 1 小时","24h":"最近 24 小时","7d":"最近 7 天","30d":"最近 30 天" };
+const tasks={chat:"自然聊天",profile:"画像总结",draw:"绘图",intent:"意图判断",maintenance:"维护修改",research:"资料检索",privacy:"隐私复核"};
+const scopesLegend={all:"全部来源",system:"系统任务",private:"私聊",other:"已退出群聊"};
+const dims={kinds:"功能",models:"模型与推理档位",groups:"群聊或来源",members:"成员"};
+const shortDate=(time,mode="both")=>{
+  const d=new Date(time*1000);
+  const n=x=>String(x).padStart(2,"0");
+  const day=(d.getMonth()+1)+"/"+d.getDate(), hm=n(d.getHours())+":"+n(d.getMinutes());
+  return mode==="time"?hm:mode==="day"?day:day+" "+hm;
+};
+function stopMeter(){
+  clearTimeout(meterTimer);
+  meterSeq++;
+}
+function blankMeter(){
+  series=null;
+  $("meterBody").hidden=true;
+  for(const id of ["chartBars","chartTicks","numbers","limits","reportRows","reportHead","reportInfo","chartPoint","meterStatus","meterEmpty"]) $(id).replaceChildren();
+}
+function clearMeter(){
+  stopMeter();
+  blankMeter();
+  period="24h";
+  grouping="kinds";
+  $("meterScope").replaceChildren();
+  $("meterSearch").value="";
+}
+function startMeter(){
+  const picker=$("meterScope"), previous=picker.value;
+  picker.replaceChildren();
+  for(const key of ["all","system","private"]) picker.add(new Option(scopesLegend[key],key));
+  for(const g of directory.groups) picker.add(new Option(label(g)+" · "+g.id,g.id));
+  if([...picker.options].some(x=>x.value===previous)) picker.value=previous;
+  loadMeter();
+}
+async function loadMeter(auto=false){
+  stopMeter();
+  if(active!=="usage"||!policy||document.hidden) return;
+  const seq=meterSeq, filter=$("meterScope").value;
+  if(!auto) blankMeter();
+  $("meterReload").disabled=true;
+  for(const el of document.querySelectorAll("[data-period]")) el.setAttribute("aria-pressed",el.dataset.period===period);
+  if(!series) $("meterStatus").textContent="正在读取用量…";
+  try{
+    const response=await request("usage",{bot:directory.bot,owner:directory.owner,filter,period});
+    if(seq!==meterSeq) return;
+    series=response;
+    showMeter();
+  } catch(e){
+    if(seq!==meterSeq) return;
+    blankMeter();
+    $("meterStatus").textContent=e.message+"，请稍后刷新。";
+  } finally{
+    if(seq===meterSeq){
+      $("meterReload").disabled=false;
+      meterTimer=setTimeout(()=>loadMeter(true),30*1000);
+    }
+  }
+}
+$("meterScope").onchange=()=>loadMeter();
+$("meterReload").onclick=()=>loadMeter();
+$("meterSearch").oninput=()=>tableMeter();
+for(const el of document.querySelectorAll("[data-period]")) el.onclick=()=>{period=el.dataset.period;loadMeter();};
+for(const el of document.querySelectorAll("[data-dim]")) el.onclick=()=>{
+  grouping=el.dataset.dim;
+  $("meterSearch").value="";
+  tableMeter();
+};
+document.addEventListener("visibilitychange",()=>{
+  if(active!=="usage") return;
+  if(document.hidden) stopMeter();
+  else loadMeter(true);
+});
+function showMeter(){
+  const {report:r,now,quota:q}=series, t=r.total;
+  $("meterBody").hidden=false;
+  const info=[times[period], "更新于 "+shortDate(now,"time"),"每 30 秒刷新"];
+  if(r.last) info.push("最近调用 "+shortDate(r.last));
+  if(t.missing) info.push(fmtNum(t.missing)+" 次未返回用量");
+  if(r.invalid) info.push(fmtNum(r.invalid)+" 条记录未能读取");
+  $("meterStatus").textContent=info.join("  ·  ");
+  const cards=$("numbers");
+  cards.replaceChildren();
+  for(const [title,value] of [["缓存命中率",ratio(t)],["输入",fmtNum(t.input)],["已缓存",fmtNum(t.cached)],["未缓存",fmtNum(t.input-t.cached)],["输出",fmtNum(t.output)],["调用次数",fmtNum(t.calls)]]){
+    const c=node("div");
+    c.append(node("span","",title),node("strong","",value));
+    cards.append(c);
+  }
+  trendMeter();
+  const limits=$("limits");
+  limits.replaceChildren();
+  if(q){
+    for(const [text,remaining,max,reset,unit] of [
+      ["五小时",q.remaining,q.pool,q.until,""],
+      ["本周",Math.max(0,q.weekLimit-q.weekUsed),q.weekLimit,q.weekUntil,"%"]
+    ]){
+      const row=node("div","limit"), line=node("div"), bar=node("progress");
+      line.append(node("span","",text+"剩余"),node("b","",fmtNum(remaining)+unit+" / "+fmtNum(max)+unit));
+      bar.max=max;
+      bar.value=remaining;
+      bar.setAttribute("aria-label",text+"剩余");
+      row.append(line,bar,node("small","",reset>now?shortDate(reset)+" 刷新":"等待新周期"));
+      limits.append(row);
+    }
+    if(q.pending) limits.append(node("small","","有调用待结算"));
+  } else limits.append(node("p","","暂时无法读取额度"));
+  const chat=r.kinds.chat, lines=[];
+  if(chat) lines.push("聊天 "+fmtNum(chat.calls)+" 轮，其中 "+fmtNum(chat.delta)+" 轮使用增量上下文。");
+  lines.push("用量单位为 Token，命中率按已缓存输入占总输入的比例计算。未返回用量的调用只计次数。");
+  lines.push("额度展示所有普通成员当前的跨群余额，管理员免限额。周额度以订阅周额度为基准。");
+  lines.push("仅统计启用以来的记录。系统任务单独归类，绘图只计 CLI 返回的 Token。");
+  $("reportInfo").textContent=lines.join(" ");
+  tableMeter();
+}
+function trendMeter(){
+  const {report:r,start,now,step}=series, count=(now-start)/step;
+  const peak=Math.max(1,...Object.values(r.timeline).map(x=>x.input));
+  const bars=$("chartBars"), ticks=$("chartTicks"), detail=$("chartPoint");
+  bars.replaceChildren();
+  ticks.replaceChildren();
+  let last;
+  const unit=step>=24*3600?"day":"time";
+  for(let i=0;i<count;i++){
+    const value=r.timeline[i]||{input:0,cached:0,output:0,calls:0};
+    const a=start+i*step,b=a+step;
+    const range=shortDate(a,unit)+" – "+shortDate(b,unit);
+    const tip=[range,fmtNum(value.calls)+" 次","输入 "+fmtNum(value.input),"命中 "+ratio(value),"输出 "+fmtNum(value.output)].join(" · ");
+    const bar=node("button","meterBarPoint");
+    bar.setAttribute("aria-label",tip);
+    const ns=document.querySelector("svg.defs").namespaceURI, svg=document.createElementNS(ns,"svg");
+    svg.setAttribute("viewBox","0 0 1 100");
+    svg.setAttribute("preserveAspectRatio","none");
+    svg.setAttribute("aria-hidden","true");
+    const h=value.input/peak*100,c=value.cached/peak*100;
+    for(const [cls,y,height] of [["cold",100-h,h-c],["warm",100-c,c]]){
+      const rect=document.createElementNS(ns,"rect");
+      rect.setAttribute("class",cls);
+      rect.setAttribute("y",y);
+      rect.setAttribute("width","1");
+      rect.setAttribute("height",height);
+      svg.append(rect);
+    }
+    bar.append(svg);
+    const point=()=>{
+      bars.querySelector(".point")?.classList.remove("point");
+      bar.classList.add("point");
+      detail.textContent=tip;
+    };
+    bar.onfocus=bar.onmouseenter=bar.onclick=point;
+    bars.append(bar);
+    if(value.calls) last=point;
+  }
+  for(let i=0;i<=4;i++) ticks.append(node("span","",shortDate(start+(now-start)*i/4,unit)));
+  if(last) last();
+  else detail.textContent="该时段暂无调用记录";
+}
+function tableMeter(){
+  if(!series) return;
+  const {report,quota}=series;
+  const members=grouping==="members";
+  const search=$("meterSearch"), needle=search.value.toLowerCase().trim();
+  if(members) search.placeholder="搜索好友名或 QQ 号";
+  else if(grouping==="groups") search.placeholder="搜索群名或群号";
+  else search.placeholder="筛选明细";
+  for(const el of document.querySelectorAll("[data-dim]")) el.setAttribute("aria-pressed",el.dataset.dim===grouping);
+  const titles=[dims[grouping],"调用","输入","已缓存","未缓存","命中率","输出"];
+  if(members) titles.push("个人五小时剩余");
+  const heading=node("tr");
+  for(const t of titles) heading.append(node("th","",t));
+  $("reportHead").replaceChildren(heading);
+  const rows=$("reportRows"), empty=$("meterEmpty");
+  rows.replaceChildren();
+  const groups=new Map(directory.groups.map(x=>[x.id,label(x)]));
+  const friends=new Map(directory.friends.map(x=>[x.id,label(x)]));
+  for(const [key,val] of Object.entries(report[grouping]).sort((a,b)=>b[1].input-a[1].input)){
+    let title=key,sub="";
+    if(grouping==="kinds") title=tasks[key]||key;
+    if(grouping==="models") title=key.replace(/^default · /,"CLI 默认 · ");
+    if(grouping==="groups"){
+      title=scopesLegend[key]||groups.get(key)||"其他群";
+      if(groups.has(key)) sub="群号 "+key;
+    }
+    if(members){
+      title=friends.get(key)||(key===directory.owner?"管理员":"群成员");
+      sub="QQ "+key;
+    }
+    if(!(title+" "+sub).toLowerCase().includes(needle)) continue;
+    const row=node("tr"),who=node("th"),primary=node("span","",title);
+    who.scope="row";
+    if(grouping==="groups" && key!=="other"){
+      const button=node("button","jump",title);
+      button.onclick=()=>{
+        $("meterScope").value=key;
+        grouping=key==="system"?"kinds":"members";
+        search.value="";
+        loadMeter();
+        $("meter").scrollIntoView({block:"start"});
+      };
+      who.append(button);
+    }else who.append(primary);
+    if(sub) who.append(node("small","",sub));
+    if(val.missing) who.append(node("small","",fmtNum(val.missing)+" 次缺少计数"));
+    row.append(who);
+    const cells=[fmtNum(val.calls),fmtNum(val.input),fmtNum(val.cached),fmtNum(val.input-val.cached),ratio(val),fmtNum(val.output)];
+    if(members) cells.push(key===directory.owner?"不限":quota?.members[key]!=null?fmtNum(quota.members[key]):"—");
+    cells.forEach((v,i)=>{
+      const cell=node("td",i===4?"hit":"",v);
+      cell.dataset.label=titles[i+1];
+      row.append(cell);
+    });
+    rows.append(row);
+  }
+  empty.hidden=!!rows.childElementCount;
+  empty.textContent=needle?"没有匹配的记录":"当前范围暂无明细";
+}
 function reset() {
+  clearMeter();
   clearProfiles();
   active="skland";
   clearTimeout(expiry);
@@ -314,29 +534,37 @@ function render() {
     tab.onclick=()=>{active=key; render(); $(key).focus({preventScroll:true});};
     $("plugins").append(tab);
   }
-  const profiles=active==="portraits";
-  const tab=node("button"), glyph=node("span","icon portraits"), info=node("span");
-  glyph.append(icon("person"));
-  info.append(node("strong","","人物画像"),node("small","","按群管理"));
-  tab.id="portraits";
-  tab.append(glyph,info);
-  tab.setAttribute("aria-pressed",profiles);
-  tab.onclick=()=>{active="portraits"; render(); $("portraits").focus({preventScroll:true});};
-  $("plugins").append(tab);
+  const profiles=active==="portraits", metering=active==="usage", readOnly=profiles||metering;
+  for(const [key,name,symbol,sub] of [["portraits","人物画像","person","按群管理"],["usage","模型用量","chart","缓存与额度"]]){
+    const tab=node("button"), glyph=node("span","icon "+key), info=node("span");
+    glyph.append(icon(symbol));
+    info.append(node("strong","",name),node("small","",sub));
+    tab.id=key;
+    tab.append(glyph,info);
+    tab.setAttribute("aria-pressed",key===active);
+    tab.onclick=()=>{active=key; render(); $(key).focus({preventScroll:true});};
+    $("plugins").append(tab);
+  }
   $("portrait").hidden=!profiles;
-  $("lists").hidden=profiles;
-  $("save").hidden=profiles;
-  $("notice").parentElement.hidden=profiles;
-  if(!profiles && active!=="memory") $("example").textContent="群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
+  $("meter").hidden=!metering;
+  $("lists").hidden=$("save").hidden=$("notice").parentElement.hidden=readOnly;
+  document.querySelector(".heading h1").textContent=metering?"模型用量":"插件与记忆";
+  document.querySelector(".heading p").textContent=metering?"查看 Token 消耗、输入缓存命中率和普通成员剩余额度":"管理插件白名单、群共享记忆与人物画像";
+  if(!readOnly && active!=="memory") $("example").textContent="群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
   const memory=active==="memory";
-  $("example").parentElement.parentElement.hidden=memory||profiles;
+  $("example").parentElement.parentElement.hidden=memory||readOnly;
   $("memoryInfo").hidden=!memory;
-  if(profiles) { $("lists").replaceChildren(); profilePanel(); } else if(memory) {
+  stopMeter();
+  if(readOnly) {
+    $("lists").replaceChildren();
+    if(profiles) profilePanel();
+    else startMeter();
+  } else if(memory) {
     const help=node("section","panel guide");
     help.append(node("h2","","在群里使用"),node("p","","管理员可直接 @琪露诺 开启群共享记忆 或 关闭群共享记忆。刷新名单即可查看最新状态。"),
       node("strong","","成员贡献约定"),node("p","","@琪露诺 我们群约定每周五晚上八点读书。"),
       node("strong","","查看与删除"),node("p","","@琪露诺 查看群记忆"),node("p","","@琪露诺 删除群记忆 1（仅管理员）"),
-      node("strong","","个人记忆"),node("p","","每个群里的每位成员都有自己的记忆。群内回复所有人可见，请勿发送隐私信息。"));
+      node("strong","","人物画像"),node("p","","发送「查看画像」查看自己在本群的资料。群内回复所有人可见，请勿发送隐私信息。"));
     $("lists").replaceChildren(panel("groups"),help);
   } else $("lists").replaceChildren(...Object.keys(scopes).map(panel));
   $("sync").textContent="通讯录更新于 "+new Date(directory.timestamp*1000).toLocaleTimeString("zh-CN",{hour12:false});

@@ -23,6 +23,8 @@ async def run():
     lookups = []
     history_calls = []
     history = []
+    if "--cache-bench" in sys.argv:
+        sys.argv.append("--room-history")
     if "--room-history" in sys.argv or "--profiles" in sys.argv or "--profile-model" in sys.argv:
         assert "--dialogue" in sys.argv and "--plugins" not in sys.argv
         os.environ["CIRNO_QQ_MEMORY"] = "1"
@@ -117,7 +119,9 @@ access_token="dummy"
             async def decide(reader, writer):
                 key = (await reader.readline()).decode().strip()
                 decisions.append(key)
-                if "--drawing" in sys.argv and key.endswith((" 41", " 42")):
+                if "--cache-bench" in sys.argv or "--memory" in sys.argv:
+                    writer.write(b"C")
+                elif "--drawing" in sys.argv and key.endswith((" 41", " 42")):
                     writer.write(b"0" if "--art-ordinary" in sys.argv else b"D")
                 else:
                     writer.write(b"1" if key.endswith((" 70", " 71", " 75", " 76", " 77", " 83", " 103", " 104")) else b"0")
@@ -166,6 +170,76 @@ access_token="dummy"
                 print("OneBot sockets",len(peers),flush=True)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--cache-bench" in sys.argv:
+                    room=json.loads(Path("mentions.json").read_text())["group"]-1
+                    async def speak(mid,text,member=None):
+                        await send(mid,text,member or OWNER,"group","normal",mention=None if member else BOT,gid=room)
+                        if not member:
+                            return await group_reply(165,room)
+                    files=Path("state/qq-memory")/str(BOT)/f"group-{room}"
+                    files.mkdir(parents=True,exist_ok=True)
+                    profile=dict(active=True,recent=[],facts=[],edits={"偏好":"薄荷糖"},cleared=0)
+                    (files/f"profile-{OWNER}.json").write_text(json.dumps(profile))
+                    assert "移除" in await speak(800,"记住 我偏好蜂蜜糖")
+                    assert not list(files.glob("member-*.json"))
+                    for i in range(19):
+                        await speak(810+i,f"第{i+1}个观测点的同学刚刚到了湖边，大家都在整理借来的三脚架和镜头。风有点大，注意看管器材，不要挡住步道哦。",OWNER+2+i%4)
+                    await speak(831,"今晚活动的集合地点是白桦桥，活动编号 517。",OWNER+1)
+                    questions=[
+                        ("活动的集合地点在哪里？只回答地名。","白桦桥"),
+                        ("刚才大家说的活动编号是多少？只回答数字。","517"),
+                        ("活动的最新编号改成了多少？只回答数字。","623"),
+                        ("按我的个人偏好，应该带什么糖？仅回答糖的名字。","薄荷"),
+                        ("按当前群聊，最后通知的集合地点在哪里？只回答地名。","银杏亭")]
+                    for i,(q,expected) in enumerate(questions):
+                        if i==2:await speak(845,"临时通知，活动编号改为 623。",OWNER+1)
+                        if i==4:await speak(846,"最后通知，集合地点改到银杏亭。",OWNER+1)
+                        start=time.monotonic()
+                        answer=await speak(850+i,q)
+                        assert expected in answer, f"unexpected answer at step {i}"
+                        print("PASS chat",i,round(time.monotonic()-start,1),flush=True)
+                    assert len(history_calls)==len(questions)
+                    stats=[]
+                    for f in (Path.home()/".codex"/"sessions").rglob("*.jsonl"):
+                        last=0
+                        for line in f.open("rb"):
+                            if b'"token_count"' not in line: continue
+                            item=json.loads(line)
+                            info=item.get("payload",{}).get("info") or {}
+                            total=(info.get("total_token_usage") or {}).get("total_tokens",0)
+                            if total<=last:continue
+                            last=total
+                            u=info["last_token_usage"]
+                            stats.append((u["input_tokens"],u["cached_input_tokens"],u["output_tokens"]))
+                    print("PASS bench",len(stats),list(map(sum,zip(*stats))),flush=True)
+                    for i,usage in enumerate(stats):
+                        print("PASS usage",i,*usage,flush=True)
+                    assert len(stats)>=len(questions)
+                    if "--cache-check" in sys.argv:
+                        Path("presence").mkdir()
+                        ids=dict(bot=str(BOT),owner=str(OWNER),groups=[str(room)],timestamp=int(time.time()))
+                        Path("presence/ids.json").write_text(json.dumps(ids))
+                        async def report(**patch):
+                            data=dict(op="usage",bot=str(BOT),owner=str(OWNER),filter=str(room),period="1h")|patch
+                            r,w=await asyncio.open_unix_connection("state/profile-ipc/admin.sock")
+                            w.write(json.dumps(data).encode()+b"\n")
+                            await w.drain()
+                            response=json.loads(await asyncio.wait_for(r.read(),5))
+                            w.close()
+                            return response
+                        result=await report()
+                        total=result["report"]["kinds"]["chat"]
+                        print("PASS counters",total,flush=True)
+                        assert total["calls"]==len(questions) and total["missing"]==0
+                        assert total["delta"]==len(questions)-1
+                        assert [total[k] for k in ("input","cached","output")]==list(map(sum,zip(*stats)))
+                        assert result["report"]["members"][str(OWNER)]["calls"]>=len(questions)
+                        assert str(OWNER) not in result["quota"]["members"]
+                        assert "error" in await report(owner=str(OWNER+1))
+                        assert "error" in await report(filter=str(room-1))
+                        assert (await report(filter="private"))["report"]["total"]["calls"]==0
+                        print("PASS authenticated usage and full/delta split",flush=True)
+                    return
                 if "--profile-model" in sys.argv:
                     setup=json.loads(Path("mentions.json").read_text())["group"]
                     room=setup-1
@@ -204,6 +278,12 @@ access_token="dummy"
                     assert "error" in await rpc(group="private")
                     assert "error" in await rpc(owner=str(member))
                     assert not history_calls and replies.empty()
+                    if "--cache-check" in sys.argv:
+                        stats=await rpc("usage",filter=str(room),period="24h")
+                        profile=stats["report"]["kinds"]["profile"]
+                        assert profile["calls"]==1 and profile["input"]>0 and not profile["missing"]
+                        assert str(member) in stats["report"]["members"]
+                        print("PASS profile usage",flush=True)
                     print("PASS first model summary, group and account isolation",flush=True)
                     ref=dict(id=str(member),rev=one["rev"])
                     assert (await rpc("save",**ref,locked={"称呼":"雪团"}))["ok"]
@@ -363,14 +443,25 @@ access_token="dummy"
                 if "--memory" in sys.argv:
                     import secrets
                     value="".join(secrets.choice("橙青茶雪山蓝云森冬柚风梦花枣星夜") for _ in range(6))
-                    def thread():
-                        chats=json.loads(Path("state.json").read_text())["chats"]
-                        return chats[f"owner:private:{OWNER}"]["active_uuid"]
-                    await send(201,"我最喜欢的饮品是"+value+"茶。仅回复收到。")
-                    assert "个人记忆 #1" in await receive(155)
-                    await send(202,"查看记忆")
+                    root=Path("state/qq-memory")/str(BOT)/"private"
+                    root.mkdir(parents=True,exist_ok=True)
+                    old=root/f"member-{OWNER}.json"
+                    data=json.dumps(dict(next=1,generation=2,notes=[[1,"我的偏好是柠檬汽水"]]))
+                    old.write_text(data)
+                    for mid,text in enumerate(("查看记忆","记住 我偏好荔枝糖","删除记忆 1"),200):
+                        await send(mid,text)
+                        assert "移除" in await receive()
+                    assert old.read_text()==data and not list(root.glob("profile-*.json"))
+                    assert not list(Path("state").rglob("calls-*.jsonl"))
+                    print("PASS retired note commands handled locally",flush=True)
+                    await send(203,"我最喜欢的饮品是"+value+"茶。仅回复收到。")
+                    answer=await receive(155)
+                    assert answer and "已记入" not in answer
+                    await send(204,"更正画像 偏好 "+value+"茶")
+                    assert "已更正" in await receive()
+                    await send(205,"查看画像")
                     assert value in await receive()
-                    ids={thread()}
+                    ids=set()
                     for i in range(2):
                         if i:
                             proc.terminate()
@@ -382,21 +473,25 @@ access_token="dummy"
                                 await asyncio.sleep(.1)
                             assert peers
                             await asyncio.sleep(.6)
-                        await send(203+i*2,"/9 new")
+                        await send(210+i*2,"/9 new")
                         assert "新会话" in await receive(10)
-                        await send(204+i*2,"我最喜欢的饮品叫什么？仅回复名称，不知道就说不知道，不要联网。")
-                        assert value in await receive(155)
-                        assert thread() and thread() not in ids
-                        ids.add(thread())
-                        print("PASS fresh memory session",len(ids),"after restart",bool(i),flush=True)
-                    await send(207,"删除记忆 1")
-                    assert "已删除" in await receive()
-                    await send(208,"查看记忆")
-                    assert "空" in await receive()
-                    await send(209,"我最喜欢的饮品叫什么？仅回复名称，不知道就说不知道，不要联网。")
-                    answer=await receive(155)
-                    assert answer and value not in answer and "失败" not in answer
-                    print("PASS memory deletion",flush=True)
+                        await send(211+i*2,"根据我的画像，我喜欢喝什么？只回复名称，不知道就说不知道，不要联网。")
+                        result=await receive(155)
+                        assert value in result and "柠檬汽水" not in result
+                        chats=json.loads(Path("state.json").read_text())["chats"]
+                        ids.update(v["active_uuid"] for v in chats.values() if v.get("active_uuid"))
+                        print("PASS fresh profile session after restart",bool(i),flush=True)
+                    assert len(ids)>=2
+                    await send(215,"删除画像")
+                    assert "已清空" in await receive()
+                    await send(216,"根据我的画像，我喜欢喝什么？不知道请回答不知道，不要联网。")
+                    result=await receive(155)
+                    assert result and value not in result and "柠檬汽水" not in result and "失败" not in result
+                    assert old.read_text()==data
+                    for f in (Path.home()/".codex"/"sessions").rglob("*.jsonl"):
+                        text=f.read_text()
+                        assert "柠檬汽水" not in text and "荔枝糖" not in text
+                    print("PASS profile deletion, legacy file unchanged and absent from model requests",flush=True)
                     return
                 await send(1,"/9",OWNER+1)
                 await send(2,"/9",uid=OWNER+1 if mentions else OWNER,kind="group",subtype="normal")

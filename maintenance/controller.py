@@ -347,6 +347,55 @@ def schema():
                edits=dict(type="array",items=obj(file=string,before=string,after=string)))
 
 
+def read_cli_events(data):
+    """Retain only the structured answer and numeric usage from an ephemeral CLI."""
+    result=stats=None
+    for line in data.splitlines():
+        try:
+            event=json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event,dict):
+            continue
+        if event.get("type")=="item.completed":
+            item=event.get("item") or {}
+            if isinstance(item,dict) and item.get("type")=="agent_message" and isinstance(item.get("text"),str):
+                result=item["text"]
+        elif event.get("type")=="turn.completed":
+            counts=event.get("usage")
+            stats=None
+            if not isinstance(counts,dict):
+                continue
+            row=dict(input=counts.get("input_tokens"),cached=counts.get("cached_input_tokens"),
+                     output=counts.get("output_tokens"))
+            if (all(type(v) is int and 0<=v<2**63 for v in row.values())
+                    and row["input"] and row["cached"]<=row["input"]):
+                stats=row
+    return result,stats
+
+
+def log_usage(kind,model,effort,stats):
+    # The directory is read-only in Cirno. Never log prompts, output or task ids.
+    try:
+        bot=int(read(ROOT/"route/presence/ids.json")["bot"])
+        if bot<=0:
+            return
+        root=ROOT/"route/llm-usage"
+        root.mkdir(mode=0o700,exist_ok=True)
+        at=int(time.time())
+        day=at//(24*3600)
+        path=root/f"calls-{day}.jsonl"
+        if not path.exists():
+            for entry in root.glob("calls-*.jsonl"):
+                if re.fullmatch(r"calls-[0-9]+\.jsonl",entry.name) and int(entry.stem[6:])<day-30:
+                    entry.unlink(missing_ok=True)
+        record=dict(at=at,bot=bot,gid=None,uid=None,kind=kind,model=model,effort=effort,value=stats,delta=False)
+        with path.open("a",encoding="utf-8") as stream:
+            stream.write(json.dumps(record,separators=(",",":"))+"\n")
+    except (OSError,KeyError,TypeError,ValueError):
+        pass
+
+
 def ask(prompt, *, output=None, timeout=360, web=False, privacy_review=False):
     if privacy_review:
         require(output and not web, "隐私复核需要结构化输出且禁止联网搜索")
@@ -362,11 +411,21 @@ def ask(prompt, *, output=None, timeout=360, web=False, privacy_review=False):
         "-v", f"{APP}/private/codex/auth.json:/home/node/.codex/auth.json:ro",
         "-v", f"{path}:/schema:ro", "local/cirno-cli:0.180.0", "exec",
         "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--no-read-memories",
-        *model_args,
+        *model_args, "--json",
         "--no-subagents", "-s", "read-only", "--disable", "shell_tool", "--disable", "unified_exec",
         "--disable", "apps", "--disable", "image_generation", "--web-search", "live" if web else "disabled", "--output-schema", "/schema", "-",
         stdin=prompt, timeout=timeout)
-    return json.loads(data)
+    answer,stats=read_cli_events(data)
+    kind="privacy" if privacy_review else "research" if web else "intent" if output else "maintenance"
+    model=model_args[1] if model_args[0]=="--model" else "default"
+    log_usage(kind,model,model_args[-1],stats)
+    if answer is None:
+        # Accept a single legacy structured response, never a partial JSON event.
+        raw=json.loads(data)
+        if not isinstance(raw,dict) or "type" in raw:
+            raise Failure("模型未返回完整结果")
+        return raw
+    return json.loads(answer)
 
 
 def emoji_context(task):

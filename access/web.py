@@ -158,6 +158,15 @@ def profiles(data,body):
     packet=json.dumps(body,ensure_ascii=False).encode()+b"\n"
     if set(body)!=needed or len(packet)>3072:
         raise Problem(400,"画像请求格式不正确")
+    response=exchange(packet)
+    if op=="list":
+        return dict(rows=response["rows"])
+    if response.get("ok") is not True:
+        raise Problem(503,"暂时无法核对画像操作结果，请刷新")
+    return dict(ok=True)
+
+
+def exchange(packet):
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
         conn.settimeout(10)
         conn.connect("/profiles/admin.sock")
@@ -166,11 +175,23 @@ def profiles(data,body):
             response=json.loads(stream.read(8*1024*1024))
     if "error" in response:
         raise Problem(409,str(response["error"]))
-    if op=="list":
-        return dict(rows=response["rows"])
-    if response.get("ok") is not True:
-        raise Problem(503,"暂时无法核对画像操作结果，请刷新")
-    return dict(ok=True)
+    return response
+
+
+def usage(data,body):
+    if set(body)!={"bot","owner","filter","period"} or body["period"] not in ("1h","24h","7d","30d"):
+        raise Problem(400,"用量查询格式不正确")
+    if body["bot"]!=data["bot"] or body["owner"]!=data["owner"]:
+        raise Problem(409,"机器人身份已变化，请刷新")
+    scope=body["filter"]
+    if not isinstance(scope,str) or (scope not in ("all","private","system")
+                                      and scope not in {g["id"] for g in data["groups"]}):
+        raise Problem(403,"无法查看此范围的用量")
+    packet=json.dumps(dict(body,op="usage")).encode()+b"\n"
+    result=exchange(packet)
+    if not isinstance(result.get("report"),dict):
+        raise Problem(503,"用量统计暂时不可用")
+    return {k:result[k] for k in ("report","quota","start","step","now")}
 
 
 def login(ip,body,config):
@@ -275,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=="GET" and self.path in ASSETS:
             file,mime=ASSETS[self.path]
             return self.reply(200,(ROOT/file).read_bytes(),mime)
-        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles"):
+        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/usage"):
             raise Problem(404,"页面不存在")
         if (self.headers.get("Origin")!="https://"+self.server.authority or
             self.headers.get("X-Cirno")!="1" or self.headers.get_content_type()!="application/json"):
@@ -314,6 +335,8 @@ class Handler(BaseHTTPRequestHandler):
             rules=apply(data,body) if self.path=="/api/save" else current(data)
         if self.path=="/api/profiles":
             result=profiles(data,body)
+        elif self.path=="/api/usage":
+            result=usage(data,body)
         else:
             result=dict(directory=data,policy=rules,remember=remember,
                         remaining=None if remember else max(1,int(until-time.monotonic())))

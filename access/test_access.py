@@ -145,6 +145,27 @@ class Access(unittest.TestCase):
                 web.profiles(self.data,body)
             self.assertEqual(stale.exception.status,409)
 
+    def test_usage_scope(self):
+        body=dict(filter="4",period="1h",bot="1",owner="2")
+        with patch.object(web,"exchange") as exchange:
+            for fields in (dict(owner="3"),dict(bot="2"),dict(filter="5"),dict(period="all"),
+                           dict(path="test"),dict(op="delete"),dict(filter=[])):
+                with self.assertRaises(web.Problem):
+                    web.usage(self.data,body|fields)
+            exchange.assert_not_called()
+
+    def test_usage_read(self):
+        import json
+        result=dict(report={},quota=None,start=1,step=2,now=3)
+        with patch.object(web,"exchange",return_value=dict(result,rows=["hidden"])) as exchange:
+            for scope,period in zip(("all","4","private","system"),("1h","24h","7d","30d")):
+                body=dict(filter=scope,period=period,bot="1",owner="2")
+                self.assertEqual(web.usage(self.data,body),result)
+                self.assertEqual(json.loads(exchange.call_args.args[0]),dict(body,op="usage"))
+            exchange.return_value={"ok":True}
+            with self.assertRaises(web.Problem):
+                web.usage(self.data,body)
+
     def test_remember(self):
         config=dict(hash=secrets.token_hex(32))
         key=secrets.token_urlsafe(32)

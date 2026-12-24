@@ -35,6 +35,36 @@ class Dialogue(unittest.TestCase):
         self.generate=self.mock(c,"generate",({"src/main.rs":"new"},"diff-text","完成"))
         self.deploy=self.mock(c,"deploy",None)
 
+    def test_event_fields(self):
+        last=dict(type="item.completed",item=dict(type="agent_message",text="ok"))
+        def events(v):
+            return "\n".join(["broken","[]",json.dumps({"type":"item.completed","item":1}),json.dumps(last),
+                              json.dumps(dict(type="turn.completed",usage=v))])
+        stats=dict(input_tokens=21,cached_input_tokens=7,output_tokens=2)
+        self.assertEqual(c.read_cli_events(events(stats)),("ok",dict(input=21,cached=7,output=2)))
+        for bad in (dict(stats,cached_input_tokens=22),dict(stats,input_tokens=True),{},
+                    dict(stats,output_tokens=-1),None,"invalid"):
+            self.assertEqual(c.read_cli_events(events(bad)),("ok",None))
+
+    def test_usage_labels(self):
+        folder=c.ROOT/"route"
+        (folder/"presence").mkdir(parents=True,exist_ok=True)
+        c.save(folder/"presence/ids.json",dict(bot="9"))
+        answer=json.dumps(dict(type="item.completed",item=dict(type="agent_message",text='{"data":"sample"}')))
+        final=json.dumps(dict(type="turn.completed",usage=dict(input_tokens=9,cached_input_tokens=3,output_tokens=1)))
+        schema=dict(type="object")
+        with patch.object(c,"container",return_value=answer+"\n"+final) as call:
+            for kw in ({},dict(output=schema),dict(web=True,output=schema),dict(privacy_review=True,output=schema)):
+                self.assertEqual(c.ask("private example",**kw),dict(data="sample"))
+                self.assertIn("--json",call.call_args.args)
+        text="".join(p.read_text() for p in sorted((folder/"llm-usage").glob("*.jsonl")))
+        self.assertNotIn("sample",text)
+        self.assertNotIn("private example",text)
+        rows=[json.loads(s) for s in text.splitlines()]
+        self.assertEqual([r["kind"] for r in rows],["maintenance","intent","research","privacy"])
+        self.assertEqual([r["effort"] for r in rows],["high","low","low","medium"])
+        self.assertTrue(all(r["value"]["cached"]==3 and r["bot"]==9 and r["uid"] is None for r in rows))
+
     def mock(self,obj,name,result):
         ctx=patch.object(obj,name,return_value=result)
         self.addCleanup(ctx.stop)

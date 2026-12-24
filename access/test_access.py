@@ -25,6 +25,24 @@ class Access(unittest.TestCase):
             [dict(group_id=4,group_name="Group")],2)
         self.body=web.current(self.data)
 
+    def test_maintenance(self):
+        import json
+        with patch.object(web,"FEED",web.POLICY.parent/"feed.json"):
+            with self.assertRaises(web.Problem):
+                web.maintenance({"command":"deploy"})
+            with self.assertRaises(web.Problem):
+                web.maintenance({})
+            rows=[dict(kind="read",text="src/main.rs",at=3,raw="drop")]*181
+            rows.append(dict(kind="reasoning",text="drop",at=4))
+            web.FEED.write_text(json.dumps(dict(phase="model",rounds=2,lines=7,retry=0,
+                                                events=rows,prompt="drop")))
+            result=web.maintenance({})
+            self.assertTrue(result["connected"])
+            self.assertNotIn("drop",json.dumps(result))
+            self.assertEqual(len(result["events"]),179)
+            web.os.utime(web.FEED,(1,1))
+            self.assertFalse(web.maintenance({})["connected"])
+
     def test_directory(self):
         self.assertEqual(self.data["friends"][1],dict(id="3",name="AB",remark="hello"))
         for value in (-1,0,2**63,"abc"):

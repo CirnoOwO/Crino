@@ -8,6 +8,7 @@ import socket
 import struct
 import threading
 import dialogue
+import feed
 import time
 
 from controller import (JOURNAL, ROOT, STATE, Failure,
@@ -166,6 +167,7 @@ def main():
         ticket = state.get("publication")
         if ticket and not ticket["done"] and not state.get("pending") and ticket["message"] == "GitHub 等待同步":
             publish_active()
+        feed.start(ROOT.parent, read(STATE))
         decisions = dialogue.start()
         running = [pool.submit(lambda: None)]
         while True:

@@ -260,3 +260,55 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
   #meter td:last-child:nth-child(8){grid-column:span 2}
   .tableScroll{max-height:none}
 }
+
+/* Keep task output independent from the plugin and contact panels. */
+.areas,.runInfo,.runInfo>div,.streamBottom,#linkState{display:flex;align-items:center;gap:12px}
+.areas{margin-right:auto;margin-left:26px;height:100%;gap:16px}
+.areas button{background:none;border:none;border-radius:0;border-bottom:3px solid transparent;height:100%;color:var(--muted);padding:3px 8px 0}
+.areas button[aria-pressed=true],.areas button[aria-pressed=true]:hover{border-color:var(--blue);color:var(--blue)}
+#linkState{color:rgb(147,87,26);font-size:13px;gap:8px}
+#linkState:before{content:"";height:8px;width:8px;border-radius:50%;background:currentColor}
+#linkState.live{color:#0d805e}
+.stream{padding:0;margin-bottom:26px;overflow:hidden}
+.runInfo,.streamBottom{justify-content:space-between;padding:18px 24px}
+.runInfo small{display:block;color:var(--muted);font-size:13px}
+.runInfo strong{font-size:17px}
+.terminalIcon{display:grid;place-items:center;background:#e8f0ff;color:var(--blue);border-radius:12px;width:44px;height:44px}
+.terminalIcon svg{width:24px;height:24px}
+#follow{height:34px;font-size:13px;padding:0 10px}
+#follow[aria-pressed=true]{background:#f1f6ff;border-color:#bfd4fc;color:var(--blue)}
+#timeline{height:clamp(320px,calc(100dvh - 405px),820px);overflow:auto;border-block:1px solid var(--line);padding:16px 24px;scrollbar-gutter:stable}
+#timeline:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+.feedRow{display:grid;grid-template-columns:68px 58px 1fr;align-items:baseline;gap:12px;padding:8px 0}
+.feedRow time,.feedRow .content{font:13px/1.65 Consolas,monospace}
+.feedRow time,.feedRow.usage{color:var(--muted)}
+.feedRow .content{overflow-wrap:anywhere;min-width:0;white-space:pre-wrap}
+.feedRow .kind{text-align:center;border-radius:6px;background:#eff3f8;color:rgb(82,100,126);font-size:12px;line-height:23px;font-weight:600}
+.feedRow.answer .kind,.feedRow.status .kind{background:#eaf2ff;color:#225ac8}
+.feedRow.answer .content,.feedRow.status .content{font-family:inherit;font-size:14px;line-height:1.8}
+.feedRow.status .content{font-weight:600}
+.feedRow.answer .content{padding:11px 15px;background:#f5f8fe;border-radius:0 12px 12px 12px}
+.feedRow.test .kind,.feedRow.edit .kind{color:rgb(16,117,83);background:#e4f7ef}
+.feedRow.error .kind{color:#ac343d;background:#fff0f1}
+.feedRow.cli .kind{background:rgb(36,53,87);color:white}
+.streamBottom{color:var(--muted);font-size:12px;padding-block:12px;flex-wrap:wrap}
+@media(max-width:850px){
+  header .wrap{flex-wrap:wrap;height:auto;gap:0;padding-top:10px}
+  .areas{order:3;width:100%;height:48px;margin:5px 0 0}
+  .areas button{flex:1}
+}
+@media(max-width:600px){
+  #maintenance .heading{gap:8px}
+  .runInfo,.streamBottom{padding:12px;gap:6px}
+  .runInfo{flex-wrap:wrap}
+  .runInfo small{font-size:11px}
+  .runInfo strong{font-size:15px}
+  .terminalIcon{display:none}
+  .areas{gap:2px}
+  .areas button{font-size:13px}
+  #timeline{padding:8px 12px;height:clamp(300px,calc(100dvh - 425px),600px)}
+  .feedRow{grid-template-columns:55px 1fr;gap:6px 10px;padding:9px 0}
+  .feedRow time{grid-column:2;grid-row:1;font-size:12px}
+  .feedRow .kind{grid-column:1;grid-row:1}
+  .feedRow .content{grid-column:1/-1}
+}

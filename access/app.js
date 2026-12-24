@@ -220,7 +220,7 @@ function startMeter(){
 }
 async function loadMeter(auto=false){
   stopMeter();
-  if(active!=="usage"||!policy||document.hidden) return;
+  if(!$("maintenance").hidden||active!=="usage"||!policy||document.hidden) return;
   const seq=meterSeq, filter=$("meterScope").value;
   if(!auto) blankMeter();
   $("meterReload").disabled=true;
@@ -252,6 +252,7 @@ for(const el of document.querySelectorAll("[data-dim]")) el.onclick=()=>{
   tableMeter();
 };
 document.addEventListener("visibilitychange",()=>{
+  if(!$("maintenance").hidden) return pollStream();
   if(active!=="usage") return;
   if(document.hidden) stopMeter();
   else loadMeter(true);
@@ -398,6 +399,96 @@ function tableMeter(){
   empty.hidden=!!rows.childElementCount;
   empty.textContent=needle?"没有匹配的记录":"当前范围暂无明细";
 }
+const phases={idle:"等待新任务",start:"核对需求和资料",model:"生成候选修改",privacy:"隐私预检",
+  repair:"正在自动修正",retry:"正在调整方案",check:"复核候选",plugins:"插件测试",rust:"Rust 测试与构建",
+  smoke:"模拟 QQ 测试",ready:"等待 QQ 确认部署",deploy:"部署和健康检查",online:"已上线",
+  failed:"任务未完成",cancel:"已取消"};
+const eventLabels={cli:"CLI",status:"进度",read:"读取",edit:"修改",answer:"Codex",test:"验证",usage:"用量",error:"异常"};
+let streamSeq=0, streamTimer, lastEvents=[], following=true;
+function linkState(text,ok=false){
+  $("linkState").textContent=text;
+  $("linkState").classList.toggle("live",ok);
+}
+function setFollow(value){
+  following=value;
+  $("follow").setAttribute("aria-pressed",value);
+  if(value) $("timeline").scrollTop=$("timeline").scrollHeight;
+}
+$("follow").onclick=()=>setFollow(!following);
+$("timeline").onscroll=()=>{
+  const box=$("timeline");
+  if(following && box.scrollHeight-box.clientHeight-box.scrollTop>16) setFollow(false);
+};
+function displayStream(data){
+  const box=$("timeline"), events=data.events;
+  linkState(data.connected?"实时更新":"维护服务失联 · 上次记录",data.connected);
+  $("stageName").textContent=phases[data.phase]||"未知阶段";
+  $("stageStats").textContent=data.rounds?
+    "第 "+data.rounds+" 轮  ·  已读 "+data.lines.toLocaleString()+" 行  ·  调整 "+data.retry+" 次":"最近一次维护";
+  const last=events.at(-1);
+  $("eventTime").textContent=last?"最后活动 "+shortDate(last.at):"";
+  if(!last){
+    box.replaceChildren(node("p","empty","暂无输出，任务开始后会在这里显示。"));
+  }else{
+    let n=0;
+    while(n<events.length && n<lastEvents.length && JSON.stringify(events[n])===JSON.stringify(lastEvents[n])) n++;
+    if(n!==lastEvents.length || !n){
+      box.replaceChildren();
+      n=0;
+    }
+    for(const row of events.slice(n)){
+      const entry=node("div","feedRow "+row.kind);
+      const time=new Date(row.at*1000).toLocaleTimeString("zh-CN",{hour12:false});
+      entry.append(node("time","",time),node("span","kind",eventLabels[row.kind]),node("div","content",row.text));
+      box.append(entry);
+    }
+    if(following && n<events.length) box.scrollTop=box.scrollHeight;
+  }
+  lastEvents=events;
+}
+function stopStream(){
+  streamSeq++;
+  clearTimeout(streamTimer);
+}
+async function pollStream(){
+  stopStream();
+  if(document.hidden || $("maintenance").hidden || !policy) return;
+  const seq=streamSeq;
+  try{
+    const data=await request("maintenance");
+    if(seq===streamSeq) displayStream(data);
+  }catch(err){
+    if(seq===streamSeq) linkState("连接中断，正在重试");
+  }
+  if(seq===streamSeq) streamTimer=setTimeout(pollStream,2000);
+}
+function openArea(maint){
+  if(policy && (maint || location.hash==="#maintenance"))
+    history.replaceState(null,"",maint?"#maintenance":location.pathname);
+  $("maintenance").hidden=!maint;
+  $("pluginArea").hidden=$("sync").hidden=maint;
+  $("maintTab").setAttribute("aria-pressed",maint);
+  $("pluginsTab").setAttribute("aria-pressed",!maint);
+  if(maint){
+    stopMeter();
+    pollStream();
+  }else{
+    stopStream();
+    if(policy && active==="usage") loadMeter(true);
+  }
+}
+$("maintTab").onclick=()=>openArea(true);
+$("pluginsTab").onclick=()=>openArea(false);
+function clearStream(){
+  stopStream();
+  lastEvents=[];
+  $("timeline").replaceChildren();
+  $("stageName").textContent="等待维护状态";
+  $("stageStats").textContent=$("eventTime").textContent="";
+  linkState("正在连接");
+  setFollow(true);
+  openArea(false);
+}
 function reset() {
   clearMeter();
   clearProfiles();
@@ -406,6 +497,7 @@ function reset() {
   $("confirm").close();
   for(const id of ["dialogText","lists","plugins","sync","notice","error","loginError"]) $(id).replaceChildren();
   directory=policy=draft=null;
+  clearStream();
   $("console").hidden=$("toast").hidden=true;
   $("login").hidden=false;
   $("signin").reset();
@@ -429,6 +521,7 @@ async function run(fn) {
   try { await fn(); }
   catch(err) {
     if(!policy) reset();
+    if(policy && !$("maintenance").hidden) openArea(false);
     const msg=$(policy?"error":"loginError");
     msg.hidden=false;
     msg.textContent=err.message;
@@ -581,6 +674,7 @@ function load(data) {
   clearTimeout(expiry);
   if(!data.remember) expiry=setTimeout(reset,Math.max(1,data.remaining || 3600)*1000);
   render();
+  if(location.hash==="#maintenance") openArea(true);
 }
 function ask(title,details,action,fn) {
   $("dialogTitle").textContent=title;

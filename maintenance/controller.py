@@ -1,5 +1,6 @@
 """Trusted maintenance controller. Run as the deployment user, outside candidate code."""
 import difflib
+import feed
 import hashlib
 import json
 import os
@@ -87,6 +88,7 @@ class Work:
         if self is not ACTIVE_JOB:
             return
         try:
+            feed.emit("stage", phase, self.data["rounds"], len(self.seen), self.replans)
             save(ROOT/"progress.json", dict(phase=phase, rounds=self.data["rounds"],
                                             lines=len(self.seen), retry=self.replans,
                                             updated=int(time.time())))
@@ -159,6 +161,7 @@ class Work:
                 continue
             if hidden:
                 print("Protected source lines",p,hidden[:20],"total",len(hidden),flush=True)
+            feed.emit("files", "read", [p], f"  L{first+1}–{end}")
             span = [p,first,end]
             if span in recent:
                 recent.remove(span)
@@ -233,18 +236,26 @@ def atomic(path, data):
 
 def save(path, obj):
     atomic(path, json.dumps(obj, ensure_ascii=False))
+    if path == STATE:
+        feed.emit("state", obj)
 
 
 def read(path):
     return json.loads(path.read_text())
 
 
-def run(*args, timeout=90, stdin="", log=None):
+def run(*args, timeout=90, stdin="", log=None, follow=None):
     # Never interpret user or model output as a process argument or shell script.
     if args and args[0] == "compose":
         args = ("compose", "-f", COMPOSE, *args[1:])
-    result = subprocess.run([*DOCKER, *map(str, args)], cwd=APP, input=stdin, text=True,
-                            errors="replace", capture_output=True, timeout=timeout)
+    argv = [*DOCKER, *map(str, args)]
+    options = dict(cwd=APP, input=stdin, text=True, errors="replace", timeout=timeout)
+    if follow and feed.sink is not None:
+        result = feed.capture(argv, follow, **options)
+    else:
+        result = subprocess.run(argv, capture_output=True, **options)
+    if log and ACTIVE_JOB:
+        feed.emit("test", log, result)
     if log:
         atomic(ROOT / (log + ".log"), (result.stdout + result.stderr)[-16000:])
     if result.returncode:
@@ -406,6 +417,8 @@ def ask(prompt, *, output=None, timeout=360, web=False, privacy_review=False):
         model_args = ["--model","gpt-6.3-astra","--effort","high"]
     path = ROOT / "schema.json"
     save(path, output or schema())
+    kind="privacy" if privacy_review else "research" if web else "intent" if output else "maintenance"
+    follow = kind if ACTIVE_JOB and kind != "intent" else None
     data = container("model", "-i", *SAFE, "--memory", "1200m",
         "--tmpfs", "/home/node/.codex:rw,nosuid,nodev,size=96m,uid=1000,gid=1000,mode=700",
         "-v", f"{APP}/private/codex/auth.json:/home/node/.codex/auth.json:ro",
@@ -414,9 +427,8 @@ def ask(prompt, *, output=None, timeout=360, web=False, privacy_review=False):
         *model_args, "--json",
         "--no-subagents", "-s", "read-only", "--disable", "shell_tool", "--disable", "unified_exec",
         "--disable", "apps", "--disable", "image_generation", "--web-search", "live" if web else "disabled", "--output-schema", "/schema", "-",
-        stdin=prompt, timeout=timeout)
+        stdin=prompt, timeout=timeout, follow=follow)
     answer,stats=read_cli_events(data)
-    kind="privacy" if privacy_review else "research" if web else "intent" if output else "maintenance"
     model=model_args[1] if model_args[0]=="--model" else "default"
     log_usage(kind,model,model_args[-1],stats)
     if answer is None:
@@ -816,6 +828,7 @@ def prepare(state, task, notify, *, group=None, resume=None):
             result, diff, summary = generate(files, task, work=work)
             work.check("准备测试")
             changed = [p for p in result if files[p] != result[p]]
+            feed.emit("files", "edit", changed)
             rust = any(p.startswith("src/") for p in changed)
             plugin = any(not p.startswith("src/") for p in changed)
             with tempfile.TemporaryDirectory(dir=RELEASES) as tmp:

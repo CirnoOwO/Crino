@@ -29,6 +29,31 @@ class Problem(Exception):
         self.message=message
 
 
+FEED=Path("/private") / "maintenance.json"
+
+
+def maintenance(body):
+    if body:
+        raise Problem(400,"只支持读取维护进度")
+    try:
+        with FEED.open("rb") as f:
+            updated=os.fstat(f.fileno()).st_mtime
+            data=json.loads(f.read(512*1024))
+        rows=[]
+        for row in data["events"][-180:]:
+            kind=row["kind"]
+            if kind in ("cli","answer","test","read","edit","status","error","usage"):
+                rows.append(dict(at=int(row["at"]),kind=kind,text=str(row["text"])[:1600]))
+        phase=data["phase"]
+        if phase not in ("idle","start","model","privacy","repair","retry","check","plugins",
+                         "rust","smoke","ready","cancel","failed","deploy","online"):
+            phase="idle"
+        return dict(phase=phase,connected=time.time()-updated<35,events=rows,
+                    **{key:int(data[key]) for key in ("rounds","lines","retry")})
+    except (OSError,ValueError,TypeError,KeyError,OverflowError):
+        raise Problem(503,"维护进度暂不可用")
+
+
 def contacts(force=False):
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
         sock.settimeout(16)
@@ -296,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=="GET" and self.path in ASSETS:
             file,mime=ASSETS[self.path]
             return self.reply(200,(ROOT/file).read_bytes(),mime)
-        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/usage"):
+        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/usage","/api/maintenance"):
             raise Problem(404,"页面不存在")
         if (self.headers.get("Origin")!="https://"+self.server.authority or
             self.headers.get("X-Cirno")!="1" or self.headers.get_content_type()!="application/json"):
@@ -328,6 +353,8 @@ class Handler(BaseHTTPRequestHandler):
                     change_device(key,config,False)
                 SESSIONS.pop(key,None)
                 return self.reply(200,{},session_key="")
+        if self.path=="/api/maintenance":
+            return self.reply(200,maintenance(body))
         data=contacts(self.path=="/api/save" or body.get("refresh") is True)
         with LOCK:
             if valid_session(key,ip,config)!=(remember,until):

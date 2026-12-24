@@ -21,6 +21,12 @@ async def run():
         os.environ["CIRNO_QQ_MEMORY"]="1"
     peers, replies = set(), asyncio.Queue()
     lookups = []
+    history_calls = []
+    history = []
+    if "--room-history" in sys.argv:
+        assert "--dialogue" in sys.argv and "--plugins" not in sys.argv
+        os.environ["CIRNO_QQ_MEMORY"] = "1"
+
     async def adapter(ws):
         peers.add(ws)
         try:
@@ -28,6 +34,9 @@ async def run():
                 obj = json.loads(line)
                 action, args = obj["action"], obj["params"]
                 data = {}
+                if action == "get_group_msg_history":
+                    history_calls.append(args["group_id"])
+                    data = dict(messages=history[-args["count"]:])
                 if action == "get_msg":
                     mid = int(args["message_id"])
                     lookups.append(mid)
@@ -58,6 +67,8 @@ async def run():
                 msg.insert(0, {"type":"at", "data":{"qq":str(mention)}})
             if quote:
                 msg.insert(0, {"type":"reply","data":{"id":str(505 if quote is True else quote)}})
+        if "--room-history" in sys.argv and kind == "group":
+            history.append(dict(o,message_seq=len(history)+1))
         for ws in list(peers):
             await ws.send(json.dumps(o,ensure_ascii=False))
 
@@ -154,6 +165,32 @@ access_token="dummy"
                 print("OneBot sockets",len(peers),flush=True)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--room-history" in sys.argv:
+                    setup=json.loads(Path("mentions.json").read_text())["group"]
+                    import secrets
+                    for i,uid in enumerate((OWNER+1,OWNER,OWNER+2)):
+                        room=setup-1 if i!=1 else setup-2
+                        code=str(100+secrets.randbelow(800))
+                        mid=600+i*10
+                        await send(mid,"这次约定的暗号是 "+code,OWNER+3,"group","normal",mention=None,gid=room)
+                        await send(mid+1,"这次约定的暗号是 901",OWNER+3,"group","normal",mention=None,gid=setup-3)
+                        await asyncio.sleep(.3)
+                        assert not history_calls and replies.empty()
+                        question="你看看上面他们说的，这次约定的暗号是什么？只回答三位数字。"
+                        await send(mid+2,question if i else "@Cirno "+question,uid,"group","normal",
+                                   mention=BOT if i else None,gid=room)
+                        await send(mid+3,"这次约定的暗号是 902",OWNER+3,"group","normal",mention=None,gid=room)
+                        reply=await group_reply(165,room)
+                        assert history_calls==[room], history_calls
+                        history_calls.clear()
+                        assert code in reply and "901" not in reply and "902" not in reply, "wrong room context"
+                        print("PASS bounded history",i,flush=True)
+                    await send(650,"仅回答 6 加 7 的结果。",OWNER,"group","normal",gid=setup)
+                    assert "13" in await group_reply(165,setup) and not history_calls
+                    await send(651,"仅回答 6 加 8 的结果。")
+                    assert "14" in await receive(165) and not history_calls
+                    print("PASS no setup or private history",flush=True)
+                    return
                 if "--drawing" in sys.argv:
                     import base64
                     async def picture(gid=None):

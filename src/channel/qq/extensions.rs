@@ -1175,8 +1175,8 @@ pub(super) mod emoji {
     const SOCKET: &str = "/maintenance-route/emoji/catalog.sock";
     const IMAGE_LIMIT: usize = 10 * 1024 * 1024;
     const FRAME_LIMIT: u64 = 16 * 1024 * 1024;
-    const GROUP_COOLDOWN: Duration = Duration::from_secs(60);
-    const PRIVATE_COOLDOWN: Duration = Duration::from_secs(300);
+    const WINDOW: Duration = Duration::from_secs(60);
+    const MAX_PER_WINDOW: usize = 2;
 
     async fn exchange_line(mut stream: UnixStream, request: &Value) -> Option<Value> {
         let mut bytes = serde_json::to_vec(request).ok()?;
@@ -1311,29 +1311,91 @@ pub(super) mod emoji {
         if paths.is_empty() { None } else { Some(paths[seed as usize % paths.len()]) }
     }
 
+    // The whole group shares one window. A friend with the same numeric ID
+    // has a different key. Keep the turn ID so retries cannot spend two slots.
+    type Chat = (bool, i64);
+    static RATE: OnceLock<StdMutex<Frequency>> = OnceLock::new();
+
     #[derive(Default)]
     struct Frequency {
-        last: HashMap<(bool, i64), Instant>,
+        recent: HashMap<Chat, Vec<(u64, Instant)>>,
     }
 
     impl Frequency {
-        fn cooldown(group: bool) -> Duration {
-            if group { GROUP_COOLDOWN } else { PRIVATE_COOLDOWN }
+        fn available(&self, key: Chat, seed: u64, now: Instant) -> bool {
+            if !sampled(seed) { return false; }
+            let mut count = 0;
+            if let Some(sent) = self.recent.get(&key) {
+                for &(turn, at) in sent {
+                    if now.saturating_duration_since(at) < WINDOW {
+                        if turn == seed { return false; }
+                        count += 1;
+                    }
+                }
+            }
+            count < MAX_PER_WINDOW
         }
 
-        fn available(&self, key: (bool, i64), now: Instant) -> bool {
-            self.last.get(&key).is_none_or(|t| now.saturating_duration_since(*t) >= Self::cooldown(key.0))
-        }
-
-        fn reserve(&mut self, key: (bool, i64), now: Instant) -> bool {
-            if !self.available(key, now) { return false; }
-            self.last.retain(|k, t| now.saturating_duration_since(*t) < Self::cooldown(k.0));
-            self.last.insert(key, now);
+        fn reserve(&mut self, key: Chat, seed: u64, now: Instant) -> bool {
+            if !self.available(key, seed, now) { return false; }
+            self.recent.retain(|_, sent| {
+                sent.retain(|&(_, at)| now.saturating_duration_since(at) < WINDOW);
+                !sent.is_empty()
+            });
+            self.recent.entry(key).or_default().push((seed, now));
             true
+        }
+
+        fn release(&mut self, key: Chat, seed: u64) {
+            if let Some(sent) = self.recent.get_mut(&key) {
+                sent.retain(|&(turn, _)| turn != seed);
+                if sent.is_empty() { self.recent.remove(&key); }
+            }
         }
     }
 
-    fn sampled(seed: u64) -> bool { seed % 8 == 0 }
+    // Sample once per incoming message, independent of how many tags match.
+    fn sampled(seed: u64) -> bool { seed % 4 == 0 }
+
+    fn draw(event: &MsgEvent) -> Option<(Chat, u64)> {
+        use std::hash::{Hash, Hasher};
+        let key = if event.is_group() {
+            (true, event.group_id?)
+        } else if event.sub_type == "friend" {
+            (false, event.user_id)
+        } else {
+            return None;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (key, event.message_id, event.time).hash(&mut hasher);
+        Some((key, hasher.finish()))
+    }
+
+    fn is_sticker(seg: &Segment) -> bool {
+        seg.kind == "image" && seg.data["sub_type"] == 1
+    }
+
+    fn filter_inline(msg: Message, allow: bool) -> Message {
+        let mut out = Message::new();
+        let mut remaining = allow;
+        for seg in msg.into_iter() {
+            if is_sticker(&seg) {
+                if !remaining { continue; }
+                remaining = false;
+            }
+            out.push(seg);
+        }
+        out
+    }
+
+    // Local [sticker:...] segments share the automatic catalog's draw and cap.
+    pub(in super::super) fn limit_inline(event: &MsgEvent, msg: Message) -> Message {
+        if !msg.iter().any(is_sticker) { return msg; }
+        let Some((key, seed)) = draw(event) else { return msg; };
+        let allow = RATE.get_or_init(Default::default).lock()
+            .is_ok_and(|mut rate| rate.reserve(key, seed, Instant::now()));
+        filter_inline(msg, allow)
+    }
 
     // Match visible group text while leaving the actual reply untouched.
     fn group_text(reply: &str) -> Option<String> {
@@ -1362,8 +1424,8 @@ pub(super) mod emoji {
             key: (bool, i64),
             lookup: impl Fn(Value, u64) -> F,
         ) -> Option<Message> {
-            if is_cancelled(self.cancel) || (!key.0 && !sampled(self.seed))
-                || !self.rate.lock().ok()?.available(key, Instant::now()) { return None; }
+            if is_cancelled(self.cancel)
+                || !self.rate.lock().ok()?.available(key, self.seed, Instant::now()) { return None; }
             let visible;
             let reply = if key.0 {
                 visible = group_text(self.reply)?;
@@ -1384,7 +1446,7 @@ pub(super) mod emoji {
                 return None;
             };
             if is_cancelled(self.cancel) { return None; }
-            let Some(path) = choose(items, &incoming, reply, self.seed >> 3, key.0) else {
+            let Some(path) = choose(items, &incoming, reply, self.seed >> 2, key.0) else {
                 if key.0 {
                     if items.iter().any(|item| entry(item).is_some()) {
                         eprintln!("[emoji] group no matching tag");
@@ -1423,12 +1485,11 @@ pub(super) mod emoji {
             let Some(msg) = self.prepare(key, lookup).await else { return false; };
             let params = json!({"group_id":gid,"message":message_to_onebot_segments(&msg)});
             drop(msg);
-            let reserved = Instant::now();
             if is_cancelled(self.cancel)
-                || !self.rate.lock().is_ok_and(|mut rate| rate.reserve(key, reserved)) {
+                || !self.rate.lock().is_ok_and(|mut rate| rate.reserve(key, self.seed, Instant::now())) {
                 return false;
             }
-            // Reserve before awaiting OneBot so concurrent turns cannot send twice.
+            // Recheck under the lock before sending. Other turns may have finished lookup first.
             let result = tokio::time::timeout(
                 Duration::from_secs(10), send("send_group_msg", params),
             ).await;
@@ -1437,15 +1498,14 @@ pub(super) mod emoji {
                     eprintln!("[emoji] group image acknowledged");
                     return true;
                 }
-                Ok(Some(code)) => eprintln!("[emoji] group image rejected, retcode={code}"),
+                Ok(Some(code)) => {
+                    // Only confirmed rejection frees this turn's slot. An unknown
+                    // delivery may already be visible in QQ.
+                    if let Ok(mut rate) = self.rate.lock() { rate.release(key, self.seed); }
+                    eprintln!("[emoji] group image rejected, retcode={code}");
+                }
                 Ok(None) => eprintln!("[emoji] group image transport error"),
                 Err(_) => eprintln!("[emoji] group image acknowledgment timed out"),
-            }
-            // Do not resend this turn. Allow a later turn to try again.
-            if let Ok(mut rate) = self.rate.lock()
-                && rate.last.get(&key) == Some(&reserved)
-            {
-                rate.last.remove(&key);
             }
             false
         }
@@ -1457,22 +1517,11 @@ pub(super) mod emoji {
         reply: &str,
         cancel: &watch::Receiver<bool>,
     ) {
-        use std::hash::{Hash, Hasher};
-        static RATE: OnceLock<StdMutex<Frequency>> = OnceLock::new();
-        let key = if event.is_group() {
-            let Some(gid) = event.group_id else { return; };
-            (true, gid)
-        } else if event.sub_type == "friend" {
-            (false, event.user_id)
-        } else {
-            return;
-        };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (key, event.message_id, event.time).hash(&mut hasher);
+        let Some((key, seed)) = draw(event) else { return; };
         let turn = Reaction {
             message: &event.message,
             reply,
-            seed: hasher.finish(),
+            seed,
             cancel,
             rate: RATE.get_or_init(Default::default),
         };
@@ -1482,7 +1531,7 @@ pub(super) mod emoji {
             }).await;
         } else if let Some(msg) = turn.prepare(key, catalog).await
             && !is_cancelled(cancel)
-            && turn.rate.lock().is_ok_and(|mut rate| rate.reserve(key, Instant::now()))
+            && turn.rate.lock().is_ok_and(|mut rate| rate.reserve(key, seed, Instant::now()))
         {
             dispatch_event_reply(event, msg);
         }
@@ -1708,15 +1757,87 @@ pub(super) mod emoji {
             assert_eq!(choose(items, "", "好耶", 0, true), Some("a/b"));
             assert_eq!(choose(items, "睡觉啦", "", 0, true), Some("c/d"));
             assert_eq!(choose(items, "天气如何", "晴天", 0, true), None);
-            assert_eq!((0..800).filter(|n| sampled(*n)).count(), 100);
+            assert_eq!((0..800).filter(|n| sampled(*n)).count(), 200);
+        }
+
+        #[test]
+        fn rolling_limit_is_per_chat() {
             let mut rate = Frequency::default();
-            let now = Instant::now();
-            assert!(rate.reserve((true, 1), now));
-            assert!(!rate.reserve((true, 1), now + Duration::from_secs(59)));
-            assert!(rate.reserve((false, 1), now));
-            assert!(rate.reserve((true, 1), now + Duration::from_secs(60)));
-            assert!(!rate.reserve((false, 1), now + Duration::from_secs(299)));
-            assert!(rate.reserve((false, 1), now + Duration::from_secs(300)));
+            let start = Instant::now();
+            let at = |s| start + Duration::from_secs(s);
+            for key in [(true, 1), (true, 2), (false, 1), (false, 2)] {
+                assert!(!rate.reserve(key, 1, start));
+                assert!(rate.reserve(key, 4, start));
+                assert!(!rate.reserve(key, 4, start));
+            }
+            let chats = [(true, 1), (false, 1)];
+            for key in chats {
+                assert!(rate.reserve(key, 8, at(39)));
+                assert!(!rate.reserve(key, 12, at(60) - Duration::from_millis(1)));
+            }
+            for key in chats {
+                assert!(rate.reserve(key, 12, at(60)));
+                assert!(!rate.reserve(key, 16, at(98)));
+            }
+            for key in chats {
+                assert!(rate.reserve(key, 16, at(99)));
+                assert!(!rate.reserve(key, 20, at(99)));
+            }
+            assert!(rate.reserve((true, 2), 24, at(160)));
+            assert_eq!(rate.recent.len(), 1);
+        }
+
+        #[test]
+        fn inline_preserves_other_parts() {
+            for allowed in [true, false] {
+                let mut msg = Message::from("好耶");
+                for _ in 0..2 {
+                    msg.push(Segment { kind: "image".into(), data: json!({"sub_type":1}) });
+                }
+                msg.push(Segment { kind: "image".into(), data: json!({"file":"drawing"}) });
+                let filtered = filter_inline(msg, allowed);
+                assert_eq!(filtered.iter().filter(|p| is_sticker(p)).count(), usize::from(allowed));
+                assert!(filtered.iter().any(|s| s.kind == "text" && s.data["text"] == "好耶"));
+                assert!(filtered.iter().any(|s| s.kind == "image" && s.data["file"] == "drawing"));
+            }
+        }
+
+        #[tokio::test]
+        async fn sample_before_lookup() {
+            let (_tx, rx) = watch::channel(false);
+            let rate = StdMutex::new(Frequency::default());
+            let message = Message::from("开心");
+            for key in [(true, 1), (false, 1)] {
+                let mut selected = 0;
+                for seed in 0..40 {
+                    let turn = Reaction { message: &message, reply: "好耶", seed, cancel: &rx, rate: &rate };
+                    let image = turn.prepare(key, |request, seconds| {
+                        assert!(sampled(seed), "unsampled lookup");
+                        mock_catalog(request, seconds)
+                    }).await;
+                    selected += usize::from(image.is_some());
+                }
+                assert_eq!(selected, 10);
+            }
+            assert!(rate.lock().unwrap().recent.is_empty());
+        }
+
+        #[tokio::test]
+        async fn concurrent_group_limit() {
+            let (_tx, rx) = watch::channel(false);
+            let rate = StdMutex::new(Frequency::default());
+            let message = Message::from("开心");
+            let send = |seed| {
+                let turn = Reaction { message: &message, reply: "好耶", seed, cancel: &rx, rate: &rate };
+                async move {
+                    turn.send_group(3, mock_catalog, |_, _| async {
+                        tokio::task::yield_now().await;
+                        Some(0)
+                    }).await
+                }
+            };
+            let (a, b, c) = tokio::join!(send(4), send(8), send(12));
+            assert_eq!([a, b, c].into_iter().filter(|v| *v).count(), 2);
         }
 
         #[test]
@@ -1834,9 +1955,8 @@ pub(super) mod emoji {
             message.push_text("成功啦");
             let turn = Reaction {
                 message: &message, reply: "[at:1] 好耶[[split]]一起庆祝！",
-                seed: 7, cancel: &rx, rate: &rate,
+                seed: 4, cancel: &rx, rate: &rate,
             };
-            assert!(!sampled(turn.seed));
             assert!(turn.send_group(3, mock_catalog, |api, data| async move {
                 assert_eq!(api, "send_group_msg");
                 assert_eq!(data, json!({"group_id":3,"message":[{
@@ -1847,13 +1967,17 @@ pub(super) mod emoji {
                 }]}));
                 Some(0)
             }).await);
-            assert!(!turn.send_group(3, |_, _| async { panic!("cooldown") },
+            assert!(!turn.send_group(3, |_, _| async { panic!("duplicate lookup") },
                 |_, _| async { panic!("duplicate send") }).await);
             assert!(turn.send_group(4, mock_catalog, |_, data| async move {
                 assert_eq!(data["group_id"], 4);
                 Some(0)
             }).await);
-            assert!(turn.prepare((false, 1), |_, _| async { panic!("private sampling") }).await.is_none());
+            let second = Reaction { seed: 8, ..turn };
+            assert!(second.send_group(3, mock_catalog, |_, _| async { Some(0) }).await);
+            let third = Reaction { seed: 12, ..turn };
+            assert!(!third.send_group(3, |_, _| async { panic!("window full") },
+                |_, _| async { panic!("third send") }).await);
         }
 
         #[tokio::test]
@@ -1864,13 +1988,17 @@ pub(super) mod emoji {
             message.push_at("2");
             message.push_text("好耶");
             let turn = Reaction {
-                message: &message, reply: "一起庆祝！", seed: 1, cancel: &rx, rate: &rate,
+                message: &message, reply: "一起庆祝！", seed: 4, cancel: &rx, rate: &rate,
             };
-            for code in [Some(1), None] {
-                assert!(!turn.send_group(3, mock_catalog, |_, _| async move { code }).await);
-                assert!(rate.lock().unwrap().available((true, 3), Instant::now()));
-            }
             assert!(turn.send_group(3, mock_catalog, |_, _| async { Some(0) }).await);
+            let rejected = Reaction { seed: 8, ..turn };
+            assert!(!rejected.send_group(3, mock_catalog, |_, _| async { Some(1) }).await);
+            let later = Reaction { seed: 12, ..turn };
+            assert!(!later.send_group(3, mock_catalog, |_, _| async { None }).await);
+            let rate = rate.lock().unwrap();
+            let kept: Vec<_> = rate.recent[&(true, 3)].iter().map(|x| x.0).collect();
+            assert_eq!(kept, vec![4, 12]);
+            assert!(!rate.available((true, 3), 16, Instant::now()));
         }
 
         #[tokio::test]
@@ -1881,7 +2009,7 @@ pub(super) mod emoji {
             message.push_at("2");
             message.push_text("你好");
             let turn = Reaction {
-                message: &message, reply: "好耶", seed: 3, cancel: &rx, rate: &rate,
+                message: &message, reply: "好耶", seed: 4, cancel: &rx, rate: &rate,
             };
             let no_send = |_: &'static str, _: Value| async { panic!("unexpected image") };
             for reply in ["[at:1]", "好耶[sticker:test]", "好耶[image:/test.png]", "好耶[poke]",
@@ -1900,7 +2028,7 @@ pub(super) mod emoji {
                 if req["op"] == "get" { tx.send(true).unwrap(); }
                 mock_catalog(req, seconds)
             }, no_send).await);
-            assert!(rate.lock().unwrap().last.is_empty());
+            assert!(rate.lock().unwrap().recent.is_empty());
         }
 
         #[tokio::test]

@@ -3795,6 +3795,8 @@ async fn send_reply_bubbles(
                 image_policy,
                 &mut remaining_images,
             );
+            #[cfg(unix)]
+            let msg = extensions::emoji::limit_inline(event, msg);
             if !is_message_empty(&msg) {
                 msgs.push(msg);
             }

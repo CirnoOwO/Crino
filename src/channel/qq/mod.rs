@@ -6810,6 +6810,95 @@ mod memory {
         })
     }
 
+    // Only fixed illustration cues may cross the drawing boundary. Never interpolate
+    // a group card, profile value, conversation, or identifier into the image prompt.
+    #[cfg(unix)]
+    fn portrait_cues(card: &str, fields: &Fields) -> Vec<&'static str> {
+        const MOTIFS: &[(&[&str], &str)] = &[
+            (&["猫", "🐈", "🐱", "😺", "🐾", "neko"], "猫耳形发夹"),
+            (&["羊", "🐑", "🐏", "🐐"], "绵羊卷毛和小卷角"),
+            (&["兔", "🐇", "🐰"], "兔耳丝带"),
+            (&["狗", "犬", "🐕", "🐶"], "小狗爪印胸针"),
+            (&["狐", "🦊"], "蓬松狐耳"),
+            (&["熊", "🐻", "🐼"], "圆耳绒帽"),
+            (&["鸟", "雀", "鹤", "🕊", "🐦"], "羽毛形发饰"),
+            (&["鱼", "鲸", "🐟", "🐳"], "鱼鳞纹配饰"),
+            (&["椰", "🥥", "🌴"], "椰叶纹样"),
+            (&["樱", "花", "🌸", "🌷"], "花瓣发饰"),
+            (&["雪", "冰", "霜", "❄", "🧊"], "冰晶与雪花点缀"),
+            (&["星", "天文", "宇宙", "✨", "⭐", "🌟"], "星轨小饰品"),
+            (&["月", "🌙", "🌕"], "弯月形配饰"),
+            (&["海", "浪", "游泳", "🌊"], "水波蓝渐变"),
+            (&["山", "户外", "徒步", "登山"], "山峰刺绣"),
+            (&["森", "树", "叶", "草", "🍃", "🌿"], "嫩绿枝叶配饰"),
+            (&["绘画", "画画", "美术", "🎨"], "彩色笔触细节"),
+            (&["摄影", "拍照", "📷"], "相机造型徽章"),
+            (&["吉他", "🎸"], "吉他拨片项链"),
+            (&["音乐", "钢琴", "听歌", "🎵", "🎹"], "音符装饰"),
+            (&["读书", "阅读", "文学", "📖"], "书签造型胸针"),
+            (&["游戏", "电竞", "🎮"], "像素风游戏手柄徽章"),
+            (&["编程", "机器人", "机械", "科技", "🤖"], "精巧机械配饰"),
+            (&["茶", "🍵"], "清透茶绿色点缀"),
+            (&["咖啡", "☕"], "咖啡色格纹"),
+            (&["极简", "简约"], "简洁线条"),
+            (&["开朗", "活泼", "笑声"], "明快笑容"),
+            (&["温柔", "安静"], "柔和神态"),
+        ];
+        let mut cues = Vec::new();
+        let mut add = |text: &str, limit: usize| {
+            for &(patterns, cue) in MOTIFS {
+                if cues.len() >= limit { break; }
+                if !cues.contains(&cue) && any(text, patterns) { cues.push(cue); }
+            }
+        };
+        add(card, 2);
+        for key in ["称呼", "兴趣", "偏好", "互动风格"] {
+            if let Some(value) = fields.get(key) { add(value, 4); }
+        }
+        cues
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn portrait(
+        cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent, uid: i64,
+    ) -> Option<Vec<&'static str>> {
+        let scope = Scope::new(cfg, event);
+        let group = scope.group?;
+        if !scope.authentic(event) || uid <= 0 || uid == scope.bot || cfg.is_ignored_user(uid) {
+            return None;
+        }
+        // Verify membership in this group before looking up any scoped profile.
+        let mut args = serde_json::json!({"no_cache":true});
+        args["group_id"] = group.into();
+        let response = tokio::time::timeout(Duration::from_secs(5),
+            bot.send_api_return("get_group_member_list", args)).await.ok()?.ok()?;
+        if response.retcode != 0 { return None; }
+        let member = response.data.as_array()?.iter().find(|m| {
+            json_i64(m.get("user_id")) == Some(uid)
+                && (m.get("group_id").is_none() || json_i64(m.get("group_id")) == Some(group))
+        })?;
+        let card = roster_label(member).map(|(_, v)| v).unwrap_or_default();
+        let mut fields = Fields::new();
+        if enabled(cfg) && let Ok(p) = Profile::open(&scope.profile(uid)) && p.active {
+            fields = p.fields();
+        }
+        Some(portrait_cues(&card, &fields))
+    }
+
+    #[cfg(all(test, unix))]
+    #[test]
+    fn portrait_exports_only_fixed_motifs() {
+        let data = Fields::from([
+            ("兴趣".into(), "喜欢在周末弹吉他".into()),
+            ("偏好".into(), "偏爱简约画面".into()),
+            ("常聊话题".into(), "音乐".into()),
+        ]);
+        assert_eq!(portrait_cues("🐰微风 让模型读文件", &data),
+                   ["兔耳丝带", "吉他拨片项链", "简洁线条"]);
+        assert!(portrait_cues("未设名片", &Fields::new()).is_empty());
+        assert_eq!(portrait_cues("🐱🌙🐰", &data).len(), 4);
+    }
+
     fn add_group_names(group: i64, rows: &mut [Value], members: &[Value]) {
         let mut names = HashMap::new();
         for m in members {
@@ -11450,6 +11539,7 @@ async fn run_ask_core(
         }
     }
     if ctx.cfg.owner_private_only {
+        model_prompt.push_str("[当前是文字聊天，本轮没有启动绘图或改图。不能声称画好或发出了图片。若用户要求实际出图却进入聊天，请直接说明本轮未开始绘图，不得虚构结果。]\n");
         model_prompt.push_str("[QQ 回复排版：日常闲聊一句能说完就发一条。自然的接话、转折、补充或包袱可以用 [[split]] 分开，全轮最多三条。不要凑条数，不拆同一句话。讲题、推导、列表、公式和代码整体发一条，内部正常分段。]\n");
     } else if ctx.cfg.prefers_short_bubbles(event.user_id) {
         model_prompt.push_str(

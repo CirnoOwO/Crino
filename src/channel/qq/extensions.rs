@@ -32,7 +32,7 @@ pub fn mention_policy() -> Option<Value> {
 fn named_body<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
     if name.is_empty() { return None; }
     let prefix = rest.get(..name.len())?;
-    if prefix != name && !(name == "Cirno" && prefix.eq_ignore_ascii_case(name)) {
+    if prefix != name && !(matches!(name,"Cirno"|"Keine") && prefix.eq_ignore_ascii_case(name)) {
         return None;
     }
     let tail = &rest[name.len()..];
@@ -45,7 +45,7 @@ fn named_body<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
 
 pub fn public_body(text: &str) -> Option<&str> {
     let rest = text.trim_start().strip_prefix(['@', '＠'])?;
-    ["琪露诺", "Cirno", "9", "⑨"].into_iter().find_map(|name| named_body(rest, name))
+    ["琪露诺", "Cirno", "9", "⑨", "上白泽慧音", "慧音", "Keine"].into_iter().find_map(|name| named_body(rest, name))
 }
 
 pub fn text_mention<'a>(policy: &Value, setup: bool, text: &'a str) -> Option<&'a str> {
@@ -72,7 +72,7 @@ fn addressed_body(text: &str, group: Option<i64>) -> Option<&str> {
 #[test]
 fn mention_names() {
     let policy = serde_json::json!({"aliases":["TestBot"]});
-    for name in ["琪露诺", "Cirno", "cirno", "CIRNO", "9", "⑨"] {
+    for name in ["琪露诺", "Cirno", "cirno", "CIRNO", "9", "⑨", "上白泽慧音", "慧音", "Keine", "keine"] {
         for prefix in ["@", "＠"] {
             for sep in [" ", "，", ":", "：", "\u{2005}", ""] {
                 let text = format!("  {prefix}{name}{sep}/9 电费");
@@ -1119,7 +1119,8 @@ pub(super) mod vision {
             } else if id == event.message_id {
                 &event.original_json
             } else {
-                let Some(q) = fetch_quoted_message(bot, id, event.group_id).await else { return };
+                let peer = (!event.is_group()).then_some((event.user_id, event.self_id));
+                let Some(q) = fetch_quoted_message(bot, id, event.group_id, peer).await else { return };
                 fetched = q;
                 let Some(raw) = fetched.raw_data.as_ref() else { return };
                 raw
@@ -1616,7 +1617,7 @@ pub(super) mod emoji {
         let (image, title) = match source {
             Source::Direct(image, title) => (image, title),
             Source::Quote(gid, id) => {
-                let Some(q) = fetch_quoted_message(bot, id, Some(gid)).await else {
+                let Some(q) = fetch_quoted_message(bot, id, Some(gid), None).await else {
                     return "无法核实本群引用消息，未发布。";
                 };
                 let Some(image) = q.raw_data.as_ref().and_then(|v| quoted_image(v, gid, id)) else {

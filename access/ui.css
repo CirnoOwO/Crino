@@ -471,6 +471,33 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 #noticeGroup{display:block;width:100%;margin-top:12px;border:1px solid var(--line);border-radius:8px;color:inherit;background:white;padding:10px;font:inherit}
 #rosterRows button:disabled{cursor:not-allowed;opacity:.6}
 #rosterCount{font-size:13px;font-weight:500;color:var(--muted);margin-left:5px}
+#artDetail{border-top:1px solid var(--line);margin-top:15px;padding-top:16px}
+#artDetail .reportHead{gap:10px;margin-bottom:5px}
+#artDetail h3{font-size:15px;margin:0 auto 0 0}
+#artCount{font-size:13px;color:var(--muted);font-weight:500;margin-left:6px}
+#artGroup{height:38px;width:min(245px,100%);font-size:13px;padding:0 10px;border:1px solid var(--line);border-radius:9px;background:white;color:inherit;text-overflow:ellipsis}
+#artDetail .search{width:min(237px,100%)}
+#artList{margin-top:14px;max-height:385px}
+#artList thead th:nth-child(2),#artList .artPlaces{text-align:left}
+#artRows th{max-width:220px;overflow-wrap:anywhere}
+#artRows small,#artRows .artPlaces span{display:block;overflow-wrap:anywhere}
+#artRows small{color:var(--muted);font-weight:400;font-size:12px}
+#artRows .artPlaces{max-width:380px;font-size:13px;line-height:1.7}
+#artRows .artBalance{font-weight:600;color:var(--blue)}
+#artRows tr:last-child>*{border-bottom:0}
+#artMore{display:block;margin:12px auto 0}
+#meter #artEmpty{text-align:center;margin:12px 0 0;padding:18px 10px;background:#f6f9fd;border-radius:8px;font-size:13px}
+@media(max-width:760px){
+  #artGroup,#artDetail .search{width:100%;flex-basis:100%}
+  #artRows{display:block}
+  #artRows tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px;text-align:left;padding:12px 0;border-top:1px solid var(--line)}
+  #artList:has(#artLocal:not([hidden])) tr{grid-template-columns:repeat(3,minmax(0,1fr))}
+  #meter #artRows th,#meter #artRows td{display:block;border:0;padding:0;max-width:none;overflow-wrap:anywhere}
+  #artRows th{grid-row:1;grid-column:1/-1}
+  #artRows .artPlaces{grid-row:2;grid-column:1/-1}
+  #artRows td:not(.artPlaces){grid-row:3}
+  #artRows .artPlaces:before{display:none}
+}
 #artStats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:14px 0;gap:12px}
 #artStats div{display:grid;gap:4px;min-width:0}
 #artStats div+div{padding-left:18px;border-left:1px solid var(--line)}

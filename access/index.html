@@ -124,6 +124,22 @@
             <div><span>全体剩余 / 上限</span><b id="artLeft"></b></div>
           </div>
           <p id="artHint"></p>
+          <div id="artDetail" hidden>
+            <div class="reportHead">
+              <h3>今日绘图明细 <span id="artCount"></span></h3>
+              <select id="artGroup" aria-label="绘图成员范围"><option value="">今天画过的人</option></select>
+              <label class="search"><svg><use href="#search"/></svg><input id="artSearch" type="search" placeholder="群名、群昵称或 QQ 号" aria-label="搜索绘图成员"></label>
+            </div>
+            <p id="artScopeNote"></p>
+            <div class="tableScroll" id="artList" hidden>
+              <table>
+                <thead><tr><th>成员</th><th>群名 · 群昵称</th><th id="artLocal" hidden>本群已用</th><th>今日已用</th><th>个人剩余</th></tr></thead>
+                <tbody id="artRows"></tbody>
+              </table>
+            </div>
+            <p id="artEmpty" role="status" hidden></p>
+            <button id="artMore" type="button" class="giveCard" hidden>显示更多成员</button>
+          </div>
         </section>
         <section class="panel quotaPolicy" aria-label="五小时限额规则" id="quotaPolicy" hidden>
           <div class="policyLine">

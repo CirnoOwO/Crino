@@ -290,6 +290,35 @@ def quota(data,body):
     return dict(ok=True)
 
 
+def art_members(data,art):
+    """Whitelist aggregate counts and current group cards for the signed-in console."""
+    members,groups=art.get("members"),art.get("groups")
+    if not isinstance(members,dict) or not isinstance(groups,list):
+        return {}
+    current={g["id"] for g in data["groups"]}
+    allowed={g for g in groups if isinstance(g,str) and g in current}
+    rows={}
+    for uid,m in members.items():
+        if (not isinstance(uid,str) or not uid.isascii() or not uid.isdecimal() or uid.startswith("0")
+                or len(uid)>19 or uid in (data["owner"],data["bot"]) or not isinstance(m,dict)):
+            return {}
+        used,direct,rooms=m.get("used"),m.get("direct"),m.get("rooms")
+        if (type(used) is not int or used<1 or type(direct) is not int or direct<0
+                or not isinstance(rooms,dict) or any(type(n) is not int or n<=0 for n in rooms.values())
+                or sum(rooms.values())+direct!=used or not isinstance(m.get("groups"),list)):
+            return {}
+        names={}
+        for entry in m["groups"]:
+            if (isinstance(entry,dict) and isinstance(entry.get("id"),str)
+                    and entry["id"] in allowed and isinstance(entry.get("name"),str)):
+                names[entry["id"]]=entry["name"][:80]
+        rows[uid]=dict(used=used,remaining=max(0,art["personal"]-used),direct=direct,
+                       rooms={k:n for k,n in rooms.items() if k in allowed},names=names)
+    if sum(row["used"] for row in rows.values())!=art["used"]:
+        return {}
+    return dict(members=rows,groups=sorted(allowed))
+
+
 def usage(data,body):
     if set(body)!={"bot","owner","filter","period"} or body["period"] not in ("1h","24h","7d","30d"):
         raise Problem(400,"用量查询格式不正确")
@@ -308,6 +337,7 @@ def usage(data,body):
     keys=("personal","total","used","revision","until")
     if isinstance(art,dict) and all(type(art.get(k)) is int and art[k]>=0 for k in keys):
         out["art"]={k:art[k] for k in keys}
+        out["art"].update(art_members(data,art))
     return out
 
 

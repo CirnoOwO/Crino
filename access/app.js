@@ -205,6 +205,7 @@ function stopMeter(){
   meterSeq++;
 }
 function blankMeter(){
+  clearArtRows();
   series=null;
   $("meterBody").hidden=true;
   $("weekNotice").textContent="";
@@ -213,6 +214,8 @@ function blankMeter(){
   for(const id of ["rosterCount","rosterRows","personalCap","chartBars","chartTicks","numbers","limits","reportRows","reportHead","reportInfo","chartPoint","meterStatus","meterEmpty"]) $(id).replaceChildren();
 }
 function clearMeter(){
+  $("artGroup").value="";
+  $("artSearch").value="";
   stopMeter();
   blankMeter();
   period="24h";
@@ -268,15 +271,142 @@ document.addEventListener("visibilitychange",()=>{
   else loadMeter(true);
 });
 let editingArt=null;
+// Keep only the selected group's roster in this page. Daily usage always
+// comes from the server, independent of the token chart's filters.
+let artRequest=0, artDirectory=null, artPage=60;
+function clearArtRows(){
+  artRequest++;
+  artDirectory=null;
+  artPage=60;
+  $("artRows").replaceChildren();
+  $("artCount").textContent="";
+  $("artDetail").hidden=true;
+}
+function artStatus(text){
+  $("artRows").replaceChildren();
+  $("artCount").textContent="";
+  $("artMore").hidden=$("artList").hidden=true;
+  $("artEmpty").hidden=false;
+  $("artEmpty").textContent=text;
+}
+function showArtRanges(a){
+  const pick=$("artGroup"), previous=pick.value;
+  const valid=new Set(a.groups);
+  const groups=directory.groups.filter(g=>valid.has(g.id));
+  if([...pick.options].slice(1).map(o=>o.value).join()!==groups.map(g=>g.id).join()){
+    pick.replaceChildren(new Option("今天画过的人",""));
+    for(const g of groups) pick.add(new Option(label(g)+" · "+g.id,g.id));
+    if(valid.has(previous)) pick.value=previous;
+  }
+  $("artDetail").hidden=false;
+  if(!a.members){
+    artRequest++;
+    $("artScopeNote").textContent="";
+    artStatus("暂时无法核对绘图明细，请刷新用量。");
+    return;
+  }
+  loadArtGroup();
+}
+async function loadArtGroup(){
+  const a=series?.art, gid=$("artGroup").value;
+  if(!a?.members) return;
+  const seq=++artRequest;
+  $("artLocal").hidden=!gid;
+  $("artScopeNote").textContent=(gid?"本群普通成员，含未绘图成员。":"选择群聊可查看未绘图成员。")+
+    "今日已用合计所有群聊和私聊，个人剩余仍受全体额度限制。";
+  if(!gid){
+    artDirectory=null;
+    return drawArtRows();
+  }
+  if(artDirectory?.gid===gid && Date.now()<artDirectory.until) return drawArtRows();
+  artDirectory=null;
+  artStatus("正在读取群成员…");
+  try{
+    const result=await request("quota",{...quotaPayload(a),op:"quotaMembers",source:gid});
+    if(seq!==artRequest) return;
+    const people=new Map();
+    for(const person of result.items){
+      if(person.id!==directory.bot && person.id!==directory.owner) people.set(person.id,person);
+    }
+    artDirectory={gid,people,until:Date.now()+5*60*1000};
+    drawArtRows();
+  }catch(err){
+    if(seq===artRequest) artStatus(err.message+"，请刷新用量后重试。");
+  }
+}
+function drawArtRows(){
+  const a=series?.art, gid=$("artGroup").value;
+  if(!a?.members || (gid && artDirectory?.gid!==gid)) return;
+  const groups=new Map(directory.groups.map(g=>[g.id,label(g)]));
+  const friends=new Map(directory.friends.map(f=>[f.id,f]));
+  const ids=gid?[...artDirectory.people.keys()]:Object.keys(a.members);
+  const needle=$("artSearch").value.trim().toLowerCase(), matches=[];
+  for(const id of ids){
+    const v=a.members[id], person=artDirectory?.people.get(id), friend=friends.get(id);
+    const used=v?.used??0, local=v?.rooms[gid]??0, places=[];
+    const name=friend?.name||person?.name||person?.card||v?.names[Object.keys(v.rooms)[0]]||Object.values(v?.names||{})[0]||"群成员";
+    if(gid){
+      places.push(groups.get(gid)+" · "+(person.card||person.name||"未设置群昵称"));
+    }else{
+      let left=used-v.direct;
+      for(const [g,n] of Object.entries(v.rooms)){
+        places.push((groups.get(g)||"原群聊")+" · "+(v.names[g]||"暂无群昵称")+" · "+n+" 张");
+        left-=n;
+      }
+      if(left) places.push("未匹配的原群聊 · "+left+" 张");
+      if(v.direct) places.push("私聊 · "+v.direct+" 张");
+      if(v.direct===used) for(const [g,card] of Object.entries(v.names)){
+        if(groups.has(g)) places.push("共同群 · "+groups.get(g)+" · "+card);
+      }
+    }
+    if(needle && ![id,name,friend?.remark,...places].join(" ").toLowerCase().includes(needle)) continue;
+    matches.push({id,name,places,used,local,remaining:v?.remaining??a.personal});
+  }
+  matches.sort((x,y)=>y.used-x.used||y.local-x.local||x.name.localeCompare(y.name,"zh-CN")||x.id.localeCompare(y.id));
+  const rows=$("artRows");
+  rows.replaceChildren();
+  for(const r of matches.slice(0,artPage)){
+    const tr=node("tr"), who=node("th"), place=node("td","artPlaces");
+    who.scope="row";
+    who.append(node("b","",r.name),node("small","","QQ "+r.id));
+    for(const s of r.places) place.append(node("span","",s));
+    tr.append(who,place);
+    const cell=(title,n,cls="")=>{
+      const td=node("td",cls,fmtNum(n)+" 张");
+      td.dataset.label=title;
+      tr.append(td);
+    };
+    if(gid) cell("本群已用",r.local);
+    cell("今日已用",r.used);
+    cell("个人剩余",r.remaining,r.remaining?"artBalance":"depleted");
+    rows.append(tr);
+  }
+  if(!matches.length) artStatus(needle?"未找到匹配的成员":gid?"本群暂无普通成员":"今天还没人画图。选一个群聊就能查看大家的剩余额度。");
+  else{
+    $("artEmpty").hidden=true;
+    $("artList").hidden=false;
+    $("artMore").hidden=matches.length<=artPage;
+  }
+  $("artCount").textContent=(needle?matches.length+" / ":"")+ids.length+" 人";
+}
+$("artGroup").onchange=()=>{
+  $("artSearch").value="";
+  artPage=60;
+  loadArtGroup();
+};
+$("artSearch").oninput=()=>{artPage=60;drawArtRows();};
+$("artMore").onclick=()=>{artPage+=60;drawArtRows();};
 function showArt(a){
   const ready=a && ["personal","total","used","revision"].every(k=>Number.isSafeInteger(a[k]) && a[k]>=0);
   $("artPolicy").hidden=false;
   $("editArt").disabled=!ready;
   $("artStats").hidden=!ready;
   if(!ready){
+    clearArtRows();
     $("artHint").textContent="暂时无法读取绘图额度，请稍后刷新。";
     return;
   }
+  showArtRanges(a);
   $("artEach").textContent=fmtNum(a.personal)+" 张";
   $("artUsed").textContent=fmtNum(a.used)+" 张";
   $("artLeft").textContent=a.total===0?"已暂停":fmtNum(Math.max(0,a.total-a.used))+" / "+fmtNum(a.total)+" 张";
@@ -330,6 +460,9 @@ function clearQuota(){
   $("artForm").reset();
   $("artPreview").textContent=$("artError").textContent="";
   $("artPolicy").hidden=true;
+  clearArtRows();
+  $("artGroup").replaceChildren(new Option("今天画过的人",""));
+  $("artSearch").value="";
   editingQuota=null;
   closeWeekPicker();
   $("quotaDialog").close();

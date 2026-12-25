@@ -255,6 +255,27 @@ class Access(unittest.TestCase):
         with patch.object(web,"exchange",return_value=data):
             self.assertEqual(web.usage(self.data,query)["art"],caps)
 
+    def test_art_member_cards(self):
+        query=dict(filter="all",period="1h",bot="1",owner="2")
+        row=dict(used=3,direct=1,rooms={"4":1,"5":1},mid=7,
+                 groups=[dict(id="4",name="小雪",other="ignore"),dict(id="5",name="隔离")])
+        art=dict(personal=2,total=24,revision=0,used=3,until=9,members={"3":row},
+                 groups=["4","5"],sent=["private"])
+        response=dict(report={},quota=None,start=1,step=2,now=3,art=art)
+        with patch.object(web,"exchange",return_value=response):
+            result=web.usage(self.data,query)["art"]
+            self.assertEqual(result["groups"],["4"])
+            self.assertEqual(result["members"],{"3":dict(used=3,remaining=0,direct=1,
+                             rooms={"4":1},names={"4":"小雪"})})
+            self.assertNotIn("sent",result)
+            row["direct"]=0
+            self.assertNotIn("members",web.usage(self.data,query)["art"])
+
+    def test_art_member_empty_day(self):
+        art=dict(used=0,personal=3,groups=["4"],members={})
+        self.assertEqual(web.art_members(self.data,art),dict(groups=["4"],members={}))
+        self.assertEqual(web.art_members(self.data,art|dict(used=1)),{})
+
     def test_quota_switch(self):
         req=dict(bot="1",owner="2",op="fiveHour",enabled=False,revision=2)
         with patch.object(web,"exchange",return_value=dict(ok=True,revision=3)) as send:

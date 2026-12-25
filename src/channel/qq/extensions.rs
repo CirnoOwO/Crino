@@ -1174,7 +1174,8 @@ pub(super) mod emoji {
     const SOCKET: &str = "/maintenance-route/emoji/catalog.sock";
     const IMAGE_LIMIT: usize = 10 * 1024 * 1024;
     const FRAME_LIMIT: u64 = 16 * 1024 * 1024;
-    const COOLDOWN: Duration = Duration::from_secs(300);
+    const GROUP_COOLDOWN: Duration = Duration::from_secs(60);
+    const PRIVATE_COOLDOWN: Duration = Duration::from_secs(300);
 
     async fn exchange_line(mut stream: UnixStream, request: &Value) -> Option<Value> {
         let mut bytes = serde_json::to_vec(request).ok()?;
@@ -1246,14 +1247,62 @@ pub(super) mod emoji {
         }).count() * 10
     }
 
-    fn choose<'a>(items: &'a [Value], incoming: &str, reply: &str, seed: u64) -> Option<&'a str> {
+    // Only the named tag selects a synonym family. A fragment in a longer
+    // custom tag must not silently broaden its meaning.
+    fn tag_score(tag: &str, text: &str) -> usize {
+        let len = tag.chars().count();
+        if !(1..=16).contains(&len) { return 0; }
+        if text.contains(tag) { return 40 + len; }
+        let cues: &[&str] = match tag {
+            "打招呼" => &["你好", "早安", "早上好", "早呀", "早哇", "再见", "拜拜", "欢迎", "哈喽", "晚上好", "午安", "回见", "hello"],
+            "好奇" => &["探头", "看看", "瞅瞅", "瞧瞧", "在吗", "在嘛", "在不在", "我来啦", "来了", "路过", "谁呀", "叫我", "找我", "在干嘛", "在做什么", "什么事"],
+            "疑惑" => &["问号", "不懂", "怎么回事", "不明白", "没看懂", "迷惑", "啥意思", "什么意思", "怎么会", "咋回事", "诶？", "咦？", "啊？", "嗯？", "？？", "??"],
+            "赞叹" => &["真棒", "厉害", "好棒", "佩服", "优秀", "好强", "太强", "漂亮", "天才", "聪明", "太酷", "羡慕"],
+            "得意" => &["帅气", "真帅", "骄傲", "当然啦", "那当然", "厉害吧", "看我的", "最强", "交给我"],
+            "庆祝" => &["好耶", "太好了", "欢呼", "开心", "高兴", "快乐", "成功啦", "赢了", "恭喜", "万岁", "太棒了", "搞定啦"],
+            "围观" => &["哈哈", "嘿嘿", "嘻嘻", "好笑", "搞笑", "笑死", "笑了", "乐了", "乐子", "吃瓜", "好玩", "233"],
+            "感谢" => &["谢谢", "辛苦了", "辛苦啦", "多谢", "感激", "送花", "比心"],
+            "安慰" => &["别怕", "抱抱", "摸摸", "贴贴", "别难过", "别哭", "别灰心"],
+            "晚安" => &["睡觉", "困了", "睡啦", "打哈欠", "好困", "早睡", "好梦", "被窝"],
+            "委屈" => &["流泪", "伤心", "难过", "呜呜", "好可怜", "心疼", "失落", "好难受", "可惜", "呜哇"],
+            "震惊" => &["慌张", "惊讶", "吓一跳", "吓死", "居然", "竟然", "天哪", "天啊", "哇塞", "哇！", "不会吧", "没想到", "真的假的", "好家伙"],
+            "收到" => &["了解了", "明白了", "没问题", "好呀", "好哒", "好的", "好啊", "行呀", "同意", "交给咱", "知道啦", "在呢"],
+            "思考" => &["沉思", "想想", "琢磨", "想一想", "想了想", "推理", "想不通", "让我想", "我猜", "大概是"],
+            "无语" => &["尴尬", "无奈", "离谱", "服了", "哼哼", "哼！", "哼，", "才不是", "嘴硬", "才没", "不服", "别闹", "怎么可能", "少来", "真是的", "哪有"],
+            "生气" => &["发怒", "气死", "气鼓鼓", "气坏", "气炸", "气人", "欺负", "可恶"],
+            "加油" => &["努力", "冲鸭", "冲呀", "冲冲", "冲啊", "冲吧", "走起", "你可以的"],
+            "冰雪" => &["结冰", "冻住", "冰冻", "冻成", "冻起来", "冰块", "冰淇淋", "好冷", "下雪", "冰封", "雪花", "冰晶", "冰弹"],
+            "休息" => &["躺平", "摸鱼", "放假", "好累", "休假", "歇会"],
+            "吃饭" => &["好吃", "饿了", "开饭", "午饭", "晚饭", "早餐", "干饭", "美食"],
+            "害羞" => &["脸红", "不好意思", "夸我", "害臊", "捂脸"],
+            "喝水" => &["口渴", "渴了", "补水"],
+            "钓鱼" => &["上钩", "鱼竿"],
+            "拍照" => &["合照", "自拍", "拍一张"],
+            _ => &[],
+        };
+        if cues.iter().any(|w| text.contains(w)) { 12 } else { 0 }
+    }
+
+    fn choose<'a>(items: &'a [Value], incoming: &str, reply: &str, seed: u64, group: bool) -> Option<&'a str> {
         let incoming = incoming.to_lowercase();
         let reply = reply.to_lowercase();
         let mut best = 0;
         let mut paths = Vec::new();
-        for (title, path) in items.iter().filter_map(entry) {
+        for item in items {
+            let Some((title, path)) = entry(item) else { continue };
             let label = title.to_lowercase();
-            let relevance = score(&label, &reply) * 2 + score(&label, &incoming);
+            let tags = item.get("tags").and_then(Value::as_array);
+            let custom = item.get("automatic").and_then(Value::as_bool) == Some(false);
+            let rank = |text: &str| {
+                let base = score(&label, text);
+                if !group && !custom { return base; }
+                let mut best = if custom && base < 100 { 0 } else { base };
+                for tag in tags.into_iter().flatten().take(12).filter_map(Value::as_str) {
+                    best = best.max(tag_score(&tag.to_lowercase(), text));
+                }
+                best
+            };
+            let relevance = rank(&reply) * 2 + rank(&incoming);
             if relevance == 0 || relevance < best { continue; }
             if relevance > best { paths.clear(); best = relevance; }
             paths.push(path);
@@ -1267,13 +1316,17 @@ pub(super) mod emoji {
     }
 
     impl Frequency {
+        fn cooldown(group: bool) -> Duration {
+            if group { GROUP_COOLDOWN } else { PRIVATE_COOLDOWN }
+        }
+
         fn available(&self, key: (bool, i64), now: Instant) -> bool {
-            self.last.get(&key).is_none_or(|t| now.saturating_duration_since(*t) >= COOLDOWN)
+            self.last.get(&key).is_none_or(|t| now.saturating_duration_since(*t) >= Self::cooldown(key.0))
         }
 
         fn reserve(&mut self, key: (bool, i64), now: Instant) -> bool {
             if !self.available(key, now) { return false; }
-            self.last.retain(|_, t| now.saturating_duration_since(*t) < COOLDOWN);
+            self.last.retain(|k, t| now.saturating_duration_since(*t) < Self::cooldown(k.0));
             self.last.insert(key, now);
             true
         }
@@ -1330,9 +1383,13 @@ pub(super) mod emoji {
                 return None;
             };
             if is_cancelled(self.cancel) { return None; }
-            let Some(path) = choose(items, &incoming, reply, self.seed >> 3) else {
-                if key.0 && !items.iter().any(|item| entry(item).is_some()) {
-                    eprintln!("[emoji] group catalog has no usable entries");
+            let Some(path) = choose(items, &incoming, reply, self.seed >> 3, key.0) else {
+                if key.0 {
+                    if items.iter().any(|item| entry(item).is_some()) {
+                        eprintln!("[emoji] group no matching tag");
+                    } else {
+                        eprintln!("[emoji] group catalog has no usable entries");
+                    }
                 }
                 return None;
             };
@@ -1624,20 +1681,41 @@ pub(super) mod emoji {
         use base64::Engine as _;
 
         #[test]
+        fn match_tags_and_titles() {
+            let items = json!([
+                {"title":"测试猫咪","tags":["晚安"],"path":"mock/night"},
+                {"title":"测试花朵","tags":["感谢"],"path":"mock/flower"},
+                {"title":"测试兔子","tags":["起飞"],"path":"mock/bunny"},
+                {"title":"测试紫色","tags":["围观"],"path":"mock/watch"},
+                {"title":"测试开心","tags":[],"automatic":false,"path":"mock/custom"}
+            ]);
+            let items = items.as_array().unwrap();
+            assert_eq!(choose(items, "", "困了就早点睡吧", 0, true), Some("mock/night"));
+            assert_eq!(choose(items, "", "困了就早点睡吧", 0, false), None);
+            assert_eq!(choose(items, "谢谢", "", 0, true), Some("mock/flower"));
+            assert_eq!(choose(items, "", "马上起飞啦", 0, true), Some("mock/bunny"));
+            assert_eq!(choose(items, "", "哈哈，太好玩了", 0, true), Some("mock/watch"));
+            assert_eq!(choose(items, "", "好耶", 0, true), None);
+            assert_eq!(choose(items, "", "测试开心", 0, true), Some("mock/custom"));
+            assert_eq!(choose(items, "", "天气不错", 0, true), None);
+        }
+        #[test]
         fn dynamic_labels_and_frequency() {
             let items = json!([{"title":"测试开心","path":"a/b"},{"title":"测试晚安","path":"c/d"},
                 {"title":"测试开心","path":"../bad"}]);
             let items = items.as_array().unwrap();
-            assert_eq!(choose(items, "", "好耶", 0), Some("a/b"));
-            assert_eq!(choose(items, "睡觉啦", "", 0), Some("c/d"));
-            assert_eq!(choose(items, "天气如何", "晴天", 0), None);
+            assert_eq!(choose(items, "", "好耶", 0, true), Some("a/b"));
+            assert_eq!(choose(items, "睡觉啦", "", 0, true), Some("c/d"));
+            assert_eq!(choose(items, "天气如何", "晴天", 0, true), None);
             assert_eq!((0..800).filter(|n| sampled(*n)).count(), 100);
             let mut rate = Frequency::default();
             let now = Instant::now();
             assert!(rate.reserve((true, 1), now));
-            assert!(!rate.reserve((true, 1), now + Duration::from_secs(299)));
+            assert!(!rate.reserve((true, 1), now + Duration::from_secs(59)));
             assert!(rate.reserve((false, 1), now));
-            assert!(rate.reserve((true, 1), now + COOLDOWN));
+            assert!(rate.reserve((true, 1), now + Duration::from_secs(60)));
+            assert!(!rate.reserve((false, 1), now + Duration::from_secs(299)));
+            assert!(rate.reserve((false, 1), now + Duration::from_secs(300)));
         }
 
         #[test]
@@ -1714,7 +1792,7 @@ pub(super) mod emoji {
                 let (response, _) = tokio::join!(exchange_line(client, &request), mock);
                 let response = response.unwrap();
                 assert_eq!(confirmed(&response), Some(true));
-                assert_eq!(choose(std::slice::from_ref(&response["item"]), "测试标签", "", 0), Some("mock/image"));
+                assert_eq!(choose(std::slice::from_ref(&response["item"]), "测试标签", "", 0, true), Some("mock/image"));
             }
         }
 
@@ -1828,7 +1906,7 @@ pub(super) mod emoji {
         async fn catalog_read_and_failure_frames() {
             let list = json!({"ok":true,"items":[{"title":"测试标签","path":"mock/new"}]});
             let got = roundtrip(json!({"op":"list"}), format!("{list}\n").as_bytes()).await.unwrap();
-            let path = choose(got["items"].as_array().unwrap(), "测试标签", "", 0).unwrap();
+            let path = choose(got["items"].as_array().unwrap(), "测试标签", "", 0, true).unwrap();
             assert_eq!(path, "mock/new");
             let encoded = STANDARD.encode(b"GIF89a-test");
             let image = json!({"ok":true,"image":encoded});

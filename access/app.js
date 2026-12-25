@@ -199,6 +199,7 @@ function stopMeter(){
 function blankMeter(){
   series=null;
   $("meterBody").hidden=true;
+  $("weekNotice").textContent="";
   $("weekMembers").replaceChildren();
   $("fiveToggle").onclick=$("pickWeek").onclick=null;
   for(const id of ["rosterCount","rosterRows","personalCap","chartBars","chartTicks","numbers","limits","reportRows","reportHead","reportInfo","chartPoint","meterStatus","meterEmpty"]) $(id).replaceChildren();
@@ -268,6 +269,7 @@ function clearQuota(){
   $("grantResult").textContent="";
   $("quotaPreview").textContent=$("quotaError").textContent="";
   $("rosterSearch").value="";
+  $("onlyWeekly").checked=false;
 }
 function quotaPayload(q){
   return {bot:directory.bot,owner:directory.owner,revision:q.revision};
@@ -349,7 +351,7 @@ async function chooseSource(){
   try{
     if(source==="roster"){
       const friends=new Map(directory.friends.map(f=>[f.id,f]));
-      weekRows=Object.entries(q.roster).map(([id,v])=>({
+      weekRows=Object.entries(q.roster).filter(([,v])=>!v.historyOnly).map(([id,v])=>({
         id,name:friends.get(id)?.name||v.name,remark:friends.get(id)?.remark,
         card:(v.groups||[]).map(g=>g.name).join(" / ")
       }));
@@ -450,8 +452,15 @@ function roster(){
   rows.replaceChildren();
   const friends=new Map(directory.friends.map(f=>[f.id,f]));
   const needle=$("rosterSearch").value.trim().toLowerCase();
-  const all=Object.entries(q?.roster||{}).sort((a,b)=>a[1].remaining-b[1].remaining || b[1].cards-a[1].cards);
+  const only=$("onlyWeekly").checked, partial=q?.weekUnassigned>0;
+  const notice=$("weekNotice");
+  notice.hidden=$("oldChatHead").hidden=!partial;
+  notice.textContent=partial?"本周已用仅列可核实的扣费。旧账中还有 "+fmtNum(q.weekUnassigned)+
+    " Token 无法归到个人，已计入共享周用量。旧聊天参考可能与已用重叠，请勿相加。破折号表示暂无可核实记录。":"";
+  const all=Object.entries(q?.roster||{}).sort((a,b)=>(b[1].weekUsed??0)-(a[1].weekUsed??0) ||
+    a[1].remaining-b[1].remaining || b[1].cards-a[1].cards);
   for(const [id,v] of all){
+    if(only&&!v.weekOnly) continue;
     const friend=friends.get(id);
     const groups=(v.groups||[]).map(g=>({...g,room:directory.groups.find(r=>r.id===g.id)?.name}))
       .filter(g=>g.room).sort((a,b)=>Number(b.id===v.lastGroup)-Number(a.id===v.lastGroup));
@@ -473,9 +482,11 @@ function roster(){
       tr.append(cell);
       return cell;
     };
-    put("个人已用",fmtNum(v.used));
+    put("本周已用",v.weekUsed==null||partial&&!v.weekUsed?"—":fmtNum(v.weekUsed),"weekAmount");
+    if(partial) put("旧聊天参考",v.legacyChat==null?"—":fmtNum(v.legacyChat),"oldChat");
+    put("五小时已用",fmtNum(v.used));
     const waiver=v.weekOnly?"仅限周额度":q.fiveHour===false?"限制已关闭":"";
-    put("剩余 / 上限",waiver||fmtNum(v.remaining)+" / "+fmtNum(q.personal),waiver||v.remaining?"hit":"depleted");
+    put("五小时剩余 / 上限",waiver||fmtNum(v.remaining)+" / "+fmtNum(q.personal),waiver||v.remaining?"hit":"depleted");
     put("持有重置卡",fmtNum(v.cards)+" 张");
     const grant=node("button","giveCard","发重置卡");
     const missing=!friend && (v.lastGroup?!recent:!groups.length);
@@ -514,8 +525,9 @@ function roster(){
       }
     };
     const actions=node("div","quotaActions");
-    if(!waiver) actions.append(grant);
-    if(typeof q.fiveHour==="boolean"){
+    if(!waiver&&v.canGrant!==false) actions.append(grant);
+    if(v.historyOnly) actions.append(node("small","","仅供参考"));
+    else if(typeof q.fiveHour==="boolean"){
       const edit=node("button","giveCard",v.weekOnly?"移出名单":"仅限周额度");
       edit.onclick=()=>switchMember(q,id,name,"roster");
       actions.append(edit);
@@ -523,11 +535,12 @@ function roster(){
     put("操作","").append(actions);
     rows.append(tr);
   }
-  $("rosterCount").textContent=needle?rows.childElementCount+" / "+all.length:all.length+" 人";
+  $("rosterCount").textContent=needle||only?rows.childElementCount+" / "+all.length:all.length+" 人";
   empty.hidden=!!rows.childElementCount;
-  empty.textContent=!q?.roster?"暂时无法读取个人额度":all.length?"没有匹配的成员":"当前周期暂无用量或持卡记录";
+  empty.textContent=!q?.roster?"暂时无法读取个人额度":only&&!needle?"暂无仅限周额度的成员":all.length?"没有匹配的成员":"当前周期暂无用量或持卡记录";
 }
 $("rosterSearch").oninput=roster;
+$("onlyWeekly").onchange=roster;
 function showMeter(){
   const {report:r,now,quota:q}=series, t=r.total;
   $("meterBody").hidden=false;

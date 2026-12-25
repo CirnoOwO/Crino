@@ -413,6 +413,19 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 #limits b{overflow-wrap:anywhere;text-align:right}
 #limits .limit{min-width:0}
 .roster{margin-bottom:16px}
+.roster .reportHead{flex-wrap:wrap}
+.roster .reportHead>div{margin-right:auto}
+.weeklyFilter{display:flex;align-items:center;gap:6px;white-space:nowrap;font-size:13px;color:rgb(53,86,133);cursor:pointer}
+.weeklyFilter input{height:16px;width:16px;margin:0;accent-color:var(--blue);cursor:pointer}
+#meter #weekNotice{margin:0 0 12px;background:#f1f6ff;padding:10px 13px;border-radius:9px;color:rgb(53,86,133);line-height:1.75}
+#rosterRows td{font-variant-numeric:tabular-nums}
+#rosterRows .weekAmount{font-weight:650;color:#1459bf}
+#rosterRows .oldChat{color:var(--muted)}
+@media(min-width:761px) and (max-width:1020px){
+  #meter .roster td,#meter .roster th{padding:10px 6px}
+  #rosterRows .quotaActions{flex-direction:column;align-items:flex-end}
+  #rosterRows .giveCard{font-size:12px;padding:0 7px}
+}
 .quotaPolicy{margin-bottom:16px}
 .policyLine{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .policyLine>div{min-width:0;overflow-wrap:anywhere}
@@ -464,6 +477,8 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
   #meter #rosterRows td:last-child:before{display:none}
   #rosterRows td:last-child{align-self:end}
   .quotaActions{justify-content:flex-start}
+  #rosterRows .weekAmount:before{font-weight:400}
+  #rosterRows td:last-child{grid-column:1/-1}
   #weekPicker{padding:16px}
   #meter .quotaPolicy .policyLine{align-items:flex-start;gap:5px}
   #fiveToggle{padding:0 3px}

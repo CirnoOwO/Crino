@@ -110,12 +110,14 @@
         </section>
         <section class="panel roster" aria-label="个人额度">
           <div class="reportHead">
-            <div><h2>个人五小时额度 <span id="rosterCount"></span></h2>
-              <p>跨群合并 · 当前周期有五小时用量、持卡或仅限周额度的成员</p></div>
+            <div><h2>成员额度与周用量 <span id="rosterCount"></span></h2>
+              <p>按账号跨群合计 · 按本周已用 Token 从高到低排列</p></div>
+            <label class="weeklyFilter"><input type="checkbox" id="onlyWeekly">只看仅限周额度</label>
             <label class="search"><svg><use href="#search"/></svg><input id="rosterSearch" type="search" aria-label="搜索群名、昵称或 QQ 号" placeholder="群名、昵称或 QQ 号"></label>
           </div>
+          <p id="weekNotice" hidden></p>
           <div class="tableScroll">
-            <table><thead><tr><th>成员 / 群名片</th><th>个人已用</th><th>个人剩余 / 上限</th><th>持有重置卡</th><th>操作</th></tr></thead>
+            <table><thead><tr><th>成员 / 群名片</th><th>本周已用</th><th id="oldChatHead" hidden>旧聊天参考</th><th>五小时已用</th><th>五小时剩余 / 上限</th><th>重置卡</th><th>操作</th></tr></thead>
               <tbody id="rosterRows"></tbody>
             </table>
           </div>

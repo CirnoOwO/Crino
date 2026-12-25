@@ -126,7 +126,47 @@ class Dialogue(unittest.TestCase):
         for bad in ("@91 同意","@9号 同意","@⑨⑨ 同意","@CirnoBot 同意","提及 @9 同意"):
             self.assertIsNone(listener.strip_mention(bad,listener.PUBLIC_NAMES))
         self.assertIsNone(listener.request(group_message("@9 同意",44),11,22,105,55,True))
-        self.assertIsNone(listener.request(group_message()|dict(message=[ref,dict(type="text",data=dict(text="继续维护"))]),11,22,105,55,True))
+        implicit=listener.request(group_message()|dict(message=[ref,dict(type="text",data=dict(text="继续维护"))]),11,22,105,55,True)
+        self.assertTrue(implicit["require_bot_reply"])
+        self.assertIsNone(listener.resolve_reply(implicit,None,22))
+
+    def test_implicit_reply_bridge(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        ws=AsyncMock()
+        login=group_message()
+        login["user_id"]=22
+        ws.recv.return_value=json.dumps(dict(echo="maint-login",retcode=0,data=login))
+        output=[]
+        async def events():
+            for n in range(7):
+                ask=group_message("同意")
+                ask["message"][0]=dict(type="reply",data=dict(id="-12",sender=22))
+                ask["message_id"]=n+1
+                yield json.dumps(ask)
+                wire=json.loads(ws.send.await_args.args[0])
+                self.assertEqual(wire["action"],"get_msg")
+                self.assertEqual(wire["params"]["message_id"],-12)
+                response=group_message()
+                response["message_id"]=-12
+                response["sender"]["user_id"]=response["user_id"]=22
+                response["message"]=[dict(type="text",data=dict(text=listener.PLAN_PREFIX+"测试方案"))]
+                if n==0: response["sender"]["user_id"]=33
+                if n==1: response["group_id"]+=1
+                if n==2: response["message_id"]+=1
+                if n==3: response["user_id"]=33
+                if n==4: response["message_type"]="private"
+                yield json.dumps(dict(echo=wire["echo"],retcode=int(n==5),data=response))
+        ws.__aiter__.side_effect=events
+        async def exercise():
+            await listener.serve(ws,11,asyncio.StreamReader(),55,emit=output.append,natural=True)
+        with patch("listener.time.time",return_value=101):
+            asyncio.run(exercise())
+        self.assertEqual(len(output),2)
+        self.assertTrue(output[0]["ready"])
+        self.assertEqual(output[1]["id"],7)
+        self.assertEqual(output[1]["quote"]["plan"],"测试方案")
+        self.assertNotIn("require_bot_reply",output[1])
 
     def test_quote_only_current_proposal(self):
         self.send("给电费插件加个趋势图")
@@ -138,20 +178,23 @@ class Dialogue(unittest.TestCase):
         req=listener.request(e,11,22,105,55,True)
         e["message"]=[ref,dict(type="text",data=dict(text="@琪露诺 同意"))]
         self.assertEqual(listener.request(e,11,22,105,55,True),req)
-        for unsafe in ("@琪露诺 确认部署 123","@琪露诺 /维护 修改 测试","同意","@琪露诺 取消"):
+        e["message"]=[ref,dict(type="text",data=dict(text="同意"))]
+        implicit=listener.request(e,11,22,105,55,True)
+        for unsafe in ("@琪露诺 确认部署 123","@琪露诺 /维护 修改 测试","/维护 修改 测试","取消"):
             e["message"]=[ref,dict(type="text",data=dict(text=unsafe))]
             self.assertIsNone(listener.request(e,11,22,105,55,True))
         data=dict(message_type="group",group_id=55,message_id=123,time=int(time.time()),
                   sender=dict(user_id=22),message=[dict(type="text",data=dict(text=self.replies[-1]))])
         quote=listener.checked_quote(data,req,22)
         self.assertEqual(quote["plan"],plan)
+        self.assertEqual(listener.resolve_reply(implicit,data,22),dict(req,quote=quote))
         for change in [dict(group_id=44),dict(sender=dict(user_id=33)),dict(message_id=124),dict(message=[])]:
             self.assertIsNone(listener.checked_quote(data|change,req,22))
         for i,bad in enumerate([None,quote|dict(time=1),quote|dict(plan="其他方案")],10):
             event=req|dict(id=i,quote=bad)
             daemon.execute(event,self.replies.append,self.router.begin(event))
             self.generate.assert_not_called()
-        good=req|dict(id=20,quote=quote)
+        good=listener.resolve_reply(implicit,data,22)|dict(id=20)
         daemon.execute(good,self.replies.append,self.router.begin(good))
         self.generate.assert_called_once()
         self.deploy.assert_not_called()
@@ -159,13 +202,16 @@ class Dialogue(unittest.TestCase):
     def quoted(self,text,body,*,typed=False,sender=22,gid=55,when=None):
         self.index+=1
         e=group_message(text)
-        if typed:
+        if typed is None:
+            e["message"]=e["message"][1:]
+        elif typed:
             e["message"]=[dict(type="text",data=dict(text="@琪露诺 "+text))]
         e["message"].insert(0,dict(type="reply",data=dict(id="123")))
         req=listener.request(e|dict(message_id=self.index),11,22,105,55,True)
         data=dict(message_type="group",group_id=gid,message_id=123,time=when or int(time.time()),
                   sender=dict(user_id=sender),message=[dict(type="text",data=dict(text=body))])
-        req["quote"]=listener.checked_quote(data,req,22)
+        req=listener.resolve_reply(req,data,22)
+        self.assertIsNotNone(req)
         daemon.execute(req,self.replies.append,self.router.begin(req))
         return self.router.claimed((55,self.index))
 
@@ -203,7 +249,7 @@ class Dialogue(unittest.TestCase):
         return c.describe(state)
 
     def test_resume_reply(self):
-        for typed in (False,True):
+        for typed in (False,True,None):
             body=self.pause_for_quote()
             self.assertTrue(self.quoted("继续维护！",body,typed=typed))
             work=self.generate.call_args.kwargs["work"]
@@ -235,7 +281,7 @@ class Dialogue(unittest.TestCase):
         self.deploy.assert_not_called()
 
     def test_stop_reply(self):
-        for typed in (False,True):
+        for typed in (False,True,None):
             body=self.pause_for_quote()
             self.assertTrue(self.quoted("停止维护",body,typed=typed))
             self.assertNotIn("paused",c.read(c.STATE))
@@ -264,8 +310,12 @@ class Dialogue(unittest.TestCase):
         msg=group_message("取消维护")
         ref=dict(type="reply",data=dict(id="123"))
         msg["message"].insert(0,ref)
-        for parts in ([ref,msg["message"][-1]], [ref]+msg["message"]):
-            self.assertIsNone(listener.request(msg|dict(message=parts),11,22,105,55,True))
+        req=listener.request(msg|dict(message=[ref,msg["message"][-1]]),11,22,105,55,True)
+        self.assertTrue(req["require_bot_reply"])
+        self.assertIsNone(listener.resolve_reply(req,None,22))
+        self.assertIsNone(listener.request(msg|dict(message=[ref]+msg["message"]),11,22,105,55,True))
+        self.assertTrue(self.quoted("取消维护",body,typed=None))
+        self.assertIn("paused",c.read(c.STATE))
         for owner,group in [(33,55),(11,66)]:
             self.assertIsNone(listener.request(msg,owner,22,105,group,True))
         self.ask.assert_not_called()
@@ -508,8 +558,10 @@ class Dialogue(unittest.TestCase):
         self.assertIsNotNone(req)
         e["message"]=[ref,dict(type="text",data=dict(text="@琪露诺 "+text))]
         self.assertEqual(listener.request(e,11,22,105,55,True),req)
+        e["message"]=[ref,dict(type="text",data=dict(text=text))]
+        implicit=listener.request(e,11,22,105,55,True)
         for bad in (dict(group_id=66),dict(user_id=44,sender=dict(user_id=44)),
-                    dict(message=[ref,dict(type="text",data=dict(text=text))])):
+                    dict(message=[ref,ref,e["message"][1]])):
             self.assertIsNone(listener.request(e|bad,11,22,105,55,True))
         data=dict(message_type="group",group_id=55,message_id=123,time=int(time.time()),
                   sender=dict(user_id=22),message=[dict(type="text",data=dict(text=result))])
@@ -524,7 +576,8 @@ class Dialogue(unittest.TestCase):
             daemon.execute(event,self.replies.append,self.router.begin(event))
             self.deploy.assert_not_called()
             self.assertNotIn(pending["code"],self.replies[-1])
-        good=req|dict(id=25,quote=quote)
+        self.assertEqual(listener.resolve_reply(implicit,data,22),dict(req,quote=quote))
+        good=listener.resolve_reply(implicit,data,22)|dict(id=25)
         wrong=good|dict(id=24,text="确认部署 "+("bb"*5 if pending["code"]!="bb"*5 else "aa"*5))
         daemon.execute(wrong,self.replies.append,self.router.begin(wrong))
         self.deploy.assert_not_called()

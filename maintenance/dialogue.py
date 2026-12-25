@@ -185,7 +185,7 @@ def route(state, event, notify, decide):
         if (not group or not same or not matches_candidate(quote,pending,quote.get("time",0))
                 or deploy_code(text) != pending["code"]):
             if decide(True):
-                return "未能核对当前候选或确认码，未部署。可发送「维护状态」后引用最新结果并 @ 我确认。"
+                return "未能核对当前候选或确认码，未部署。可 @ 我发送「维护状态」，再直接回复最新候选消息确认。"
             return
     elif "reply_id" in event:
         quote = event.get("quote")

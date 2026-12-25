@@ -155,7 +155,7 @@ class Progress(unittest.TestCase):
             ev=listener.request(msg,11,22,105,55,True)
             status=daemon.busy_reply(listener.request(group_message("维护进度"),11,22,105,55,True),lambda b:b)
             ref=group_message(status)
-            ref["sender"]["user_id"]=22
+            ref["sender"]["user_id"]=ref["user_id"]=22
             ref.update(message_id=7,time=int(time.time()),message=[dict(type="text",data=dict(text=status))])
             quote=listener.checked_quote(ref,ev,22)
             for bad in [None,dict(quote,time=1),dict(quote,status="其他任务")]:

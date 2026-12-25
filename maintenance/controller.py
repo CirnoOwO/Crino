@@ -1052,11 +1052,11 @@ def describe(state):
     if state.get("paused"):
         return (state["status"]+f"（已运行 {state['paused']['work']['rounds']} 轮）。"
                 "可在原会话发送「继续维护」或「取消维护」。"
-                + ("群内请先 @ 我。" if state["paused"]["group"] else ""))
+                + ("可直接回复本条通知，或 @ 我。" if state["paused"]["group"] else ""))
     if "pending" not in state:
         return deployment_status(state) + "\n当前版本 " + state["active"]
     p = state["pending"]
-    mention = "请 @ 我并" if p.get("group_id") else ""
+    mention = "请回复本条消息或 @ 我，" if p.get("group_id") else ""
     if p.get("kind")=="persona":
         return (f"人设来源 GitHub main {p['commit'][:12]}，已核验文件、隐私和当前挂载。\n"
                 + "将覆盖 " + "、".join(p["changed"])
@@ -1151,5 +1151,5 @@ def command(state, text, notify, *, group=None):
         require(task, "请写明要修改的功能")
         return prepare(state, task, notify, group=group)
     if group:
-        return HELP + "\n群里每条指令都要直接 @ 我。差异和确认码对群成员可见，只有管理员能确认。"
+        return HELP + "\n群里请 @ 我。回复我的当前方案、进度或候选消息可省略 @。差异和确认码对群成员可见，只有管理员能确认。"
     return HELP

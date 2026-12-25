@@ -53,6 +53,15 @@ async def run():
                     data = dict(message_type="group",group_id=998876 if mid != 509 else 998877,
                                 message_id=mid,sender=dict(user_id=OWNER+3,nickname="Other"),
                                 message=[dict(type="text",data=dict(text=f"测试数字是{mid}。"))])
+                    if mid in (520,521,522,523,524):
+                        data["sender"]["user_id"]=BOT
+                        if mid==521:
+                            data["group_id"]=json.loads(Path("mentions.json").read_text())["group"]
+                        if mid==522: data["user_id"]=OWNER
+                        if mid==523: data["message_id"]=520
+                        if mid==524: data["group_id"]+=1
+                    if mid==525:
+                        data["message"].insert(0,dict(type="reply",data=dict(id="520")))
                 if action == "get_login_info":
                     data = {"nickname": "Cirno", "user_id": BOT}
                 if action == "set_input_status" and args.get("user_id") == OWNER:
@@ -703,12 +712,26 @@ access_token="dummy"
                     assert all(decisions.count(f"998877 {n}")==1 for n in (103,104))
                     setup=json.loads(Path("mentions.json").read_text())["group"]
                     assert all(decisions.count(f"{setup} {n}")==1 for n in (105,106))
-                    assert sorted(lookups)==[507,508,509], lookups
+                    assert sorted(lookups)==[503,504,505,507,508,509,510], lookups
                     assert not any(k.startswith("998876 ") for k in decisions)
                     print("PASS guest reply gate and cross-group quote rejection",flush=True)
                     print("PASS maintenance gate before chat and after owner/mention checks",flush=True)
                 assert replies.empty(), "unexpected reply to blocked event"
                 if "--dialogue" in sys.argv:
+                    # Only the direct author qualifies, even when a peer is replying to our post.
+                    ordinary=setup-1
+                    lookups.clear()
+                    for ref in (522,523,524,525):
+                        await send(500+ref,"查询绘图额度",OWNER+1,"group","normal",
+                                   mention=None,gid=ordinary,quote=ref)
+                    await send(530,"查询绘图额度",OWNER+1,"group","normal",mention=None,gid=setup,quote=521)
+                    await asyncio.sleep(.6)
+                    assert replies.empty() and sorted(lookups)==[522,523,524,525],lookups
+                    for n,who,where,ref in [(531,OWNER+1,ordinary,520),(532,OWNER,ordinary,520),(533,OWNER,setup,521)]:
+                        await send(n,"查询绘图额度",who,"group","normal",mention=None,gid=where,quote=ref)
+                        assert ("好伙伴" if who==OWNER else "24/24 张") in await group_reply(gid=where)
+                    assert lookups.count(520)==2 and lookups.count(521)==1,lookups
+                    print("PASS direct replies, single lookup, scope and author checks",flush=True)
                     async def post(mid,who,body,room=61):
                         await send(mid,body,OWNER+who,"group","normal",mention=None,gid=room)
                         await asyncio.sleep(.15)

@@ -99,9 +99,11 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         if replies:
             if len(replies) != 1 or not natural:
                 return
-            try:
-                quote = int(replies[0]["data"]["id"])
-            except (ValueError, TypeError, KeyError):
+            ref = replies[0].get("data", {}).get("id")
+            if not re.fullmatch(r"-?[0-9]{1,10}", str(ref)):
+                return
+            quote = int(ref)
+            if not -(2**31) <= quote < 2**31:
                 return
         parts = [s for s in parts if s.get("type") not in ("at", "reply")]
     elif kind != "private" or event.get("sub_type") != "friend" or event.get("group_id") is not None:
@@ -114,7 +116,7 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
     body = strip_mention(text, names if kind == "group" else PUBLIC_NAMES)
     if body is not None:
         text = body
-    elif kind == "group" and not ats:
+    elif kind == "group" and not ats and quote is None:
         return
     if text.startswith("切换人格") or profile_command(text) or (quote is None and memory_command(text)):
         return
@@ -128,6 +130,9 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         req = {"id": event["message_id"], "text": text}
         if quote is not None:
             req["reply_id"] = quote
+            if not ats and body is None:
+                # This is only a lookup request. It cannot be dispatched on timeout.
+                req["require_bot_reply"] = True
         if not explicit:
             req["natural"] = True
         if kind == "group":
@@ -143,13 +148,32 @@ def quoted_resume(req):
     return "reply_id" in req and req["text"].strip().rstrip("。！! ") == "继续维护"
 
 
-def checked_quote(data, req, bot):
-    """Extract verified maintenance references only. Never classify quoted text."""
+def own_reply(data, req, bot):
+    """Match the direct get_msg result. Inline author claims are not authoritative."""
     if (not isinstance(data,dict) or data.get("message_type") != "group"
-            or data.get("group_id") != req.get("group_id")
-            or data.get("sender",{}).get("user_id") != bot
+            or not req.get("group_id") or data.get("group_id") != req["group_id"]
             or str(data.get("message_id")) != str(req["reply_id"])
             or type(data.get("time")) is not int):
+        return False
+    sender = data.get("sender", {})
+    if not isinstance(sender,dict):
+        return False
+    author = sender.get("user_id",data.get("user_id"))
+    return str(author)==str(bot) and str(data.get("user_id",author))==str(bot)
+
+
+def resolve_reply(req, data, bot):
+    if req.get("require_bot_reply") and not own_reply(data,req,bot):
+        return None
+    result = dict(req)
+    result.pop("require_bot_reply",None)
+    result["quote"] = checked_quote(data,req,bot)
+    return result
+
+
+def checked_quote(data, req, bot):
+    """Extract verified maintenance references only. Never classify quoted text."""
+    if not own_reply(data,req,bot):
         return None
     parts = data.get("message")
     if not isinstance(parts,list) or not all(s.get("type")=="text" for s in parts):
@@ -216,8 +240,8 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
     def expired(tag):
         # Resolve the routing decision even when OneBot never returns get_msg.
         item = lookups.pop(tag,None)
-        if item:
-            emit(item[1] | {"quote": None})
+        if item and (req := resolve_reply(item[1],None,bot)):
+            emit(req)
 
     task = asyncio.create_task(outgoing())
     try:
@@ -231,7 +255,7 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
                 if isinstance(tag,str) and tag in lookups:
                     timer, req = lookups.pop(tag)
                     timer.cancel()
-                    req["quote"] = checked_quote(event.get("data"),req,bot) if event.get("retcode")==0 else None
+                    req = resolve_reply(req,event.get("data") if event.get("retcode")==0 else None,bot)
                 else:
                     req = request(event, owner, bot, now, group, natural, names)
                     if req and "reply_id" in req:

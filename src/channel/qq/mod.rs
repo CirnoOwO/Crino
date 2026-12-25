@@ -5504,6 +5504,225 @@ fn is_auto_friend_greeting(text: &str, recent_comment: Option<&str>) -> bool {
     AUTO_PREFIXES.iter().any(|p| trimmed.starts_with(p))
 }
 
+// Image allowances are separate from chat tokens and use a fixed UTC+8 day.
+// Only the bot process writes this file. One drawing slot spans admission,
+// generation and delivery. Settings use the same lock but never wait on I/O to QQ.
+mod art_limit {
+    use super::*;
+    use serde_json::json;
+    const DAY: u64 = 24 * 60 * 60;
+    const ZONE: u64 = 8 * 60 * 60;
+    const MAX: u64 = 9999;
+    const ERROR: &str = "咦，咱没核对上今天的画纸，等会儿再试试吧！";
+    const INVALID: &str = "请检查每人和全体的每日张数。";
+    static LOCK: StdMutex<()> = StdMutex::new(());
+    type Result<T> = std::result::Result<T, &'static str>;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+    pub(super) struct Mark {
+        uid: i64,
+        room: Option<i64>,
+        mid: i32,
+    }
+    impl Mark {
+        pub(super) fn from_event(event: &MsgEvent) -> Self {
+            Self { uid: event.user_id, room: event.group_id, mid: event.message_id }
+        }
+    }
+
+    #[derive(Deserialize, serde::Serialize)]
+    struct Book {
+        day: u64,
+        personal: u64,
+        total: u64,
+        revision: u64,
+        sent: Vec<Mark>,
+    }
+    fn today(now: u64) -> u64 { now.saturating_add(ZONE) / DAY }
+    impl Book {
+        fn count(&self, uid: i64) -> u64 {
+            self.sent.iter().filter(|m| m.uid == uid).count() as u64
+        }
+        fn notice(&self, uid: i64) -> Option<String> {
+            let personal = self.count(uid) >= self.personal;
+            let shared = self.sent.len() as u64 >= self.total;
+            let reason = match (personal, shared) {
+                _ if self.total == 0 => return Some("咱的画室暂时关门啦，等管理员重新开放再来找咱吧！⑨".into()),
+                (true, true) => format!("你今天的 {} 张都画完啦，大家的 {} 张画纸也正好用光了！", self.personal, self.total),
+                (true, false) => format!("哎呀，你今天的 {} 张已经画完啦！给咱留点冰力嘛～", self.personal),
+                (false, true) => format!("呜哇，大家今天的 {} 张画纸都用光啦！连最强的咱也变不出更多了……", self.total),
+                (false, false) => return None,
+            };
+            Some(format!("{reason} 北京时间明天零点刷新，到时候再来找咱画吧！⑨"))
+        }
+        fn summary(&self) -> Value {
+            json!({"personal":self.personal, "total":self.total, "used":self.sent.len(),
+                   "revision":self.revision, "until":(self.day + 1) * DAY - ZONE})
+        }
+    }
+    fn access<T>(dir: &Path, now: u64, f: impl FnOnce(&mut Book) -> Result<(T,bool)>) -> Result<T> {
+        let _guard = LOCK.lock().map_err(|_| ERROR)?;
+        let file = dir.join("qq-art-day.json");
+        let day = today(now);
+        let mut book: Book = match std::fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() && meta.len() <= 2 * 1024 * 1024 => {
+                let raw = std::fs::read(&file).map_err(|_| ERROR)?;
+                serde_json::from_slice(&raw).map_err(|_| ERROR)?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+                Book { day, personal: 3, total: 24, revision: 0, sent: vec![] },
+            _ => return Err(ERROR),
+        };
+        if !(1..=MAX).contains(&book.personal) || book.total > MAX || book.day > day
+            || book.sent.len() as u64 > MAX || book.sent.iter().any(|m| m.uid <= 0) {
+            return Err(ERROR);
+        }
+        let reset = book.day < day;
+        if reset {
+            book.day = day;
+            book.sent.clear();
+        }
+        let (out, changed) = f(&mut book)?;
+        if reset || changed {
+            memory::write_json(&file, &book).map_err(|_| ERROR)?;
+        }
+        Ok(out)
+    }
+
+    pub(super) fn report(dir: &Path, now: u64) -> Result<Value> {
+        access(dir, now, |b| Ok((b.summary(), false)))
+    }
+    pub(super) fn configure(dir: &Path, now: u64, req: &Value) -> Result<Value> {
+        let personal = req["personal"].as_u64().filter(|n| (1..=MAX).contains(n)).ok_or(INVALID)?;
+        let total = req["total"].as_u64().filter(|n| *n <= MAX).ok_or(INVALID)?;
+        access(dir, now, |b| {
+            if req["revision"].as_u64() != Some(b.revision) {
+                return Err("绘图规则已变化，请刷新后再保存。");
+            }
+            b.revision = b.revision.checked_add(1).ok_or(ERROR)?;
+            b.personal = personal;
+            b.total = total;
+            Ok((json!({"ok":true, "revision":b.revision}), true))
+        })
+    }
+    pub(super) fn balance(dir: &Path, uid: i64, now: u64) -> String {
+        access(dir, now, |b| {
+            let mine = b.personal.saturating_sub(b.count(uid));
+            let shared = b.total.saturating_sub(b.sent.len() as u64);
+            let note = b.notice(uid).unwrap_or_else(|| "北京时间明天零点，咱就有新画纸啦！⑨".into());
+            Ok((format!("你的画纸还剩 {mine}/{} 张，大家共用的还剩 {shared}/{} 张。{note}",
+                        b.personal, b.total), false))
+        }).unwrap_or_else(str::to_owned)
+    }
+
+    // A successful generation is recorded before sending. Refund if OneBot
+    // rejects the delivery. Failed or cancelled generation never creates a mark.
+    pub(super) struct Permit {
+        dir: PathBuf,
+        day: u64,
+        mark: Mark,
+    }
+    pub(super) enum Admission { Ready(Permit), Limit(String), Duplicate }
+    pub(super) fn admit(dir: &Path, mark: Mark, now: u64) -> Result<Admission> {
+        access(dir, now, |b| {
+            let next = if b.sent.contains(&mark) {
+                Admission::Duplicate
+            } else if let Some(reason) = b.notice(mark.uid) {
+                Admission::Limit(reason)
+            } else {
+                Admission::Ready(Permit {dir:dir.to_owned(), day:b.day, mark})
+            };
+            Ok((next, false))
+        })
+    }
+    impl Permit {
+        pub(super) fn charge(&self, now: u64) -> Result<Option<String>> {
+            access(&self.dir, now, |b| {
+                // The day and eligibility were fixed when the drawing started.
+                if b.day != self.day { return Ok((None, false)); }
+                if b.sent.contains(&self.mark) { return Err(ERROR); }
+                b.sent.push(self.mark);
+                Ok((b.notice(self.mark.uid), true))
+            })
+        }
+        pub(super) fn refund(&self, now: u64) -> Result<()> {
+            access(&self.dir, now, |b| {
+                if b.day != self.day { return Ok(((), false)); }
+                b.sent.retain(|m| m != &self.mark);
+                Ok(((), true))
+            })
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn demo() -> PathBuf {
+            let dir=std::env::temp_dir().join(format!("daily-art-{:?}-{}",std::thread::current().id(),std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            dir.canonicalize().unwrap()
+        }
+        fn mark(uid: i64, id: i32) -> Mark {
+            Mark { uid, room: (id != 1).then_some(i64::from(id)), mid:id }
+        }
+        fn take(dir: &Path, who: Mark, at: u64) -> Permit {
+            let Admission::Ready(permit) = admit(dir, who, at).unwrap() else { panic!("not admitted") };
+            permit
+        }
+        #[test]
+        fn personal_and_pool() {
+            let dir = demo();
+            let now = DAY;
+            let q = report(&dir,now).unwrap();
+            assert_eq!((q["personal"].as_u64(),q["total"].as_u64()), (Some(3),Some(24)));
+            for uid in 1..=8 {
+                for id in 1..=3 {
+                    let item = mark(uid,id);
+                    let permit = take(&dir,item,now);
+                    let note = permit.charge(now).unwrap();
+                    assert_eq!(note.is_some(), id == 3);
+                    assert!(matches!(admit(&dir,item,now),Ok(Admission::Duplicate)));
+                }
+                assert!(matches!(admit(&dir,mark(uid,4),now),Ok(Admission::Limit(s)) if s.contains("你今天") && s.contains("零点")));
+            }
+            assert!(matches!(admit(&dir,mark(9,1),now),Ok(Admission::Limit(s)) if s.contains("大家") && s.contains("24 张")));
+            assert_eq!(report(&dir,now).unwrap()["used"],24);
+            let end = q["until"].as_u64().unwrap();
+            assert_eq!(end, 2 * DAY - ZONE);
+            assert_eq!(report(&dir,end-1).unwrap()["used"],24);
+            assert_eq!(report(&dir,end).unwrap()["used"],0);
+            assert!(admit(&dir,mark(1,1),now).is_err());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn settings_and_refund() {
+            let dir = demo();
+            let now = DAY;
+            let first = take(&dir,mark(1,1),now);
+            assert_eq!(report(&dir,now).unwrap()["used"],0);
+            first.charge(now).unwrap();
+            assert!(first.charge(now).is_err());
+            let save = |p: u64,t: u64,r: u64| configure(&dir,now,&json!({"personal":p,"total":t,"revision":r}));
+            assert!(save(0,2,0).is_err() && save(1,MAX+1,0).is_err());
+            assert!(save(1,0,0).is_ok() && save(2,5,0).is_err());
+            assert!(balance(&dir,2,now).contains("暂时关门"));
+            assert!(save(1,3,1).is_ok());
+            assert!(balance(&dir,1,now).contains("0/1"));
+            assert!(save(4,6,2).is_ok());
+            assert!(balance(&dir,1,now).contains("3/4"));
+            first.refund(now).unwrap();
+            assert_eq!(report(&dir,now).unwrap()["used"],0);
+            take(&dir,mark(3,1),now).charge(now+DAY).unwrap();
+            let q = report(&dir,now+DAY).unwrap();
+            assert_eq!(q["total"],6);
+            assert_eq!(q["used"],0);
+            std::fs::write(dir.join("qq-art-day.json"),"broken").unwrap();
+            assert!(admit(&dir,mark(1,1),now+DAY).is_err());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
 // Per-speaker profiles are never placed in the global persona directory.
 mod memory {
     use super::*;
@@ -5512,7 +5731,7 @@ mod memory {
     const UNAVAILABLE: &str = "暂时无法核对人物画像，请稍后再试。";
     type Result<T> = std::result::Result<T, &'static str>;
 
-    fn write_json(path: &Path, data: &impl serde::Serialize) -> Result<()> {
+    pub(super) fn write_json(path: &Path, data: &impl serde::Serialize) -> Result<()> {
         let parent = path.parent().ok_or(UNAVAILABLE)?;
         fs::create_dir_all(parent).map_err(|_| UNAVAILABLE)?;
         if parent.canonicalize().ok() != Some(parent.to_owned()) {
@@ -6353,10 +6572,15 @@ mod memory {
                 root.parent().ok_or(UNAVAILABLE)?, now, admin, bot, req,
             );
         }
+        if req["op"] == "artLimit" {
+            return art_limit::configure(root.parent().ok_or(UNAVAILABLE)?, now, req);
+        }
         if req["op"] == "usage" {
-            return crate::runtime::usage::report(
-                root.parent().ok_or(UNAVAILABLE)?, route, bot, admin, live, req,
-            ).ok_or("用量查询范围无效");
+            let state = root.parent().ok_or(UNAVAILABLE)?;
+            let mut report = crate::runtime::usage::report(state, route, bot, admin, live, req)
+                .ok_or("用量查询范围无效")?;
+            report["art"] = art_limit::report(state, now).unwrap_or(Value::Null);
+            return Ok(report);
         }
         let gid = web_id(&req["group"])?;
         if !live["groups"].as_array().is_some_and(|g| g.contains(&req["group"]))

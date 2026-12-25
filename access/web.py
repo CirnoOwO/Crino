@@ -328,6 +328,38 @@ def valid_session(key,ip,config):
         raise Problem(401,"请先登录")
 
 
+EMOJI_SOCKET=Path("/emoji-admin/manage.sock")
+UPLOAD_SIZE=15*1024*1024
+UPLOAD_SLOT=threading.BoundedSemaphore(1)
+
+
+def emoji(body,upload):
+    """Only the authenticated console may call the gateway's admin socket."""
+    op=body.get("op")
+    allowed=("add",) if upload else ("list","thumb","edit","disable","enable")
+    if op not in allowed:
+        raise Problem(400,"表情操作无效")
+    try:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+            sock.settimeout(90 if upload else 30)
+            sock.connect(str(EMOJI_SOCKET))
+            sock.sendall(json.dumps(body,ensure_ascii=False).encode()+b"\n")
+            with sock.makefile("rb") as stream:
+                line=stream.readline(4*1024*1024)
+                if not line.endswith(b"\n"):
+                    raise ValueError
+                data=json.loads(line)
+        if data.get("ok") is not True:
+            if data.get("error")=="conflict":
+                raise Problem(409,"表情已变动，请刷新后重试")
+            if data.get("error")=="invalid":
+                raise Problem(400,"请检查名称、标签或图片格式、尺寸与元数据")
+            raise Problem(503,"表情库暂不可用，请先刷新核对结果")
+        return data
+    except (OSError,ValueError,AttributeError) as exc:
+        raise Problem(503,"无法确认操作结果，请刷新表情库后核对") from exc
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version="Cirno"
     sys_version=""
@@ -343,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control","no-store")
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Referrer-Policy","no-referrer")
-        self.send_header("Content-Security-Policy","default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+        self.send_header("Content-Security-Policy","default-src 'self'; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         if session_key is not None:
             self.send_header("Set-Cookie",f"__Host-cirno={session_key}; Path=/; Max-Age={(REMEMBER_AGE if remember else 3600) if session_key else 0}; HttpOnly; Secure; SameSite=Strict")
         self.end_headers()
@@ -355,21 +387,32 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=="GET" and self.path in ASSETS:
             file,mime=ASSETS[self.path]
             return self.reply(200,(ROOT/file).read_bytes(),mime)
-        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/usage","/api/quota","/api/maintenance","/api/workbench"):
+        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/usage","/api/quota","/api/maintenance","/api/workbench","/api/emoji","/api/emoji-upload"):
             raise Problem(404,"页面不存在")
         if (self.headers.get("Origin")!="https://"+self.server.authority or
             self.headers.get("X-Cirno")!="1" or self.headers.get_content_type()!="application/json"):
             raise Problem(403,"请求来源不匹配")
         size=int(self.headers.get("Content-Length","0"))
-        if not 0<size<=256*1024 or "Transfer-Encoding" in self.headers:
+        upload=self.path=="/api/emoji-upload"
+        if not 0<size<=(UPLOAD_SIZE if upload else 256*1024) or "Transfer-Encoding" in self.headers:
             raise Problem(400,"请求大小不正确")
-        body=json.loads(self.rfile.read(size))
-        if not isinstance(body,dict):
-            raise Problem(400,"请求格式错误")
         ip=self.client_address[0]
         session=SimpleCookie(self.headers.get("Cookie","")).get("__Host-cirno")
         key=session.value if session else ""
         config=self.server.config
+        if upload:
+            with LOCK:
+                valid_session(key,ip,config)
+            if not UPLOAD_SLOT.acquire(blocking=False):
+                raise Problem(429,"已有表情正在上传，请稍候")
+            try:
+                body=self.read_json(size)
+                with LOCK:
+                    valid_session(key,ip,config)
+                return self.reply(200,emoji(body,True))
+            finally:
+                UPLOAD_SLOT.release()
+        body=self.read_json(size)
         if self.path=="/api/login":
             remember=body.get("remember") is True
             new=login(ip,body,config)
@@ -387,6 +430,8 @@ class Handler(BaseHTTPRequestHandler):
                     change_device(key,config,False)
                 SESSIONS.pop(key,None)
                 return self.reply(200,{},session_key="")
+        if self.path=="/api/emoji":
+            return self.reply(200,emoji(body,False))
         if self.path=="/api/maintenance":
             data=maintenance(body)
             try:
@@ -412,10 +457,30 @@ class Handler(BaseHTTPRequestHandler):
                         remaining=None if remember else max(1,int(until-time.monotonic())))
         self.reply(200,result,session_key=key if remember else None,remember=remember)
 
+    def read_json(self,size):
+        self.body_started=True
+        try:
+            body=json.loads(self.rfile.read(size))
+            if isinstance(body,dict):
+                return body
+        except (ValueError,RecursionError):
+            pass
+        raise Problem(400,"请求格式错误")
+
     def do_GET(self):
         try:
             self.handle_request()
         except Problem as exc:
+            # A small unread POST in a separate TLS record can reset the
+            # connection before the browser receives the rejection.
+            if self.command=="POST" and not getattr(self,"body_started",False):
+                try:
+                    size=int(self.headers.get("Content-Length","0"))
+                    if 0<size<=16*1024 and "Transfer-Encoding" not in self.headers:
+                        self.connection.settimeout(1)
+                        self.rfile.read(size)
+                except (OSError,ValueError):
+                    pass
             self.reply(exc.status,dict(error=exc.message))
         except Exception:
             self.reply(503,dict(error="暂时无法读取或保存名单，请检查服务后重试"))

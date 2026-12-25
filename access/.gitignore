@@ -1,6 +1,7 @@
 /private/
 /shared/
 /code/
+/emoji/
 *.crt
 *.json
 *.new

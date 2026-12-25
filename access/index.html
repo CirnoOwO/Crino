@@ -21,6 +21,8 @@
   <symbol id="exit" viewBox="0 0 24 24"><path d="M11 4H4v16h7m-1-8h11m-4-4 4 4-4 4"/></symbol>
   <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
   <symbol id="chart" viewBox="0 0 24 24"><path d="M3 3v18h18M8 16v-4m5 4V6m5 10V9"/></symbol>
+  <symbol id="smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 14q4,5 8,0M9 9v1m6-1v1"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
   <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5zM9 12l2 2 4-5"/></symbol>
   <symbol id="grid" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></symbol>
   <symbol id="terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
@@ -57,6 +59,18 @@
     <div id="example"></div></div></div>
     <div id="lists"></div>
     <section id="portrait" hidden></section>
+    <section id="stickers" hidden aria-label="表情包管理">
+      <div class="stickerBar">
+        <div class="search"><svg><use href="#search"/></svg><input type="search" id="stickerQuery" placeholder="搜索名称或标签" aria-label="搜索名称或标签"></div>
+        <select id="stickerFilter" aria-label="筛选标签">
+          <option value="active">使用中</option><option value="disabled">已停用</option><option value="all">全部表情</option><option value="empty">无额外标签</option><option value="custom">手动标签</option>
+        </select>
+        <span id="stickerCount" role="status"></span>
+        <button class="primary" id="newSticker"><svg><use href="#plus"/></svg>添加表情</button>
+      </div>
+      <div id="stickerGrid"></div>
+      <div class="stickerPager"><button id="prevStickers">上一页</button><span id="stickerPage"></span><button id="nextStickers">下一页</button></div>
+    </section>
     <section id="meter" hidden aria-label="模型用量">
       <div class="meterBar">
         <div class="period" role="group" aria-label="最近时间范围">
@@ -145,6 +159,21 @@
     </section>
   </main>
 </div>
+<dialog id="stickerDialog" aria-labelledby="stickerTitle">
+  <form id="stickerForm">
+    <h2 id="stickerTitle">编辑表情</h2>
+    <div id="stickerPreview"><img alt="表情预览" hidden><span>尚未选择图片</span></div>
+    <label id="stickerPicker">选择图片 · PNG、JPEG、GIF、WebP，最大 10 MB
+      <input type="file" id="stickerFile" accept="image/png,image/jpeg,image/gif,image/webp">
+    </label>
+    <label>博客公开名称<input id="stickerName" required maxlength="80" autocomplete="off" placeholder="例如  雪地打滚"></label>
+    <label>聊天标签<input id="stickerTags" maxlength="240" autocomplete="off" placeholder="例如  开心、庆祝、好耶"></label>
+    <div class="tagHelper"><small>空格或逗号分隔，最多 12 个。仅机器人使用。</small><button type="button" class="clear" id="autoTags">自动匹配</button></div>
+    <div id="stickerHint"></div>
+    <div id="stickerWarn" role="alert"></div>
+    <div class="actions"><button type="button" id="toggleSticker">停用</button><button type="button" id="cancelSticker">取消</button><button class="primary" id="submitSticker">保存标签</button></div>
+  </form>
+</dialog>
 <dialog id="quotaDialog" aria-labelledby="quotaTitle">
   <form id="quotaForm" method="dialog">
     <h2 id="quotaTitle">设置普通成员额度</h2>

@@ -159,8 +159,68 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 }
 
 .icon.usage{color:#255ec2;background:#e6efff}
+.icon.stickersTab{color:#8348c5;background:#f0e7fe}
+#stickers{margin:21px 0 38px;scroll-margin:16px}
+.stickerBar,.stickerPager,.tagHelper{display:flex;align-items:center;gap:12px}
+.stickerBar{margin:0 0 16px}
+.stickerBar .search{background:white;margin:0;width:min(350px,36%)}
+#stickerFilter{height:40px;background:white;color:inherit;font:inherit;border:1px solid #d6deea;border-radius:9px;padding:0 10px}
+#stickerCount,.stickerPager,.tagHelper small,#stickerHint{color:var(--muted);font-size:13px}
+#newSticker{margin-left:auto}
+#stickerGrid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px}
+#stickerGrid .empty{grid-column:1/-1;background:white;border:1px dashed #c8d6ec;border-radius:12px}
+.stickerCard{height:auto;display:flex;flex-direction:column;align-items:stretch;text-align:left;border:1px solid var(--line);border-radius:14px;padding:10px 10px 12px;min-width:0;gap:6px}
+.stickerCard:hover{box-shadow:0 5px 14px rgb(35 60 99 / 6%);transform:translateY(-1px)}
+.stickerArt,#stickerPreview{background:#f4f7fb;display:grid;place-items:center;border-radius:9px;overflow:hidden;color:#7d8ba4;font-weight:400;font-size:12px}
+.stickerArt{height:126px;margin-bottom:4px}
+.stickerArt img,#stickerPreview img{display:block;max-height:120px;max-width:100%;object-fit:contain}
+.stickerTags{display:flex;align-items:center;gap:5px;min-height:22px;color:var(--muted);font-weight:400}
+.stickerTags,.stickerCard strong{padding:0 2px}
+.stickerTags span,.stickerCard strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stickerTags span{display:inline-block;font-size:12px;color:#3859a8;background:#edf3ff;padding:1px 7px;border-radius:6px}
+.stickerPager{justify-content:center;gap:22px;margin:22px auto}
+.stickerPager button{height:34px;padding:0 13px}
+#stickerDialog{padding:0;width:min(466px,94%);max-height:92dvh}
+#stickerForm{padding:24px;width:100%;box-shadow:none;border:none}
+#stickerForm h2{font-size:19px}
+#stickerPreview{height:144px;margin-top:14px}
+#stickerPreview img{max-height:140px}
+#stickerForm label{margin-top:13px}
+#stickerPicker{color:var(--muted);font-size:13px}
+#stickerPicker input{padding:6px 8px}
+#stickerPicker input::file-selector-button{background:#eaf1ff;color:#214fa5;border:none;border-radius:5px;padding:6px 12px;margin-right:10px;cursor:pointer}
+.tagHelper{margin:6px 0 12px;justify-content:space-between}
+.tagHelper small{font-size:12px}
+.tagHelper .clear{font-size:12px;flex-shrink:0;color:var(--blue);height:26px}
+#stickerHint{background:#f2f6ff;color:#425d91;border-radius:8px;padding:10px 12px}
+#stickerWarn:not(:empty){color:#ae3446;margin-top:10px}
+#stickerForm .actions{margin-top:20px;gap:8px}
+.stickerCard{position:relative}
+.offBadge{position:absolute;left:14px;top:14px;padding:2px 8px;background:rgb(51 65 92 / 88%);color:white;border-radius:6px;font-size:12px}
+#stickerName:read-only{background:#f4f7fb;color:#5a6880}
+#toggleSticker{margin-right:auto;color:#b3344a;border-color:#f0d1d9}
+#toggleSticker.restore{color:#127a56;border-color:#b6e3d5}
+@media(max-width:1020px){#stickerGrid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:760px){
+  #stickerGrid{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .stickerBar{flex-wrap:wrap;gap:10px}
+  .stickerBar .search{width:auto;flex:1;min-width:0}
+  #stickerCount{width:51%}
+  #newSticker{padding:0 12px}
+}
+@media(max-width:530px){
+  #stickerGrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stickerCard{padding:8px}
+  .stickerArt{height:111px}
+  .stickerArt img{max-height:106px}
+  #stickerForm{padding:17px}
+  #stickerForm .actions button{padding:0 9px;flex:auto}
+  #stickerFilter{max-width:39%;padding:0 6px}
+}
 @media(min-width:1020px){
-  nav{grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+  nav{grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
+  nav button{padding:12px;gap:9px}
+  nav strong{font-size:16px}
   nav .icon{width:36px;height:36px}
   nav small{font-size:12px}
 }

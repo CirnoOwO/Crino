@@ -1,4 +1,4 @@
-"""Private Unix socket for reading and appending to the existing Halo emoji catalog."""
+"""Halo catalog gateway. Only the console socket can change local tags or disable bot use."""
 import base64
 import hashlib
 import io
@@ -9,6 +9,7 @@ import re
 import socketserver
 import subprocess
 import tempfile
+import threading
 import unicodedata
 import warnings
 
@@ -18,8 +19,100 @@ LIMIT = 10 * 1024 * 1024
 MANIFEST = "manifest.json"
 NAME = re.compile(r"Cirno/[A-Za-z0-9_-]+\.(?:gif|jpg|jpeg|png|webp)")
 SOCK = Path("/ipc/catalog.sock")
+ADMIN = Path("/emoji-admin/manage.sock")
+LABELS = ADMIN.with_name("labels.json")
+WRITES = threading.Lock()
 Image.MAX_IMAGE_PIXELS = 12_000_000
 warnings.simplefilter("error", Image.DecompressionBombWarning)
+
+# Suggested matching tags stay local. Neither the object key nor an account
+# identifier is a cue. The operator can replace the suggestions per picture.
+SUGGESTIONS = {
+    "打招呼": "挥手|招手|问好",
+    "好奇": "探头|偷看|盯着|看看|歪头|瞅瞅",
+    "疑惑": "疑惑|迷惑|问号|疑问|挠头|挠挠头|歪头",
+    "赞叹": "星星眼|点赞|鼓掌|佩服",
+    "得意": "墨镜|得意|骄傲|自信|帅气|耍帅",
+    "庆祝": "庆祝|欢呼|跳舞|转圈|开心",
+    "围观": "乐子|吃瓜|围观",
+    "感谢": "玫瑰|送花|比心|鞠躬",
+    "安慰": "玫瑰|抱抱|摸摸|贴贴",
+    "晚安": "被窝|被子|睡觉|睡大觉|休憩|打盹",
+    "委屈": "流泪|泪汪汪|伤心|委屈|难过",
+    "震惊": "惊呼|吓|慌张|呆住|震惊|大叫",
+    "收到": "举手|举起小手|敬礼|点头",
+    "思考": "沉思|思考|若有所思|推理|侦探",
+    "无语": "侧眼|无语|扶额|翻白眼|沉默",
+    "生气": "发怒|生气|气到|气鼓鼓",
+    "加油": "冲刺|跑起来|加油|必过",
+    "冰雪": "冰凉|冻僵|冰雪|雪花|冰晶|冰之妖精",
+    "休息": "躺平|休憩|睡大觉",
+    "吃饭": "吃饭|干饭|开饭",
+    "害羞": "害羞|脸红|捂脸",
+    "喝水": "喝水|口渴",
+    "钓鱼": "钓鱼|上钩",
+    "拍照": "镜头|合照|自拍",
+}
+
+
+def suggested(title):
+    return [tag for tag,words in SUGGESTIONS.items()
+            if any(word in title for word in words.split("|"))][:12]
+
+
+class Conflict(Exception):
+    pass
+
+
+def validate_meta(title, tags):
+    check(isinstance(title,str) and title==title.strip() and 1<=len(title)<=80)
+    check(not any(unicodedata.category(t).startswith("C") or t in "<>" for t in title))
+    validate_tags(tags)
+
+
+def validate_tags(tags):
+    if tags is not None:
+        check(isinstance(tags,list) and len(tags)<=12)
+        for tag in tags:
+            check(isinstance(tag,str) and re.fullmatch(r"[\w\u3400-\u9fff!?！？]{1,16}",tag))
+        check(len({v.casefold() for v in tags})==len(tags))
+
+
+def labels():
+    try:
+        data=json.loads(LABELS.read_bytes())
+    except FileNotFoundError:
+        return {}
+    check(isinstance(data,dict))
+    return data
+
+
+def save_options(path,tags,disabled=False):
+    data=labels()
+    if tags is None and not disabled:
+        data.pop(path,None)
+    else:
+        data[path]=dict(tags=tags,disabled=disabled)
+    with tempfile.NamedTemporaryFile(dir=LABELS.parent,delete=False) as out:
+        tmp=Path(out.name)
+        out.write(json.dumps(data,ensure_ascii=False).encode())
+        out.flush()
+        os.fsync(out.fileno())
+    try:
+        tmp.replace(LABELS)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def decorate(item,local):
+    path,title=item["path"],item["title"]
+    default=suggested(title)
+    options=local.get(path,{})
+    custom=options.get("tags")
+    version=json.dumps([path,title,local.get(path)],ensure_ascii=False).encode()
+    return dict(item,tags=default if custom is None else custom,automatic=custom is None,
+                disabled=options.get("disabled",False),suggested=default,
+                rev=hashlib.sha256(version).hexdigest())
 
 
 def check(ok):
@@ -68,8 +161,7 @@ class Store:
                 if item.get("category")=="cirno" and NAME.fullmatch(item["path"])]
 
     def add(self, title, data):
-        check(isinstance(title,str) and title==title.strip() and 1<=len(title)<=80)
-        check(not any(unicodedata.category(t).startswith("C") or t in "<>" for t in title))
+        validate_meta(title,None)
         check(0<len(data)<=LIMIT)
         with Image.open(io.BytesIO(data),formats=["JPEG","PNG","GIF","WEBP"]) as im:
             ext,mime = {"JPEG":("jpg","image/jpeg"),"PNG":("png","image/png"),
@@ -107,17 +199,70 @@ class Store:
             return dict(added=True,item=item)
         raise ValueError("catalog conflict")
 
+    def manage(self,req):
+        op=req.get("op")
+        if req=={"op":"list"}:
+            local=labels()
+            return dict(items=[decorate(it,local) for it in self.items(self.catalog()[0])])
+        if op=="thumb" and set(req)=={"op","path"}:
+            data=self.image(req["path"])
+            with Image.open(io.BytesIO(data),formats=["JPEG","PNG","GIF","WEBP"]) as im:
+                im.thumbnail((240,240))
+                thumb=im.convert("RGBA")
+                thumb.info.clear()
+                out=io.BytesIO()
+                thumb.save(out,format="PNG")
+                return dict(image=base64.b64encode(out.getvalue()).decode())
+        with WRITES:
+            if op=="add" and set(req)=={"op","title","tags","image"}:
+                validate_meta(req["title"],req["tags"])
+                result=self.add(req["title"],base64.b64decode(req["image"],validate=True))
+                if result["added"]:
+                    save_options(result["item"]["path"],req["tags"])
+                return result
+            keys={"op","path","rev"}
+            check((op=="edit" and set(req)==keys|{"tags"}) or
+                  (op in ("disable","enable") and set(req)==keys))
+            path=req["path"]
+            check(isinstance(path,str) and NAME.fullmatch(path))
+            local=labels()
+            matches=[i for i in self.items(self.catalog()[0]) if i["path"]==path]
+            if len(matches)!=1 or decorate(matches[0],local)["rev"]!=req["rev"]:
+                raise Conflict
+            # The only storage mutation supported here is adding a new image.
+            # Changes to an existing item stay in the private options file.
+            options=local.get(path,{})
+            if op=="edit":
+                validate_tags(req["tags"])
+                save_options(path,req["tags"],options.get("disabled",False))
+            else:
+                save_options(path,options.get("tags"),disabled=op=="disable")
+            return {}
+
+    def image(self,key):
+        check(any(it["path"]==key for it in self.items(self.catalog()[0])))
+        code,data,_=self.call(key)
+        check(code==200 and 0<len(data)<=LIMIT)
+        return data
+
     def handle(self, req):
         if req=={"op":"list"}:
-            return dict(items=self.items(self.catalog()[0]))
+            local=labels()
+            items=[]
+            for it in self.items(self.catalog()[0]):
+                info=decorate(it,local)
+                if not info["disabled"]:
+                    items.append(dict(it,tags=info["tags"],automatic=info["automatic"]))
+            return dict(items=items)
         if req.get("op")=="get" and set(req)=={"op","path"}:
-            key = req["path"]
-            check(any(it["path"]==key for it in self.items(self.catalog()[0])))
-            code,data,_ = self.call(key)
-            check(code==200 and 0<len(data)<=LIMIT)
-            return dict(image=base64.b64encode(data).decode())
+            key=req["path"]
+            check(not labels().get(key,{}).get("disabled"))
+            image=self.image(key)
+            check(not labels().get(key,{}).get("disabled"))
+            return dict(image=base64.b64encode(image).decode())
         if req.get("op")=="add" and set(req)=={"op","title","image"}:
-            return self.add(req["title"],base64.b64decode(req["image"],validate=True))
+            with WRITES:
+                return self.add(req["title"],base64.b64decode(req["image"],validate=True))
         raise ValueError("unknown operation")
 
 
@@ -127,7 +272,11 @@ class Handler(socketserver.StreamRequestHandler):
         try:
             line = self.rfile.readline(15*1024*1024)
             check(line.endswith(b"\n"))
-            out = dict(ok=True,**self.server.store.handle(json.loads(line)))
+            out = dict(ok=True,**self.server.process(json.loads(line)))
+        except Conflict:
+            out = dict(ok=False,error="conflict")
+        except (ValueError,TypeError):
+            out = dict(ok=False,error="invalid")
         except Exception:
             out = dict(ok=False,error="request rejected or storage unavailable")
         try:
@@ -141,6 +290,10 @@ if __name__=="__main__":
     store = Store()
     store.catalog()
     SOCK.unlink(missing_ok=True)
-    with socketserver.UnixStreamServer(str(SOCK),Handler) as server:
-        server.store = store
+    ADMIN.unlink(missing_ok=True)
+    with socketserver.UnixStreamServer(str(SOCK),Handler) as server, \
+         socketserver.UnixStreamServer(str(ADMIN),Handler) as console:
+        server.process = store.handle
+        console.process = store.manage
+        threading.Thread(target=console.serve_forever,daemon=True).start()
         server.serve_forever()

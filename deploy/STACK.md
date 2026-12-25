@@ -38,6 +38,7 @@ sudo docker compose up -d --wait --wait-timeout 180
 
 - 在部署机器上保存模板和本机环境文件，后者权限 600。根据现有容器检查结果设置 CIRNO_QQ_IMAGE、CIRNO_PLUGIN_IMAGE、CIRNO_QQ_STATE、CIRNO_LOGIN_VOLUME、CIRNO_CONFIG_VOLUME、CIRNO_QQ_NETWORK、CIRNO_EGRESS_NETWORK、CIRNO_UI_NETWORK、CIRNO_UI_ADDRESS 和 CIRNO_EMOJI_NETWORK。登录卷对应 QQ 配置目录，第二个卷对应 napcat 配置目录。缺少必需项会停止解析。不要把渲染后的配置上传。
 - 准备已验证的主程序镜像和基础镜像。沿用原有 private、data、addons、access、maintenance、health.py、probe.py。QQ 转发脚本放到 private 下的 qq-web 目录，表情服务使用 private 下的 emoji 目录。准备现有登录、证书、配置和插件文件，确保部署账户可读写所需目录。创建权限 700 的 maintenance/control，只有监听器只读挂载这个目录。
+- 用同一运行用户创建权限 700 的 access/emoji 目录，把 maintenance/emoji_gateway.py 部署为 private/emoji/gateway.py。仅 emoji 和 web 挂载这个目录，管理台只读挂载，使用 manage.sock 管理清单。机器人继续走独立的 catalog.sock，无标签编辑、停用或恢复接口。标签文件和套接字均不进版本库。
 - 宿主机上的 cirno-maint.service 负责确认、构建、回滚和受保护的 Git 同步。它不会单独拉起 QQ 监听器。维护期间不要同时更换清单。构建、模型和离线测试的临时容器完成即清理。
 - 主程序冷启动会等待 OneBot 监听端口就绪。若 QQ 未登录，先检查网关，等待期间主程序不会循环重启。整体维护可用 `sudo docker compose stop` 和 `sudo docker compose up -d`。替换网关时使用完整项目执行 up，并核对 cirno、directory、maint-listener 都加入新网关网络。检查 `sudo docker compose exec -T cirno python3 /app/probe.py`、插件健康、管理台刷新和监听器健康。不要同时启动旧网关或旧转发服务。
 - 原 AstrBot 已停用。旧版初始化和迁移脚本不用于日常启动。跨主机迁移还要单独安全转移私有数据、镜像、外部网络和卷，不能通过 Git 同步这些内容。

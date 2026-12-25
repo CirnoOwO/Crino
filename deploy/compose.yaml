@@ -115,6 +115,7 @@ services:
       - ./maintenance/route/acl:/rules
       - ./data/state/profile-ipc:/profiles:ro
       - ./access/sessions:/sessions
+      - ./access/emoji:/emoji-admin:ro
 
   maint-listener:
     <<: *base
@@ -153,6 +154,7 @@ services:
     volumes:
       - ./private/emoji:/config:ro
       - ./maintenance/route/emoji:/ipc
+      - ./access/emoji:/emoji-admin
     healthcheck:
       test: ["CMD", "test", "-S", "/ipc/catalog.sock"]
       interval: 30s

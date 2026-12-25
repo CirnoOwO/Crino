@@ -743,6 +743,222 @@ async function pollStream(){
   }
   if(seq===streamSeq) streamTimer=setTimeout(pollStream,2000);
 }
+// Keep only a page of private thumbnails in the DOM. Never expose storage URLs.
+let stickers=[], stickerPage=0, stickerEpoch=0, editing=null, previewURL="", autoTags=true;
+const perPage=18;
+const stickerDialog=$("stickerDialog");
+const stickerPreview=$("stickerPreview").querySelector("img");
+function clearEditor(){
+  if(previewURL) URL.revokeObjectURL(previewURL);
+  previewURL="";
+  editing=null;
+  $("stickerForm").reset();
+  $("stickerWarn").textContent="";
+  stickerPreview.removeAttribute("src");
+  stickerPreview.hidden=true;
+  const empty=$("stickerPreview").querySelector("span");
+  empty.hidden=false;
+  empty.textContent="尚未选择图片";
+}
+function clearStickers(){
+  stickerEpoch++;
+  stickers=[];
+  stickerPage=0;
+  $("stickerQuery").value="";
+  $("stickerFilter").value="active";
+  $("stickerGrid").replaceChildren();
+  stickerDialog.close();
+  clearEditor();
+}
+async function thumbnail(item){
+  const data=await request("emoji",{op:"thumb",path:item.path});
+  return "data:image/png;base64,"+data.image;
+}
+function drawStickers(){
+  const epoch=++stickerEpoch, grid=$("stickerGrid");
+  const query=$("stickerQuery").value.trim().toLowerCase(), filter=$("stickerFilter").value;
+  const results=stickers.filter(item=>
+    (filter==="all" || (filter==="active" && !item.disabled) || (filter==="disabled" && item.disabled)
+      || (filter==="empty" && !item.tags.length) || (filter==="custom" && !item.automatic)) &&
+    [item.title,...item.tags].some(s=>s.toLowerCase().includes(query)));
+  const pages=Math.max(1,Math.ceil(results.length/perPage));
+  stickerPage=Math.max(0,Math.min(pages-1,stickerPage));
+  $("prevStickers").disabled=stickerPage===0;
+  $("nextStickers").disabled=stickerPage+1>=pages;
+  $("stickerPage").textContent=(stickerPage+1)+" / "+pages;
+  const disabled=stickers.filter(x=>x.disabled).length;
+  $("stickerCount").textContent=results.length+" 张"+(filter==="active" && disabled?" · 已停用 "+disabled+" 张":"");
+  $("stickers").querySelector(".stickerPager").hidden=pages===1;
+  grid.replaceChildren();
+  if(!results.length) grid.append(node("p","empty",!stickers.length?"还没有表情，点击「添加表情」上传图片":filter==="disabled"&&!query?"没有停用的表情":"没有匹配的表情"));
+  const tasks=[];
+  for(const item of results.slice(stickerPage*perPage,(stickerPage+1)*perPage)){
+    const card=node("button","stickerCard"), frame=node("span","stickerArt");
+    const label=node("strong","",item.title), tags=node("span","stickerTags");
+    label.title=item.title;
+    if(!item.tags.length) tags.append(node("small","","名称匹配"));
+    for(const tag of item.tags.slice(0,2)) tags.append(node("span","",tag));
+    if(item.tags.length>2) tags.append(node("small","","+"+(item.tags.length-2)));
+    tags.title=item.tags.join("、");
+    const img=node("img");
+    img.alt="";
+    frame.textContent="加载中";
+    card.append(frame,label,tags);
+    if(item.disabled) card.append(node("span","offBadge","已停用"));
+    card.setAttribute("aria-label","编辑 "+item.title);
+    card.onclick=()=>editSticker(item,img.src);
+    grid.append(card);
+    tasks.push(async()=>{
+      try {
+        img.src=await thumbnail(item);
+        if(epoch===stickerEpoch) frame.replaceChildren(img);
+      } catch {
+        if(epoch===stickerEpoch) frame.textContent="预览不可用";
+      }
+    });
+  }
+  async function worker(){
+    while(epoch===stickerEpoch && tasks.length) await tasks.shift()();
+  }
+  worker(); worker();
+}
+async function loadStickers(){
+  const epoch=++stickerEpoch;
+  $("stickerCount").textContent="正在读取…";
+  $("stickerGrid").replaceChildren();
+  $("stickers").querySelector(".stickerPager").hidden=true;
+  $("newSticker").disabled=$("stickerQuery").disabled=$("stickerFilter").disabled=true;
+  try {
+    const data=await request("emoji",{op:"list"});
+    if(epoch!==stickerEpoch || !policy || active!=="stickersTab") return;
+    stickers=data.items.reverse();
+    $("newSticker").disabled=$("stickerQuery").disabled=$("stickerFilter").disabled=false;
+    drawStickers();
+  }catch(err){
+    if(epoch===stickerEpoch){
+      $("stickerCount").textContent="读取失败";
+      $("stickerGrid").append(node("p","empty",err.message));
+    }
+  }
+}
+function preview(src){
+  stickerPreview.src=src;
+  stickerPreview.hidden=false;
+  $("stickerPreview").querySelector("span").hidden=true;
+}
+function tagMode(auto){
+  autoTags=auto;
+  $("autoTags").ariaPressed=String(auto);
+  $("autoTags").textContent=auto?"已自动匹配":"恢复自动匹配";
+  $("stickerHint").textContent=(auto?"保存后按名称自动匹配标签。":"手动标签将替换自动标签。")+
+    (editing?"仅影响机器人，不会修改博客。":"上传后图片和名称将公开到博客，勿上传隐私内容。");
+}
+async function editSticker(item,src){
+  clearEditor();
+  editing=item;
+  $("stickerTitle").textContent=item?"编辑表情":"添加表情";
+  $("stickerPicker").hidden=!!item;
+  $("stickerFile").required=!item;
+  $("toggleSticker").hidden=!item;
+  $("toggleSticker").textContent=item?.disabled?"恢复使用":"停用";
+  $("toggleSticker").classList.toggle("restore",!!item?.disabled);
+  $("submitSticker").textContent=item?"保存标签":"上传并公开";
+  $("stickerName").value=item?.title||"";
+  $("stickerName").readOnly=!!item;
+  $("stickerTags").value=item?.tags.join("、")||"";
+  tagMode(item?.automatic??true);
+  stickerDialog.showModal();
+  if(item){
+    try {
+      const image=src||await thumbnail(item);
+      if(editing===item) preview(image);
+    }catch{
+      if(editing===item) $("stickerPreview").querySelector("span").textContent="预览不可用";
+    }
+  }
+}
+$("stickerFile").onchange=()=>{
+  const f=$("stickerFile").files[0];
+  if(previewURL) URL.revokeObjectURL(previewURL);
+  previewURL="";
+  stickerPreview.hidden=true;
+  $("stickerPreview").querySelector("span").hidden=false;
+  $("stickerWarn").textContent="";
+  if(!f) return;
+  if(!["image/png","image/jpeg","image/gif","image/webp"].includes(f.type) || !f.size || f.size>10*1024*1024){
+    $("stickerWarn").textContent="请选择不超过 10 MB 的 PNG、JPEG、GIF 或 WebP 图片";
+    $("stickerFile").value="";
+    return;
+  }
+  previewURL=URL.createObjectURL(f);
+  preview(previewURL);
+};
+$("stickerTags").oninput=()=>tagMode(false);
+$("stickerName").oninput=()=>{
+  if(autoTags) $("stickerTags").value=editing?.title===$("stickerName").value?editing.tags.join("、"):"";
+};
+$("autoTags").onclick=()=>{
+  $("stickerTags").value=editing?.title===$("stickerName").value?editing.suggested.join("、"):"";
+  tagMode(true);
+};
+function encodePicture(file){
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onerror=()=>reject(Error("无法读取图片"));
+    reader.onload=()=>resolve(reader.result.split(",")[1]);
+    reader.readAsDataURL(file);
+  });
+}
+async function changeSticker(op){
+  if($("stickerForm").inert) return;
+  const item=editing, title=$("stickerName").value.trim();
+  const tags=autoTags?null:Array.from(new Set($("stickerTags").value.trim().split(/[\s，,、；;]+/).filter(Boolean)));
+  const fields=item?{path:item.path,rev:item.rev}:{};
+  $("stickerWarn").textContent="";
+  $("stickerForm").inert=true;
+  try {
+    if(op==="edit" || op==="add"){
+      if(op==="add" && (!title || /[<>\p{C}]/u.test(title))) throw Error("请填写有效的公开名称");
+      if(tags && (tags.length>12 || tags.some(t=>!/^([\p{L}\p{N}_!?！？]){1,16}$/u.test(t))))
+        throw Error("最多 12 个标签，每个限 1–16 个字母、数字、汉字、下划线或问叹号");
+      fields.tags=tags;
+    }
+    if(op==="add") Object.assign(fields,{title,image:await encodePicture($("stickerFile").files[0])});
+    if(!policy || !stickerDialog.open) return;
+    const result=await request(op==="add"?"emoji-upload":"emoji",{op,...fields});
+    stickerDialog.close();
+    clearEditor();
+    if(op==="add"){
+      $("stickerQuery").value=result.added?"":result.item.title;
+      $("stickerFilter").value="all";
+      stickerPage=0;
+    }
+    notify(op==="add"?(result.added?"已同步到博客表情库":"已有相同图片，未重复添加"):op==="disable"?"已停用，博客保持不变":op==="enable"?"已恢复使用":"聊天标签已更新");
+    await loadStickers();
+  }catch(err){
+    $("stickerWarn").textContent=err.message;
+  }finally{
+    $("stickerForm").inert=false;
+  }
+}
+$("stickerForm").onsubmit=e=>{e.preventDefault();changeSticker(editing?"edit":"add");};
+$("toggleSticker").onclick=()=>{
+  const enable=editing.disabled;
+  const effect=enable?"琪露诺可以再次发送这张表情。":"琪露诺将不再发送这张表情。可在「已停用」中恢复。";
+  ask(enable?"恢复这张表情？":"停用这张表情？","「"+editing.title+"」\n"+effect+"博客和已保存标签保持不变。",enable?"恢复使用":"确认停用",()=>changeSticker(enable?"enable":"disable"));
+};
+$("cancelSticker").onclick=()=>{stickerDialog.close();clearEditor();};
+stickerDialog.oncancel=e=>{if($("stickerForm").inert)e.preventDefault();else clearEditor();};
+$("newSticker").onclick=()=>editSticker(null);
+$("stickerQuery").oninput=$("stickerFilter").onchange=()=>{stickerPage=0;drawStickers();};
+function moveStickers(step){
+  stickerPage+=step;
+  drawStickers();
+  $("stickers").scrollIntoView({block:"start"});
+}
+$("prevStickers").onclick=()=>moveStickers(-1);
+$("nextStickers").onclick=()=>moveStickers(1);
+
 function openArea(maint){
   if(policy && (maint || location.hash==="#maintenance"))
     history.replaceState(null,"",maint?"#maintenance":location.pathname);
@@ -773,6 +989,7 @@ function clearStream(){
   openArea(false);
 }
 function reset() {
+  clearStickers();
   clearMeter();
   clearQuota();
   clearProfiles();
@@ -911,8 +1128,8 @@ function render() {
     tab.onclick=()=>{active=key; render(); $(key).focus({preventScroll:true});};
     $("plugins").append(tab);
   }
-  const profiles=active==="portraits", metering=active==="usage", readOnly=profiles||metering;
-  for(const [key,name,symbol,sub] of [["portraits","人物画像","person","按群管理"],["usage","模型用量","chart","缓存与额度"]]){
+  const profiles=active==="portraits", metering=active==="usage", gallery=active==="stickersTab", readOnly=profiles||metering||gallery;
+  for(const [key,name,symbol,sub] of [["stickersTab","表情包","smile","图库与标签"],["portraits","人物画像","person","按群管理"],["usage","模型用量","chart","缓存与额度"]]){
     const tab=node("button"), glyph=node("span","icon "+key), info=node("span");
     glyph.append(icon(symbol));
     info.append(node("strong","",name),node("small","",sub));
@@ -923,16 +1140,20 @@ function render() {
     $("plugins").append(tab);
   }
   $("portrait").hidden=!profiles;
+  $("stickers").hidden=!gallery;
+  $("refresh").lastChild.textContent=gallery?"刷新表情":"刷新名单";
+  if(!gallery) stickerEpoch++;
   $("meter").hidden=!metering;
   $("lists").hidden=$("save").hidden=$("notice").parentElement.hidden=readOnly;
-  document.querySelector(".heading h1").textContent=metering?"模型用量":"插件管理";
-  document.querySelector(".heading p").textContent=metering?"查看 Token 消耗、输入缓存命中率和普通成员剩余额度":"管理插件白名单与人物画像，查看模型用量";
+  document.querySelector(".heading h1").textContent=gallery?"表情包":metering?"模型用量":"插件管理";
+  document.querySelector(".heading p").textContent=gallery?"新增图片同步博客。点击图片修改聊天标签或停用，只影响琪露诺。":metering?"查看 Token 消耗、输入缓存命中率和普通成员剩余额度":"管理插件白名单、表情包与人物画像，查看模型用量";
   if(!readOnly) $("example").textContent="群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
   $("example").parentElement.parentElement.hidden=readOnly;
   stopMeter();
   if(readOnly) {
     $("lists").replaceChildren();
     if(profiles) profilePanel();
+    else if(gallery) loadStickers();
     else startMeter();
   } else $("lists").replaceChildren(...Object.keys(scopes).map(panel));
   $("sync").textContent="通讯录更新于 "+new Date(directory.timestamp*1000).toLocaleTimeString("zh-CN",{hour12:false});
@@ -971,7 +1192,7 @@ $("signin").onsubmit=event=>{
     load(await request("data"));
   });
 };
-$("refresh").onclick=()=>discard(async()=>{load(await request("data",{refresh:true})); notify("通讯录已刷新");});
+$("refresh").onclick=()=>active==="stickersTab"?loadStickers():discard(async()=>{load(await request("data",{refresh:true})); notify("通讯录已刷新");});
 $("logout").onclick=()=>discard(async()=>{await request("logout"); reset();});
 $("undo").onclick=()=>discard(()=>{draft=structuredClone(policy.plugins); render();});
 $("save").onclick=()=>{

@@ -1195,7 +1195,27 @@ pub(crate) mod usage {
                 }
             }
         }
-        let quota = super::qq_quota::snapshot(state, at, admin, report.members.keys());
+        let quota = super::qq_quota::snapshot(state, at, admin, report.members.keys(), |from, to| {
+            // Older chat telemetry is not a billing record. Keep it out of the ledger
+            // and the report's selected time and group filters.
+            let mut counts = BTreeMap::<i64, u64>::new();
+            let dir = state.join(STORE);
+            for day in from / DAY..=to / DAY {
+                let Ok(file) = fs::File::open(dayfile(&dir, day)) else { continue };
+                for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                    let Ok(r) = serde_json::from_str::<Record>(&line) else { continue };
+                    let (Some(uid), Some(gid), Some(v)) = (r.uid, r.gid, r.value) else { continue };
+                    if r.at < from || r.at >= to || r.bot != bot || uid <= 0 || uid == admin
+                        || uid == bot || r.kind != "chat" || v.input == 0 || v.cached > v.input
+                        || !groups.contains(gid.to_string().as_str()) {
+                        continue;
+                    }
+                    let sum = counts.entry(uid).or_default();
+                    *sum = sum.saturating_add(v.input).saturating_add(v.output);
+                }
+            }
+            counts
+        });
         Some(json!({"report":report,"quota":quota,"now":at,"start":begin,"step":step}))
     }
     #[cfg(test)]
@@ -1263,6 +1283,45 @@ pub(crate) mod usage {
             assert_eq!(answer.as_deref(), Some("ok"));
             assert_eq!(stats.unwrap().cached, 5);
         }
+        #[test]
+        fn legacy_chat_stays_separate() {
+            let dir = std::env::temp_dir().join(format!("old-chat-{}", std::process::id()));
+            let at = now();
+            let logs = dir.join(STORE);
+            let mut r = Record {
+                at: at - DAY, bot: 2, gid: Some(3), uid: Some(4),
+                kind: "chat".into(), model: "test".into(), effort: "low".into(),
+                value: Some(Usage { input: 20, cached: 15, output: 3 }), delta: true,
+            };
+            append(&logs, &r).unwrap();
+            r.uid = Some(1);
+            append(&logs, &r).unwrap();
+            r.uid = Some(5);
+            r.gid = Some(6);
+            append(&logs, &r).unwrap();
+            r.gid = Some(3);
+            r.kind = "profile".into();
+            append(&logs, &r).unwrap();
+            r.kind = "chat".into();
+            r.at = at - 8 * DAY;
+            append(&logs, &r).unwrap();
+            r.at = at;
+            append(&logs, &r).unwrap();
+            let path = dir.join("qq-codex-guest-quota-v1.json");
+            fs::write(&path, json!({"week":{"tokens":80,"until":at+DAY},
+                "pending":null,"legacy_before":at-1}).to_string()).unwrap();
+            let data = report(&dir, &dir.join("route"), 2, 1, &json!({"groups":["3"]}),
+                &json!({"filter":"system","period":"1h"})).unwrap();
+            assert_eq!(data["report"]["total"]["calls"], 0);
+            let q = &data["quota"];
+            assert_eq!(q["weekUnassigned"], 80);
+            assert_eq!(q["roster"].as_object().unwrap().len(), 1);
+            assert_eq!(q["roster"]["4"]["weekUsed"], 0);
+            assert_eq!(q["roster"]["4"]["legacyChat"], 23);
+            assert_eq!(q["roster"]["4"]["historyOnly"], true);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
         #[test]
         fn report_is_scoped() {
             let dir = std::env::temp_dir().join(format!("usage-test-{}-{}", std::process::id(), now()));
@@ -1607,7 +1666,8 @@ pub(crate) mod qq_quota {
             return Err("名单、规则或卡片已变化，请刷新后再操作");
         }
         if enable {
-            let current = book.tokens.until > at && book.tokens.members.contains_key(&uid);
+            let current = (book.tokens.until > at && book.tokens.members.contains_key(&uid))
+                || (book.week.until > at && book.week_members.contains_key(&uid));
             let held = rule.wallets.get(&uid).is_some_and(|w| w.cards > 0);
             if verified != Some(uid) && !(req["source"] == "roster" && (current || held)) {
                 return Err("成员信息已变化，请重新选择");
@@ -1767,6 +1827,10 @@ pub(crate) mod qq_quota {
         #[serde(default)]
         tokens: Tokens,
         week: Window,
+        #[serde(default)]
+        week_members: BTreeMap<i64, u64>,
+        #[serde(default)]
+        legacy_before: Option<u64>,
         pending: Option<(i64, Sample)>,
     }
 
@@ -1815,6 +1879,8 @@ pub(crate) mod qq_quota {
         fn open_week(&mut self, sample: Sample, at: u64) {
             if self.week.until <= at {
                 self.week = Window::default();
+                self.week_members.clear();
+                self.legacy_before = None;
             }
             if sample.week.until > at {
                 self.week.until = sample.week.until;
@@ -1826,10 +1892,16 @@ pub(crate) mod qq_quota {
             self.pending = None;
         }
 
+        fn charge_week(&mut self, uid: i64, refund: u64, amount: u64) {
+            self.week.tokens = self.week.tokens.saturating_sub(refund).saturating_add(amount);
+            let member = self.week_members.entry(uid).or_default();
+            *member = member.saturating_sub(refund).saturating_add(amount);
+        }
+
         // Rules are fixed for the admitted turn. A later rule change must not
         // refund a reservation from a pool we never charged, or vice versa.
         fn reserve_turn(&mut self, uid: i64, at: u64) {
-            self.week.tokens = self.week.tokens.saturating_add(RESERVE);
+            self.charge_week(uid, 0, RESERVE);
             if self.rules.week_only.contains(&uid) {
                 return;
             }
@@ -1853,7 +1925,7 @@ pub(crate) mod qq_quota {
             if !self.rules.week_only.contains(&uid) {
                 self.tokens.charge(uid, refund, amount);
             }
-            self.week.tokens = self.week.tokens.saturating_sub(refund).saturating_add(amount);
+            self.charge_week(uid, refund, amount);
         }
 
         fn load(path: &Path) -> Result<Self, AgentError> {
@@ -1869,6 +1941,20 @@ pub(crate) mod qq_quota {
                 if book.tokens.until > 0 && start >= book.week.until.saturating_sub(WEEK_SECONDS)
                     && start < book.week.until {
                     book.week.tokens = book.tokens.used;
+                }
+            }
+            if book.week.tokens > 0 && book.week_members.is_empty() && book.legacy_before.is_none() {
+                // Recover only the last intact same-week gross window. Card baselines
+                // do not reduce it. Never infer a member from the aggregate remainder.
+                book.legacy_before = Some(super::usage::now());
+                let short = &book.tokens;
+                let start = short.until.saturating_sub(PERIOD);
+                if short.until >= PERIOD && start >= book.week.until.saturating_sub(WEEK_SECONDS)
+                    && start < book.week.until && short.used <= book.week.tokens
+                    && short.members.keys().all(|id| *id > 0)
+                    && short.members.values().copied().try_fold(0u64, u64::checked_add) == Some(short.used)
+                {
+                    book.week_members.clone_from(&short.members);
                 }
             }
             book.rules = Rules::load(path.parent().ok_or_else(unavailable)?)?;
@@ -1906,6 +1992,7 @@ pub(crate) mod qq_quota {
         at: u64,
         admin: i64,
         members: impl Iterator<Item = &'a String>,
+        old_chat: impl FnOnce(u64, u64) -> BTreeMap<i64, u64>,
     ) -> Option<Value> {
         let book = Ledger::load(&dir.join(BOOK_FILE)).ok()?;
         let live = book.tokens.until > at;
@@ -1930,17 +2017,30 @@ pub(crate) mod qq_quota {
             0
         };
         let rule = &book.rules;
+        let weekly = book.week.until > at;
+        let unassigned = book.week_members.iter().filter(|(id, _)| **id > 0 && **id != admin)
+            .fold(week, |left, (_, used)| left.saturating_sub(*used));
+        let reference = match book.legacy_before {
+            Some(end) if unassigned > 0 => old_chat(book.week.until.saturating_sub(WEEK_SECONDS), end.min(at)),
+            _ => BTreeMap::new(),
+        };
         let mut roster = BTreeMap::new();
         for &uid in book.tokens.members.keys().filter(|_| live)
             .chain(rule.wallets.iter().filter(|(_, w)| w.cards > 0).map(|(id, _)| id))
             .chain(rule.week_only.iter())
+            .chain(book.week_members.keys().filter(|_| weekly))
+            .chain(reference.keys())
         {
             if uid == admin || uid <= 0 { continue; }
             let wallet = rule.wallets.get(&uid);
             let used = if live { book.personal_used(uid) } else { 0 };
             let name = book.tokens.names.get(&uid).or_else(|| wallet.map(|w| &w.name));
             let exempt = rule.week_only.contains(&uid);
+            let grant = (live && book.tokens.members.contains_key(&uid)) || wallet.is_some_and(|w| w.cards > 0);
+            let amount = book.week_members.get(&uid).filter(|_| weekly);
             roster.insert(uid.to_string(), json!({"used":used,"weekOnly":exempt,
+                "weekUsed":amount.copied().unwrap_or(0), "legacyChat":reference.get(&uid),
+                "canGrant":grant, "historyOnly":!grant && !exempt && amount.is_none(),
                 "remaining":(rule.five_hour && !exempt).then(|| rule.personal.saturating_sub(used)), "name":name,
                 "lastGroup":book.tokens.rooms.get(&uid).map(i64::to_string),
                 "cards":wallet.map_or(0, |w| w.cards)}));
@@ -1948,7 +2048,7 @@ pub(crate) mod qq_quota {
         Some(json!({"personal":rule.personal,"pool":rule.pool,"remaining":rule.pool.saturating_sub(spent),
             "spent":spent,"revision":rule.revision,"roster":roster,"fiveHour":rule.five_hour,
             "until":book.tokens.until,"weekUntil":book.week.until,
-            "weekUsed":week,"weekLimit":rule.weekly,"weekUnit":"tokens",
+            "weekUsed":week,"weekUnassigned":unassigned,"weekLimit":rule.weekly,"weekUnit":"tokens",
             "pending":book.pending.is_some(),"members":by_id}))
     }
 
@@ -2092,6 +2192,81 @@ pub(crate) mod qq_quota {
     mod tests {
         use super::*;
         #[test]
+        fn weekly_roster_rollovers() {
+            let dir = std::env::temp_dir().join(format!("week-roster-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(BOOK_FILE);
+            let end = PERIOD * 2;
+            let mut b = Ledger::default();
+            b.open_week(sample(0, end), 5);
+            b.rules.week_only.insert(2);
+            b.rules.commit(&dir, 5).unwrap();
+            b.reserve_turn(2, 5);
+            b.charge(2, RESERVE, 37);
+            b.reserve_turn(3, 6);
+            b.charge(3, RESERVE, 5);
+            b.save(&path).unwrap();
+            let mut b = Ledger::load(&path).unwrap();
+            b.rules.five_hour = false;
+            b.rules.commit(&dir, 7).unwrap();
+            b.reserve_turn(2, PERIOD + 7);
+            b.charge(2, RESERVE, 8);
+            b.reserve_turn(4, PERIOD + 8);
+            b.charge(4, RESERVE, 10);
+            b.save(&path).unwrap();
+            let view = |at| snapshot(&dir, at, 1, std::iter::empty(), |_, _| panic!()).unwrap();
+            let q = view(PERIOD + 9);
+            assert_eq!(q["weekUnassigned"], 0);
+            assert_eq!((q["spent"].as_u64(), q["weekUsed"].as_u64()), (Some(10), Some(60)));
+            assert_eq!(q["roster"]["2"]["weekUsed"], 45);
+            assert_eq!(q["roster"]["2"]["used"], 0);
+            assert_eq!(q["roster"]["3"]["weekUsed"], 5);
+            assert_eq!(q["roster"]["3"]["canGrant"], false);
+            assert_eq!(q["roster"]["4"]["weekUsed"], 10);
+            let next = view(end);
+            assert_eq!(next["weekUsed"], 0);
+            assert_eq!(next["roster"]["2"]["weekUsed"], 0);
+            assert!(next["roster"]["3"].is_null());
+            assert_eq!(next["roster"]["4"]["used"], 10);
+            b.open_week(sample(0, 0), end);
+            b.reserve_turn(2, end);
+            b.charge(2, RESERVE, 6);
+            b.open_week(sample(0, end + 100), end + 1);
+            assert_eq!(b.week_members, BTreeMap::from([(2, 6)]));
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn import_verified_window_once() {
+            let dir = std::env::temp_dir().join(format!("old-week-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(BOOK_FILE);
+            let old = json!({"week":{"until":WEEK_SECONDS+10,"tokens":210},
+                "tokens":{"until":PERIOD+10,"used":70,"members":{"2":40,"3":30}},
+                "pending":null});
+            for (k, n) in [("until", PERIOD+9), ("used", 60)] {
+                let mut bad = old.clone();
+                bad["tokens"][k] = json!(n);
+                fs::write(&path, bad.to_string()).unwrap();
+                assert!(Ledger::load(&path).unwrap().week_members.is_empty());
+            }
+            fs::write(&path, old.to_string()).unwrap();
+            let mut b = Ledger::load(&path).unwrap();
+            assert_eq!(b.week_members[&2], 40);
+            let cutoff = b.legacy_before.unwrap();
+            b.reserve_turn(3, PERIOD+11);
+            b.charge(3, RESERVE, 15);
+            b.save(&path).unwrap();
+            let q = snapshot(&dir, PERIOD+12, 1, std::iter::empty(), |_, _| BTreeMap::new()).unwrap();
+            assert_eq!(q["weekUsed"], 225);
+            assert_eq!(q["weekUnassigned"], 140);
+            assert_eq!(q["roster"]["3"]["weekUsed"], 45);
+            assert_eq!(q["roster"]["3"]["used"], 15);
+            assert_eq!(Ledger::load(&path).unwrap().legacy_before, Some(cutoff));
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
         fn weekly_only_charges() {
             let mut b = Ledger::default();
             b.rules.weekly = 80;
@@ -2150,7 +2325,7 @@ pub(crate) mod qq_quota {
             assert!(card(2).is_err() && redeem(&dir, 2, 20).is_err());
             assert!(balance(&dir, 2, 20).unwrap().contains("不占"));
             change(2, "3", true, Some(3)).unwrap();
-            let view = snapshot(&dir, PERIOD + 20, 1, std::iter::empty()).unwrap();
+            let view = snapshot(&dir, PERIOD + 20, 1, std::iter::empty(), |_, _| BTreeMap::new()).unwrap();
             assert_eq!(view["roster"]["3"]["weekOnly"], true);
             assert!(view["roster"]["2"]["remaining"].is_null());
             let mut turn = load();
@@ -2205,7 +2380,7 @@ pub(crate) mod qq_quota {
             // An in-flight turn settling its old ledger must not revert new rules.
             book.save(&path).unwrap();
             Ledger::load(&path).unwrap().check(2,20).unwrap();
-            let status = snapshot(&dir, 20, 1, std::iter::empty()).unwrap();
+            let status = snapshot(&dir, 20, 1, std::iter::empty(), |_, _| BTreeMap::new()).unwrap();
             assert_eq!(status["weekLimit"], 501);
             assert_eq!(status["until"], 10 + PERIOD);
             assert_eq!(status["remaining"], 40);
@@ -2262,7 +2437,7 @@ pub(crate) mod qq_quota {
             book.tokens.charge(2, 0, 10);
             assert_eq!(book.personal_used(2), 10);
             book.save(&path).unwrap();
-            let view = snapshot(&dir, 2+PERIOD, 1, std::iter::empty()).unwrap();
+            let view = snapshot(&dir, 2+PERIOD, 1, std::iter::empty(), |_, _| BTreeMap::new()).unwrap();
             assert_eq!(view["roster"]["2"]["cards"], 1);
             assert_eq!(view["roster"]["2"]["name"], "小雪");
             assert_eq!(view["roster"]["2"]["remaining"], MEMBER);
@@ -2447,6 +2622,7 @@ pub(crate) mod qq_quota {
             let saved = Ledger::load(&path).unwrap();
             assert_eq!(saved.tokens.used, 60);
             assert_eq!(saved.week.tokens, 159);
+            assert_eq!(saved.week_members[&3], 60);
             assert_eq!(saved.tokens.members[&3], 60);
             fs::remove_file(path).unwrap();
         }

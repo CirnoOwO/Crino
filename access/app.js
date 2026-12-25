@@ -36,7 +36,7 @@ function clearProfiles(){
 }
 function memberName(row){
   const f=directory.friends.find(item=>item.id===row.id);
-  return row.fields["称呼"] || (f && label(f)) || "未设置称呼";
+  return row.fields["称呼"] || row.card || row.nickname || (f && label(f)) || "未设置称呼";
 }
 function stamp(t){
   return t ? new Date(t*1000).toLocaleString("zh-CN",{hour12:false}) : "尚未总结";
@@ -58,7 +58,7 @@ function profilePanel(){
   panel.replaceChildren();
   const bar=node("div","profileBar");
   const intro=node("div");
-  intro.append(node("h2","","群成员画像"),node("p","","只展示已建档成员。每人每群独立，私聊资料不在这里显示。"));
+  intro.append(node("h2","","群成员画像"),node("p","","仅显示本群已建档成员。默认使用群名片，聊天中确认的称呼优先，手动锁定后不再自动替换。"));
   const refresh=node("button","","刷新画像");
   refresh.prepend(icon("refreshIcon"));
   refresh.disabled=!room;
@@ -109,18 +109,19 @@ function profilePanel(){
     return;
   }
   heading(right,label(g)+" · "+g.id,rows.length+" 人");
-  search(right,"搜索称呼、QQ 号或画像关键词",query,v=>{query=v; drawMembers();});
+  search(right,"搜索称呼、群名片、QQ 号或画像关键词",query,v=>{query=v; drawMembers();});
   const entries=node("div","profileRows");
   right.append(entries);
   function drawMembers(){
     entries.replaceChildren();
     for(const r of rows){
       const name=memberName(r);
-      if(![name,r.id,...Object.values(r.fields)].join(" ").toLowerCase().includes(query.trim().toLowerCase())) continue;
+      if(![name,r.card,r.nickname,r.id,...Object.values(r.fields)].join(" ").toLowerCase().includes(query.trim().toLowerCase())) continue;
       const card=node("article","personCard"), btn=node("button","profileMember");
       btn.setAttribute("aria-expanded",String(r.id===selected));
       const title=node("span","who");
       title.append(node("b","",name),node("small","","QQ "+r.id));
+      title.title=name;
       const meta=node("span","meta");
       meta.append(node("b","",r.status+" · "+r.count+" 条待处理"),node("small","",r.updated?"总结于 "+stamp(r.updated):"尚未生成模型摘要"));
       btn.append(node("span","avatar t2",Array.from(name)[0]),title,meta,node("span","fold",r.id===selected?"−":"+"));
@@ -138,8 +139,14 @@ function profilePanel(){
     const info=node("p","", "最近发言 "+stamp(r.last)+" · "+(r.updated?"63astra Low":"本地初始资料"));
     const table=node("dl","traits");
     for(const k of labels){
-      const dt=node("dt","",k),dd=node("dd","",r.fields[k]||"暂无");
+      const alias=k==="称呼";
+      const dt=node("dt","",k),dd=node("dd","",alias?name:r.fields[k]||"暂无");
       if(k in r.locked) dd.append(node("small","pin","已锁定"));
+      else if(alias) {
+        const source=r.fields[k]?"聊天称呼":r.card?"群名片":r.nickname?"QQ 昵称":"";
+        if(source) dd.append(node("small","pin",source));
+      }
+      if(alias && r.card && r.card!==name) dd.append(node("div","muted","群名片 · "+r.card));
       table.append(dt,dd);
     }
     const update=node("button","","立即总结"),edit=node("button","primary","更正画像"),del=node("button","danger","删除画像");
@@ -163,7 +170,8 @@ function profilePanel(){
         const line=node("div","editLine"),labelEl=node("label"),lock=node("input"),text=node("input");
         lock.type="checkbox";lock.checked=k in r.locked;
         labelEl.append(lock,k);
-        text.type="text";text.value=r.fields[k]||"";text.placeholder="最多 24 字";
+        text.type="text";text.value=r.fields[k]||"";
+        text.placeholder=k==="称呼" && (r.card||r.nickname) ? "当前使用 "+(r.card||r.nickname) : "最多 24 字";
         text.setAttribute("aria-label",k);
         text.maxLength=24;
         text.disabled=!lock.checked;

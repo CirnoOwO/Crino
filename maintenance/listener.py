@@ -16,7 +16,7 @@ def allowed_group(path):
     return None
 
 
-PUBLIC_NAMES = ("琪露诺", "Cirno", "9", "⑨")
+PUBLIC_NAMES = ("琪露诺", "Cirno", "9", "⑨", "上白泽慧音", "慧音", "Keine")
 
 
 def aliases(policy):
@@ -32,7 +32,7 @@ def strip_mention(text, names):
     if text.startswith(("@", "＠")):
         for name in names:
             prefix = text[1:1+len(name)]
-            if prefix == name or (name == "Cirno" and prefix.isascii() and prefix.lower() == "cirno"):
+            if prefix == name or (name in ("Cirno","Keine") and prefix.isascii() and prefix.lower() == name.lower()):
                 rest = text[1+len(name):]
                 if not rest or rest[0].isspace() or rest[0] in "，,：:/":
                     return re.sub(r"^[\s，,：:]+", "", rest)
@@ -116,7 +116,7 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         text = body
     elif kind == "group" and not ats:
         return
-    if profile_command(text) or (quote is None and memory_command(text)):
+    if text.startswith("切换人格") or profile_command(text) or (quote is None and memory_command(text)):
         return
     if quote is not None:
         # Quoted answers must first resolve to the bot's active question or plan.

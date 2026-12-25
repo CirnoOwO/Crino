@@ -196,6 +196,39 @@ def exchange(packet):
     return response
 
 
+def voices(data,body):
+    if body.get("bot")!=data["bot"] or body.get("owner")!=data["owner"]:
+        raise Problem(409,"登录身份已变化，请刷新名单")
+    fields={"op","bot","owner"}
+    edit=body.get("op")=="setVoice"
+    if edit:
+        fields.update(("scope","id","role","dm","revision"))
+        scope=body.get("scope")
+        target=body.get("id")
+        if (scope not in ("groups","friends") or not isinstance(target,str)
+                or target not in {x["id"] for x in data[scope]}
+                or scope=="friends" and target==data["bot"]):
+            raise Problem(403,"只能设置当前好友和群聊")
+        if (body.get("role") not in ("cirno","keine") or type(body.get("dm")) is not bool
+                or body["dm"] and (scope!="friends" or target==data["owner"])
+                or type(body.get("revision")) is not int or not 0<=body["revision"]<2**53):
+            raise Problem(400,"请核对人格与私聊问答设置")
+    if set(body)!=fields or body["op"] not in ("voices","setVoice"):
+        raise Problem(400,"人格设置格式不正确")
+    try:
+        reply=exchange(json.dumps(body).encode()+b"\n")
+    except (OSError,ValueError):
+        raise Problem(503,"未收到人格设置结果，请刷新后核对")
+    if edit and reply.get("ok") is True:
+        return dict(ok=True,message=reply.get("message","已更新"))
+    if not edit and type(reply.get("revision")) is int and all(
+            isinstance(reply.get(k),dict) for k in ("groups","friends")):
+        return dict(revision=reply["revision"],**{
+            k:{x["id"]:reply[k][x["id"]] for x in data[k] if x["id"] in reply[k]}
+            for k in ("groups","friends")})
+    raise Problem(503,"暂时无法核实人格设置")
+
+
 def quota(data,body):
     if body.get("bot")!=data["bot"] or body.get("owner")!=data["owner"]:
         raise Problem(409,"机器人身份已变化，请刷新")
@@ -408,7 +441,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=="GET" and self.path in ASSETS:
             file,mime=ASSETS[self.path]
             return self.reply(200,(ROOT/file).read_bytes(),mime)
-        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/usage","/api/quota","/api/maintenance","/api/workbench","/api/emoji","/api/emoji-upload"):
+        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/voices","/api/usage","/api/quota","/api/maintenance","/api/workbench","/api/emoji","/api/emoji-upload"):
             raise Problem(404,"页面不存在")
         if (self.headers.get("Origin")!="https://"+self.server.authority or
             self.headers.get("X-Cirno")!="1" or self.headers.get_content_type()!="application/json"):
@@ -469,6 +502,8 @@ class Handler(BaseHTTPRequestHandler):
             rules=apply(data,body) if self.path=="/api/save" else current(data)
         if self.path=="/api/profiles":
             result=profiles(data,body)
+        elif self.path=="/api/voices":
+            result=voices(data,body)
         elif self.path=="/api/quota":
             result=quota(data,body)
         elif self.path=="/api/usage":

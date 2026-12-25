@@ -171,6 +171,27 @@ class Access(unittest.TestCase):
                 web.profiles(self.data,body)
             self.assertEqual(stale.exception.status,409)
 
+    def test_persona_edit(self):
+        edit=dict(op="setVoice",scope="friends",id="3",bot="1",owner="2",role="keine",dm=True,revision=0)
+        with patch.object(web,"exchange",return_value=dict(ok=True,message="顶号")) as send:
+            for bad in [dict(bot="2"),dict(owner="3"),dict(role="root"),dict(dm=1),dict(id="2"),
+                        dict(id="4"),dict(scope="groups",id="4"),dict(scope="group"),
+                        dict(extra=1),dict(revision=True),dict(revision=-1)]:
+                with self.assertRaises(web.Problem):
+                    web.voices(self.data,edit|bad)
+            send.assert_not_called()
+            for row in [edit,dict(edit,dm=False,scope="groups",id="4"),dict(edit,id="2",dm=False)]:
+                self.assertEqual(web.voices(self.data,row)["message"],"顶号")
+                self.assertEqual(web.json.loads(send.call_args.args[0]),row)
+
+    def test_persona_list(self):
+        find=dict(op="voices",bot="1",owner="2")
+        with patch.object(web,"exchange",return_value=dict(revision=0,friends={"3":{},"5":{}},groups={})) as send:
+            self.assertEqual(web.voices(self.data,find)["friends"],{"3":{}})
+            send.return_value={}
+            with self.assertRaises(web.Problem):
+                web.voices(self.data,find)
+
     def test_quota_edits(self):
         base=dict(bot="1",owner="2",revision=0)
         edit=dict(base,op="quota",personal=12,pool=90,weekTokens=60*1000*1000)

@@ -103,9 +103,16 @@ class Dialogue(unittest.TestCase):
         self.assertIsNone(parse("@琪露诺 同意",sender=dict(user_id=44)))
         self.assertIsNone(listener.request(group_message("@琪露诺 同意",44),11,22,105,55,True,names))
 
+    def test_switch_is_local(self):
+        for body in ("切换人格","切换人格 慧音","切换人格：琪露诺"):
+            for parts in ([],[dict(type="reply",data=dict(id="3"))]):
+                e=group_message(body)
+                self.assertIsNone(listener.request(e|dict(message=parts+e["message"]),11,22,105,55,True))
+                self.assertIsNone(listener.request(e|dict(message=parts+[dict(type="text",data=dict(text="@慧音 "+body))]),11,22,105,55,True))
+
     def test_mention_forms(self):
         ref=dict(type="reply",data=dict(id="5"))
-        for alias in ("琪露诺","Cirno","cirno","CIRNO","9","⑨"):
+        for alias in ("琪露诺","Cirno","cirno","CIRNO","9","⑨","上白泽慧音","慧音","keine","Keine"):
             for prefix in ("@"+alias+" ", "＠"+alias+"：", "@"+alias+"\u2005"):
                 typed=dict(type="text",data=dict(text=prefix+"继续维护"))
                 for quoted in ([],[ref]):

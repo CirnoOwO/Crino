@@ -1108,6 +1108,121 @@ function moveStickers(step){
 $("prevStickers").onclick=()=>moveStickers(-1);
 $("nextStickers").onclick=()=>moveStickers(1);
 
+// Role choices live in the same store as local QQ commands. A directory
+// refresh never grants access and concurrent changes require a fresh revision.
+let voiceScope="groups",voiceData=null,voiceSeq=0,voiceTimer;
+const voiceNames={cirno:"琪露诺",keine:"上白泽慧音"};
+function stopVoices(){
+  clearTimeout(voiceTimer);
+  voiceSeq++;
+}
+function clearVoices(){
+  stopVoices();
+  voiceData=null;
+  voiceScope="groups";
+  $("voiceRows").replaceChildren();
+  $("voiceQuery").value=$("voiceStatus").textContent="";
+}
+function chooseVoice(item,entry,role,dm){
+  const scope=voiceScope,isDm=dm!==entry.dm;
+  const payload={op:"setVoice",scope,id:item.id,bot:directory.bot,owner:directory.owner,
+    role,dm,revision:voiceData.revision};
+  const title=isDm?(dm?"开启好友私聊问答？":"关闭好友私聊问答？"):"切换至"+voiceNames[role]+"？";
+  const impact=isDm?(dm?"该好友可以直接私聊提问，与群聊按同一账号计费。不会增加维护、绘图或其他插件权限。":"该好友将不能再通过私聊问答。群聊、原插件权限和额度查询不变。"):
+    scope==="groups"?"本群所有人的后续对话使用这个人格，不影响好友私聊。":
+    "只改变与这位好友私聊时的人格，私聊问答权限不变。";
+  ask(title,label(item)+"（"+item.id+"）\n"+impact+"\n更新后从新会话开始，保留画像和用量。",isDm?"确认更改":"确认切换",async()=>{
+    stopVoices();
+    try{
+      const res=await request("voices",payload);
+      notify(res.message);
+    }finally{await loadVoices();}
+  });
+}
+function showVoices(){
+  const group=voiceScope==="groups",rows=$("voiceRows"),search=$("voiceQuery");
+  $("voiceGroups").setAttribute("aria-pressed",String(group));
+  $("voiceFriends").setAttribute("aria-pressed",String(!group));
+  search.placeholder=group?"搜索群号或群名":"好友昵称、备注或 QQ 号";
+  $("voiceHelp").textContent=group?
+    "群内仅机器人管理员可 @ 机器人发送「切换人格」，也可以指定「切换人格 慧音」或「切换人格 琪露诺」。":
+    "好友私聊问答默认关闭。选择人格不会开放私聊。开通后与群聊共用原额度，群聊仍使用本群人格。";
+  rows.replaceChildren();
+  if(!voiceData) return;
+  const key=search.value.trim().toLowerCase();
+  const list=directory[voiceScope].filter(item=>(group||item.id!==directory.bot)&&
+    [item.id,item.name,item.remark].some(v=>v?.toLowerCase().includes(key)));
+  for(const item of list){
+    const entry=voiceData[voiceScope][item.id],owner=!group&&item.id===directory.owner;
+    const row=node("div","voiceRow"),who=node("div","voiceWho");
+    who.append(node("strong","",label(item)),node("small","",group?"群号 "+item.id:"QQ "+item.id));
+    row.append(who);
+    if(!entry){
+      row.append(node("small","","请刷新名单"));
+      rows.append(row);
+      continue;
+    }
+    const picker=node("div","voiceChoice");
+    picker.setAttribute("role","group");
+    picker.setAttribute("aria-label",label(item)+"的人格");
+    for(const [role,name] of Object.entries(voiceNames)){
+      const btn=node("button",role,name);
+      btn.prepend(icon(role==="cirno"?"snow":"book"));
+      btn.setAttribute("aria-pressed",String(role===entry.role));
+      btn.onclick=()=>{if(role!==entry.role) chooseVoice(item,entry,role,entry.dm);};
+      picker.append(btn);
+    }
+    row.append(picker);
+    if(!group){
+      if(owner) row.append(node("small","voiceOwner","管理员 · 已开放"));
+      else{
+        const dm=node("button","directSwitch",entry.dm?"私聊问答已开":"私聊问答已关");
+        dm.setAttribute("role","switch");
+        dm.setAttribute("aria-label",label(item)+" 私聊问答");
+        dm.setAttribute("aria-checked",String(entry.dm));
+        dm.onclick=()=>chooseVoice(item,entry,entry.role,!entry.dm);
+        row.append(dm);
+      }
+    }
+    rows.append(row);
+  }
+  $("voiceStatus").textContent=list.length?list.length+(group?" 个群聊":" 位好友")+" · 每 10 秒同步设置":"没有匹配的"+scopes[voiceScope];
+}
+async function loadVoices(fresh=false){
+  stopVoices();
+  if(!policy||active!=="voiceTab"||!$("maintenance").hidden||document.hidden) return;
+  const seq=voiceSeq;
+  if(fresh||!voiceData){
+    voiceData=null;
+    showVoices();
+    $("voiceStatus").textContent="正在读取人格设置…";
+  }
+  try{
+    const result=await request("voices",{op:"voices",bot:directory.bot,owner:directory.owner});
+    if(seq!==voiceSeq) return;
+    if(!voiceData||voiceData.revision!==result.revision){
+      voiceData=result;
+      showVoices();
+    }
+  }catch(e){
+    if(seq!==voiceSeq) return;
+    voiceData=null;
+    showVoices();
+    $("voiceStatus").textContent=e.message;
+  }finally{
+    if(seq===voiceSeq) voiceTimer=setTimeout(()=>loadVoices(),10*1000);
+  }
+}
+function voiceTab(scope){
+  voiceScope=scope;
+  $("voiceQuery").value="";
+  showVoices();
+}
+$("voiceGroups").onclick=()=>voiceTab("groups");
+$("voiceFriends").onclick=()=>voiceTab("friends");
+$("voiceQuery").oninput=showVoices;
+$("voiceRefresh").onclick=()=>loadVoices(true);
+document.addEventListener("visibilitychange",()=>{if(active==="voiceTab") loadVoices();});
 function openArea(maint){
   if(policy && (maint || location.hash==="#maintenance"))
     history.replaceState(null,"",maint?"#maintenance":location.pathname);
@@ -1117,11 +1232,13 @@ function openArea(maint){
   $("pluginsTab").setAttribute("aria-pressed",!maint);
   if(maint){
     stopMeter();
+    stopVoices();
     pollStream();
   }else{
     stopStream();
     clearReview();
     if(policy && active==="usage") loadMeter(true);
+    if(policy && active==="voiceTab") loadVoices(true);
   }
 }
 $("maintTab").onclick=()=>openArea(true);
@@ -1138,6 +1255,7 @@ function clearStream(){
   openArea(false);
 }
 function reset() {
+  clearVoices();
   clearStickers();
   clearMeter();
   clearQuota();
@@ -1277,8 +1395,8 @@ function render() {
     tab.onclick=()=>{active=key; render(); $(key).focus({preventScroll:true});};
     $("plugins").append(tab);
   }
-  const profiles=active==="portraits", metering=active==="usage", gallery=active==="stickersTab", readOnly=profiles||metering||gallery;
-  for(const [key,name,symbol,sub] of [["stickersTab","表情包","smile","图库与标签"],["portraits","人物画像","person","按群管理"],["usage","模型用量","chart","缓存与额度"]]){
+  const voices=active==="voiceTab", profiles=active==="portraits", metering=active==="usage", gallery=active==="stickersTab", readOnly=profiles||metering||gallery||voices;
+  for(const [key,name,symbol,sub] of [["stickersTab","表情包","smile","图库与标签"],["voiceTab","聊天人格","voices","群聊与好友"],["portraits","人物画像","person","按群管理"],["usage","模型用量","chart","缓存与额度"]]){
     const tab=node("button"), glyph=node("span","icon "+key), info=node("span");
     glyph.append(icon(symbol));
     info.append(node("strong","",name),node("small","",sub));
@@ -1288,20 +1406,23 @@ function render() {
     tab.onclick=()=>{active=key; render(); $(key).focus({preventScroll:true});};
     $("plugins").append(tab);
   }
+  $("voicePanel").hidden=!voices;
+  if(!voices) clearVoices();
   $("portrait").hidden=!profiles;
   $("stickers").hidden=!gallery;
   $("refresh").lastChild.textContent=gallery?"刷新表情":"刷新名单";
   if(!gallery) stickerEpoch++;
   $("meter").hidden=!metering;
   $("lists").hidden=$("save").hidden=$("notice").parentElement.hidden=readOnly;
-  document.querySelector(".heading h1").textContent=gallery?"表情包":metering?"模型用量":"插件管理";
-  document.querySelector(".heading p").textContent=gallery?"新增图片同步博客。点击图片修改聊天标签或停用，只影响琪露诺。":metering?"查看 Token 消耗、输入缓存命中率和普通成员剩余额度":"管理插件白名单、表情包与人物画像，查看模型用量";
+  document.querySelector(".heading h1").textContent=voices?"聊天人格":gallery?"表情包":metering?"模型用量":"插件管理";
+  document.querySelector(".heading p").textContent=voices?"分别设置群聊和好友的人格，管理好友私聊问答权限":gallery?"新增图片同步博客。点击图片修改聊天标签或停用，只影响琪露诺。":metering?"查看 Token 消耗、输入缓存命中率和普通成员剩余额度":"管理插件白名单、表情包与人物画像，查看模型用量";
   if(!readOnly) $("example").textContent="群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
   $("example").parentElement.parentElement.hidden=readOnly;
   stopMeter();
   if(readOnly) {
     $("lists").replaceChildren();
-    if(profiles) profilePanel();
+    if(voices) loadVoices(true);
+    else if(profiles) profilePanel();
     else if(gallery) loadStickers();
     else startMeter();
   } else $("lists").replaceChildren(...Object.keys(scopes).map(panel));

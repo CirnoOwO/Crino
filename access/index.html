@@ -14,6 +14,8 @@
   <symbol id="music" viewBox="0 0 24 24"><path d="M9 17V6l11-3v12M9 10l11-3"/><ellipse cx="6" cy="17.5" rx="3" ry="2.5"/><ellipse cx="17" cy="15" rx="3" ry="2.5"/></symbol>
   <symbol id="bolt" viewBox="0 0 24 24"><path d="m14 2-11 12h8l-1 8L21 9h-8z"/></symbol>
   <symbol id="person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a8 6 0 0 1 16 0v1"/></symbol>
+  <symbol id="book" viewBox="0 0 24 24"><path d="M12,6 C9,4 5,4 2,5 V19 C5,18 9,18 12,20 C15,18 19,18 22,19 V5 C19,4 15,4 12,6 V20"/></symbol>
+  <symbol id="voices" viewBox="0 0 24 24"><path d="M5,4 H19 Q21,4 21,6 V16 Q21,18 19,18 H11 L5,22 V18 Q3,18 3,16 V6 Q3,4 5,4Z"/><path d="M8 9v1m8-1v1m-7 3q3 3 6 0"/></symbol>
   <symbol id="people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20a7 5 0 0 1 14 0M16 5a3.5 3.5 0 0 1 0 7m2 3a5 5 0 0 1 4 5"/></symbol>
   <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
   <symbol id="refreshIcon" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-1 5M20 4v7h-7"/></symbol>
@@ -70,6 +72,22 @@
       </div>
       <div id="stickerGrid"></div>
       <div class="stickerPager"><button id="prevStickers">上一页</button><span id="stickerPage"></span><button id="nextStickers">下一页</button></div>
+    </section>
+    <section id="voicePanel" hidden aria-label="聊天人格">
+      <div class="voiceGuide">
+        <article><span class="icon iceVoice"><svg><use href="#snow"/></svg></span><div><h2>琪露诺 <small>全局默认</small></h2><p>陪你闲聊，简单题认真答，遇到难题就嘴硬两句。</p></div></article>
+        <article><span class="icon classVoice"><svg><use href="#book"/></svg></span><div><h2>上白泽慧音</h2><p>寺子屋的老师，耐心分步讲题，回复不带表情包。</p></div></article>
+      </div>
+      <div class="panel voiceList">
+        <div class="voiceTools">
+          <div class="period" role="group" aria-label="选择人格范围"><button id="voiceGroups" aria-pressed="true">群聊</button><button id="voiceFriends" aria-pressed="false">好友</button></div>
+          <label class="search"><svg><use href="#search"/></svg><input type="search" id="voiceQuery" aria-label="搜索群聊或好友" placeholder="群名或群号"></label>
+          <button id="voiceRefresh"><svg><use href="#refreshIcon"/></svg>刷新设置</button>
+        </div>
+        <p id="voiceHelp"></p>
+        <p id="voiceStatus" role="status"></p>
+        <div id="voiceRows"></div>
+      </div>
     </section>
     <section id="meter" hidden aria-label="模型用量">
       <div class="meterBar">

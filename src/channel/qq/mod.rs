@@ -5556,8 +5556,26 @@ mod art_limit {
             Some(format!("{reason} 北京时间明天零点刷新，到时候再来找咱画吧！⑨"))
         }
         fn summary(&self) -> Value {
+            // Project only counters. Message IDs stay in the private deduplication ledger.
+            #[derive(Default, serde::Serialize)]
+            struct Member {
+                used: u64,
+                remaining: u64,
+                direct: u64,
+                rooms: std::collections::BTreeMap<i64, u64>,
+            }
+            let mut members = std::collections::BTreeMap::<i64, Member>::new();
+            for item in &self.sent {
+                let row = members.entry(item.uid).or_default();
+                row.used += 1;
+                row.remaining = self.personal.saturating_sub(row.used);
+                match item.room {
+                    Some(room) => *row.rooms.entry(room).or_default() += 1,
+                    None => row.direct += 1,
+                }
+            }
             json!({"personal":self.personal, "total":self.total, "used":self.sent.len(),
-                   "revision":self.revision, "until":(self.day + 1) * DAY - ZONE})
+                   "revision":self.revision, "until":(self.day + 1) * DAY - ZONE, "members":members})
         }
     }
     fn access<T>(dir: &Path, now: u64, f: impl FnOnce(&mut Book) -> Result<(T,bool)>) -> Result<T> {
@@ -5668,6 +5686,31 @@ mod art_limit {
             let Admission::Ready(permit) = admit(dir, who, at).unwrap() else { panic!("not admitted") };
             permit
         }
+        #[test]
+        fn daily_member_breakdown() {
+            let dir = demo();
+            let report_now = || report(&dir, DAY).unwrap();
+            assert_eq!(report_now()["members"], json!({}));
+            let private = take(&dir, mark(1,1), DAY);
+            private.charge(DAY).unwrap();
+            for (uid, id) in [(1,2), (1,3), (2,2)] {
+                take(&dir, mark(uid,id), DAY).charge(DAY).unwrap();
+            }
+            let r = report_now();
+            assert_eq!(r["used"], 4);
+            assert_eq!(r["members"], json!({
+                "1":{"used":3,"remaining":0,"direct":1,"rooms":{"2":1,"3":1}},
+                "2":{"used":1,"remaining":2,"direct":0,"rooms":{"2":1}}
+            }));
+            private.refund(DAY).unwrap();
+            assert_eq!(report_now()["members"]["1"]["remaining"], 1);
+            configure(&dir, DAY, &json!({"personal":1,"total":1,"revision":0})).unwrap();
+            assert_eq!(report_now()["members"]["1"]["remaining"], 0);
+            assert_eq!(report_now()["members"]["1"]["used"], 2);
+            assert_eq!(report(&dir, DAY*2).unwrap()["members"], json!({}));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
         #[test]
         fn personal_and_pool() {
             let dir = demo();
@@ -6727,6 +6770,9 @@ mod memory {
                 let members = response.data.as_array().filter(|_| response.retcode == 0).ok_or(err)?;
                 let mut options = Vec::new();
                 for m in members {
+                    if m.get("group_id").is_some() && json_i64(m.get("group_id")) != Some(gid) {
+                        continue;
+                    }
                     let Some(uid) = json_i64(m.get("user_id")) else { continue };
                     if uid <= 0 || uid == admin || uid == bot_id { continue; }
                     if !listing {
@@ -6801,15 +6847,25 @@ mod memory {
     #[cfg(unix)]
     async fn roster_names(bot: &RuntimeBot, live: &Value, answer: &mut Value, cache: &mut RosterCache) {
         let groups = ordinary_groups(live);
-        if let Some(q) = answer.get_mut("quota").filter(|q| q.is_object()) {
-            q["groups"] = serde_json::json!(groups.iter().map(i64::to_string).collect::<Vec<_>>());
+        // Drawing-only members may never appear in the chat token report.
+        // Share just the directory lookup, never the two sets of counters.
+        let mut ids = Vec::new();
+        for (section, key) in [("quota", "roster"), ("art", "members")] {
+            if let Some(data) = answer.get_mut(section).filter(|v| v.is_object()) {
+                data["groups"] = serde_json::json!(groups.iter().map(i64::to_string).collect::<Vec<_>>());
+                if let Some(rows) = data[key].as_object() {
+                    ids.extend(rows.keys().cloned());
+                }
+            }
         }
-        let Some(rows) = answer.pointer_mut("/quota/roster").and_then(Value::as_object_mut) else { return };
-        let ids: Vec<_> = rows.keys().cloned().collect();
+        if !answer.get("quota").is_some_and(Value::is_object)
+            && !answer.get("art").is_some_and(Value::is_object) { return; }
+        ids.sort_unstable();
+        ids.dedup();
         let now = now_unix_secs();
         if ids != cache.ids || groups != cache.groups || now >= cache.until {
             *cache = RosterCache { ids, groups, until: now + 300, names: HashMap::new() };
-            if rows.is_empty() { return; }
+            if cache.ids.is_empty() { return; }
             let refresh = async {
                 for &gid in &cache.groups {
                     let args = serde_json::json!({"group_id":gid});
@@ -6824,11 +6880,11 @@ mod memory {
                     for item in list {
                         let Some(uid) = json_i64(item.get("user_id")) else { continue };
                         let key = uid.to_string();
-                        if !rows.contains_key(&key) { continue; }
-                        let label = ["card", "nickname"].iter()
-                            .filter_map(|k| item[*k].as_str().map(str::trim))
-                            .find(|n| !n.is_empty()).unwrap_or("未设置群昵称")
-                            .chars().filter(|c| !c.is_control()).take(80).collect::<String>();
+                        if cache.ids.binary_search(&key).is_err()
+                            || (item.get("group_id").is_some() && json_i64(item.get("group_id")) != Some(gid))
+                        { continue; }
+                        let label = roster_label(item).map(|(_, name)| name)
+                            .unwrap_or_else(|| "未设置群昵称".to_owned());
                         cache.names.entry(key).or_default().push(serde_json::json!({
                             "id":gid.to_string(), "name":label
                         }));
@@ -6839,8 +6895,12 @@ mod memory {
                 cache.until = now + 30;
             }
         }
-        for (uid, row) in rows {
-            row["groups"] = serde_json::json!(cache.names.get(uid).cloned().unwrap_or_default());
+        for path in ["/quota/roster", "/art/members"] {
+            if let Some(rows) = answer.pointer_mut(path).and_then(Value::as_object_mut) {
+                for (uid, row) in rows {
+                    row["groups"] = serde_json::json!(cache.names.get(uid).cloned().unwrap_or_default());
+                }
+            }
         }
     }
 

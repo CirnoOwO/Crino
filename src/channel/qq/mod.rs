@@ -6060,7 +6060,7 @@ mod memory {
         }
         Ok(n)
     }
-    fn admin_api(root: &Path, route: &Path, admin: i64, live: &Value, req: &Value) -> Result<Value> {
+    fn console_identity(admin: i64, live: &Value, req: &Value) -> Result<i64> {
         let bot = web_id(&req["bot"])?;
         let now = now_unix_secs();
         if live["bot"] != req["bot"]
@@ -6072,7 +6072,12 @@ mod memory {
         {
             return Err("群聊或机器人身份已变化");
         }
-        if matches!(req["op"].as_str(), Some("quota" | "grant")) {
+        Ok(bot)
+    }
+    fn admin_api(root: &Path, route: &Path, admin: i64, live: &Value, req: &Value) -> Result<Value> {
+        let bot = console_identity(admin, live, req)?;
+        let now = now_unix_secs();
+        if matches!(req["op"].as_str(), Some("quota" | "grant" | "fiveHour")) {
             return crate::runtime::qq_quota::configure(
                 root.parent().ok_or(UNAVAILABLE)?, now, admin, bot, req,
             );
@@ -6200,10 +6205,65 @@ mod memory {
     }
 
     #[cfg(unix)]
+    async fn quota_directory(
+        bot: &RuntimeBot, state: &Path, admin: i64, live: &Value, req: &Value,
+    ) -> Result<Value> {
+        let bot_id = console_identity(admin, live, req)?;
+        let listing = req["op"] == "quotaMembers";
+        let source = req["source"].as_str().ok_or(UNAVAILABLE)?;
+        let mut verified = None;
+        if listing || req["enabled"] == true {
+            if !listing && source == "friends" {
+                if !live["friends"].as_array().is_some_and(|v| v.contains(&req["member"])) {
+                    return Err("好友关系已变化，请刷新名单");
+                }
+                verified = Some(web_id(&req["member"])?);
+            } else if listing || source != "roster" {
+                let gid = web_id(&req["source"])?;
+                if !ordinary_groups(live).contains(&gid) {
+                    return Err("请选择当前普通群聊");
+                }
+                let args = serde_json::json!({"group_id":gid,"no_cache":true});
+                let err = "无法读取群成员，请刷新后重试";
+                let response = tokio::time::timeout(Duration::from_secs(5),
+                    bot.send_api_return("get_group_member_list", args))
+                    .await.map_err(|_| err)?.map_err(|_| err)?;
+                let members = response.data.as_array().filter(|_| response.retcode == 0).ok_or(err)?;
+                let mut options = Vec::new();
+                for m in members {
+                    let Some(uid) = json_i64(m.get("user_id")) else { continue };
+                    if uid <= 0 || uid == admin || uid == bot_id { continue; }
+                    if !listing {
+                        if req["member"] == uid.to_string() {
+                            verified = Some(uid);
+                            break;
+                        }
+                        continue;
+                    }
+                    let clean = |k: &str| m[k].as_str().unwrap_or("").trim().chars()
+                        .filter(|c| !c.is_control()).take(80).collect::<String>();
+                    options.push(serde_json::json!({
+                        "id":uid.to_string(),"name":clean("nickname"),"card":clean("card")
+                    }));
+                }
+                if listing {
+                    return Ok(serde_json::json!({"items":options}));
+                }
+            }
+        }
+        crate::runtime::qq_quota::set_week_only(
+            state, now_unix_secs(), admin, bot_id, req, verified,
+        )
+    }
+
+    #[cfg(unix)]
     async fn roster_names(bot: &RuntimeBot, live: &Value, answer: &mut Value, cache: &mut RosterCache) {
+        let groups = ordinary_groups(live);
+        if let Some(q) = answer.get_mut("quota").filter(|q| q.is_object()) {
+            q["groups"] = serde_json::json!(groups.iter().map(i64::to_string).collect::<Vec<_>>());
+        }
         let Some(rows) = answer.pointer_mut("/quota/roster").and_then(Value::as_object_mut) else { return };
         let ids: Vec<_> = rows.keys().cloned().collect();
-        let groups = ordinary_groups(live);
         let now = now_unix_secs();
         if ids != cache.ids || groups != cache.groups || now >= cache.until {
             *cache = RosterCache { ids, groups, until: now + 300, names: HashMap::new() };
@@ -6312,6 +6372,11 @@ mod memory {
                 }
                 let req = serde_json::from_str::<Value>(&line).ok()?;
                 let ids: Value = serde_json::from_slice(&fs::read(&live).ok()?).ok()?;
+                if matches!(req["op"].as_str(), Some("quotaMembers" | "weekOnly")) {
+                    let answer = quota_directory(bot, root.parent()?, admin, &ids, &req).await
+                        .unwrap_or_else(|e| serde_json::json!({"error":e}));
+                    return conn.write_all(answer.to_string().as_bytes()).await.ok();
+                }
                 let recipient = if req["op"] == "grant" {
                     let route = tokio::time::timeout(Duration::from_secs(3), card_route(bot, &ids, &req)).await
                         .unwrap_or(Err("通讯录核对超时，尚未发卡"));

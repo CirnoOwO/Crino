@@ -1356,6 +1356,7 @@ pub(crate) mod qq_quota {
     const WEEK_SECONDS: u64 = 7 * 24 * 3600;
     const WEEK_LIMIT: u64 = 60 * 1000 * 1000;
     fn default_week() -> u64 { WEEK_LIMIT }
+    fn default_five_hour() -> bool { true }
     // A five-hour window starts with the first admitted guest. All groups
     // share it. The pool is independent of the per-member threshold.
     const PERIOD: u64 = 5 * 3600;
@@ -1394,7 +1395,8 @@ pub(crate) mod qq_quota {
                         .chars()
                         .all(|c| c.is_ascii_digit() || "月日 :".contains(c)))
         };
-        (valid(short) && valid(week)).then_some(text)
+        let waived = reason == WEEK && matches!(short, "不限，仅受共享周额度约束" | "全局限制已关闭");
+        ((valid(short) || waived) && valid(week)).then_some(text)
     }
 
     // Format provider Unix seconds in Beijing time, independent of container TZ.
@@ -1546,13 +1548,17 @@ pub(crate) mod qq_quota {
         pool: u64,
         #[serde(default = "default_week", rename = "week_tokens")]
         weekly: u64,
+        #[serde(default)]
+        week_only: std::collections::BTreeSet<i64>,
+        #[serde(default = "default_five_hour")]
+        five_hour: bool,
         wallets: BTreeMap<i64, Wallet>,
     }
 
     impl Default for Rules {
         fn default() -> Self {
             Self { revision: 0, personal: MEMBER, pool: POOL, weekly: WEEK_LIMIT,
-                   wallets: BTreeMap::new() }
+                   week_only: Default::default(), five_hour: true, wallets: BTreeMap::new() }
         }
     }
 
@@ -1583,6 +1589,37 @@ pub(crate) mod qq_quota {
         req[key].as_u64().ok_or(BAD_RULE)
     }
 
+    // Only the authenticated console can reach this operation. New IDs must be
+    // verified against the directory or the current ledger, never a nickname.
+    pub(crate) fn set_week_only(
+        dir: &Path, at: u64, admin: i64, bot: i64, req: &Value, verified: Option<i64>,
+    ) -> Result<Value, &'static str> {
+        let id = req["member"].as_str().ok_or(BAD_RULE)?;
+        let uid = id.parse::<i64>().map_err(|_| BAD_RULE)?;
+        let enable = req["enabled"].as_bool().ok_or(BAD_RULE)?;
+        if uid <= 0 || uid == admin || uid == bot || id != uid.to_string() {
+            return Err("请选择普通成员");
+        }
+        let _lock = RULE_LOCK.lock().map_err(|_| BUSY)?;
+        let mut book = Ledger::load(&dir.join(BOOK_FILE)).map_err(|_| BUSY)?;
+        let rule = &mut book.rules;
+        if number(req, "revision")? != rule.revision || rule.week_only.contains(&uid) == enable {
+            return Err("名单、规则或卡片已变化，请刷新后再操作");
+        }
+        if enable {
+            let current = book.tokens.until > at && book.tokens.members.contains_key(&uid);
+            let held = rule.wallets.get(&uid).is_some_and(|w| w.cards > 0);
+            if verified != Some(uid) && !(req["source"] == "roster" && (current || held)) {
+                return Err("成员信息已变化，请重新选择");
+            }
+            rule.week_only.insert(uid);
+        } else {
+            rule.week_only.remove(&uid);
+        }
+        rule.commit(dir, at)?;
+        Ok(json!({"ok":true,"revision":rule.revision}))
+    }
+
     pub(crate) fn configure(dir: &Path, at: u64, admin: i64, bot: i64, req: &Value)
         -> Result<Value, &'static str>
     {
@@ -1593,6 +1630,9 @@ pub(crate) mod qq_quota {
             return Err("规则或卡片已变化，请刷新后再操作");
         }
         match req["op"].as_str() {
+            Some("fiveHour") => {
+                rule.five_hour = req["enabled"].as_bool().ok_or(BAD_RULE)?;
+            }
             Some("quota") => {
                 rule.personal = number(req, "personal")?;
                 rule.pool = number(req, "pool")?;
@@ -1600,8 +1640,12 @@ pub(crate) mod qq_quota {
                 if !rule.valid() { return Err(BAD_RULE); }
             }
             Some("grant") => {
+                if !rule.five_hour { return Err("五小时限制已关闭，暂不发卡"); }
                 let id = req["member"].as_str().ok_or(BAD_RULE)?;
                 let uid = id.parse::<i64>().map_err(|_| BAD_RULE)?;
+                if rule.week_only.contains(&uid) {
+                    return Err("该成员仅受周额度限制，无需发卡");
+                }
                 let active = book.tokens.until > at && book.tokens.members.contains_key(&uid);
                 if uid <= 0 || uid == admin || uid == bot || id != uid.to_string()
                     || !(active || rule.wallets.get(&uid).is_some_and(|w| w.cards > 0)) {
@@ -1633,6 +1677,16 @@ pub(crate) mod qq_quota {
         let pool = rule.pool.saturating_sub(if live { book.tokens.used } else { 0 });
         let cards = rule.wallets.get(&uid).map_or(0, |w| w.cards);
         let week = rule.weekly.saturating_sub(if book.week.until > at { book.week.tokens } else { 0 });
+        if rule.week_only.contains(&uid) {
+            let reset = reset_time(book.week.until, at);
+            let pending = if book.pending.is_some() { "还有用量待结算哦。" } else { "" };
+            return Ok(format!("咱查好啦！你的五小时额度不限，不占大家的五小时额度。重置卡 {cards} 张，给你留着啦！\n本周共享剩余 {week} / {} Token，{reset}。{pending}⑨", rule.weekly));
+        }
+        if !rule.five_hour {
+            let reset = reset_time(book.week.until, at);
+            let pending = if book.pending.is_some() { "还有用量待结算哦。" } else { "" };
+            return Ok(format!("个人和共享五小时限制都关啦，咱还会记录用量。重置卡 {cards} 张，给你留着啦！\n本周共享剩余 {week} / {} Token，{reset}。{pending}⑨", rule.weekly));
+        }
         let next = if live { reset_time(book.tokens.until, at) } else { "下次使用时开始计时".into() };
         let mut text = format!("咱查好啦！你的五小时额度还剩 {left} / {} Token，重置卡 {cards} 张。\n五小时共享剩余 {pool} Token，{next}。\n本周共享剩余 {week} / {} Token，{}。",
             rule.personal, rule.weekly, reset_time(book.week.until, at));
@@ -1646,6 +1700,12 @@ pub(crate) mod qq_quota {
     pub(crate) fn redeem(dir: &Path, uid: i64, at: u64) -> Result<String, &'static str> {
         let _lock = RULE_LOCK.lock().map_err(|_| BUSY)?;
         let mut book = Ledger::load(&dir.join(BOOK_FILE)).map_err(|_| BUSY)?;
+        if book.rules.week_only.contains(&uid) {
+            return Err("你现在只受共享周额度限制，五小时额度不限，没扣卡哦！⑨");
+        }
+        if !book.rules.five_hour {
+            return Err("五小时限制已经关啦，咱没扣你的卡哦！⑨");
+        }
         if uid <= 0 || !book.rules.wallets.get(&uid).is_some_and(|w| w.cards > 0) {
             return Err("你还没有重置卡哦，等管理员发给你吧！⑨");
         }
@@ -1719,9 +1779,10 @@ pub(crate) mod qq_quota {
 
         fn limit(&self, uid: i64, at: u64) -> Option<String> {
             let week = self.week.until > at && self.week.tokens >= self.rules.weekly;
-            let shared = self.tokens.until > at && self.tokens.used >= self.rules.pool;
-            let personal = self.tokens.until > at
-                && self.personal_used(uid) >= self.rules.personal;
+            let exempt = self.rules.week_only.contains(&uid);
+            let limited = self.rules.five_hour && !exempt && self.tokens.until > at;
+            let shared = limited && self.tokens.used >= self.rules.pool;
+            let personal = limited && self.personal_used(uid) >= self.rules.personal;
             let reason = match (week, shared, personal) {
                 (true, false, false) => WEEK,
                 (true, _, _) => BOTH,
@@ -1729,7 +1790,11 @@ pub(crate) mod qq_quota {
                 (_, _, true) => PERSONAL,
                 _ => return None,
             };
-            let short = if self.tokens.until <= at {
+            let short = if exempt {
+                "不限，仅受共享周额度约束".to_owned()
+            } else if !self.rules.five_hour {
+                "全局限制已关闭".to_owned()
+            } else if self.tokens.until <= at {
                 "已恢复，下次使用时重新计时".to_owned()
             } else {
                 reset_time(self.tokens.until, at)
@@ -1761,10 +1826,33 @@ pub(crate) mod qq_quota {
             self.pending = None;
         }
 
-        // Charge the same actual tokens to both pools. A turn belongs to the
-        // week in which it was admitted, even when its reply spans a reset.
+        // Rules are fixed for the admitted turn. A later rule change must not
+        // refund a reservation from a pool we never charged, or vice versa.
+        fn reserve_turn(&mut self, uid: i64, at: u64) {
+            self.week.tokens = self.week.tokens.saturating_add(RESERVE);
+            if self.rules.week_only.contains(&uid) {
+                return;
+            }
+            if self.tokens.until <= at {
+                let mut rooms = std::mem::take(&mut self.tokens.rooms);
+                rooms.retain(|id, _| self.rules.wallets.get(id).is_some_and(|w| w.cards > 0));
+                self.tokens.reserve(uid, at);
+                self.tokens.rooms = rooms;
+            } else {
+                self.tokens.reserve(uid, at);
+            }
+            if let Ok((name, room)) = GUEST_NAME.try_with(Clone::clone) {
+                if !name.is_empty() { self.tokens.names.insert(uid, name); }
+                if let Some(gid) = room.filter(|g| *g > 0) {
+                    self.tokens.rooms.insert(uid, gid);
+                }
+            }
+        }
+
         fn charge(&mut self, uid: i64, refund: u64, amount: u64) {
-            self.tokens.charge(uid, refund, amount);
+            if !self.rules.week_only.contains(&uid) {
+                self.tokens.charge(uid, refund, amount);
+            }
             self.week.tokens = self.week.tokens.saturating_sub(refund).saturating_add(amount);
         }
 
@@ -1824,7 +1912,7 @@ pub(crate) mod qq_quota {
         let by_id: BTreeMap<_, _> = members
             .filter_map(|id| {
                 let n = id.parse::<i64>().ok()?;
-                if n == admin {
+                if n == admin || !book.rules.five_hour || book.rules.week_only.contains(&n) {
                     return None;
                 }
                 let used = if live {
@@ -1845,18 +1933,20 @@ pub(crate) mod qq_quota {
         let mut roster = BTreeMap::new();
         for &uid in book.tokens.members.keys().filter(|_| live)
             .chain(rule.wallets.iter().filter(|(_, w)| w.cards > 0).map(|(id, _)| id))
+            .chain(rule.week_only.iter())
         {
             if uid == admin || uid <= 0 { continue; }
             let wallet = rule.wallets.get(&uid);
             let used = if live { book.personal_used(uid) } else { 0 };
             let name = book.tokens.names.get(&uid).or_else(|| wallet.map(|w| &w.name));
-            roster.insert(uid.to_string(), json!({"used":used,
-                "remaining":rule.personal.saturating_sub(used), "name":name,
+            let exempt = rule.week_only.contains(&uid);
+            roster.insert(uid.to_string(), json!({"used":used,"weekOnly":exempt,
+                "remaining":(rule.five_hour && !exempt).then(|| rule.personal.saturating_sub(used)), "name":name,
                 "lastGroup":book.tokens.rooms.get(&uid).map(i64::to_string),
                 "cards":wallet.map_or(0, |w| w.cards)}));
         }
         Some(json!({"personal":rule.personal,"pool":rule.pool,"remaining":rule.pool.saturating_sub(spent),
-            "spent":spent,"revision":rule.revision,"roster":roster,
+            "spent":spent,"revision":rule.revision,"roster":roster,"fiveHour":rule.five_hour,
             "until":book.tokens.until,"weekUntil":book.week.until,
             "weekUsed":week,"weekLimit":rule.weekly,"weekUnit":"tokens",
             "pending":book.pending.is_some(),"members":by_id}))
@@ -1928,22 +2018,7 @@ pub(crate) mod qq_quota {
             if is_cancelled(cancel_rx) {
                 return Err(AgentError::Cancelled);
             }
-            let book = &mut self.ledger;
-            if book.tokens.until <= at {
-                let mut rooms = std::mem::take(&mut book.tokens.rooms);
-                rooms.retain(|id, _| book.rules.wallets.get(id).is_some_and(|w| w.cards > 0));
-                book.tokens.reserve(self.uid, at);
-                book.tokens.rooms = rooms;
-            } else {
-                book.tokens.reserve(self.uid, at);
-            }
-            book.week.tokens = book.week.tokens.saturating_add(RESERVE);
-            if let Ok((name, room)) = GUEST_NAME.try_with(Clone::clone) {
-                if !name.is_empty() { book.tokens.names.insert(self.uid, name); }
-                if let Some(gid) = room.filter(|g| *g > 0) {
-                    book.tokens.rooms.insert(self.uid, gid);
-                }
-            }
+            self.ledger.reserve_turn(self.uid, at);
             self.ledger.pending = Some((self.uid, sample));
             self.ledger.save(&self.path)?;
             self.started = true;
@@ -2016,6 +2091,93 @@ pub(crate) mod qq_quota {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn weekly_only_charges() {
+            let mut b = Ledger::default();
+            b.rules.weekly = 80;
+            b.rules.personal = 30;
+            b.rules.pool = 30;
+            b.rules.week_only.insert(2);
+            b.open_week(sample(0, 300), 10);
+            b.reserve_turn(2, 10);
+            b.charge(2, RESERVE, 20);
+            assert_eq!((b.week.tokens, b.tokens.until, b.tokens.used), (20, 0, 0));
+            b.reserve_turn(3, 11);
+            b.charge(3, RESERVE, 30);
+            blocked(&b, 4, 12, SHORT);
+            b.check(2, 12).unwrap();
+            b.reserve_turn(2, 12);
+            b.charge(2, RESERVE, 24);
+            b.charge(2, 0, 6);
+            assert_eq!((b.tokens.used, b.personal_used(2), b.week.tokens), (30, 0, 80));
+            assert!(!b.tokens.members.contains_key(&2));
+            blocked(&b, 2, 13, WEEK);
+            b.rules.five_hour = false;
+            blocked(&b, 3, 13, WEEK);
+            b.open_week(sample(0, 600), 301);
+            b.check(2, 301).unwrap();
+            b.reserve_turn(2, 302);
+            b.charge(2, RESERVE, 11);
+            assert_eq!((b.tokens.used, b.week.tokens), (30, 11));
+        }
+
+        #[test]
+        fn quota_switch_and_roster() {
+            let dir = std::env::temp_dir().join(format!("switch-rules-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(BOOK_FILE);
+            persist(&json!({"personal":10,"pool":10,"week_tokens":200,
+                "revision":0,"wallets":{}}), &dir.join(RULES_FILE)).unwrap();
+            let mut b = Ledger::default();
+            b.open_week(sample(0, 400), 10);
+            b.reserve_turn(2, 10);
+            b.charge(2, RESERVE, 10);
+            b.save(&path).unwrap();
+            let load = || Ledger::load(&path).unwrap();
+            let change = |rev, id: &str, enable, verified| set_week_only(&dir, 20, 1, 9,
+                &json!({"revision":rev,"source":"roster","member":id,"enabled":enable}), verified);
+            let toggle = |rev, on| configure(&dir, 20, 1, 9,
+                &json!({"op":"fiveHour","revision":rev,"enabled":on}));
+            let card = |rev| configure(&dir, 20, 1, 9,
+                &json!({"op":"grant","revision":rev,"member":"2"}));
+            assert!(load().rules.five_hour && load().rules.week_only.is_empty());
+            for id in ["1","9","02","0","3"] {
+                assert!(change(0, id, true, None).is_err());
+            }
+            card(0).unwrap();
+            assert!(change(0, "2", true, None).is_err());
+            change(1, "2", true, None).unwrap();
+            assert!(card(2).is_err() && redeem(&dir, 2, 20).is_err());
+            assert!(balance(&dir, 2, 20).unwrap().contains("不占"));
+            change(2, "3", true, Some(3)).unwrap();
+            let view = snapshot(&dir, PERIOD + 20, 1, std::iter::empty()).unwrap();
+            assert_eq!(view["roster"]["3"]["weekOnly"], true);
+            assert!(view["roster"]["2"]["remaining"].is_null());
+            let mut turn = load();
+            turn.check(2, 20).unwrap();
+            turn.reserve_turn(2, 20);
+            change(3, "2", false, None).unwrap();
+            turn.charge(2, RESERVE, 12);
+            turn.save(&path).unwrap();
+            assert_eq!((load().tokens.used, load().week.tokens), (10, 22));
+            blocked(&load(), 2, 21, SHORT);
+            toggle(4, false).unwrap();
+            assert!(toggle(4, true).is_err());
+            assert!(card(5).is_err() && redeem(&dir, 2, 22).is_err());
+            let mut turn = load();
+            turn.check(2, 22).unwrap();
+            turn.reserve_turn(2, 22);
+            toggle(5, true).unwrap();
+            turn.charge(2, RESERVE, 15);
+            turn.save(&path).unwrap();
+            let b = load();
+            assert_eq!((b.tokens.used, b.personal_used(2), b.week.tokens), (25, 25, 37));
+            assert_eq!((b.tokens.until, b.week.until, b.rules.wallets[&2].cards), (PERIOD + 10, 400, 1));
+            blocked(&b, 2, 23, SHORT);
+            b.check(3, 23).unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
         #[test]
         fn live_rule_changes() {
             let dir = std::env::temp_dir().join(format!("live-rules-{}", std::process::id()));

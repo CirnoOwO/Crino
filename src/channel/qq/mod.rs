@@ -1798,15 +1798,38 @@ fn extract_quoted_text(data: &Value) -> String {
     clipped
 }
 
+// Only the direct get_msg result can identify a reply's author. Never trust
+// inline reply metadata, a display name, or the author of a nested quote.
+fn quoted_author(data: &Value) -> Option<i64> {
+    let nested = data.pointer("/sender/user_id");
+    let outer = data.get("user_id");
+    let uid = json_i64(nested.or(outer)).filter(|id| *id > 0)?;
+    [nested, outer].into_iter().flatten()
+        .all(|id| json_i64(Some(id)) == Some(uid)).then_some(uid)
+}
+
+#[test]
+fn quote_author_consistency() {
+    let mut data = serde_json::json!({"sender":{}});
+    assert_eq!(quoted_author(&data), None);
+    data["sender"]["user_id"] = "2".into();
+    assert_eq!(quoted_author(&data), Some(2));
+    data["user_id"] = 2.into();
+    assert_eq!(quoted_author(&data), Some(2));
+    data["user_id"] = 3.into();
+    assert_eq!(quoted_author(&data), None);
+    data["sender"]["user_id"] = Value::Null;
+    assert_eq!(quoted_author(&data), None);
+    data["sender"] = Value::Null;
+    assert_eq!(quoted_author(&data), Some(3));
+}
+
 fn parse_quoted_from_data(data: &Value) -> Option<QuotedMessage> {
     if data.is_null() {
         return None;
     }
     let sender = data.get("sender");
-    let sender_id = sender
-        .and_then(|s| s.get("user_id"))
-        .and_then(|v| v.as_i64())
-        .or_else(|| data.get("user_id").and_then(|v| v.as_i64()));
+    let sender_id = quoted_author(data);
 
     let sender_name = sender
         .and_then(|s| s.get("card"))
@@ -7772,6 +7795,7 @@ mod memory {
             bot: &RuntimeBot,
             event: &MsgEvent,
             body: &str,
+            verified: Option<&QuotedMessage>,
             cancel: &watch::Receiver<bool>,
         ) -> Option<String> {
             let mut raw = body.trim().to_owned();
@@ -7816,12 +7840,13 @@ mod memory {
                 return Some(invalid.into());
             }
             let qid = parse_incoming_segments(event).reply_msg_id;
-            let quote = if let (Some(id), Some(gid)) = (qid, self.group) {
+            let fetched = if verified.is_none() && let (Some(id), Some(gid)) = (qid, self.group) {
                 fetch_quoted_message(bot, id, Some(gid), None).await
             } else {
                 None
             };
-            let Ok(other) = target(event, quote.as_ref()) else {
+            let quote = verified.or(fetched.as_ref());
+            let Ok(other) = target(event, quote) else {
                 return Some(invalid.into());
             };
             if other.is_some() && matches!(simple, "我的画像" | "查看我的画像" | "删除我的画像")
@@ -7832,7 +7857,7 @@ mod memory {
                 return Some(invalid.into());
             }
             let uid = other.unwrap_or(self.sender);
-            let name = self.group_name(uid, event, quote.as_ref());
+            let name = self.group_name(uid, event, quote);
             Some(
                 self.manage(uid, simple, name.as_deref())
                     .unwrap_or_else(str::to_string),
@@ -8608,7 +8633,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 return;
             }
             // In a public reply QQ may prepend an @ to the quoted author.
-            // A real bot mention or an explicit name is still required.
+            // Explicit mentions may address the bot even when replying to a peer.
             let body = if !setup && incoming.reply_msg_id.is_some() && !incoming.is_at_bot {
                 event.message.iter().filter(|s| s.kind == "text")
                     .filter_map(|s| s.data.get("text").and_then(Value::as_str)).collect::<String>()
@@ -8619,14 +8644,18 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 incoming.text = rest.to_owned();
                 incoming.is_at_bot = true;
             }
-            if !incoming.is_at_bot && !setup && policy["group"].as_i64().is_some_and(|g|g>0)
+            if !incoming.is_at_bot && replies == 0 && !setup && policy["group"].as_i64().is_some_and(|g|g>0)
                 && policy["public_mentions"] == true && memory::enabled(&ctx.cfg) {
                 memory::observe(&ctx, &event, &incoming.text, false).await;
             }
-        } else if guest_chat {
+        } else if guest_chat || !incoming.is_at_bot {
             return;
         }
-        if !incoming.is_at_bot { return; }
+        if !incoming.is_at_bot && (replies != 1 || incoming.reply_msg_id.is_none()
+            || !memory::Scope::new(&ctx.cfg, &event).authentic(&event))
+        {
+            return;
+        }
     }
     #[cfg(unix)]
     if ctx.cfg.owner_private_only && !is_group
@@ -8636,13 +8665,37 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         incoming.is_at_bot = true;
     }
 
+    let recall_key = recall_key_from_msg(&event);
+    let (mut cancel_rx, recall_guard) = ctx.recalls.register(recall_key);
+    if is_cancelled(&cancel_rx) {
+        eprintln!("[recall] message already recalled before handling: {recall_key:?}");
+        return;
+    }
+
+    // Authenticate an implicit address before any commands, usage or model work.
+    // Keep the real mention bit separate for anti-loop protection. Reuse the
+    // verified message for profile targeting, drawing and multi-turn context.
+    let mut direct_reply = None;
+    if ctx.cfg.owner_private_only && is_group && !incoming.is_at_bot {
+        let (Some(id), Some(gid)) = (incoming.reply_msg_id, event.group_id) else { return };
+        let found = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => return,
+            value = fetch_quoted_message(&bot, id, Some(gid), None) => value,
+        };
+        let Some(reply) = found.filter(|q| q.sender_id == Some(event.self_id)) else { return };
+        if is_cancelled(&cancel_rx) { return; }
+        direct_reply = Some(reply);
+    }
+    let addressed = incoming.is_at_bot || direct_reply.is_some();
+
     // Reserved for the independent maintenance listener, even when it is offline.
     // Never submit its requests or one-time confirmation codes to the chat model.
     // The listener separately authenticates confirmations, including quoted replies.
     // Keep them out of normal chat even if quote lookup fails or the listener is offline.
     let command_text = incoming.text.trim_start();
     if ctx.cfg.owner_private_only && let Some(target) = command_text.strip_prefix("切换人格") {
-        if is_group && incoming.is_at_bot && owner {
+        if is_group && addressed && owner {
             let reply = memory::switch(&ctx.cfg, &event, target).unwrap_or_else(|e| e);
             if !reply.is_empty() { send_reply(&event, reply); }
         }
@@ -8651,7 +8704,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     if command_text.starts_with("/维护") || command_text.starts_with("确认部署") {
         return;
     }
-    if ctx.cfg.owner_private_only && (!is_group || incoming.is_at_bot) && quota_command(command_text) {
+    if ctx.cfg.owner_private_only && (!is_group || addressed) && quota_command(command_text) {
         if memory::Scope::new(&ctx.cfg, &event).authentic(&event)
             && event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "reply")
                 || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id)))
@@ -8669,19 +8722,12 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         return;
     }
 
-    let recall_key = recall_key_from_msg(&event);
-    let (mut cancel_rx, recall_guard) = ctx.recalls.register(recall_key);
-    if is_cancelled(&cancel_rx) {
-        eprintln!("[recall] message already recalled before handling: {recall_key:?}");
-        return;
-    }
-
     if profiles_enabled && let Some(reply) = memory::Scope::new(&ctx.cfg, &event)
-        .profile_command(&bot, &event, &incoming.text, &cancel_rx).await {
+        .profile_command(&bot, &event, &incoming.text, direct_reply.as_ref(), &cancel_rx).await {
         if !is_cancelled(&cancel_rx) { send_reply(&event, &reply); }
         return;
     }
-    if profiles_enabled && (memory::plain(&event) || (incoming.is_at_bot
+    if profiles_enabled && (memory::plain(&event) || (addressed
         && incoming.reply_msg_id.is_some() && event.message.iter().filter(|s| s.kind == "reply").count() == 1
         && event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "reply")
             || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id)))))
@@ -8765,7 +8811,9 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
     let quote_scope = if ctx.cfg.owner_private_only && is_group { event.group_id } else { None };
     let peer = (ctx.cfg.owner_private_only && !is_group).then_some((event.user_id, event.self_id));
-    let mut quoted = if let Some(reply_id) = incoming.reply_msg_id {
+    let mut quoted = if direct_reply.is_some() {
+        direct_reply
+    } else if let Some(reply_id) = incoming.reply_msg_id {
         tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancel_rx) => {
@@ -8785,7 +8833,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
 
     let effective_incoming_text = resolve_effective_incoming_text(
         &incoming.text,
-        incoming.is_at_bot,
+        addressed,
         !incoming.forward_refs.is_empty(),
         incoming.has_images,
         incoming.has_videos,
@@ -8795,7 +8843,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
 
     let parsed_cmd = parse_incoming(
         is_group,
-        incoming.is_at_bot,
+        addressed,
         is_reply_to_bot,
         &effective_incoming_text,
     );
@@ -8808,7 +8856,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         match parsed_cmd.as_ref() {
             Some(Command::Help) => {
                 send_reply(&event, "琪露诺 Cirno · 群聊
-直接 @ 我提问，或 @ 我发送 /9 new 开新会话、/9 stop 停止回复。");
+直接 @ 我或回复我的消息提问。发送 /9 new 开新会话，/9 stop 停止回复。");
                 return;
             }
             Some(Command::Ask(_) | Command::New(_) | Command::Stop(_)) => {}
@@ -8816,7 +8864,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         }
     }
     #[cfg(unix)]
-    if (!is_group || incoming.is_at_bot)
+    if (!is_group || addressed)
         && extensions::drawing::handle(&ctx.cfg, &bot, &event, incoming.text.trim(), route, quoted.as_ref(), &mut cancel_rx).await
     {
         return;

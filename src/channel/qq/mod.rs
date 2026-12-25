@@ -1552,6 +1552,8 @@ mod agy_plugin {
                         memory::start_cleanup(&ctx.cfg, Arc::clone(&bot));
                         #[cfg(target_os = "linux")]
                         restart::on_start(Arc::clone(&ctx), Arc::clone(&bot));
+                        #[cfg(unix)]
+                        extensions::drawing::on_start(Arc::clone(&ctx), Arc::clone(&bot));
                         if ctx.cfg.owner_private_only {
                             eprintln!("[cirno] owner-only QQ; direct group mentions={}", ctx.cfg.allow_owner_group_mentions);
                             #[cfg(unix)]
@@ -5465,6 +5467,8 @@ fn handle_notice(ctx: Arc<AppCtx>, event: Arc<NoticeEvent>) {
         if ctx.recalls.mark_recalled(key) {
             eprintln!("[recall] interrupt signal dispatched for {key:?}");
         }
+        #[cfg(unix)]
+        extensions::drawing::recall(key);
         memory::recall(&ctx.cfg, &event.original_json, key);
         return;
     }
@@ -5550,6 +5554,9 @@ mod art_limit {
     impl Mark {
         pub(super) fn from_event(event: &MsgEvent) -> Self {
             Self { uid: event.user_id, room: event.group_id, mid: event.message_id }
+        }
+        pub(super) fn queued(uid: i64, room: Option<i64>, mid: i32) -> Self {
+            Self { uid, room, mid }
         }
     }
 
@@ -5656,8 +5663,7 @@ mod art_limit {
         }).unwrap_or_else(str::to_owned)
     }
 
-    // A successful generation is recorded before sending. Refund if OneBot
-    // rejects the delivery. Failed or cancelled generation never creates a mark.
+    // A single worker charges only after the image was acknowledged by OneBot.
     pub(super) struct Permit {
         dir: PathBuf,
         day: u64,
@@ -5686,6 +5692,7 @@ mod art_limit {
                 Ok((b.notice(self.mark.uid), true))
             })
         }
+        #[cfg(test)]
         pub(super) fn refund(&self, now: u64) -> Result<()> {
             access(&self.dir, now, |b| {
                 if b.day != self.day { return Ok(((), false)); }
@@ -6035,18 +6042,22 @@ mod memory {
             && dir["friends"].as_array().is_some_and(|ids| ids.iter().any(|v| *v == peer.to_string()))
     }
     fn selected(cfg: &AppConfig, event: &MsgEvent) -> Result<Choice> {
+        if !event.is_group() && !cfg.is_owner(event.user_id)
+            && (event.sub_type != "friend" || event.group_id.is_some()) { return Err(VOICE_ERROR); }
+        choice_for(cfg, event.self_id, event.user_id, event.group_id)
+    }
+    fn choice_for(cfg: &AppConfig, me: i64, uid: i64, room: Option<i64>) -> Result<Choice> {
         let admin = *cfg.owner_qq.iter().next().ok_or(VOICE_ERROR)?;
-        let root = cfg.state_dir.join("qq-memory").join(event.self_id.to_string());
+        let root = cfg.state_dir.join("qq-memory").join(me.to_string());
         let book = Voices::load(&root, admin)?;
-        let choice = book.choice(event.is_group(), event.group_id.unwrap_or(event.user_id));
-        if !event.is_group() && !cfg.is_owner(event.user_id) {
-            if !choice.dm || cfg.has_full_access(event.user_id) || event.group_id.is_some()
-                || event.sub_type != "friend" { return Err(VOICE_ERROR); }
+        let choice = book.choice(room.is_some(), room.unwrap_or(uid));
+        if room.is_none() && !cfg.is_owner(uid) {
+            if !choice.dm || cfg.has_full_access(uid) { return Err(VOICE_ERROR); }
             let path = PathBuf::from(std::env::var_os("CIRNO_DECISION_SOCKET").ok_or(VOICE_ERROR)?)
                 .with_file_name("presence").join("ids.json");
             let dir: Value = serde_json::from_slice(&fs::read(path).map_err(|_| VOICE_ERROR)?)
                 .map_err(|_| VOICE_ERROR)?;
-            if !fresh_friend(&dir, event.self_id, admin, event.user_id, now_unix_secs()) {
+            if !fresh_friend(&dir, me, admin, uid, now_unix_secs()) {
                 return Err(VOICE_ERROR);
             }
         }
@@ -6882,12 +6893,15 @@ mod memory {
     }
 
     #[cfg(unix)]
+    pub(super) fn draw_friend(cfg: &AppConfig, me: i64, uid: i64) -> bool {
+        enabled(cfg) && choice_for(cfg, me, uid, None).is_ok()
+    }
+
+    #[cfg(unix)]
     pub(super) async fn portrait(
-        cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent, uid: i64,
+        cfg: &AppConfig, bot: &RuntimeBot, me: i64, group: i64, uid: i64,
     ) -> Option<Vec<&'static str>> {
-        let scope = Scope::new(cfg, event);
-        let group = scope.group?;
-        if !scope.authentic(event) || uid <= 0 || uid == scope.bot || cfg.is_ignored_user(uid) {
+        if group <= 0 || uid <= 0 || uid == me || cfg.is_ignored_user(uid) {
             return None;
         }
         // Verify membership in this group before looking up any scoped profile.
@@ -6902,6 +6916,10 @@ mod memory {
         })?;
         let card = roster_label(member).map(|(_, v)| v).unwrap_or_default();
         let mut fields = Fields::new();
+        let scope = Scope {
+            root: cfg.state_dir.join("qq-memory").join(me.to_string()),
+            bot: me, sender: uid, group: Some(group), owner: cfg.is_owner(uid), friend_qa: false,
+        };
         if enabled(cfg) && let Ok(p) = Profile::open(&scope.profile(uid)) && p.active {
             fields = p.fields();
         }
@@ -8619,6 +8637,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
 
     let mut incoming = parse_incoming_segments(&event);
+    let mut direct_reply = None;
     if ctx.cfg.owner_private_only && is_group {
         let replies = event.message.iter().filter(|s| s.kind == "reply").count();
         if guest_chat && (replies > 1 || (replies == 1 && incoming.reply_msg_id.is_none())) {
@@ -8640,7 +8659,19 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             } else {
                 incoming.text.clone()
             };
-            if let Some(rest) = extensions::text_mention(&policy, setup, &body) {
+            let typed = extensions::text_mention(&policy, setup, &incoming.text)
+                .or_else(|| extensions::text_mention(&policy, setup, &body));
+            if let Some(other) = extensions::other_address(&event.original_json, &policy, setup, event.self_id)
+                && (replies > 0 || incoming.is_at_bot)
+            {
+                // Preserve QQ's automatic peer-author mention only when a
+                // separate bot mention and the original author both verify.
+                if other <= 0 || (!incoming.is_at_bot && typed.is_none()) { return; }
+                let Some(id) = incoming.reply_msg_id else { return };
+                direct_reply = fetch_quoted_message(&bot, id, event.group_id, None).await;
+                if direct_reply.as_ref().and_then(|q| q.sender_id) != Some(other) { return; }
+            }
+            if let Some(rest) = typed {
                 incoming.text = rest.to_owned();
                 incoming.is_at_bot = true;
             }
@@ -8675,7 +8706,6 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     // Authenticate an implicit address before any commands, usage or model work.
     // Keep the real mention bit separate for anti-loop protection. Reuse the
     // verified message for profile targeting, drawing and multi-turn context.
-    let mut direct_reply = None;
     if ctx.cfg.owner_private_only && is_group && !incoming.is_at_bot {
         let (Some(id), Some(gid)) = (incoming.reply_msg_id, event.group_id) else { return };
         let found = tokio::select! {
@@ -8702,6 +8732,18 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         return;
     }
     if command_text.starts_with("/维护") || command_text.starts_with("确认部署") {
+        return;
+    }
+    #[cfg(unix)]
+    if ctx.cfg.owner_private_only && (!is_group || addressed)
+        && matches!(command_text.trim(), "绘图进度" | "取消绘图")
+    {
+        if memory::Scope::new(&ctx.cfg, &event).authentic(&event)
+            && event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "reply")
+                || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id)))
+        {
+            extensions::drawing::control(&event, command_text.trim());
+        }
         return;
     }
     if ctx.cfg.owner_private_only && (!is_group || addressed) && quota_command(command_text) {

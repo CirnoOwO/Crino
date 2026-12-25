@@ -60,6 +60,47 @@ pub fn text_mention<'a>(policy: &Value, setup: bool, text: &'a str) -> Option<&'
     public_body(text)
 }
 
+// Reply metadata is not an address. Only the first meaningful segment can
+// redirect an implicit reply. A later mention can be the subject of a portrait.
+pub(super) fn other_address(raw: &Value, policy: &Value, setup: bool, me: i64) -> Option<i64> {
+    for part in raw["message"].as_array()? {
+        match part["type"].as_str()? {
+            "reply" => continue,
+            "text" => {
+                let s = part["data"]["text"].as_str()?.trim_start();
+                if s.is_empty() { continue; }
+                return (s.starts_with(['@', '＠']) && text_mention(policy, setup, s).is_none())
+                    .then_some(0);
+            }
+            "at" => {
+                let to = json_i64(part["data"].get("qq")).unwrap_or(0);
+                return (to != me).then_some(to);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[test]
+fn leading_address_owns_reply() {
+    use serde_json::json;
+    let to = |id: i64| {
+        let mut part = json!({"type":"at","data":{}});
+        part["data"]["qq"] = id.into();
+        part
+    };
+    let text = |s: &str| json!({"type":"text","data":{"text":s}});
+    let leading = |a: Value, b: Value| other_address(
+        &json!({"message":[{"type":"reply"},text("\u{2005}"),a,b]}), &Value::Null, false, 2);
+    assert_eq!(leading(to(3),to(2)), Some(3));
+    assert_eq!(leading(text("＠Other 修图"),to(2)),Some(0));
+    assert_eq!(leading(to(2),to(3)),None);
+    assert_eq!(leading(text("@Cirno 给"),to(3)),None);
+    assert_eq!(leading(text("给"),to(3)),None);
+    assert_eq!(leading(text("帮我改图"),text("吧")),None);
+}
+
 fn addressed_body(text: &str, group: Option<i64>) -> Option<&str> {
     if let Some(gid) = group
         && let Some(policy) = mention_policy()
@@ -520,7 +561,6 @@ pub(super) mod drawing {
     use tokio::process::Command;
     use tokio::sync::Semaphore;
 
-    static SLOT: Semaphore = Semaphore::const_new(1);
     const LIMIT: u64 = 10 * 1024 * 1024;
     const START: &str = "哼哼，交给最强的琪露诺吧！本小姐这就帮你画！";
     const DONE: &str = "锵锵！画好啦，给你！怎么样，本小姐是不是超厉害的！";
@@ -959,20 +999,428 @@ pub(super) mod drawing {
         output(&job.0)
     }
 
-    async fn deliver(bot: &RuntimeBot, event: &MsgEvent, segment: Value) -> bool {
-        let uid = event.user_id;
-        let (action, params) = match event.group_id {
-            Some(gid) => (
-                "send_group_msg",
-                json!({"group_id":gid,"message":[segment]}),
-            ),
-            None => (
-                "send_private_msg",
-                json!({"user_id":uid,"message":[segment]}),
-            ),
+    const WAITING: usize = 10;
+    const OFFLINE: &str = "画本暂时打不开，咱先不接新单啦，等会儿再试试吧！";
+    const EMPTY: &str = "咱手上还没有你的画哦！";
+    static QUEUE: OnceLock<Queue> = OnceLock::new();
+
+    // Only confirmed, filtered drawing instructions reach disk. Re-fetch media
+    // by scoped message ID after a restart, never save image URLs or profiles.
+    #[derive(Clone, Deserialize, serde::Serialize)]
+    struct Order {
+        me: i64,
+        uid: i64,
+        room: Option<i64>,
+        mid: i32,
+        time: i64,
+        prompt: String,
+        subject: Option<i64>,
+        picture: Option<i32>,
+        sending: bool,
+    }
+
+    impl Order {
+        fn key(&self) -> RecallKey {
+            RecallKey {
+                scope: self.room.map_or(RecallScope::Private(self.uid), RecallScope::Group),
+                message_id: i64::from(self.mid),
+            }
+        }
+
+        fn permitted(&self, cfg: &AppConfig) -> bool {
+            if cfg.is_ignored_user(self.uid) { return false; }
+            let owner = cfg.is_owner(self.uid);
+            if owner && !cfg.is_allowed(self.room.is_some(), self.room, self.uid) { return false; }
+            match self.room {
+                None => owner || memory::draw_friend(cfg, self.me, self.uid),
+                Some(g) => cfg.allow_owner_group_mentions && (owner || mention_policy().is_some_and(|p|
+                    p["group"].as_i64() != Some(g) && p["public_mentions"] == true)),
+            }
+        }
+
+        async fn send(&self, bot: &RuntimeBot, segment: Value) -> bool {
+            let reply = json!({"type":"reply","data":{"id":self.mid.to_string()}});
+            let mut params = json!({"message":[reply, segment]});
+            let action = if let Some(gid) = self.room {
+                params["group_id"] = gid.into();
+                "send_group_msg"
+            } else {
+                params["user_id"] = self.uid.into();
+                "send_private_msg"
+            };
+            matches!(tokio::time::timeout(Duration::from_secs(20), bot.send_api_return(action,params)).await,
+                     Ok(Ok(resp)) if resp.retcode == 0)
+        }
+
+        async fn line(&self, bot: &RuntimeBot, text: &str) -> bool {
+            self.send(bot, json!({"type":"text","data":{"text":text}})).await
+        }
+
+        async fn original(&self, bot: &RuntimeBot) -> Option<Value> {
+            // Wait for the QQ connection on a full Compose restart. Never send a
+            // private request into a different account or a recycled conversation.
+            loop {
+                if let Ok(Ok(login)) = tokio::time::timeout(Duration::from_secs(4), bot.get_login_info()).await
+                    && login.retcode == 0
+                    && let Some(id) = json_i64(login.data.get("user_id")).filter(|v| *v > 0)
+                {
+                    if id != self.me { return None; }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let peer = self.room.is_none().then_some((self.uid, self.me));
+            for attempt in 0..3 {
+                if attempt > 0 { tokio::time::sleep(Duration::from_secs(2)).await; }
+                if let Some(q) = fetch_quoted_message(bot, self.mid, self.room, peer).await {
+                    let raw = q.raw_data?;
+                    if q.sender_id != Some(self.uid) || !raw["anonymous"].is_null()
+                        || json_i64(raw.get("time")).is_some_and(|t| t != self.time)
+                        || json_i64(raw.get("self_id")).is_some_and(|v| v != self.me)
+                        || raw["is_recalled"] == true || raw["recalled"] == true
+                    { return None; }
+                    return Some(raw);
+                }
+            }
+            None
+        }
+    }
+
+    #[derive(Clone)]
+    struct Entry {
+        order: Order,
+        stop: watch::Sender<bool>,
+        recovered: bool,
+        image_data: Option<Arc<Value>>,
+    }
+    impl Entry {
+        fn new(order: Order, recovered: bool, image_data: Option<Arc<Value>>) -> Self {
+            Self { order, recovered, image_data, stop: watch::channel(false).0 }
+        }
+    }
+
+    // Persist each transition before making it observable. A single consumer
+    // owns generation, image delivery and accounting. Never await with the lock.
+    struct Queue {
+        path: PathBuf,
+        items: StdMutex<Vec<Entry>>,
+        ready: Notify,
+    }
+    type QueueResult<T> = std::result::Result<T, &'static str>;
+
+    impl Queue {
+        fn open(dir: &Path) -> QueueResult<Self> {
+            let path = dir.join("qq-art-queue.json");
+            // A hard exit can leave an uncommitted atomic-write file. Never
+            // recover it or retain its prompts after the process restarts.
+            if let Ok(files) = fs::read_dir(dir) {
+                for file in files.flatten() {
+                    let name = file.file_name();
+                    if let Some(s) = name.to_str().and_then(|v| v.strip_prefix("qq-art-queue."))
+                        .and_then(|v| v.strip_suffix(".new"))
+                        && s.split_once('-').is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u64>().is_ok())
+                    {
+                        fs::remove_file(file.path()).map_err(|_| OFFLINE)?;
+                    }
+                }
+            }
+            let saved: Vec<Order> = match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() && m.len() <= 256 * 1024 => {
+                    serde_json::from_slice(&fs::read(&path).map_err(|_| OFFLINE)?).map_err(|_| OFFLINE)?
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+                _ => return Err(OFFLINE),
+            };
+            let mut users = HashSet::new();
+            if saved.len() > WAITING + 1 || saved.iter().enumerate().any(|(i, o)| {
+                o.uid <= 0 || o.me <= 0 || o.uid == o.me || o.room.is_some_and(|g| g <= 0)
+                    || !users.insert(o.uid) || o.prompt.is_empty() || o.prompt.chars().count() > 1800
+                    || (o.sending && i != 0)
+            }) { return Err(OFFLINE); }
+            // Once the final API call may have reached QQ, never resend it.
+            let interrupted = saved.first().is_some_and(|o| o.sending);
+            let items: Vec<_> = saved.into_iter().filter(|o| !o.sending)
+                .map(|o| Entry::new(o, true, None)).collect();
+            let queue = Self { path, items: StdMutex::new(items), ready: Notify::new() };
+            if interrupted { queue.change(|_| Ok(()))?; }
+            Ok(queue)
+        }
+
+        fn change<T>(&self, f: impl FnOnce(&mut Vec<Entry>) -> QueueResult<T>) -> QueueResult<T> {
+            let mut items = self.items.lock().map_err(|_| OFFLINE)?;
+            let mut next = items.clone();
+            let result = f(&mut next)?;
+            if next.is_empty() {
+                if let Err(e) = fs::remove_file(&self.path)
+                    && e.kind() != std::io::ErrorKind::NotFound { return Err(OFFLINE); }
+                fs::File::open(self.path.parent().ok_or(OFFLINE)?)
+                    .and_then(|d| d.sync_all()).map_err(|_| OFFLINE)?;
+            } else {
+                let rows: Vec<_> = next.iter().map(|e| &e.order).collect();
+                memory::write_json(&self.path, &rows).map_err(|_| OFFLINE)?;
+            }
+            *items = next;
+            Ok(result)
+        }
+
+        fn add(&self, item: Entry, priority: bool) -> QueueResult<usize> {
+            let pos = self.change(|items| {
+                if let Some(e) = items.iter().find(|e| e.order.uid == item.order.uid) {
+                    if e.order.key() == item.order.key() { return Err(""); }
+                    return Err("一个人一次只能约一张哦！发「绘图进度」看看，或者发「取消绘图」。");
+                }
+                if items.len() > WAITING { return Err("已经有 10 单在排队啦，等咱画完一张再来吧！"); }
+                let pos = if priority { items.len().min(1) } else { items.len() };
+                items.insert(pos, item);
+                Ok(pos)
+            })?;
+            self.ready.notify_one();
+            Ok(pos)
+        }
+
+        fn status(&self, uid: i64) -> String {
+            let Ok(items) = self.items.lock() else { return OFFLINE.into() };
+            match items.iter().enumerate().find(|(_, e)| e.order.uid == uid) {
+                None => EMPTY.into(),
+                Some((_, e)) if e.order.sending => "画好啦，咱正把图发给你呢！".into(),
+                Some((0, _)) => "轮到你啦，咱正在画你的这张！".into(),
+                Some((n, _)) => format!("前面还有 {n} 人，咱画完就轮到你啦！"),
+            }
+        }
+
+        fn cancel(&self, by: impl Fn(&Order) -> bool) -> QueueResult<()> {
+            let stop = self.change(|items| {
+                let i = items.iter().position(|e| by(&e.order)).ok_or(EMPTY)?;
+                if items[i].order.sending { return Err("图已经在发送啦，来不及取消啦！"); }
+                Ok(items.remove(i).stop)
+            })?;
+            stop.send_replace(true);
+            Ok(())
+        }
+
+        fn begin_send(&self, item: &Entry) -> QueueResult<()> {
+            self.change(|items| {
+                let front = items.first_mut().filter(|e| e.stop.same_channel(&item.stop)).ok_or(EMPTY)?;
+                front.order.sending = true;
+                Ok(())
+            })
+        }
+
+        fn finish(&self, item: &Entry) -> QueueResult<()> {
+            self.change(|items| {
+                if !items.first().is_some_and(|e| e.stop.same_channel(&item.stop)) { return Err(EMPTY); }
+                items.remove(0);
+                Ok(())
+            })
+        }
+
+        async fn run(&self, cfg: &AppConfig, bot: &RuntimeBot) {
+            loop {
+                let item = self.items.lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
+                let Some(item) = item else { self.ready.notified().await; continue; };
+                let mut stop = item.stop.subscribe();
+                // After begin_send cancellation is closed. Keep the worker
+                // alive until acknowledgement and accounting have finished.
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut stop) => (),
+                    _ = self.paint(cfg, bot, &item) => (),
+                }
+                while self.finish(&item) == Err(OFFLINE) {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+
+    pub(in super::super) fn on_start(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>) {
+        if !ctx.cfg.owner_private_only || ctx.cfg.owner_qq.len() != 1 || QUEUE.get().is_some() { return; }
+        let Ok(queue) = Queue::open(&ctx.cfg.state_dir) else {
+            eprintln!("[drawing] queue unreadable; admission disabled");
+            return;
         };
-        matches!(tokio::time::timeout(Duration::from_secs(20),bot.send_api_return(action,params)).await,
-                 Ok(Ok(resp)) if resp.retcode == 0)
+        if QUEUE.set(queue).is_ok() {
+            tokio::spawn(async move {
+                if let Some(q) = QUEUE.get() { q.run(&ctx.cfg, &bot).await; }
+            });
+        }
+    }
+
+    pub(in super::super) fn recall(key: RecallKey) {
+        if let Some(q) = QUEUE.get() {
+            let _ = q.cancel(|o| o.key() == key);
+        }
+    }
+
+    pub(in super::super) fn control(event: &MsgEvent, cmd: &str) {
+        let Some(q) = QUEUE.get() else { send_reply(event, OFFLINE); return };
+        if cmd == "取消绘图" {
+            let msg = match q.cancel(|o| o.uid == event.user_id && o.me == event.self_id) {
+                Ok(_) => "好啦，已经帮你取消绘图，这次不扣画纸！",
+                Err(e) => e,
+            };
+            send_reply(event, msg);
+        } else {
+            send_reply(event, &q.status(event.user_id));
+        }
+    }
+
+    #[cfg(test)]
+    mod queue_tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn entry(uid: i64) -> Entry {
+            let order = Order {
+                me: 1, uid, room: Some(4), mid: uid as i32, time: 1,
+                prompt: "雪人".into(), subject: None, picture: None, sending: false,
+            };
+            Entry::new(order, false, Some(Arc::new(json!("in-memory-only"))))
+        }
+
+        fn temp() -> PathBuf {
+            std::env::temp_dir().join(format!("art-q-{}-{:?}",
+                std::process::id(), std::thread::current().id()))
+        }
+
+        #[test]
+        fn capacity_priority_and_cross_chat() {
+            let dir = temp();
+            let q = Queue::open(&dir).unwrap();
+            let first = entry(2);
+            assert_eq!(q.add(first.clone(), false), Ok(0));
+            assert_eq!(q.add(first.clone(), true), Err(""));
+            let mut same = entry(2);
+            same.order.room = None;
+            assert!(q.add(same, true).is_err());
+            assert_eq!(q.add(entry(3), false), Ok(1));
+            assert_eq!(q.add(entry(4), true), Ok(1));
+            assert!(q.status(3).contains("2 人"));
+            for i in 5..=12 { assert_eq!(q.add(entry(i), false), Ok(i as usize - 2)); }
+            assert!(q.add(entry(13), true).is_err());
+            assert_eq!(q.status(13), EMPTY);
+            q.finish(&first).unwrap();
+            assert!(q.status(4).contains("正在画"));
+            assert!(q.status(3).contains("1 人"));
+            fs::remove_file(q.path).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
+
+        #[test]
+        fn recall_and_manual_cancel() {
+            let dir = temp();
+            let q = Queue::open(&dir).unwrap();
+            let first = entry(2);
+            let second = entry(3);
+            q.add(first.clone(), false).unwrap();
+            q.add(second.clone(), false).unwrap();
+            let wrong = RecallKey { scope: RecallScope::Private(2), message_id: 2 };
+            assert_eq!(q.cancel(|o| o.key() == wrong), Err(EMPTY));
+            q.cancel(|o| o.key() == first.order.key()).unwrap();
+            assert!(*first.stop.borrow());
+            assert!(!*second.stop.borrow());
+            assert_eq!(q.begin_send(&first), Err(EMPTY));
+            assert_eq!(q.finish(&first), Err(EMPTY));
+            assert!(q.status(3).contains("正在画"));
+            q.cancel(|o| o.uid == 3).unwrap();
+            assert!(!q.path.exists());
+            fs::remove_dir(dir).unwrap();
+        }
+
+        #[test]
+        fn restore_skips_uncertain_delivery() {
+            let dir = temp();
+            let q = Queue::open(&dir).unwrap();
+            let mut first = entry(2);
+            first.order.picture = Some(8);
+            q.add(first, false).unwrap();
+            q.add(entry(3), false).unwrap();
+            assert_eq!(fs::metadata(&q.path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(!fs::read_to_string(&q.path).unwrap().contains("in-memory-only"));
+            let q = Queue::open(&dir).unwrap();
+            let first = q.items.lock().unwrap()[0].clone();
+            assert!(first.recovered && first.image_data.is_none());
+            assert_eq!(first.order.picture, Some(8));
+            q.begin_send(&first).unwrap();
+            assert!(q.cancel(|o| o.uid == 2).is_err());
+            let q = Queue::open(&dir).unwrap();
+            assert_eq!(q.status(2), EMPTY);
+            assert!(q.status(3).contains("正在画"));
+            q.cancel(|_| true).unwrap();
+            assert!(!q.path.exists());
+            fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    impl Queue {
+        async fn paint(&self, cfg: &AppConfig, bot: &RuntimeBot, item: &Entry) {
+            let o = &item.order;
+            let original = if item.recovered {
+                let Some(data) = o.original(bot).await else { return };
+                Some(data)
+            } else { None };
+            if !o.permitted(cfg) { return; }
+            let permit = if cfg.is_owner(o.uid) { None } else {
+                use art_limit::{Admission, Mark};
+                let mark = Mark::queued(o.uid, o.room, o.mid);
+                match art_limit::admit(&cfg.state_dir, mark, now_unix_secs()) {
+                    Ok(Admission::Ready(p)) => Some(p),
+                    Ok(Admission::Duplicate) => return,
+                    Ok(Admission::Limit(s)) => { o.line(bot, &s).await; return; }
+                    Err(s) => { o.line(bot, s).await; return; }
+                }
+            };
+            let cues = if let Some(uid) = o.subject {
+                let Some(group) = o.room else { return };
+                let Some(hints) = memory::portrait(cfg, bot, o.me, group, uid).await else {
+                    o.line(bot, "咱没核对上这位群友，还没动笔。请在本群里重新 @ 一位群友吧！").await;
+                    return;
+                };
+                Some(hints)
+            } else { None };
+            let media = o.picture.and_then(|_| TempMediaDir::new().ok());
+            let reference = if let Some(id) = o.picture {
+                let raw = item.image_data.as_deref().or_else(|| original.as_ref().filter(|_| id == o.mid));
+                let image = if let Some(dir) = media.as_ref() {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+                    let mut stop = item.stop.subscribe();
+                    vision::collect_scoped(bot, (o.room, o.uid, o.me), id, raw,
+                        dir.path(), 1, deadline, &mut stop).await.pop()
+                } else { None };
+                if image.is_none() {
+                    o.line(bot, "这张图没能读取，咱还没动笔。请把原图重新发一次吧！").await;
+                    return;
+                }
+                image
+            } else { None };
+            if !o.line(bot, START).await { return; }
+            let src = crate::runtime::usage::Source {
+                dir: cfg.state_dir.clone(), bot: o.me, gid: o.room, uid: o.uid,
+            };
+            let image = tokio::time::timeout(Duration::from_secs(360),
+                generate(&o.prompt, &src, reference.as_ref(), cues.as_deref())).await;
+            let Ok(Some(data)) = image else { o.line(bot, FAILED).await; return; };
+            if !o.permitted(cfg) { return; }
+            if !o.line(bot, DONE).await { return; }
+            // Commit the uncertain-send barrier before handing the image to QQ.
+            // A crash here must not lead to a second image or a second debit.
+            if let Err(e) = self.begin_send(item) {
+                if e == OFFLINE { o.line(bot, OFFLINE).await; }
+                return;
+            }
+            let image = json!({"type":"image","data":{"file":format!("base64://{data}")}});
+            if !o.send(bot, image).await {
+                o.line(bot, "图画好了，可是没能确认发出去……稍后再试试吧！").await;
+                return;
+            }
+            if let Some(p) = permit {
+                match p.charge(now_unix_secs()) {
+                    Ok(Some(text)) => { o.line(bot, &text).await; }
+                    Ok(None) => (),
+                    Err(_) => eprintln!("[drawing] could not record delivered image"),
+                }
+            }
+        }
     }
 
     pub(in super::super) async fn handle(
@@ -1073,10 +1521,13 @@ pub(super) mod drawing {
                 return false;
             }
             let _check = if owner { None } else {
-                let Ok(slot) = PUBLIC_CHECKS.try_acquire() else {
-                    if !requested && !pointed { return false; }
-                    send_reply(event, "找咱画画的人太多啦，稍等一下再来吧！⑨");
-                    return true;
+                let slot = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(cancel) => return true,
+                    result = PUBLIC_CHECKS.acquire() => match result {
+                        Ok(permit) => permit,
+                        Err(_) => return true,
+                    },
                 };
                 Some(slot)
             };
@@ -1107,81 +1558,30 @@ pub(super) mod drawing {
             });
             return true;
         }
-        let Ok(_slot) = SLOT.try_acquire() else {
-            send_reply(event, "本小姐还在画上一张，等我画完再来吧！");
-            return true;
+        if !owner && !requested && check_limit(cfg, event).is_none() { return true; }
+        let Some(queue) = QUEUE.get() else { send_reply(event, OFFLINE); return true; };
+        let (picture, image_data) = if !edit {
+            (None, None)
+        } else if direct == 1 {
+            (Some(event.message_id), Some(Arc::new(event.original_json.clone())))
+        } else {
+            let Some(id) = quote.and_then(|q| q.msg_id) else { return true; };
+            (Some(id), quote.and_then(|q| q.raw_data.clone()).map(Arc::new))
         };
-        // Re-check under the single drawing slot. Nobody can claim the
-        // same last image while the previous request is still in flight.
-        let permit = if owner { None } else {
-            let Some(p) = check_limit(cfg, event) else { return true; };
-            Some(p)
+        let order = Order {
+            me: event.self_id, room: event.group_id, uid: event.user_id, mid: event.message_id,
+            time: event.time, prompt: text.to_owned(), subject: named.as_ref().map(|(uid, _)| *uid),
+            picture, sending: false,
         };
-        let cues = if let Some((uid, _)) = named.as_ref() {
-            let hints = tokio::select! {
-                biased;
-                _ = wait_cancelled(cancel) => return true,
-                result = memory::portrait(cfg, bot, event, *uid) => result,
-            };
-            if is_cancelled(cancel) { return true; }
-            let Some(hints) = hints else {
-                send_reply(event, "咱没核对上这位群友，还没动笔。请在本群里重新 @ 一位群友吧！");
-                return true;
-            };
-            Some(hints)
-        } else { None };
-        // The temporary directory stays alive through the CLI call and is
-        // removed on completion, cancellation or timeout. Reuse the vision
-        // decoder and its message, peer, CDN, type and size checks.
-        let media = edit.then(|| TempMediaDir::new().ok()).flatten();
-        let reference = if edit {
-            let origin = if direct == 1 { None } else { quote };
-            let item = if let Some(dir) = &media {
-                let id = origin.and_then(|q| q.msg_id).unwrap_or(event.message_id);
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
-                vision::collect(bot, event, id, origin, dir.path(), 1, deadline, cancel).await.pop()
-            } else { None };
-            if is_cancelled(cancel) { return true; }
-            if item.is_none() {
-                send_reply(event, "这张图没能读取，咱还没动笔。请把原图重新发一次吧！");
-                return true;
+        let key = order.key();
+        match queue.add(Entry::new(order, false, image_data), owner) {
+            Ok(_) if is_cancelled(cancel) => recall(key),
+            Ok(0) | Err("") => (),
+            Ok(n) => {
+                let msg = format!("已经给你排好啦，前面还有 {n} 人。发「绘图进度」或「取消绘图」就能找咱哦！");
+                event.reply(prepend_reply_segment(build_qq_message(&msg, event.is_group()), event.message_id));
             }
-            item
-        } else { None };
-        let line = |s: &str| json!({"type":"text","data":{"text":s}});
-        if !deliver(bot, event, line(START)).await || is_cancelled(cancel) {
-            return true;
-        }
-        let img = tokio::select! {
-            biased;
-            _ = wait_cancelled(cancel) => return true,
-            result = tokio::time::timeout(Duration::from_secs(360),generate(text, &src, reference.as_ref(), cues.as_deref())) => result.ok().flatten(),
-        };
-        if is_cancelled(cancel) {
-            return true;
-        }
-        let Some(data) = img else {
-            send_reply(event, FAILED);
-            return true;
-        };
-        let notice = match permit.as_ref().map(|p| p.charge(now_unix_secs())).transpose() {
-            Ok(result) => result.flatten(),
-            Err(err) => {
-                send_reply(event, err);
-                return true;
-            }
-        };
-        let ok = deliver(bot, event, line(DONE)).await && !is_cancelled(cancel)
-            && deliver(bot, event, json!({"type":"image","data":{"file":format!("base64://{data}")}})).await;
-        if !ok {
-            if let Some(p) = permit && p.refund(now_unix_secs()).is_err() {
-                eprintln!("[drawing] failed to refund undelivered image");
-            }
-            if !is_cancelled(cancel) {
-                send_reply(event, "图画好了，可是没能确认发出去……稍后再试试吧！");
-            }
-        } else if let Some(text) = notice && !is_cancelled(cancel) {
-            send_reply(event, &text);
+            Err(e) => send_reply(event, e),
         }
         true
     }
@@ -1335,22 +1735,30 @@ pub(super) mod vision {
         bot: &RuntimeBot, event: &MsgEvent, id: i32, quote: Option<&QuotedMessage>,
         dir: &Path, count: usize, deadline: tokio::time::Instant, cancel: &mut watch::Receiver<bool>,
     ) -> Vec<DownloadedMedia> {
+        let data = match quote {
+            Some(q) => q.raw_data.as_ref(),
+            None if event.message_id == id => Some(&event.original_json),
+            None => None,
+        };
+        collect_scoped(bot, (event.group_id, event.user_id, event.self_id),
+                       id, data, dir, count, deadline, cancel).await
+    }
+
+    pub(super) async fn collect_scoped(
+        bot: &RuntimeBot, (group, uid, me): (Option<i64>, i64, i64), id: i32, raw: Option<&Value>,
+        dir: &Path, count: usize, deadline: tokio::time::Instant, cancel: &mut watch::Receiver<bool>,
+    ) -> Vec<DownloadedMedia> {
         let mut result = Vec::new();
         let work = async {
             let fetched;
-            let data = if let Some(q) = quote {
-                let Some(raw) = q.raw_data.as_ref() else { return };
-                raw
-            } else if id == event.message_id {
-                &event.original_json
-            } else {
-                let peer = (!event.is_group()).then_some((event.user_id, event.self_id));
-                let Some(q) = fetch_quoted_message(bot, id, event.group_id, peer).await else { return };
+            let data = if let Some(raw) = raw { raw } else {
+                let peer = group.is_none().then_some((uid, me));
+                let Some(q) = fetch_quoted_message(bot, id, group, peer).await else { return };
                 fetched = q;
                 let Some(raw) = fetched.raw_data.as_ref() else { return };
                 raw
             };
-            if !scoped(data, id, event.group_id, event.user_id, event.self_id) { return; }
+            if !scoped(data, id, group, uid, me) { return; }
             let Some(segments) = data["message"].as_array() else { return };
             for (idx, seg) in segments.iter().filter(|s| s["type"] == "image").take(count).enumerate() {
                 let Some(raw) = resolve(bot, &seg["data"]).await else { continue };

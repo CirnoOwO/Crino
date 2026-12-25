@@ -95,10 +95,23 @@
             <div id="limits"></div><small id="personalCap"></small>
           </section>
         </div>
+        <section class="panel quotaPolicy" aria-label="五小时限额规则" id="quotaPolicy" hidden>
+          <div class="policyLine">
+            <div><h2>全局五小时限制</h2>
+              <p>同时控制个人和全体共享额度。关闭期间照常计量，重新开启沿用原周期。共享周限额始终生效。</p></div>
+            <button id="fiveToggle" role="switch" aria-checked="true" aria-label="全局五小时限制" disabled>已开启</button>
+          </div>
+          <div class="policyLine">
+            <div><h2>仅限周额度 <span id="weekCount"></span></h2>
+              <p>名单内成员跨群只扣共享周额度，不占个人和全体五小时额度。</p></div>
+            <button id="pickWeek" class="giveCard" disabled>选择用户</button>
+          </div>
+          <div id="weekMembers"></div>
+        </section>
         <section class="panel roster" aria-label="个人额度">
           <div class="reportHead">
             <div><h2>个人五小时额度 <span id="rosterCount"></span></h2>
-              <p>跨群合并 · 当前周期用过额度或持有重置卡的成员</p></div>
+              <p>跨群合并 · 当前周期有五小时用量、持卡或仅限周额度的成员</p></div>
             <label class="search"><svg><use href="#search"/></svg><input id="rosterSearch" type="search" aria-label="搜索群名、昵称或 QQ 号" placeholder="群名、昵称或 QQ 号"></label>
           </div>
           <div class="tableScroll">
@@ -108,7 +121,7 @@
           </div>
           <p id="grantResult" role="status" hidden></p>
           <p id="rosterEmpty" class="empty" hidden></p>
-          <p>好友私聊或在普通群 @ 琪露诺发送「查询额度」「使用重置卡」。群内查询结果公开。用卡只恢复个人额度。</p>
+          <p>好友私聊或在普通群 @ 琪露诺发送「查询额度」「使用重置卡」。群内查询结果公开。五小时限制不适用时保留已有卡片，暂停发卡和用卡。</p>
         </section>
         <section class="panel breakdown">
           <div class="reportHead">
@@ -173,6 +186,14 @@
     <div id="stickerWarn" role="alert"></div>
     <div class="actions"><button type="button" id="toggleSticker">停用</button><button type="button" id="cancelSticker">取消</button><button class="primary" id="submitSticker">保存标签</button></div>
   </form>
+</dialog>
+<dialog id="weekPicker" aria-labelledby="weekTitle">
+  <h2 id="weekTitle">选择仅限周额度的用户</h2>
+  <label>选择范围<select id="weekSource"></select></label>
+  <label class="search"><svg><use href="#search"/></svg><input id="weekSearch" type="search" aria-label="搜索昵称、备注、群名片或 QQ 号" placeholder="昵称、备注、群名片或 QQ 号"></label>
+  <p id="weekStatus" role="status"></p>
+  <div id="weekChoices"></div>
+  <div class="actions"><button id="closeWeek">关闭</button></div>
 </dialog>
 <dialog id="quotaDialog" aria-labelledby="quotaTitle">
   <form id="quotaForm" method="dialog">

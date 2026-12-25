@@ -213,6 +213,44 @@ class Access(unittest.TestCase):
             self.assertTrue(web.quota(self.data,grant)["notified"])
             rpc.assert_called_once()
 
+    def test_quota_switch(self):
+        req=dict(bot="1",owner="2",op="fiveHour",enabled=False,revision=2)
+        with patch.object(web,"exchange",return_value=dict(ok=True,revision=3)) as send:
+            for bad in [dict(enabled=0),dict(enabled="true"),dict(revision=True),dict(bot="2"),dict(extra=True)]:
+                with self.assertRaises(web.Problem):
+                    web.quota(self.data,req|bad)
+            send.assert_not_called()
+            self.assertTrue(web.quota(self.data,req)["ok"])
+            self.assertEqual(web.json.loads(send.call_args.args[0]),req)
+
+    def test_weekly_roster(self):
+        base=dict(bot="1",owner="2",revision=1)
+        add=dict(base,op="weekOnly",source="friends",member="3",enabled=True)
+        with patch.object(web,"exchange",return_value=dict(ok=True,revision=2)) as send:
+            for bad in [dict(member=x) for x in ("1","2","4","03","-1",3)] + [
+                    dict(source="8"),dict(enabled=1),dict(member="1",source="roster"),dict(target="4")]:
+                with self.assertRaises(web.Problem):
+                    web.quota(self.data,add|bad)
+            send.assert_not_called()
+            for body in [add,dict(add,source="4",member="5"),dict(add,source="roster",enabled=False)]:
+                self.assertTrue(web.quota(self.data,body)["ok"])
+                self.assertEqual(web.json.loads(send.call_args.args[0]),body)
+            send.return_value=dict(ok=True,revision=4)
+            with self.assertRaises(web.Problem):
+                web.quota(self.data,add)
+
+    def test_quota_directory(self):
+        req=dict(bot="1",owner="2",op="quotaMembers",source="4",revision=1)
+        with patch.object(web,"exchange",return_value=dict(items=[],extra="ignore")) as send:
+            for bad in [dict(source=4),dict(source="5"),dict(source="friends"),dict(owner="3"),dict(enabled=True)]:
+                with self.assertRaises(web.Problem):
+                    web.quota(self.data,req|bad)
+            send.assert_not_called()
+            self.assertEqual(web.quota(self.data,req),dict(items=[]))
+            send.return_value={}
+            with self.assertRaises(web.Problem):
+                web.quota(self.data,req)
+
     def test_usage_scope(self):
         body=dict(filter="4",period="1h",bot="1",owner="2")
         with patch.object(web,"exchange") as exchange:

@@ -413,6 +413,32 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 #limits b{overflow-wrap:anywhere;text-align:right}
 #limits .limit{min-width:0}
 .roster{margin-bottom:16px}
+.quotaPolicy{margin-bottom:16px}
+.policyLine{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.policyLine>div{min-width:0;overflow-wrap:anywhere}
+.policyLine button{flex-shrink:0}
+.quotaPolicy .policyLine+.policyLine{border-top:1px solid var(--line);padding-top:14px;margin-top:14px}
+#meter .quotaPolicy p{margin-top:3px}
+#fiveToggle{height:36px;color:var(--muted);font-size:13px;padding:0 8px;border-color:transparent}
+#fiveToggle:before{content:"";width:36px;height:21px;border-radius:16px;background:radial-gradient(circle at 10.5px,white 7px,transparent 8px),#91a0b6}
+#fiveToggle[aria-checked=true]{color:var(--blue)}
+#fiveToggle[aria-checked=true]:before{background:radial-gradient(circle at 25.5px,white 7px,transparent 8px),var(--blue)}
+#weekCount,#weekStatus,#weekChoices small{font-size:13px;color:var(--muted);font-weight:400}
+#weekCount{margin-left:5px}
+#weekMembers{display:flex;gap:7px;flex-wrap:wrap;max-height:150px;overflow:auto}
+#weekMembers:not(:empty){margin-top:12px}
+.weekChip{max-width:100%;font-size:13px;font-weight:500;background:#f5f8ff;border:1px solid #dce6fa;color:#2856a7;border-radius:16px;padding:0 12px;height:32px}
+.weekChip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.weekChip b{font-size:17px;font-weight:400}
+#weekPicker{width:min(490px,94%);padding:22px}
+#weekPicker label{margin:14px 0 0;width:100%}
+#weekSource{display:block;width:100%;font:inherit;color:inherit;border:1px solid var(--line);border-radius:9px;height:40px;margin-top:4px;padding:0 10px;background:white}
+#weekStatus{margin:12px 0}
+#weekChoices{overflow:auto;max-height:42vh;scrollbar-width:thin}
+#weekChoices .policyLine{padding:10px 3px;border-top:1px solid var(--line)}
+#weekChoices small{display:block}
+#weekPicker .actions{margin-top:14px}
+.quotaActions{display:flex;justify-content:flex-end;gap:7px;flex-wrap:wrap}
 #rosterRows th{max-width:280px;overflow-wrap:anywhere}
 #rosterRows small{display:block;color:var(--muted);font-weight:400}
 #rosterRows td{overflow-wrap:anywhere}
@@ -437,6 +463,10 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
   #rosterRows th{grid-column:1/-1}
   #meter #rosterRows td:last-child:before{display:none}
   #rosterRows td:last-child{align-self:end}
+  .quotaActions{justify-content:flex-start}
+  #weekPicker{padding:16px}
+  #meter .quotaPolicy .policyLine{align-items:flex-start;gap:5px}
+  #fiveToggle{padding:0 3px}
   #limits b{text-align:left}
   #quotaForm{padding:16px}
 }

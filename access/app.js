@@ -199,6 +199,8 @@ function stopMeter(){
 function blankMeter(){
   series=null;
   $("meterBody").hidden=true;
+  $("weekMembers").replaceChildren();
+  $("fiveToggle").onclick=$("pickWeek").onclick=null;
   for(const id of ["rosterCount","rosterRows","personalCap","chartBars","chartTicks","numbers","limits","reportRows","reportHead","reportInfo","chartPoint","meterStatus","meterEmpty"]) $(id).replaceChildren();
 }
 function clearMeter(){
@@ -259,6 +261,7 @@ document.addEventListener("visibilitychange",()=>{
 let editingQuota=null;
 function clearQuota(){
   editingQuota=null;
+  closeWeekPicker();
   $("quotaDialog").close();
   $("quotaForm").reset();
   $("grantResult").hidden=true;
@@ -269,6 +272,125 @@ function clearQuota(){
 function quotaPayload(q){
   return {bot:directory.bot,owner:directory.owner,revision:q.revision};
 }
+function changeQuota(q,fields,title,details,action){
+  const body={...quotaPayload(q),...fields};
+  ask(title,details,action,async()=>{
+    closeWeekPicker();
+    stopMeter();
+    try{
+      await request("quota",body);
+      notify("规则已保存，下次调用生效");
+    }finally{await loadMeter(true);}
+  });
+}
+function switchMember(q,id,name,source){
+  const enabled=!q.roster[id]?.weekOnly;
+  const details=enabled?"该账号在所有群只扣共享周额度。原有五小时记录和卡片保留，不增加其他权限。":
+    q.fiveHour?"该账号重新受个人和共享五小时额度限制，沿用本周期已有用量。":
+    "全局五小时限制仍然关闭。该账号将恢复五小时计量，重新开启时按本周期用量检查。";
+  changeQuota(q,{op:"weekOnly",member:id,source:enabled?source:"roster",enabled},
+    enabled?"加入仅限周额度名单？":"移出仅限周额度名单？",name+"（"+id+"）\n"+details,
+    enabled?"确认加入":"确认移出");
+}
+function showQuotaPolicy(q){
+  const toggle=$("fiveToggle"),pick=$("pickWeek"),members=$("weekMembers");
+  members.replaceChildren();
+  const ready=typeof q?.fiveHour==="boolean"&&Number.isSafeInteger(q.revision);
+  $("quotaPolicy").hidden=!ready;
+  toggle.disabled=pick.disabled=!ready;
+  if(!ready) return;
+  toggle.setAttribute("aria-checked",String(q.fiveHour));
+  toggle.textContent=q.fiveHour?"已开启":"已关闭";
+  toggle.onclick=()=>changeQuota(q,{op:"fiveHour",enabled:!q.fiveHour},
+    q.fiveHour?"关闭全局五小时限制？":"开启全局五小时限制？",
+    (q.fiveHour?"所有普通成员都能继续使用共享周额度。个人和全体五小时用量仍会记录。":
+      "沿用原周期用量，已超出个人或共享五小时额度的成员将暂停调用。")+
+    "\n仅限周额度名单不受影响。共享周限额始终生效。",q.fiveHour?"确认关闭":"确认开启");
+  pick.onclick=()=>openWeekPicker(q);
+  const friends=new Map(directory.friends.map(f=>[f.id,label(f)]));
+  for(const [id,v] of Object.entries(q.roster)){
+    if(!v.weekOnly) continue;
+    const name=friends.get(id)||v.name||v.groups?.[0]?.name||"暂无昵称";
+    const remove=node("button","weekChip");
+    remove.append(node("span","",name+" · "+id),node("b","","×"));
+    remove.title=remove.ariaLabel="移出名单 "+name+"（"+id+"）";
+    remove.onclick=()=>switchMember(q,id,name,"roster");
+    members.append(remove);
+  }
+  $("weekCount").textContent=members.childElementCount+" 人";
+}
+let weekSeq=0,weekRows=[],picking=null;
+function closeWeekPicker(){
+  weekSeq++;
+  picking=null;
+  weekRows=[];
+  $("weekPicker").close();
+  $("weekChoices").replaceChildren();
+  $("weekSource").replaceChildren();
+  $("weekSearch").value=$("weekStatus").textContent="";
+}
+function openWeekPicker(q){
+  picking=q;
+  const sources=$("weekSource");
+  sources.replaceChildren(new Option("当前额度列表","roster"),new Option("好友","friends"));
+  const groups=new Set(q.groups);
+  for(const g of directory.groups) if(groups.has(g.id)) sources.add(new Option("群聊 · "+label(g)+"（"+g.id+"）",g.id));
+  $("weekPicker").showModal();
+  chooseSource();
+}
+async function chooseSource(){
+  const seq=++weekSeq, q=picking, source=$("weekSource").value;
+  const search=$("weekSearch");
+  search.value="";
+  search.disabled=true;
+  weekRows=[];
+  $("weekChoices").replaceChildren();
+  $("weekStatus").textContent="正在读取成员…";
+  try{
+    if(source==="roster"){
+      const friends=new Map(directory.friends.map(f=>[f.id,f]));
+      weekRows=Object.entries(q.roster).map(([id,v])=>({
+        id,name:friends.get(id)?.name||v.name,remark:friends.get(id)?.remark,
+        card:(v.groups||[]).map(g=>g.name).join(" / ")
+      }));
+    }else if(source==="friends"){
+      weekRows=directory.friends;
+    }else{
+      const result=await request("quota",{...quotaPayload(q),op:"quotaMembers",source});
+      if(seq!==weekSeq) return;
+      weekRows=result.items;
+    }
+    weekRows=weekRows.filter(v=>v.id!==directory.bot&&v.id!==directory.owner);
+    search.disabled=false;
+    showChoices();
+  }catch(e){if(seq===weekSeq) $("weekStatus").textContent=e.message;}
+}
+function showChoices(limit=80){
+  const source=$("weekSource").value, q=picking, list=$("weekChoices");
+  const key=$("weekSearch").value.trim().toLowerCase();
+  const items=weekRows.filter(v=>[v.name,v.id,v.remark,v.card].some(s=>s?.toLowerCase().includes(key)));
+  list.replaceChildren();
+  $("weekStatus").textContent=items.length?items.length+" 人 · 按 QQ 账号跨群生效":key?"没有匹配的成员":"此范围暂无可选成员";
+  for(const v of items.slice(0,limit)){
+    const row=node("div","policyLine"), who=node("div");
+    const name=[...new Set([v.card,v.remark,v.name].filter(Boolean))].join(" · ")||"暂无昵称";
+    who.append(node("strong","",name),node("small","","QQ "+v.id));
+    const exists=q.roster[v.id]?.weekOnly;
+    const action=node("button","giveCard",exists?"移出名单":"加入名单");
+    action.onclick=()=>switchMember(q,v.id,name,source);
+    row.append(who,action);
+    list.append(row);
+  }
+  if(items.length>limit){
+    const more=node("button","jump","显示更多");
+    more.onclick=()=>showChoices(limit+80);
+    list.append(more);
+  }
+}
+$("closeWeek").onclick=closeWeekPicker;
+$("weekPicker").oncancel=closeWeekPicker;
+$("weekSource").onchange=chooseSource;
+$("weekSearch").oninput=()=>showChoices();
 function readCaps(){
   const pool=Number($("poolCap").value),personal=Number($("personCap").value);
   const weekTokens=$("weekCap").valueAsNumber;
@@ -284,8 +406,10 @@ function previewCaps(){
     return;
   }
   const left=Math.max(0,caps.pool-q.spent), week=Math.max(0,caps.weekTokens-q.weekUsed);
-  preview.textContent="按当前用量，保存后全体五小时还剩 "+fmtNum(left)+" Token，本周还剩 "+fmtNum(week)+" Token。";
-  if(!left||!week) preview.textContent+="有共享额度已用尽，普通成员将暂停调用。";
+  preview.textContent=(q.fiveHour===false?"五小时限制已关闭，保存后保留新上限。":"保存后共享五小时还剩 "+fmtNum(left)+" Token。")+"本周还剩 "+fmtNum(week)+" Token。";
+  if(!week) preview.textContent+="周额度已用尽，普通成员将暂停调用。";
+  else if(q.fiveHour===false) return;
+  else if(!left) preview.textContent+="五小时共享额度已用尽，仅限周额度的成员仍可调用。";
   else if(caps.personal>caps.pool) preview.textContent+="个人可用量仍受共享余额限制。";
 }
 $("editQuota").onclick=()=>{
@@ -350,7 +474,8 @@ function roster(){
       return cell;
     };
     put("个人已用",fmtNum(v.used));
-    put("剩余 / 上限",fmtNum(v.remaining)+" / "+fmtNum(q.personal),v.remaining?"hit":"depleted");
+    const waiver=v.weekOnly?"仅限周额度":q.fiveHour===false?"限制已关闭":"";
+    put("剩余 / 上限",waiver||fmtNum(v.remaining)+" / "+fmtNum(q.personal),waiver||v.remaining?"hit":"depleted");
     put("持有重置卡",fmtNum(v.cards)+" 张");
     const grant=node("button","giveCard","发重置卡");
     const missing=!friend && (v.lastGroup?!recent:!groups.length);
@@ -388,7 +513,14 @@ function roster(){
         select.focus();
       }
     };
-    put("操作","").append(grant);
+    const actions=node("div","quotaActions");
+    if(!waiver) actions.append(grant);
+    if(typeof q.fiveHour==="boolean"){
+      const edit=node("button","giveCard",v.weekOnly?"移出名单":"仅限周额度");
+      edit.onclick=()=>switchMember(q,id,name,"roster");
+      actions.append(edit);
+    }
+    put("操作","").append(actions);
     rows.append(tr);
   }
   $("rosterCount").textContent=needle?rows.childElementCount+" / "+all.length:all.length+" 人";
@@ -415,7 +547,8 @@ function showMeter(){
   const limits=$("limits");
   limits.replaceChildren();
   $("editQuota").disabled=!Number.isSafeInteger(q?.revision);
-  $("personalCap").textContent=q ? "每人五小时上限（Token） "+fmtNum(q.personal) : "";
+  $("personalCap").textContent=q ? "每人五小时上限（Token） "+fmtNum(q.personal)+(q.fiveHour===false?" · 已暂停":"") : "";
+  showQuotaPolicy(q);
   roster();
   if(q){
     for(const [text,remaining,max,reset] of [
@@ -423,14 +556,16 @@ function showMeter(){
       ["本周",Math.max(0,q.weekLimit-q.weekUsed),q.weekLimit,q.weekUntil]
     ]){
       const row=node("div","limit"), line=node("div"), bar=node("progress");
-      line.append(node("span","",text+"剩余"),node("b","",fmtNum(remaining)+" / "+fmtNum(max)));
+      const paused=text==="五小时"&&q.fiveHour===false;
+      line.append(node("span","",paused?"五小时已用":text+"剩余"),node("b","",paused?fmtNum(q.spent)+" · 不限":fmtNum(remaining)+" / "+fmtNum(max)));
       bar.max=max;
       bar.value=remaining;
+      bar.hidden=paused;
       bar.setAttribute("aria-label",text+"剩余");
       row.append(line,bar,node("small","",reset>now?shortDate(reset)+" 刷新":"等待新周期"));
       limits.append(row);
     }
-    limits.append(node("small","","本周已用 "+fmtNum(q.weekUsed)+" Token · 与五小时额度同步扣减。"));
+    limits.append(node("small","","本周已用 "+fmtNum(q.weekUsed)+" Token · 所有普通成员共享。"));
     if(q.pending) limits.append(node("small","","有调用待结算"));
   } else limits.append(node("p","","暂时无法读取额度"));
   const chat=r.kinds.chat, lines=[];
@@ -531,7 +666,8 @@ function tableMeter(){
     if(val.missing) who.append(node("small","",fmtNum(val.missing)+" 次缺少计数"));
     row.append(who);
     const cells=[fmtNum(val.calls),fmtNum(val.input),fmtNum(val.cached),fmtNum(val.input-val.cached),ratio(val),fmtNum(val.output)];
-    if(members) cells.push(key===directory.owner?"不限":quota?.members[key]!=null?fmtNum(quota.members[key]):"—");
+    if(members) cells.push(key===directory.owner?"不限":quota?.roster?.[key]?.weekOnly?"仅限周额度":
+      quota?.fiveHour===false?"限制已关闭":quota?.members[key]!=null?fmtNum(quota.members[key]):"—");
     cells.forEach((v,i)=>{
       const cell=node("td",i===4?"hit":"",v);
       cell.dataset.label=titles[i+1];

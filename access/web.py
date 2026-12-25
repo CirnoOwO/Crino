@@ -205,26 +205,47 @@ def quota(data,body):
         return type(body.get(key)) is int and low<=body[key]<=high
     if not integer("revision",0):
         raise Problem(400,"请刷新额度后再试")
+    if op in ("weekOnly","grant"):
+        member=body.get("member")
+        if (not isinstance(member,str) or not member.isascii() or not member.isdecimal()
+                or len(member)>19 or not 0<int(member)<2**63 or str(int(member))!=member
+                or member in (data["bot"],data["owner"])):
+            raise Problem(400,"请重新选择普通成员")
+        friend=any(x["id"]==member for x in data["friends"])
+    if op in ("weekOnly","fiveHour") and type(body.get("enabled")) is not bool:
+        raise Problem(400,"请确认开关状态")
     if op=="quota":
         if (set(body)!=common|{"pool","personal","weekTokens"} or not integer("pool")
                 or not integer("personal") or not integer("weekTokens")):
             raise Problem(400,"三项额度均需填写正整数 Token，请刷新后重试")
+    elif op=="fiveHour":
+        if set(body)!=common|{"enabled"}:
+            raise Problem(400,"开关请求格式不正确")
+    elif op in ("quotaMembers","weekOnly"):
+        source=body.get("source")
+        group=isinstance(source,str) and any(g["id"]==source for g in data["groups"])
+        if op=="quotaMembers":
+            if set(body)!=common|{"source"} or not group:
+                raise Problem(400,"请选择当前群聊")
+        elif (set(body)!=common|{"source","member","enabled"}
+                or (source!="roster" and not group and not (source=="friends" and friend))):
+            raise Problem(400,"请从当前名单、好友或群成员中选择")
     elif op=="grant":
-        member=body.get("member")
         target=body.get("target")
-        friend=any(x["id"]==member for x in data["friends"])
         if (target!="private" if friend else target not in [g["id"] for g in data["groups"]]):
             raise Problem(409,"请刷新名单后核对通知对象")
-        if (set(body)!=common|{"member","target"} or not isinstance(member,str) or not member.isascii()
-                or not member.isdecimal() or len(member)>19 or not 0<int(member)<2**63
-                or str(int(member))!=member or member in (data["bot"],data["owner"])):
+        if set(body)!=common|{"member","target"}:
             raise Problem(400,"请重新选择普通成员")
     else:
         raise Problem(400,"未知额度操作")
     try:
         response=exchange(json.dumps(body).encode()+b"\n")
     except (OSError,ValueError):
-        raise Problem(503,"未收到额度操作结果，请先刷新核对，避免重复发卡")
+        raise Problem(503,"未收到额度操作结果，请先刷新核对")
+    if op=="quotaMembers":
+        if not isinstance(response.get("items"),list):
+            raise Problem(503,"无法取得群成员，请刷新后再试")
+        return dict(items=response["items"])
     if response.get("ok") is not True or response.get("revision")!=body["revision"]+1:
         raise Problem(409,"额度操作结果未确认，请先刷新")
     if op=="grant":

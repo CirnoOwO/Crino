@@ -578,8 +578,8 @@ access_token="dummy"
                         data=base64.b64decode(segment["data"]["file"].removeprefix("base64://"),validate=True)
                         assert data.startswith(b"\x89PNG") and len(data)>1024
                         print("PASS generated PNG sent to mock OneBot",len(data),flush=True)
-                    await send(40,"给你自己画个新头像呗",uid=OWNER+1,kind="group",subtype="normal",gid=55)
-                    assert "没对大家开放" in await group_reply(gid=55)
+                    await send(40,"查询绘图额度",uid=OWNER+1,kind="group",subtype="normal",gid=55)
+                    assert "3/3 张" in await group_reply(gid=55)
                     assert replies.empty()
                     target = None
                     if "--art-ordinary" in sys.argv:
@@ -768,11 +768,11 @@ access_token="dummy"
                     for quoted in (False,True):
                         for name in ("琪露诺","Cirno","cirno","9","⑨",None):
                             mid+=1
-                            prompt="给你自己画个新头像呗"
+                            prompt="查询绘图额度"
                             body=f"@{name} {prompt}" if name else prompt
                             await send(mid,body,uid=OWNER+1,kind="group",subtype="normal",gid=rooms-1,
                                        mention=None if name else BOT,quote=quoted)
-                            assert "没对大家开放" in await group_reply(gid=rooms-1)
+                            assert "24/24 张" in await group_reply(gid=rooms-1)
                             mid+=1
                             await send(mid,body,uid=OWNER+1,kind="group",subtype="normal",gid=rooms,
                                        mention=None if name else BOT,quote=quoted)

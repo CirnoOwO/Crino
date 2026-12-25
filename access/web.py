@@ -251,6 +251,10 @@ def quota(data,body):
         if (set(body)!=common|{"pool","personal","weekTokens"} or not integer("pool")
                 or not integer("personal") or not integer("weekTokens")):
             raise Problem(400,"三项额度均需填写正整数 Token，请刷新后重试")
+    elif op=="artLimit":
+        if (set(body)!=common|{"personal","total"} or not integer("personal",1,9999)
+                or not integer("total",0,9999)):
+            raise Problem(400,"请检查每人和全体每日绘图张数。全体填 0 可暂停绘图。")
     elif op=="fiveHour":
         if set(body)!=common|{"enabled"}:
             raise Problem(400,"开关请求格式不正确")
@@ -299,7 +303,12 @@ def usage(data,body):
     result=exchange(packet)
     if not isinstance(result.get("report"),dict):
         raise Problem(503,"用量统计暂时不可用")
-    return {k:result[k] for k in ("report","quota","start","step","now")}
+    out={k:result[k] for k in ("report","quota","start","step","now")}
+    art=result.get("art")
+    keys=("personal","total","used","revision","until")
+    if isinstance(art,dict) and all(type(art.get(k)) is int and art[k]>=0 for k in keys):
+        out["art"]={k:art[k] for k in keys}
+    return out
 
 
 def verify_password(ip,user,password,config,status):

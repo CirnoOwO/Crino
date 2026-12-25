@@ -471,13 +471,24 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 #noticeGroup{display:block;width:100%;margin-top:12px;border:1px solid var(--line);border-radius:8px;color:inherit;background:white;padding:10px;font:inherit}
 #rosterRows button:disabled{cursor:not-allowed;opacity:.6}
 #rosterCount{font-size:13px;font-weight:500;color:var(--muted);margin-left:5px}
-.depleted,#quotaError{color:rgb(179,64,66)}
-#quotaDialog{padding:0}
-#quotaForm{width:100%;padding:24px;border:none}
-#quotaForm label{margin-top:14px;font-size:13px}
-#quotaForm input{font-size:16px;font-variant-numeric:tabular-nums}
-#quotaPreview{margin:15px 0;background:#f1f6ff;border-radius:10px;padding:11px 13px;font-size:13px;color:rgb(49,85,130)}
-#quotaError:not(:empty){margin-bottom:10px}
+#artStats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:14px 0;gap:12px}
+#artStats div{display:grid;gap:4px;min-width:0}
+#artStats div+div{padding-left:18px;border-left:1px solid var(--line)}
+#artStats span{font-size:13px;color:var(--muted)}
+#artStats b{font-size:20px;overflow-wrap:anywhere}
+#artLeft{color:var(--blue)}
+@media(max-width:540px){
+  #artStats{grid-template-columns:1fr;gap:7px}
+  #artStats div,#artStats div+div{display:flex;justify-content:space-between;align-items:center;padding:0;border:0}
+  #artStats b{font-size:15px}
+}
+.depleted,#artError,#quotaError{color:rgb(179,64,66)}
+#artDialog,#quotaDialog{padding:0}
+#artForm,#quotaForm{width:100%;padding:24px;border:none}
+#artForm label,#quotaForm label{margin-top:14px;font-size:13px}
+#artForm input,#quotaForm input{font-size:16px;font-variant-numeric:tabular-nums}
+#artPreview,#quotaPreview{margin:15px 0;background:#f1f6ff;border-radius:10px;padding:11px 13px;font-size:13px;color:rgb(49,85,130)}
+#artError:not(:empty),#quotaError:not(:empty){margin-bottom:10px}
 @media(max-width:760px){
   #rosterRows{display:block}
   #rosterRows tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));text-align:left;gap:8px;border-top:1px solid var(--line);padding:12px 0}
@@ -492,7 +503,7 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
   #meter .quotaPolicy .policyLine{align-items:flex-start;gap:5px}
   #fiveToggle{padding:0 3px}
   #limits b{text-align:left}
-  #quotaForm{padding:16px}
+  #artForm,#quotaForm{padding:16px}
 }
 .icon.voiceTab{background:#fff0e7;color:#be5428}
 #voicePanel{margin:22px 0 32px}

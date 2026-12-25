@@ -113,6 +113,18 @@
             <div id="limits"></div><small id="personalCap"></small>
           </section>
         </div>
+        <section class="panel quotaPolicy" aria-label="每日绘图额度" id="artPolicy" hidden>
+          <div class="quotaHead">
+            <h2>每日绘图额度</h2>
+            <button id="editArt" class="giveCard" disabled>设置绘图额度</button>
+          </div>
+          <div id="artStats">
+            <div><span>每人上限</span><b id="artEach"></b></div>
+            <div><span>全体今日已用</span><b id="artUsed"></b></div>
+            <div><span>全体剩余 / 上限</span><b id="artLeft"></b></div>
+          </div>
+          <p id="artHint"></p>
+        </section>
         <section class="panel quotaPolicy" aria-label="五小时限额规则" id="quotaPolicy" hidden>
           <div class="policyLine">
             <div><h2>全局五小时限制</h2>
@@ -214,6 +226,17 @@
   <p id="weekStatus" role="status"></p>
   <div id="weekChoices"></div>
   <div class="actions"><button id="closeWeek">关闭</button></div>
+</dialog>
+<dialog id="artDialog" aria-labelledby="artTitle">
+  <form id="artForm" method="dialog" autocomplete="off">
+    <h2 id="artTitle">设置每日绘图额度</h2>
+    <p>新画和改图合并计数。管理员不受限制，也不占用全体额度。</p>
+    <label>每人每天（张）<input id="artPerson" required type="number" min="1" max="9999" step="1" inputmode="numeric"></label>
+    <label>全体每天（张）<input id="artPool" required type="number" min="0" max="9999" step="1" inputmode="numeric"></label>
+    <div id="artPreview" role="status"></div>
+    <div id="artError" role="alert"></div>
+    <div class="actions"><button type="button" id="cancelArt">取消</button><button id="saveArt" class="primary">保存并生效</button></div>
+  </form>
 </dialog>
 <dialog id="quotaDialog" aria-labelledby="quotaTitle">
   <form id="quotaForm" method="dialog">

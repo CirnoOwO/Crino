@@ -234,6 +234,27 @@ class Access(unittest.TestCase):
             self.assertTrue(web.quota(self.data,grant)["notified"])
             rpc.assert_called_once()
 
+    def test_drawing_rules(self):
+        req=dict(bot="1",owner="2",op="artLimit",personal=3,total=24,revision=0)
+        with patch.object(web,"exchange",return_value=dict(ok=True,revision=1)) as rpc:
+            for bad in (dict(owner="3"),dict(personal=0),dict(total=-1),dict(total=1.2),
+                        dict(personal=True),dict(total="24"),dict(extra=1),dict(total=9999+1)):
+                with self.assertRaises(web.Problem):
+                    web.quota(self.data,req|bad)
+            rpc.assert_not_called()
+            self.assertTrue(web.quota(self.data,req)["ok"])
+            self.assertTrue(web.quota(self.data,req|dict(total=0))["ok"])
+            rpc.return_value=dict(ok=True,revision=1)
+            with self.assertRaises(web.Problem):
+                web.quota(self.data,req|dict(revision=1))
+
+    def test_art_report(self):
+        query=dict(filter="4",period="1h",bot="1",owner="2")
+        caps=dict(personal=3,total=24,revision=0,used=2,until=9)
+        data=dict(report={},quota=None,start=1,step=2,now=3,art=dict(caps,sent=["private"]))
+        with patch.object(web,"exchange",return_value=data):
+            self.assertEqual(web.usage(self.data,query)["art"],caps)
+
     def test_quota_switch(self):
         req=dict(bot="1",owner="2",op="fiveHour",enabled=False,revision=2)
         with patch.object(web,"exchange",return_value=dict(ok=True,revision=3)) as send:

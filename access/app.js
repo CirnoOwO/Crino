@@ -267,8 +267,69 @@ document.addEventListener("visibilitychange",()=>{
   if(document.hidden) stopMeter();
   else loadMeter(true);
 });
+let editingArt=null;
+function showArt(a){
+  const ready=a && ["personal","total","used","revision"].every(k=>Number.isSafeInteger(a[k]) && a[k]>=0);
+  $("artPolicy").hidden=false;
+  $("editArt").disabled=!ready;
+  $("artStats").hidden=!ready;
+  if(!ready){
+    $("artHint").textContent="暂时无法读取绘图额度，请稍后刷新。";
+    return;
+  }
+  $("artEach").textContent=fmtNum(a.personal)+" 张";
+  $("artUsed").textContent=fmtNum(a.used)+" 张";
+  $("artLeft").textContent=a.total===0?"已暂停":fmtNum(Math.max(0,a.total-a.used))+" / "+fmtNum(a.total)+" 张";
+  $("artHint").textContent="新画和改图共用，按账号跨群和私聊合计。每天北京时间零点刷新，管理员不占额度。";
+}
+function previewArt(){
+  const used=series?.art?.used??editingArt.used, total=$("artPool").valueAsNumber;
+  const valid=$("artPerson").validity.valid && $("artPool").validity.valid;
+  $("saveArt").disabled=!valid;
+  $("artPreview").textContent=!valid?"每人填 1 到 9,999 张，全体填 0 到 9,999 张，仅限整数。":
+    "今天全体已用 "+fmtNum(used)+" 张，调整后"+(total===0?"暂停普通成员绘图。":"还剩 "+fmtNum(Math.max(0,total-used))+" 张。")+
+    " 当日用量保留，下一次请求生效。全体填 0 可暂停。";
+}
+$("editArt").onclick=()=>{
+  const a=series?.art;
+  if(!a || $("editArt").disabled) return;
+  editingArt={...a,...quotaPayload(a)};
+  $("artPerson").value=a.personal;
+  $("artPool").value=a.total;
+  $("artError").textContent="";
+  previewArt();
+  $("artDialog").showModal();
+};
+$("artForm").oninput=previewArt;
+$("cancelArt").onclick=()=>$("artDialog").close();
+$("artDialog").onclose=()=>{editingArt=null;};
+$("artForm").onsubmit=async e=>{
+  e.preventDefault();
+  if(!editingArt || $("saveArt").disabled || !$("artForm").checkValidity()) return;
+  const {bot,owner,revision}=editingArt;
+  stopMeter();
+  $("saveArt").disabled=true;
+  $("artError").textContent="";
+  try{
+    await request("quota",{bot,owner,op:"artLimit",revision,
+      personal:$("artPerson").valueAsNumber,total:$("artPool").valueAsNumber});
+    $("artDialog").close();
+    notify("绘图额度已保存，今天的用量已保留");
+  }catch(err){
+    $("artError").textContent=err.message;
+    if(!$("artDialog").open && policy) notify(err.message);
+  }finally{
+    $("saveArt").disabled=false;
+    await loadMeter(true);
+  }
+};
 let editingQuota=null;
 function clearQuota(){
+  editingArt=null;
+  $("artDialog").close();
+  $("artForm").reset();
+  $("artPreview").textContent=$("artError").textContent="";
+  $("artPolicy").hidden=true;
   editingQuota=null;
   closeWeekPicker();
   $("quotaDialog").close();
@@ -570,6 +631,7 @@ function showMeter(){
   $("editQuota").disabled=!Number.isSafeInteger(q?.revision);
   $("personalCap").textContent=q ? "每人五小时上限（Token） "+fmtNum(q.personal)+(q.fiveHour===false?" · 已暂停":"") : "";
   showQuotaPolicy(q);
+  showArt(series.art);
   roster();
   if(q){
     for(const [text,remaining,max,reset] of [

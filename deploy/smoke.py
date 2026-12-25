@@ -582,7 +582,8 @@ access_token="dummy"
                         action,params=await asyncio.wait_for(replies.get(),12)
                         assert action==("send_group_msg" if gid else "send_private_msg")
                         assert params.get("group_id")==gid and (gid or params.get("user_id")==OWNER)
-                        segment,=params["message"]
+                        reply, segment = params["message"]
+                        assert reply == dict(type="reply", data=dict(id=str(42 if gid else 41)))
                         assert segment["type"]=="image"
                         data=base64.b64decode(segment["data"]["file"].removeprefix("base64://"),validate=True)
                         assert data.startswith(b"\x89PNG") and len(data)>1024
@@ -712,7 +713,8 @@ access_token="dummy"
                     assert all(decisions.count(f"998877 {n}")==1 for n in (103,104))
                     setup=json.loads(Path("mentions.json").read_text())["group"]
                     assert all(decisions.count(f"{setup} {n}")==1 for n in (105,106))
-                    assert sorted(lookups)==[503,504,505,507,508,509,510], lookups
+                    # Redirected replies (native and typed) skip the quote lookup entirely.
+                    assert sorted(lookups)==[503,505,507,508,509], lookups
                     assert not any(k.startswith("998876 ") for k in decisions)
                     print("PASS guest reply gate and cross-group quote rejection",flush=True)
                     print("PASS maintenance gate before chat and after owner/mention checks",flush=True)
@@ -732,6 +734,16 @@ access_token="dummy"
                         assert ("好伙伴" if who==OWNER else "24/24 张") in await group_reply(gid=where)
                     assert lookups.count(520)==2 and lookups.count(521)==1,lookups
                     print("PASS direct replies, single lookup, scope and author checks",flush=True)
+                    lookups.clear()
+                    for n, at, prompt in [(535, OWNER+3, "绘图进度"), (536, None, "＠Other 取消绘图")]:
+                        await send(n, prompt, OWNER+1, "group", "normal", mention=at, gid=ordinary, quote=520)
+                    await asyncio.sleep(.3)
+                    assert replies.empty() and not lookups
+                    await send(537, "绘图进度", OWNER+1, "group", "normal", mention=None, gid=ordinary, quote=520)
+                    assert "没有你的画" in await group_reply(gid=ordinary)
+                    await send(538, "@Cirno 取消绘图", OWNER+1, "group", "normal", mention=None, gid=ordinary)
+                    assert "没有你的画" in await group_reply(gid=ordinary)
+                    print("PASS redirected replies and private queue controls",flush=True)
                     async def post(mid,who,body,room=61):
                         await send(mid,body,OWNER+who,"group","normal",mention=None,gid=room)
                         await asyncio.sleep(.15)

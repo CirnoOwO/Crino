@@ -215,6 +215,16 @@ class Dialogue(unittest.TestCase):
         daemon.execute(req,self.replies.append,self.router.begin(req))
         return self.router.claimed((55,self.index))
 
+    def test_skip_art_and_other_address(self):
+        ref = dict(type="reply", data=dict(id="123"))
+        for text in ("绘图进度", "取消绘图", "@Other 重新画图", "＠另一个助手 修改图片"):
+            event = group_message(text)
+            plain = event["message"][-1]
+            for parts in ([ref, plain], [ref, plain, event["message"][0]]):
+                self.assertIsNone(listener.request(event | dict(message=parts), 11, 22, 105, 55, True))
+            if "@" not in text and "＠" not in text:
+                self.assertIsNone(listener.request(event, 11, 22, 105, 55, True))
+
     def test_cancel_paused_reply(self):
         for typed in (False,True):
             state=c.read(c.STATE)

@@ -105,6 +105,12 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
             quote = int(ref)
             if not -(2**31) <= quote < 2**31:
                 return
+        first = next((s for s in parts if s.get("type") != "reply" and
+                      (s.get("type") != "text" or s["data"]["text"].strip())), None)
+        if first and first.get("type") == "text":
+            leading = first["data"]["text"].lstrip()
+            if leading.startswith(("@", "＠")) and strip_mention(leading, names) is None:
+                return
         parts = [s for s in parts if s.get("type") not in ("at", "reply")]
     elif kind != "private" or event.get("sub_type") != "friend" or event.get("group_id") is not None:
         return
@@ -117,6 +123,8 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
     if body is not None:
         text = body
     elif kind == "group" and not ats and quote is None:
+        return
+    if text in ("绘图进度", "取消绘图"):
         return
     if text.startswith("切换人格") or profile_command(text) or (quote is None and memory_command(text)):
         return

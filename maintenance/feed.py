@@ -177,15 +177,18 @@ class Feed:
     def event(self, mode, line):
         # Explicit allowlist. Never relay reasoning, tool arguments, patches,
         # raw stderr, privacy verdicts, research notes or chat classification.
+        mode, previous = mode if isinstance(mode, tuple) else (mode, None)
         e = json.loads(line)
         tag = e.get("type")
         if tag == "turn.started":
-            self.add("cli", {"maintenance":"codex exec --model gpt-6.3-astra --effort high --json",
+            start = "codex exec --model gpt-6.3-astra --effort high --json"
+            self.add("cli", {"maintenance":start + (" · 续接本次维护" if previous else ""),
                 "research":"codex exec --effort low --json · 资料检索",
                 "privacy":"codex exec --model gpt-6.3-astra --effort medium --json · 隐私复核"}[mode])
         elif tag == "turn.completed":
             import controller
             _, stats = controller.read_cli_events(line)
+            stats = controller.turn_usage(stats, previous)
             if stats:
                 self.add("usage", "输入 {input:,}  ·  缓存 {cached:,}  ·  输出 {output:,} Token".format(**stats))
         elif tag in ("turn.failed", "error"):

@@ -1,0 +1,169 @@
+"""Synthetic edit sessions. No Docker, account or external service required."""
+import json
+import subprocess
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+import controller as c
+import feed
+
+FILE = "src/main.rs"
+PROJECT = {FILE: "original\nother\nlast\n"}
+
+
+def read(n):
+    return dict(reads=[dict(file=FILE, first=n, last=n)], edits=[], summary="")
+
+
+def change(before="original"):
+    return dict(edits=[dict(file=FILE, before=before, after="updated")], reads=[], summary="ok")
+
+
+def events(tid, reply, n):
+    usage = dict(input_tokens=n*100, cached_input_tokens=(n-1)*80, output_tokens=n*3)
+    return "\n".join(json.dumps(x) for x in [
+        dict(type="thread.started", thread_id=tid),
+        dict(type="turn.started"),
+        dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(reply))),
+        dict(type="turn.completed", usage=usage),
+    ])
+
+
+class Threads(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.calls = []
+        self.started = []
+        self.closed = []
+        self.rows = []
+        self.answers = []
+        self.active = {}
+        for ctx in [patch.multiple(c, ROOT=root, APP=root),
+                    patch.object(c, "research", return_value=""),
+                    patch.object(c, "run", side_effect=self.docker),
+                    patch.object(c, "log_usage", side_effect=lambda *a: self.rows.append(a))]:
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def docker(self, action, *args, **kw):
+        if action == "run":
+            name = args[args.index("--name")+1]
+            self.assertNotIn(name, self.started)
+            self.started.append(name)
+            self.assertIn("--read-only", args)
+            self.assertIn("--rm", args)
+            self.assertIn("sleep", args)
+            self.assertTrue(all(args[i+1].endswith(":ro") for i,v in enumerate(args) if v=="-v"))
+            self.active[name] = [str(uuid.uuid4()), 0]
+            return "ready"
+        if action == "rm":
+            self.closed.append(args[-1])
+            self.active.pop(args[-1])
+            return ""
+        self.assertEqual(action, "exec")
+        name = args[1]
+        tid, count = self.active[name]
+        self.assertIn("read-only", args)
+        self.assertIn("--output-schema", args)
+        self.assertNotIn("--last", args)
+        self.assertNotIn("--ephemeral", args)
+        self.assertEqual(args[args.index("--model")+1], "gpt-6.3-astra")
+        self.assertEqual(args[args.index("--effort")+1], "high")
+        self.assertEqual(args[args.index("--web-search")+1], "disabled")
+        disabled = {args[i+1] for i,v in enumerate(args) if v=="--disable"}
+        self.assertTrue({"apps","image_generation","shell_tool","unified_exec"} <= disabled)
+        if count:
+            self.assertEqual(args[-3:], ("resume", tid, "-"))
+            self.assertTrue({"multi_agent","memories"} <= disabled)
+        else:
+            self.assertNotIn("resume", args)
+            self.assertIn("--no-read-memories", args)
+            self.assertIn("--no-subagents", args)
+        self.active[name][1] += 1
+        self.calls.append(kw["stdin"])
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        if callable(answer):
+            return answer(tid)
+        return events(tid, answer, count+1)
+
+    def test_incremental_and_isolated(self):
+        for plan in ("first task", "other task"):
+            self.answers = [read(1), read(2), change()]
+            result, _, _ = c.generate(PROJECT, plan)
+            self.assertEqual(result[FILE], "updated\nother\nlast\n")
+            a,b,d = self.calls[-3:]
+            self.assertIn(plan, a)
+            self.assertIn("original", b)
+            self.assertNotIn(plan, b)
+            self.assertNotIn("original", d)
+            self.assertIn("other", d)
+            self.assertEqual(self.started, self.closed)
+            self.assertEqual([x[-1]["input"] for x in self.rows[-3:]], [100]*3)
+            self.assertEqual([x[-1]["cached"] for x in self.rows[-3:]], [0,80,80])
+            self.assertEqual([x[-1]["output"] for x in self.rows[-3:]], [3]*3)
+        self.assertEqual(len(self.started), 2)
+
+    def test_fresh_retry_after_loss(self):
+        for failure in (subprocess.TimeoutExpired(["codex"], 1), c.Failure("failure"),
+                        lambda tid: events(str(uuid.uuid4()), change(), 2),
+                        lambda tid: events(tid, change(), 2).splitlines()[0]):
+            self.answers = [read(1), failure, change()]
+            c.generate(PROJECT, "restart")
+            self.assertIn("original", self.calls[-1])
+            self.assertIn("restart", self.calls[-1])
+            self.assertEqual(self.started, self.closed)
+            self.assertFalse(self.answers)
+
+    def test_restart_at_budget(self):
+        with patch.object(c, "WINDOW_SIZE", 60):
+            self.answers = [read(1), change()]
+            c.generate(PROJECT, "small window")
+        self.assertEqual(len(self.started), 2)
+        self.assertIn("original", self.calls[-1])
+        self.assertIn("small window", self.calls[-1])
+
+    def test_rejected_patch_not_retained(self):
+        self.answers = [read(1), change("invalid position"), change()]
+        c.generate(PROJECT, "retry")
+        self.assertEqual(len(self.closed), 2)
+        self.assertNotIn("invalid position", self.calls[-1])
+        self.assertIn("original", self.calls[-1])
+
+    def test_cancel_or_revision(self):
+        for cancel in (True, False):
+            work = c.Work()
+            def respond(tid):
+                if cancel:
+                    work.cancelled = True
+                else:
+                    work.additions.append("supplement")
+                return events(tid, read(1), 1)
+            self.answers = [respond]
+            with self.assertRaises(c.Failure if cancel else c.Revised):
+                c.generate(PROJECT, "stop", work=work)
+            self.assertEqual(self.started, self.closed)
+            self.assertNotIn("thread", json.dumps(work.data))
+
+    def test_scope_and_usage(self):
+        with self.assertRaises(c.Failure):
+            c.ask("no", output=c.schema(), thread=c.EditThread())
+        self.assertFalse(self.started)
+        prev = dict(input=100, cached=0, output=3)
+        for total in (None, dict(input=90, cached=0, output=5), dict(input=120, cached=30, output=7)):
+            self.assertIsNone(c.turn_usage(total, prev))
+        view = feed.Feed(c.ROOT/"view.json")
+        tid = str(uuid.uuid4())
+        for row in events(tid, read(1), 2).splitlines():
+            view.event(("maintenance", prev), row)
+        projected = (c.ROOT/"view.json").read_text()
+        self.assertIn("输入 100", projected)
+        self.assertIn("缓存 80", projected)
+        self.assertNotIn(tid, projected)
+        self.assertNotIn(FILE, projected)

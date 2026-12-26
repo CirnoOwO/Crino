@@ -6338,7 +6338,8 @@ mod memory {
     type Fields = std::collections::BTreeMap<String, String>;
     const HOUR: u64 = 60 * 60;
     const KEEP: u64 = 2 * HOUR;
-    const SMALL_BATCH_WAIT: u64 = 15 * 60;
+    const SUMMARY_BATCH: usize = 25;
+    const SMALL_BATCH_WAIT: u64 = HOUR;
     // This type is deliberately not serializable. No transcripts in the profile file.
     struct Fragment {
         mid: i64,
@@ -6359,7 +6360,7 @@ mod memory {
     impl Pending {
         // Anchor the wait to the oldest remaining fragment, even after a recall.
         fn batch_due(&self, now: u64) -> bool {
-            self.rows.len() >= 10 || self.rows.first().is_some_and(|first| {
+            self.rows.len() >= SUMMARY_BATCH || self.rows.first().is_some_and(|first| {
                 now.saturating_sub(first.received) >= SMALL_BATCH_WAIT
             })
         }
@@ -6390,12 +6391,27 @@ mod memory {
             }
         }
     }
+    // Only suppress whole acknowledgements and reactions. Short names, facts
+    // and preferences are useful even when the speaker seldom writes.
+    fn filler(text: &str) -> bool {
+        let word = text.trim_matches(|c: char| {
+            c.is_whitespace() || c.is_ascii_punctuation() || "。，、！？～…·（）【】".contains(c)
+        });
+        word.is_empty()
+            || matches!(word.to_ascii_lowercase().as_str(),
+                "你好" | "您好" | "你好呀" | "早安" | "晚安" | "早上好" | "晚上好" | "在吗"
+                | "好" | "好的" | "好吧" | "行" | "可以" | "没问题" | "是的" | "对"
+                | "好嘞" | "收到" | "知道了" | "明白了" | "谢谢" | "谢谢你" | "感谢"
+                | "不客气" | "再见" | "拜拜" | "ok" | "okay" | "hi" | "hello" | "thanks" | "thx")
+            || word.chars().all(|c| "嗯哦啊哈嘻嘿呵噢唔呃诶哇呀".contains(c))
+    }
     fn queue(
         path: &Path, p: &Profile, mid: i64, text: &str, now: u64,
         source: Option<crate::runtime::usage::Source>,
     ) {
         if !p.active
             || !profile_input(text)
+            || filler(text)
             || text.contains(['@', '＠', '\u{2066}', '\u{2069}'])
             || any(
                 &text.to_lowercase(),
@@ -6523,7 +6539,7 @@ mod memory {
     async fn summarize(
         old: &Fields, lines: &[String], source: Option<&crate::runtime::usage::Source>,
     ) -> Option<Fields> {
-        use super::extensions::drawing::{Job, cli};
+        use super::extensions::drawing::{Job, json_cli};
         use std::process::Stdio;
         use tokio::io::AsyncWriteExt;
         let job = Job::create()?;
@@ -6533,8 +6549,8 @@ mod memory {
             .map(|k| (k.to_string(), serde_json::json!({"type":"string"})))
             .collect::<serde_json::Map<_, _>>();
         fs::write(&schema,serde_json::json!({"type":"object","additionalProperties":false,"required":FIELDS,"properties":props}).to_string()).ok()?;
-        let mut child = cli(&job)
-            .args(["--disable", "image_generation", "--output-schema"])
+        let mut child = json_cli(&job)?
+            .arg("--output-schema")
             .arg(schema)
             .args(["--json", "-"])
             .stdout(Stdio::piped())
@@ -8017,9 +8033,9 @@ mod memory {
             let mut b = Pending { last: HOUR, ..Default::default() };
             let row = |mid, received| Fragment { mid, received, body: "我喜欢摄影".into() };
             b.rows.push(row(1, HOUR + 1));
-            assert_eq!(b.status(2 * HOUR - 1), "等待时间间隔");
-            assert!(!b.ready(2 * HOUR - 1));
-            assert!(b.ready(2 * HOUR));
+            assert_eq!(b.status(2 * HOUR - 1), "等待合并发言");
+            assert!(!b.ready(2 * HOUR));
+            assert!(b.ready(2 * HOUR + 1));
             let t = 3 * HOUR;
             b.rows = vec![row(2, t), row(3, t + 30)];
             assert!(!b.ready(t + SMALL_BATCH_WAIT - 1));
@@ -8027,9 +8043,9 @@ mod memory {
             b.rows.remove(0);
             assert!(!b.ready(t + SMALL_BATCH_WAIT));
             assert!(b.ready(t + SMALL_BATCH_WAIT + 30));
-            b.retry = t + HOUR;
+            b.retry = t + SMALL_BATCH_WAIT + 60;
             assert!(!b.ready(t + SMALL_BATCH_WAIT + 31));
-            assert!(b.ready(t + HOUR));
+            assert!(b.ready(b.retry));
             b.prune(t + KEEP + 30);
             assert_eq!(b.status(t + KEEP + 30), "等待新发言");
             assert!(!b.ready(t + KEEP + 30));
@@ -8038,13 +8054,23 @@ mod memory {
         fn full_batch_respects_cooldown() {
             let t = 2 * HOUR;
             let mut b = Pending { last: HOUR, ..Default::default() };
-            for mid in 1..=10 {
+            for mid in 1..=25 {
                 b.rows.push(Fragment { mid, received: t, body: "今天看星星".into() });
-                assert_eq!(b.ready(t), mid == 10);
+                assert_eq!(b.ready(t), mid == 25);
             }
             b.last += 1;
             assert!(!b.ready(t));
+            assert_eq!(b.status(t), "等待时间间隔");
             assert!(b.ready(t + 1));
+        }
+        #[test]
+        fn filter_short_reactions() {
+            for text in ["你好呀", " 谢谢！", "收到～", "嗯嗯。", "哈哈哈哈", "OK!", "……"] {
+                assert!(filler(text), "{text}");
+            }
+            for text in ["我爱猫", "摄影", "叫我小雪", "谢谢，我喜欢画画", "早安，我开始学琴了", "我不喜欢猫了"] {
+                assert!(!filler(text), "{text}");
+            }
         }
         #[test]
         fn summary_validation() {
@@ -8081,6 +8107,7 @@ mod memory {
             write_json(&path, &p).unwrap();
             let now = now_unix_secs();
             queue(&path, &p, 1, "我的密码", now, None);
+            queue(&path, &p, 1, "谢谢！", now, None);
             assert!(!WINDOWS.lock().unwrap().contains_key(&path));
             queue(&path, &p, 2, "我周末去拍鸟", now, None);
             let job = take_batch(now).unwrap();

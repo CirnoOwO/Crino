@@ -1,0 +1,28 @@
+--- a/plugins/cq/repository.py
++++ b/plugins/cq/repository.py
+@@ -63,0 +64,3 @@
++CREATE TABLE IF NOT EXISTS power_alerts (
++ room_id INTEGER PRIMARY KEY REFERENCES rooms(id),
++ query_id INTEGER NOT NULL REFERENCES query_runs(id));
+@@ -221,0 +225,3 @@
++                balance = Decimal(fields['total_balance_yuan'])
++                if balance.is_finite() and balance >= Decimal('10'):
++                    self.db.execute('DELETE FROM power_alerts WHERE room_id=(SELECT room_id FROM query_runs WHERE id=?)', (query_id,))
+@@ -226,0 +233,17 @@
++
++    def power_candidate(self, room_id):
++        return self.one(
++            'SELECT id,status,finished_at,total_balance_yuan FROM query_runs '
++            'WHERE room_id=? AND finished_at IS NOT NULL '
++            'AND NOT EXISTS (SELECT 1 FROM power_alerts WHERE room_id=?) '
++            'ORDER BY finished_at DESC,id DESC LIMIT 1', (room_id, room_id))
++
++    def claim_power_alert(self, room_id, query_id):
++        with self.db:
++            cursor = self.db.execute(
++                'INSERT OR IGNORE INTO power_alerts(room_id,query_id) '
++                'SELECT room_id,id FROM query_runs WHERE room_id=? AND id=? '
++                "AND status='success' AND id=(SELECT id FROM query_runs WHERE room_id=? "
++                'AND finished_at IS NOT NULL ORDER BY finished_at DESC,id DESC LIMIT 1)',
++                (room_id, query_id, room_id))
++            return cursor.rowcount == 1

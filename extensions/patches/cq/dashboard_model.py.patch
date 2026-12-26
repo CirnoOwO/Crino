@@ -1,0 +1,23 @@
+--- a/plugins/cq/dashboard_model.py
++++ b/plugins/cq/dashboard_model.py
+@@ -79,2 +79,8 @@
+-    morning=morning_snapshot(data["captures"],now,window_minutes=window)
+-    if morning:
++    alert_id=data.get("alert_query_id")
++    if alert_id is not None:
++        if not captures or captures[-1]["id"]!=alert_id or captures[-1]["day"]!=now.date():
++            raise ValueError("Alert capture is no longer current")
++        if any((r["time"],r["id"])>(captures[-1]["time"],alert_id) for r in failures):
++            raise ValueError("A later capture failed")
++    morning=None if alert_id is not None else morning_snapshot(data["captures"],now,window_minutes=window)
++    if morning or alert_id is not None:
+@@ -96,0 +103,3 @@
++    if alert_id is not None:
++        current={**captures[-1],"kind":"actual"}
++        fresh=True
+@@ -176,0 +186,2 @@
++    if alert_id is not None:
++        by_day[current["day"]]=current
+@@ -211 +222 @@
+-    if now<due and not morning:warning=(warning+" " if warning else "")+"昨天的数据将在今天"+data["schedule"]["time"]+"刷新。"
++    if now<due and not morning and alert_id is None:warning=(warning+" " if warning else "")+"昨天的数据将在今天"+data["schedule"]["time"]+"刷新。"

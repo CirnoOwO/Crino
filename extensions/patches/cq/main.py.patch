@@ -1,0 +1,11 @@
+--- a/plugins/cq/main.py
++++ b/plugins/cq/main.py
+@@ -225,0 +226,8 @@
++                    if self.scheduler.panel_alert is not None and result.get('ok'):
++                        setting = result.get('reminder', {})
++                        automatic = '余额低于10元时，自动私发最新看板给有电费权限的好友和管理员。恢复至10元及以上后，下一次跌破才会再次提醒。'
++                        if (setting.get('enabled') and setting.get('unit') == '元'
++                                and messages.short(setting['value']) == '10'):
++                            text = '10元提醒已与自动提醒合并。\n' + automatic
++                        else:
++                            text += '\n独立自动提醒：' + automatic

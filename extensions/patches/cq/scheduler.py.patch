@@ -1,0 +1,187 @@
+--- a/plugins/cq/scheduler.py
++++ b/plugins/cq/scheduler.py
+@@ -11,0 +12 @@
++from .dashboard import dashboard_input
+@@ -37,0 +39,58 @@
++
++
++class LowBalanceAlert:
++    def __init__(self, service, platform, owner, render, send):
++        self.service = service
++        self.repo = service.repo
++        self.identity = (platform, '', str(owner))
++        self.origin = self.repo.route(*self.identity)
++        self.render = render
++        self.send = send
++
++    def covers(self, sub):
++        return (sub['platform_id'] == self.identity[0] and not sub['group_id']
++                and sub['user_id'] == self.identity[2] and sub['origin'] == self.origin
++                and sub['reminder_type'] == 'balance'
++                and Decimal(sub['low_balance_threshold']) == Decimal('10'))
++
++    def candidate(self, allowed, now):
++        platform, group, user = self.identity
++        if not allowed(platform, group, self.origin):
++            return None
++        binding = self.repo.binding(self.identity)
++        if not binding or binding['platform_id'] != platform or binding['user_id'] != user:
++            return None
++        row = self.repo.power_candidate(binding['room_id'])
++        if not row or row['status'] != 'success':
++            return None
++        try:
++            captured = datetime.fromisoformat(row['finished_at']).astimezone(BEIJING)
++            balance = Decimal(row['total_balance_yuan'])
++        except (ValueError, TypeError, ArithmeticError):
++            return None
++        if captured > now or captured.date() != now.astimezone(BEIJING).date():
++            return None
++        if not balance.is_finite() or balance >= Decimal('10'):
++            return None
++        return binding['room_id'], row['id']
++
++    async def check(self, allowed, *, now=None, window_minutes=15):
++        async with self.service.identity_lock(self.identity):
++            moment = now or datetime.now(BEIJING)
++            candidate = self.candidate(allowed, moment)
++            if candidate is None:
++                return
++            room_id, query_id = candidate
++            data = dashboard_input(self.repo, self.identity, now=moment, window_minutes=window_minutes)
++            if data is None:
++                return
++            data['alert_query_id'] = query_id
++            image = await self.render(data)
++            # Rendering can overlap a scheduled capture. Never send an old panel.
++            if self.candidate(allowed, now or datetime.now(BEIJING)) != candidate:
++                return
++            if not self.repo.claim_power_alert(room_id, query_id):
++                return
++            # Claim before delivery because a lost acknowledgement may follow a successful send.
++            if not await self.send(self.origin, [{'power_low_v1': True}, image]):
++                raise RuntimeError('Power alert delivery unconfirmed')
+@@ -47,0 +107 @@
++        self.panel_alert=None
+@@ -167,0 +228,8 @@
++            if self.panel_alert is not None:
++                await self.panel_alert.check(self.allowed, now=moment if fixed_now else None,
++                                             window_minutes=self.capture_window_minutes)
++
++    def _qualifies(self, sub, state):
++        if self.panel_alert is not None and self.panel_alert.covers(sub):
++            return False
++        return qualifies(sub, state)
+@@ -179 +247 @@
+-            if not qualifies(sub,state) or sub["last_notified_day"]==day: continue
++            if not self._qualifies(sub,state) or sub["last_notified_day"]==day: continue
+@@ -206 +274 @@
+-                          and s["last_notified_day"]!=note["day"] and qualifies(s,state)]
++                          and s["last_notified_day"]!=note["day"] and self._qualifies(s,state)]
+@@ -220,0 +289,106 @@
++
++
++def test_low_balance():
++    import tempfile
++    from pathlib import Path
++    from unittest.mock import patch
++    from . import repository
++    from .models import Room, Reading
++    from .service import ElectricityService
++    from .dashboard_model import make_model
++
++    async def exercise():
++        with tempfile.TemporaryDirectory() as directory:
++            repo = repository.Repository(Path(directory) / 'power.db')
++            service = ElectricityService(repo, None)
++            identity = ('qq', '', '1')
++            origin = repo.route(*identity)
++            room = repo.room(Room('huxi', '梅园1栋', 'A12'))
++            binding = repo.bind(identity, room['id'], origin)
++            sent = []
++            panels = []
++            moment = datetime(2026, 1, 2, 14, 0, tzinfo=BEIJING)
++
++            def capture(value):
++                with patch.object(repository, 'utc_now', return_value=moment.astimezone(timezone.utc).isoformat()):
++                    query = repo.begin(room['id'], 'manual')
++                    if value is None:
++                        repo.finish(query, error='NETWORK')
++                    else:
++                        repo.finish(query, Reading(Decimal(value)))
++                    return query
++
++            async def render(data):
++                panels.append(make_model(data))
++                return {'image': 'AAAA'}
++
++            async def send(destination, parts):
++                assert destination == origin
++                assert parts == [{'power_low_v1': True}, {'image': 'AAAA'}]
++                sent.append(destination)
++                return True
++
++            def allowed(platform, group, destination):
++                return platform == 'qq' and not group and destination == origin
++
++            alert = LowBalanceAlert(service, 'qq', '1', render, send)
++            try:
++                capture('20')
++                moment += timedelta(hours=1)
++                capture('10')
++                await alert.check(allowed, now=moment)
++                assert not sent
++                moment += timedelta(minutes=1)
++                capture('9.99')
++                await alert.check(lambda *args: False, now=moment)
++                assert not sent
++                await alert.check(allowed, now=moment)
++                assert len(sent) == 1
++                assert panels[0]['fresh'] and panels[0]['display_balance'] == '9.99'
++                assert panels[0]['balance_points'][-1]['value'] == '9.99'
++                assert panels[0]['room']['account'] == 'A12'
++                assert panels[0]['captured_at'] == moment.isoformat()
++                repo.subscribe(binding['id'], True, Decimal('10'))
++                sub = repo.room_subscribers(room['id'])[0]
++                assert alert.covers(sub)
++                assert not alert.covers({**sub, 'low_balance_threshold': '5'})
++                assert not alert.covers({**sub, 'reminder_type': 'days'})
++                assert not alert.covers({**sub, 'user_id': '2'})
++                moment += timedelta(days=1)
++                capture('8')
++                await alert.check(allowed, now=moment)
++                assert len(sent) == 1
++                repo.close()
++                repo = repository.Repository(Path(directory) / 'power.db')
++                service = ElectricityService(repo, None)
++                alert = LowBalanceAlert(service, 'qq', '1', render, send)
++                await alert.check(allowed, now=moment)
++                assert len(sent) == 1
++                moment += timedelta(minutes=1)
++                capture('10')
++                moment += timedelta(minutes=1)
++                capture('7')
++                await alert.check(allowed, now=moment)
++                await alert.check(allowed, now=moment)
++                assert len(sent) == 2
++                assert isinstance(panels[-1]['display_balance'], str)
++                assert Decimal(panels[-1]['display_balance']) == Decimal('7')
++                moment += timedelta(minutes=1)
++                capture('15')
++                moment += timedelta(minutes=1)
++                capture('6')
++                moment += timedelta(minutes=1)
++                capture(None)
++                await alert.check(allowed, now=moment)
++                assert len(sent) == 2
++                moment += timedelta(minutes=1)
++                capture('5')
++                await alert.check(allowed, now=moment + timedelta(days=1))
++                assert len(sent) == 2
++                repo.unbind(identity)
++                await alert.check(allowed, now=moment)
++                assert len(sent) == 2
++            finally:
++                repo.close()
++
++    asyncio.run(exercise())

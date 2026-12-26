@@ -1,9 +1,10 @@
 import asyncio
 from datetime import datetime
-from bridge import CONFIG, OWNER, ORIGIN, Context, Plain, AstrMessageEvent
+from bridge import CONFIG, OWNER, ORIGIN, Context, Plain, Image, AstrMessageEvent
 from skland import Skland
 from nc.main import NCMMPlugin, COMMANDS
 from cq.main import CquElectricityPlugin
+from cq.scheduler import LowBalanceAlert
 
 HELP = ("琪露诺的私聊指令\n"
         "森空岛签到 · 森空岛状态 · /skdhelp\n"
@@ -47,12 +48,20 @@ class Plugins:
         self.sk_task = None
         self.nc_lock = asyncio.Lock()
 
+    async def _power_panel(self, data):
+        path = await self.cq.dashboard.render(data)
+        return Image.fromFileSystem(path)
+
     async def start(self, background=True):
         self.cq.config = dict(CONFIG["cq"])
         if not background:
             self.cq.config['auto_capture_enabled']=False
             self.nc.ensure_monitor = lambda: None
         await self.cq.initialize()
+        if (background and self.cq.task is not None and self.cq.scheduler.reminder_enabled
+                and self.cq.config.get('enable_private', True)):
+            self.cq.scheduler.panel_alert = LowBalanceAlert(
+                self.cq.service, CONFIG['platform'], OWNER, self._power_panel, self.ctx.send_message)
         if background:
             # Do not replay old reports on the initial data transfer.
             if not self.nc.state.get("cirno_migrated"):

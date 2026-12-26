@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 pub const MAX_FORWARD_DEPTH: usize = 5;
-pub const MAX_TOTAL_NODES: usize = 80;
+const MAX_TEXT_NODES: usize = 80;
 pub const MAX_PLAIN_QUOTED_CHARS: usize = 800;
 pub const MAX_FORWARD_TEXT_CHARS: usize = 8000;
 const FORWARD_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
@@ -116,19 +116,42 @@ pub fn data_has_forward_content(data: &Value) -> bool {
     })
 }
 
+/// Returned only to the current chat turn. Media locators must never enter the prompt.
+pub struct ForwardContent {
+    pub text: String,
+    pub images: std::sync::Arc<[Value]>,
+    pub has_forward: bool,
+}
+
 struct ResolveBudget {
     visited: HashSet<String>,
     nodes_seen: usize,
-    truncated_nodes: bool,
+    images: Vec<Value>,
+    deadline: tokio::time::Instant,
     has_forward: bool,
 }
 
 impl ResolveBudget {
+    fn finish(self, text: String) -> ForwardContent {
+        let limit = if self.has_forward { MAX_FORWARD_TEXT_CHARS } else { MAX_PLAIN_QUOTED_CHARS };
+        ForwardContent {
+            text: clip_chars(text.replace('\0', "").trim(), limit),
+            images: self.images.into(),
+            has_forward: self.has_forward,
+        }
+    }
+
+    async fn fetch(&self, fetcher: &dyn ForwardFetcher, id: &str) -> Option<Vec<Value>> {
+        if tokio::time::Instant::now() >= self.deadline { return None; }
+        tokio::time::timeout_at(self.deadline, fetcher.fetch_forward(id)).await.ok()?
+    }
+
     fn new() -> Self {
         Self {
             visited: HashSet::new(),
             nodes_seen: 0,
-            truncated_nodes: false,
+            images: Vec::new(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(18),
             has_forward: false,
         }
     }
@@ -137,23 +160,13 @@ impl ResolveBudget {
 pub async fn render_message_with_forwards(
     data: &Value,
     fetcher: &dyn ForwardFetcher,
-) -> (String, bool) {
+) -> ForwardContent {
     let mut budget = ResolveBudget::new();
     let rendered = render_message_body(data, fetcher, 0, &mut budget).await;
-    let cleaned = if rendered.as_bytes().contains(&0) {
-        rendered.replace('\0', "")
-    } else {
-        rendered
-    };
-    let limit = if budget.has_forward {
-        MAX_FORWARD_TEXT_CHARS
-    } else {
-        MAX_PLAIN_QUOTED_CHARS
-    };
-    (clip_chars(cleaned.trim(), limit), budget.has_forward)
+    budget.finish(rendered)
 }
 
-pub async fn render_forward_refs(refs: &[ForwardRef], fetcher: &dyn ForwardFetcher) -> String {
+pub async fn render_forward_refs(refs: &[ForwardRef], fetcher: &dyn ForwardFetcher) -> ForwardContent {
     let mut budget = ResolveBudget::new();
     let mut blocks = Vec::new();
     for fref in refs {
@@ -163,13 +176,7 @@ pub async fn render_forward_refs(refs: &[ForwardRef], fetcher: &dyn ForwardFetch
             blocks.push(block);
         }
     }
-    let joined = blocks.join("\n");
-    let cleaned = if joined.as_bytes().contains(&0) {
-        joined.replace('\0', "")
-    } else {
-        joined
-    };
-    clip_chars(cleaned.trim(), MAX_FORWARD_TEXT_CHARS)
+    budget.finish(blocks.join("\n"))
 }
 
 fn render_message_body<'a>(
@@ -234,7 +241,12 @@ fn render_message_body<'a>(
                             .and_then(|v| v.as_str())
                             .map(str::trim)
                             .filter(|s| !s.is_empty() && *s != "[图片]");
-                        if let Some(s) = summary {
+                        if depth > 0 {
+                            // Collect only genuine segment data, never a textual [图片] or a link.
+                            // Number in depth-first order, including images that fail to resolve.
+                            budget.images.push(sdata.cloned().unwrap_or(Value::Null));
+                            out.push_str(&format!("[转发图 {}]", budget.images.len()));
+                        } else if let Some(s) = summary {
                             out.push_str(&format!("[图片:{s}]"));
                         } else {
                             out.push_str("[图片]");
@@ -319,18 +331,13 @@ fn render_forward_ref<'a>(
                 ForwardRef::Inline(_) => "[合并转发 (已达最大展开层级)]".to_string(),
             };
         }
-        if budget.nodes_seen >= MAX_TOTAL_NODES {
-            budget.truncated_nodes = true;
-            return "[合并转发 (内容过多已省略)]".to_string();
-        }
-
         match fref {
             ForwardRef::Inline(nodes) => render_forward_nodes(nodes, fetcher, depth, budget).await,
             ForwardRef::Id(id) => {
                 if !budget.visited.insert(id.clone()) {
                     return format!("[合并转发#{id} (重复引用已跳过)]");
                 }
-                match fetcher.fetch_forward(id).await {
+                match budget.fetch(fetcher, id).await {
                     Some(nodes) if !nodes.is_empty() => {
                         render_forward_nodes(&nodes, fetcher, depth, budget).await
                     }
@@ -348,7 +355,7 @@ fn render_view_multi_msg_xml<'a>(
     budget: &'a mut ResolveBudget,
 ) -> Pin<Box<dyn Future<Output = String> + Send + 'a>> {
     Box::pin(async move {
-        if depth < MAX_FORWARD_DEPTH && budget.nodes_seen < MAX_TOTAL_NODES {
+        if depth < MAX_FORWARD_DEPTH {
             let mut candidates = Vec::new();
             if let Some(resid) = extract_xml_attr(xml, "m_resid") {
                 if !resid.is_empty() {
@@ -364,7 +371,7 @@ fn render_view_multi_msg_xml<'a>(
                 if !budget.visited.insert(cand.clone()) {
                     return format!("[嵌套合并转发#{cand} (重复引用已跳过)]");
                 }
-                if let Some(nodes) = fetcher.fetch_forward(&cand).await {
+                if let Some(nodes) = budget.fetch(fetcher, &cand).await {
                     if !nodes.is_empty() {
                         return render_forward_nodes(&nodes, fetcher, depth, budget).await;
                     }
@@ -391,12 +398,9 @@ fn render_forward_nodes<'a>(
         let mut omitted = 0usize;
 
         for raw_node in nodes {
-            if budget.nodes_seen >= MAX_TOTAL_NODES {
-                budget.truncated_nodes = true;
-                omitted += 1;
-                continue;
-            }
+            // Limit the textual transcript without dropping pictures in later nodes.
             budget.nodes_seen += 1;
+            let show_text = budget.nodes_seen <= MAX_TEXT_NODES;
 
             let node = if raw_node.get("type").and_then(|v| v.as_str()) == Some("node") {
                 raw_node.get("data").unwrap_or(raw_node)
@@ -404,6 +408,11 @@ fn render_forward_nodes<'a>(
                 raw_node
             };
 
+            let body = render_message_body(node, fetcher, depth + 1, budget).await;
+            if !show_text {
+                omitted += 1;
+                continue;
+            }
             let (sender_id, sender_name) = extract_node_sender(node);
             let who = match sender_id {
                 Some(uid) if sender_name != uid.to_string() => format!("{sender_name}({uid})"),
@@ -411,7 +420,6 @@ fn render_forward_nodes<'a>(
                 None => sender_name,
             };
 
-            let body = render_message_body(node, fetcher, depth + 1, budget).await;
             let body_display = if body.is_empty() {
                 "（空消息）".to_string()
             } else {
@@ -421,7 +429,7 @@ fn render_forward_nodes<'a>(
         }
 
         if omitted > 0 {
-            lines.push(format!("{child_indent}...（其余 {omitted} 条已省略）"));
+            lines.push(format!("{child_indent}...（其余 {omitted} 条文字已省略）"));
         }
         lines.push(format!("{indent}]"));
         lines.join("\n")
@@ -690,6 +698,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keeps_forward_order_and_scope() {
+        use serde_json::json;
+        let inner = json!({"message":[
+            {"type":"image","data":{"file":"animated.gif"}},
+            {"type":"forward","data":{"id":"again"}}
+        ]});
+        let fetcher = MockFetcher { forwards: HashMap::from([("again".into(), vec![inner])]) };
+        let msg = json!({"message":[
+            {"type":"image","data":{"file":"outer.png"}},
+            {"type":"forward","data":{"content":[{"type":"node","data":{"content":[
+                {"type":"text","data":{"text":"只是文字 [图片]"}},
+                {"type":"image","data":{"file":"one.png"}},
+                {"type":"forward","data":{"id":"again"}},
+                {"type":"image","data":{"file":"last.png"}}
+            ]}}]}}
+        ]});
+        let rendered = render_message_with_forwards(&msg, &fetcher).await;
+        let files: Vec<_> = rendered.images.iter().map(|d| d["file"].as_str().unwrap()).collect();
+        assert_eq!(files, ["one.png", "animated.gif", "last.png"]);
+        assert!(rendered.text.contains("[转发图 3]") && rendered.text.contains("重复引用已跳过"));
+        assert!(!rendered.text.contains(".gif"));
+    }
+
+    #[tokio::test]
+    async fn images_outlive_text_clipping() {
+        use serde_json::json;
+        let node = json!({"message":[{"type":"image","data":{"file":"sample.png"}}]});
+        let fetcher = MockFetcher { forwards: HashMap::new() };
+        let n = MAX_TEXT_NODES + 3;
+        let refs = [ForwardRef::Inline(vec![node; n])];
+        let content = render_forward_refs(&refs, &fetcher).await;
+        assert_eq!(content.images.len(), n);
+        assert!(content.text.contains("文字已省略"));
+    }
+
+    #[tokio::test]
     async fn expands_recursive_forwards_via_api_and_inline() {
         let mut map = HashMap::new();
         map.insert(
@@ -739,7 +783,7 @@ mod tests {
         let msg_data = serde_json::json!({
             "message": [{ "type": "forward", "data": { "id": "outer-id" } }]
         });
-        let (text, has_fwd) = render_message_with_forwards(&msg_data, &fetcher).await;
+        let ForwardContent { text, has_forward: has_fwd, .. } = render_message_with_forwards(&msg_data, &fetcher).await;
         assert!(has_fwd);
         assert!(text.contains("Alice(1001): 外层第一条"));
         assert!(text.contains("群友Bob(1002): [合并转发 (1条):"));
@@ -771,7 +815,7 @@ mod tests {
         let msg_data = serde_json::json!({
             "message": [{ "type": "forward", "data": { "id": "loop-a" } }]
         });
-        let (text, has_fwd) = render_message_with_forwards(&msg_data, &fetcher).await;
+        let ForwardContent { text, has_forward: has_fwd, .. } = render_message_with_forwards(&msg_data, &fetcher).await;
         assert!(has_fwd);
         assert!(text.contains("重复引用已跳过"));
     }
@@ -787,7 +831,7 @@ mod tests {
         let xml_msg = serde_json::json!({
             "message": [{ "type": "xml", "data": { "data": real_xml, "resid": 35 } }]
         });
-        let (fallback, has_fwd) = render_message_with_forwards(&xml_msg, &empty_fetcher).await;
+        let ForwardContent { text: fallback, has_forward: has_fwd, .. } = render_message_with_forwards(&xml_msg, &empty_fetcher).await;
         assert!(has_fwd);
         assert!(fallback.contains("查看9条转发消息"));
         assert!(fallback.contains("Alice: 好，那我问你 & 测试"));
@@ -804,7 +848,7 @@ mod tests {
             })],
         );
         let full_fetcher = MockFetcher { forwards: map };
-        let (expanded, _) = render_message_with_forwards(&xml_msg, &full_fetcher).await;
+        let ForwardContent { text: expanded, .. } = render_message_with_forwards(&xml_msg, &full_fetcher).await;
         assert!(expanded.contains("完整展开后的内容"));
         assert!(!expanded.contains("仅网关预览"));
     }

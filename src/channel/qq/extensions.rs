@@ -1741,6 +1741,10 @@ pub(super) mod vision {
     }
 
     async fn preview(raw: &[u8]) -> Option<(Vec<u8>, DownloadedMediaKind)> {
+        // The decoder only accepts one request at a time. Other rooms should wait, not
+        // lose a frame or attach a warning just because a large forward is being decoded.
+        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let _permit = SLOT.acquire().await.ok()?;
         let path = std::env::var_os("CIRNO_PLUGIN_SOCKET")?;
         let mut stream = UnixStream::connect(path).await.ok()?;
         stream.write_all(b"image-preview-v1\n").await.ok()?;
@@ -1749,7 +1753,7 @@ pub(super) mod vision {
         let total = stream.read_u32().await.ok()? as usize;
         let sampled = stream.read_u32().await.ok()? as usize;
         let size = stream.read_u32().await.ok()? as usize;
-        if !(1..=LIMIT).contains(&size) || !(1..=9).contains(&sampled) || sampled > total { return None; }
+        if !(1..=LIMIT).contains(&size) || !(1..=12).contains(&sampled) || sampled > total { return None; }
         let mut jpeg = vec![0; size];
         stream.read_exact(&mut jpeg).await.ok()?;
         if !jpeg.starts_with(&[0xff, 0xd8, 0xff]) { return None; }
@@ -1758,17 +1762,92 @@ pub(super) mod vision {
         Some((jpeg, kind))
     }
 
-    pub(in super::super) async fn collect(
-        bot: &RuntimeBot, event: &MsgEvent, id: i32, quote: Option<&QuotedMessage>,
-        dir: &Path, count: usize, deadline: tokio::time::Instant, cancel: &mut watch::Receiver<bool>,
-    ) -> Vec<DownloadedMedia> {
-        let data = match quote {
-            Some(q) => q.raw_data.as_ref(),
-            None if event.message_id == id => Some(&event.original_json),
-            None => None,
+    async fn decode(bot: &RuntimeBot, data: &Value) -> Option<(Vec<u8>, DownloadedMediaKind)> {
+        let raw = resolve(bot, data).await?;
+        tokio::time::timeout(Duration::from_secs(8), preview(&raw)).await.ok()?
+    }
+
+    /// Read only scoped messages and the images collected while rendering those exact
+    /// forwards. The edit/drawing path deliberately remains direct-image-only.
+    pub(in super::super) async fn collect_chat(
+        bot: &RuntimeBot, event: &MsgEvent, quotes: &[QuotedMessage], incoming: &[IncomingMedia],
+        root: &Path, cancel: &mut watch::Receiver<bool>,
+    ) -> (Vec<(String, PathBuf)>, String) {
+        let mut attached = Vec::new();
+        let mut missing = Vec::new();
+        let mut incomplete = false;
+        let dir = root.join("qq-vision");
+        let work = async {
+            let mut seen = std::collections::HashSet::new();
+            // Keep the former worst-case preview byte budget, independent of image count.
+            let mut remaining = 48 * 1024 * 1024;
+            let quoted = quotes.iter().filter(|q| q.has_images || !q.forward_images.is_empty())
+                .filter_map(|q| Some((q.msg_id?, Some(q), &q.forward_images)));
+            let direct = incoming.iter().map(|m| (m.id, None, &m.forwarded));
+            for (id, quote, images) in quoted.chain(direct) {
+                if !seen.insert(id) { continue; }
+                let source = if quote.is_some() { "引用消息" } else { "当前消息" };
+                let fetched;
+                let data = match quote {
+                    Some(q) => q.raw_data.as_ref(),
+                    None if id == event.message_id => Some(&event.original_json),
+                    None => {
+                        let peer = event.group_id.is_none().then_some((event.user_id, event.self_id));
+                        fetched = fetch_quoted_message(bot, id, event.group_id, peer).await;
+                        fetched.as_ref().and_then(|q| q.raw_data.as_ref())
+                    }
+                };
+                let Some(data) = data.filter(|d| scoped(d, id, event.group_id, event.user_id, event.self_id))
+                    else { incomplete = true; continue };
+                let direct = data["message"].as_array().into_iter().flatten()
+                    .filter(|s| s["type"] == "image").map(|s| &s["data"]);
+                let order = direct.enumerate().map(|(i, d)| ("原图", i + 1, d))
+                    .chain(images.iter().enumerate().map(|(i, d)| ("转发图", i + 1, d)));
+                for (section, idx, locator) in order {
+                    let label = format!("{source} #{id} {section} {idx}");
+                    let Some((jpeg, kind)) = decode(bot, locator).await else {
+                        missing.push(label);
+                        continue;
+                    };
+                    if jpeg.len() > remaining {
+                        incomplete = true;
+                        return;
+                    }
+                    // The runner sorts localImage paths lexically. Preserve transcript order
+                    // beyond 9 images and leave no gaps when a previous locator failed.
+                    let path = dir.join(format!("{:012}.jpg", attached.len()));
+                    if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&path, &jpeg).is_err() {
+                        let _ = std::fs::remove_file(&path);
+                        incomplete = true;
+                        return;
+                    }
+                    remaining -= jpeg.len();
+                    let kind = match kind {
+                        DownloadedMediaKind::AnimatedImage { sampled, total } =>
+                            format!("动图共{total}帧，按播放顺序选取{sampled}帧，从左到右、从上到下排列"),
+                        _ => "图片".to_owned(),
+                    };
+                    attached.push((format!("{label} {kind}"), path));
+                }
+            }
         };
-        collect_scoped(bot, (event.group_id, event.user_id, event.self_id),
-                       id, data, dir, count, deadline, cancel).await
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => return (Vec::new(), String::new()),
+            timed = tokio::time::timeout(Duration::from_secs(90), work) => {
+                incomplete |= timed.is_err();
+            }
+        }
+        let mut note = String::new();
+        if !missing.is_empty() {
+            note = format!("有 {} 张图片读取失败（{}）。", missing.len(),
+                missing[..missing.len().min(8)].join("、"));
+        }
+        if incomplete { note.push_str("本轮部分图片未能读取。"); }
+        if !note.is_empty() {
+            note = format!("[{note}请提醒用户，只描述已附上的画面，缺失的请对方单独重发，不猜测。]\n");
+        }
+        (attached, note)
     }
 
     pub(super) async fn collect_scoped(
@@ -1788,8 +1867,7 @@ pub(super) mod vision {
             if !scoped(data, id, group, uid, me) { return; }
             let Some(segments) = data["message"].as_array() else { return };
             for (idx, seg) in segments.iter().filter(|s| s["type"] == "image").take(count).enumerate() {
-                let Some(raw) = resolve(bot, &seg["data"]).await else { continue };
-                let Ok(Some((jpeg, kind))) = tokio::time::timeout(Duration::from_secs(6), preview(&raw)).await else { continue };
+                let Some((jpeg, kind)) = decode(bot, &seg["data"]).await else { continue };
                 if std::fs::create_dir_all(dir).is_err() { return; }
                 let path = dir.join(format!("{id}-{idx}.jpg"));
                 if std::fs::write(&path, jpeg).is_ok() {

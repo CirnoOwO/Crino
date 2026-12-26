@@ -34,8 +34,8 @@ def render_preview(raw):
                 total += 1
                 if total > 400 or image.width * image.height * total > 80 * 1024**2:
                     raise ValueError
-            sampled = min(total, 9)
-            cols = min(sampled, 3)
+            sampled = min(total, 12 if image.format == "GIF" else 9)
+            cols = 4 if sampled > 9 else min(sampled, 3)
             tile = 384
             canvas = Image.new("RGB", (cols*tile, ((sampled+cols-1)//cols)*tile), "#dddddd")
             for i in range(sampled):

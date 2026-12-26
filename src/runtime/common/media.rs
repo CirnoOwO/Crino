@@ -23,6 +23,22 @@ pub fn collect_media_image_paths(media_dir: Option<&Path>) -> Vec<PathBuf> {
     if !root.is_dir() {
         return Vec::new();
     }
+    // QQ writes sanitized previews into a turn-local album with sequential names.
+    // Read only that ordered set, never other files in its scratch/output folders.
+    let album = root.join("qq-vision");
+    if album.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        let mut images = Vec::new();
+        let mut remaining = 48 * 1024 * 1024;
+        loop {
+            let path = album.join(format!("{:012}.jpg", images.len()));
+            let Ok(meta) = path.symlink_metadata() else { break };
+            if !meta.is_file() || !(1..=MAX_ATTACHED_IMAGE_BYTES).contains(&meta.len())
+                || meta.len() > remaining { break; }
+            remaining -= meta.len();
+            images.push(path);
+        }
+        return images;
+    }
     let mut candidates = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -68,6 +84,23 @@ pub fn inline_images(media_dir: Option<&Path>) -> impl Iterator<Item = (&'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_qq_album_over_ten() {
+        let dir = std::env::temp_dir().join(format!("cirno-album-test-{}", std::process::id()));
+        let album = dir.join("qq-vision");
+        fs::create_dir_all(&album).unwrap();
+        fs::write(dir.join("unrelated.png"), [0]).unwrap();
+        for i in (0..15).rev() {
+            fs::write(album.join(format!("{i:012}.jpg")), [i]).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("unrelated.png"), album.join(format!("{:012}.jpg", 15))).unwrap();
+        let actual: Vec<_> = collect_media_image_paths(Some(&dir)).iter()
+            .map(|p| fs::read(p).unwrap()[0]).collect();
+        assert_eq!(actual, (0..15).collect::<Vec<u8>>());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_valid_images_count_toward_the_sorted_limit() {

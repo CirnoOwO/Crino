@@ -12,6 +12,14 @@ from bridge import Context, OWNER, ORIGIN, OUTBOX, Plain
 from skland import Skland
 
 
+class Electricity(unittest.TestCase):
+    def test_low_balance_reminders(self):
+        # This self-test owns its event loop and a temporary database.
+        from cq.scheduler import test_low_balance
+        self.assertTrue(__debug__, "Low balance checks require Python assertions")
+        test_low_balance()
+
+
 class Commands(unittest.IsolatedAsyncioTestCase):
     def test_routes(self):
         self.assertEqual(normalize("网易云签到"), "网易签到")

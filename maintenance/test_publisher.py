@@ -22,6 +22,123 @@ mod tests {
 """
 
 
+def fixture(value="'2'", key="user_id"):
+    return ("def test_filter():\n"
+            "    async def exercise():\n"
+            f"        assert not check({{**row, {key!r}: {value}}})\n")
+
+
+class PluginReview(unittest.TestCase):
+    name = "plugins/cq/scheduler.py"
+    path = "extensions/patches/cq/scheduler.py.patch"
+
+    def plan(self, content, *, before="", name=None, denied=()):
+        original = {name or self.name: before}
+        return p.plan(original, original, {name or self.name: content}, denied)
+
+    def test_only_structural_facts(self):
+        source = fixture() + fixture("13", "group_id").splitlines(True)[-1]
+        source += fixture('"7"', "qq").splitlines(True)[-1].rstrip()
+        with patch.object(c, "ask", return_value={f"case_{i}": "false_positive" for i in range(1,4)}) as ask:
+            diff = self.plan(source)[self.path][1]
+        self.assertEqual(diff, p.plugin_patch(self.name, "", source))
+        self.assertIn("No newline at end of file", diff)
+        ask.assert_called_once()
+        prompt = ask.call_args.args[0]
+        self.assertEqual(prompt.count("Python test assertion"), 3)
+        self.assertTrue(ask.call_args.kwargs["privacy_review"])
+        for marker in ("exercise", "test_filter", "scheduler", "row,", "user_id", "group_id", "13", self.path):
+            self.assertNotIn(marker, prompt)
+
+    def test_no_similar_looking_values(self):
+        with patch.object(c, "ask") as ask:
+            for value in ("'123'", "1_2", "v", "str(2)", "2 + 1", "2.5", "True", "f'2'",
+                          "'2x'", "'2' '3'", r"'\x32'", "'２'", "'2' * 3", "'2' + suffix"):
+                with self.subTest(value=value):
+                    self.assertRaises(p.Blocked, self.plan, fixture(value))
+            for key in ("account", "owner_qq", "token", "customer_user_id"):
+                self.assertRaises(p.Blocked, self.plan, fixture(key=key))
+            for source in (fixture().replace("test_filter", "filter"),
+                           fixture().replace("assert not", "return"),
+                           fixture().replace("assert not", "assert True,"),
+                           fixture().replace("assert not", "# assert not"),
+                           fixture().replace("assert not", "assert not ("),
+                           fixture().replace("check(", "check(  # "),
+                           "'''\n" + fixture() + "'''\n",
+                           "note = 'split\u2028lines'\n" + fixture(),
+                           fixture().replace("assert not", "assert not\n"),
+                           fixture().replace("'2'", "'2'\u200b")):
+                self.assertRaises(p.Blocked, self.plan, source)
+            self.assertRaises(p.Blocked, self.plan, fixture(), name="plugins/cq/main.html")
+            self.assertRaises(p.Blocked, self.plan, fixture(), name="extensions/plugins.py")
+            self.assertRaises(p.Blocked, self.plan, fixture(), denied=["exercise"])
+            self.assertRaises(p.Blocked, self.plan, fixture()*65)
+            ask.assert_not_called()
+
+    def test_hunks_and_deletions(self):
+        before = "first = 1\n# unchanged private marker\n" + fixture().rsplit("        assert",1)[0] + "        pass\n"
+        after = "first = 2\n# unchanged private marker\n" + fixture()
+        with patch.object(c, "ask", return_value={"case_1":"false_positive"}) as ask:
+            diff = self.plan(after, before=before, denied=["private marker"])[self.path][1]
+            self.assertNotIn("private marker", diff)
+            self.assertEqual(diff.count("@@ "), 2)
+            ask.assert_called_once()
+            ask.reset_mock()
+            # The removed test line would disclose original server-only code.
+            self.assertRaises(p.Blocked, self.plan, before, before=after)
+            # An identical line outside the assertion must not inherit its proof.
+            self.assertRaises(p.Blocked, self.plan, after + "\ndef run():\n" + fixture().splitlines(True)[-1])
+            ask.assert_not_called()
+
+    def test_review_is_all_or_nothing(self):
+        before = {self.name:"", "src/test.rs":"", "plugins/sk/api.py":""}
+        both = before | {self.name:fixture(), "src/test.rs":TEST_SOURCE}
+        with patch.object(c, "ask", return_value={"case_1":"false_positive","case_2":"uncertain"}) as ask:
+            self.assertRaises(p.Blocked, p.plan, before, before, both | {"plugins/sk/api.py":fixture("'123'")}, [])
+            ask.assert_not_called()
+            with self.assertRaises(p.Blocked) as err:
+                p.plan(before, before, both, [])
+            self.assertIn("src/test.rs 第 2 行", str(err.exception))
+            self.assertNotIn(self.path, str(err.exception))
+            self.assertIn("无法确认", str(err.exception))
+            self.assertNotIn("user_id", str(err.exception))
+            ask.assert_called_once()
+            ask.return_value = {"case_2":"false_positive","case_1":"sensitive"}
+            with self.assertRaises(p.Blocked) as err:
+                p.plan(before, before, both, [])
+            self.assertIn(self.path + " 第 6 行", str(err.exception))
+            self.assertIn("判为敏感", str(err.exception))
+            ask.return_value = {"case_1":"false_positive","case_2":"false_positive"}
+            self.assertEqual(set(p.plan(before, before, both, [])), {self.path, "src/test.rs"})
+
+    def test_bad_reply_has_no_location(self):
+        with patch.object(c,"ask") as ask:
+            for answer in ({}, {"case_1":"invalid"}, {"case_1":["false_positive"]}):
+                ask.return_value = answer
+                with self.assertRaises(p.Blocked) as err:
+                    self.plan(fixture())
+                self.assertIn("格式异常", str(err.exception))
+                self.assertNotIn(self.path, str(err.exception))
+            ask.side_effect = TimeoutError("private")
+            with self.assertRaises(p.Blocked) as err:
+                self.plan(fixture())
+            self.assertIn("调用失败", str(err.exception))
+            self.assertNotIn("private", str(err.exception))
+            self.assertNotIn(self.path, str(err.exception))
+
+    def test_preview_source_positions(self):
+        before = {self.name: "pass\n"}
+        with tempfile.TemporaryDirectory() as folder, patch.object(p,"ROOT",Path(folder)), \
+                patch.object(c,"APP",Path(folder)), patch.object(c, "ask") as ask:
+            p.preflight(before, {self.name:fixture()})
+            with self.assertRaises(p.Blocked) as err:
+                p.preflight(before, {self.name:fixture("'123'")})
+            self.assertIn(self.name+" 第 3 行", str(err.exception))
+            self.assertRaises(p.Blocked, p.preflight, {"extensions/plugins.py":""},
+                              {"extensions/plugins.py":fixture()})
+            ask.assert_not_called()
+
+
 class Review(unittest.TestCase):
     def test_review_model(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(c,"ROOT",Path(tmp)), \
@@ -239,6 +356,31 @@ class Sync(unittest.TestCase):
         newer=self.repo.publish({"src/main.rs":(self.old["src/main.rs"],"independent change\n")})
         self.assertIn("未覆盖",c.publish_active())
         self.assertEqual(self.repo.fetch(),newer)
+
+    def test_cumulative_patch_retry(self):
+        key = "plugins/cq/main.py"
+        self.new[key] = self.old[key] + fixture()
+        (c.RELEASES/self.version/key).write_text(self.new[key])
+        self.state["publication"]["hash"] = c.digest(self.new)
+        c.save(c.STATE, self.state)
+        with patch.object(c, "ask", side_effect=TimeoutError()) as ask:
+            p.preflight(self.old, self.new)
+            ask.assert_not_called()
+            self.assertIn("模型复核", c.publish_active())
+            self.assertEqual(self.start, self.repo.fetch())
+            ask.side_effect = None
+            ask.return_value = {"case_1":"false_positive"}
+            self.assertIn("已同步", c.publish_active())
+            self.assertEqual(ask.call_count, 2)
+            head = self.repo.fetch()
+            path = "extensions/patches/cq/main.py.patch"
+            diff = self.git("show", head+":"+path)
+            self.assertEqual(diff, p.plugin_patch(key, self.old[key], self.new[key]))
+            self.assertNotIn("unchanged", diff)
+            self.assertEqual(self.git("ls-tree", "-r", head, "plugins"), "")
+            p.preflight(self.new, self.old)
+            self.assertNotEqual(self.repo.publish(p.plan(self.old,self.new,self.old,[])), head)
+            self.assertEqual(self.git("diff", self.start, self.repo.fetch()), "")
 
     def prepare_review(self):
         self.new["src/main.rs"]=TEST_SOURCE

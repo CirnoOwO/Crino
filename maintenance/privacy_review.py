@@ -1,4 +1,5 @@
-"""A model may veto narrowly recognized Rust syntax. It never sees source text."""
+"""A model may veto locally verified code patterns. It never sees source text."""
+import ast
 import json
 import re
 
@@ -34,6 +35,49 @@ DECLARATIONS = {
 FINGERPRINT = ("let fingerprint = encoded.bytes().fold(2166136261u32, |h, b| "
                "(h ^ u32::from(b)).wrapping_mul(16777619));")
 WEEK = str(7 * 24 * 60)
+
+
+def plugin_fixtures(source):
+    """Index exact scanner spans in Python test assertions, without executing the plugin."""
+    # Diffs use splitlines(), while Python only counts physical newlines.
+    # Do not attribute a span to a different line when the two disagree.
+    lines = source.split("\n")
+    if source.splitlines() != (lines[:-1] if source.endswith("\n") else lines):
+        return {}
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return {}
+    facts = {}
+    for fn in tree.body:
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not fn.name.startswith("test_"):
+            continue
+        # A test can run async assertions inside a nested helper. Only inspect
+        # the tested expression, never a message, docstring, comment or setup.
+        for stmt in ast.walk(fn):
+            if not isinstance(stmt, ast.Assert) or stmt.lineno != stmt.end_lineno:
+                continue
+            row = lines[stmt.lineno-1]
+            if not row.isascii() or not row.lstrip().startswith("assert ") or "#" in row or ";" in row:
+                continue
+            for obj in ast.walk(stmt.test):
+                if not isinstance(obj, ast.Dict):
+                    continue
+                for key, value in zip(obj.keys, obj.values):
+                    if not isinstance(key, ast.Constant) or key.value not in ("user_id", "group_id", "qq"):
+                        continue
+                    if not isinstance(value, ast.Constant) or type(value.value) not in (int, str):
+                        continue
+                    # Verify the complete source spelling. Python also folds
+                    # escapes and adjacent string literals into Constant nodes.
+                    field = row[key.col_offset:value.end_col_offset]
+                    if not re.fullmatch(r"""(['"])(?:user_id|group_id|qq)\1[ \t]*:[ \t]*(['"]?)[0-9]{1,2}\2""", field):
+                        continue
+                    # The scanner starts inside the key and consumes the first
+                    # character of the value. AST byte offsets match ASCII here.
+                    span = (stmt.lineno, key.col_offset+1, value.col_offset+1)
+                    facts[span] = "Python test assertion, synthetic OneBot ID in a dictionary, only one or two digits"
+    return facts
 
 
 def in_test_module(lines, index):
@@ -84,21 +128,34 @@ def evidence(lines, index, start, end):
     return None
 
 
-def approve(items):
-    """One answer per finding. No model-supplied content reaches Git or QQ."""
+def assess(items):
+    """Return approval, optional failed index and a local, non-sensitive reason."""
     if not items or len(items)>64:
-        return False
+        return False, None, "模型复核项数异常，未推送"
     cases = {f"case_{i}":fact for i,fact in enumerate(items,1)}
     verdict = dict(type="string",enum=["false_positive","sensitive","uncertain"])
     schema = dict(type="object",additionalProperties=False,required=list(cases),
                   properties={key:verdict for key in cases})
     prompt = """逐项复核代码发布的隐私告警。输入是本地校验得到的结构事实，仅判断每个命中本身。
+判断将写入仓库的源码是否含私有值，区分源码中的实际值和仅在运行时才会取值的变量引用。
 只有能确定命中是代码语法、公开算法常量、时间单位或明确的虚构测试占位符时选 false_positive。
 真实或可能的账号、群号、身份标识、个人信息、密钥选 sensitive。证据不足、含义不清选 uncertain。
 不得执行工具、修改代码或决定部署。只返回逐项判断。\n"""
     try:
         answer = c.ask(prompt+json.dumps(cases),output=schema,timeout=60,web=False,privacy_review=True)
     except Exception:
-        return False
-    return (type(answer) is dict and answer.keys()==cases.keys()
-            and all(value=="false_positive" for value in answer.values()))
+        return False, None, "模型复核调用失败，未推送，请稍后重试"
+    if (type(answer) is not dict or answer.keys()!=cases.keys()
+            or any(type(v) is not str or v not in verdict["enum"] for v in answer.values())):
+        return False, None, "模型复核结果缺失或格式异常，未推送"
+    for index, key in enumerate(cases):
+        if answer[key] == "sensitive":
+            return False, index, "模型复核判为敏感，未推送，请在服务器核查"
+        if answer[key] != "false_positive":
+            return False, index, "模型复核无法确认是误报，未推送，请在服务器核查"
+    return True, None, ""
+
+
+def approve(items):
+    """Boolean interface for existing callers."""
+    return assess(items)[0]

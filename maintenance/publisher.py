@@ -70,7 +70,15 @@ def blocked_at(path, line=None, reason="请在服务器核查源码"):
     return Blocked("隐私检查拦截"+location+"，"+reason)
 
 
-def scan(text, denied, *, path=None, first=1, lines=None, findings=None):
+def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
+         plugin_source=None, additions=None):
+    def blocked(line):
+        # The maintenance editor works in source coordinates. The publication
+        # report instead identifies the exact file and line proposed for Git.
+        if additions is not None and path.startswith("plugins/"):
+            line = additions.get(line)
+        return blocked_at(path, line)
+
     normalized = unicodedata.normalize("NFKC", text)
     compact = re.sub(r"[\s'\"+._-]", "", normalized.casefold())
     # These checks always inspect the complete unmasked block and cannot be appealed.
@@ -78,19 +86,27 @@ def scan(text, denied, *, path=None, first=1, lines=None, findings=None):
             or HARD_PRIVATE.search(normalized))
     if hard or any(unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0" for ch in text) or any(
             v in normalized.casefold() or (len(v)>=5 and v in compact) for v in denied):
-        raise blocked_at(path,first+normalized.count("\n",0,hard.start()) if hard else None)
+        raise blocked(first+normalized.count("\n",0,hard.start()) if hard else None)
+    fixtures = None
     for hit in SENSITIVE.finditer(normalized):
         line = first + normalized.count("\n",0,hit.start())
         fact = None
-        if findings is not None and lines is not None and path.endswith(".rs"):
+        if findings is not None and lines is not None and (path.endswith(".rs") or additions):
             offset = normalized.rfind("\n",0,hit.start())+1
             end = normalized.find("\n",hit.start())
             raw = lines[line-1].removesuffix("\n")
             if (raw == normalized[offset:end if end>=0 else None] and raw.isascii()
                     and "\n" not in hit[0] and len(findings)<64):
-                fact = privacy_review.evidence(lines,line-1,hit.start()-offset,hit.end()-offset)
+                start, stop = hit.start()-offset, hit.end()-offset
+                if path.endswith(".rs"):
+                    fact = privacy_review.evidence(lines,line-1,start,stop)
+                elif plugin_source is not None and line in additions and path.endswith((".py", ".py.patch")):
+                    if fixtures is None:
+                        fixtures = privacy_review.plugin_fixtures(plugin_source)
+                    # Strip only the leading '+' in the verified addition.
+                    fact = fixtures.get((additions[line], start-1, stop-1))
         if not fact:
-            raise blocked_at(path,line)
+            raise blocked(line)
         findings.append((path,line,fact))
 
 
@@ -101,6 +117,31 @@ def plugin_patch(name, original, current):
                                  "a/"+name, "b/"+name, n=0)
     return "".join(line if line.endswith("\n") else line+"\n\\ No newline at end of file\n"
                    for line in lines)
+
+
+def checked_patch(name, original, current, denied, findings, *, preview=False):
+    """Scan the entire outgoing patch, including deletions and diff metadata."""
+    path = "extensions/patches/" + name.removeprefix("plugins/") + ".patch"
+    patch = plugin_patch(name, original, current)
+    if patch is None:
+        return path, None
+    lines = patch.splitlines(keepends=True)
+    source = current.splitlines(keepends=True)
+    added = {}
+    row = None
+    for number, line in enumerate(lines, 1):
+        hunk = re.fullmatch(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@\n", line)
+        if hunk:
+            row = int(hunk[1])
+        elif row is not None and line.startswith("+"):
+            # No context (n=0). Headers, removals and newline markers are
+            # never eligible, even if identical text exists elsewhere.
+            if 0 < row <= len(source) and line[1:].removesuffix("\n") == source[row-1].removesuffix("\n"):
+                added[number] = row
+            row += 1
+    scan(patch, denied, path=name if preview else path, lines=lines,
+         findings=findings, plugin_source=current, additions=added)
+    return path, patch
 
 
 def scan_changes(path, prev, content, denied, findings):
@@ -117,8 +158,17 @@ def preflight(old, new):
     """Check new source before testing. Publication independently checks the final release."""
     findings = []
     denied = private_literals() if (c.APP/"private/kovi.conf.toml").is_file() else ()
+    initial = None
     for path, content in new.items():
-        if content != old[path] and path.endswith(".rs"):
+        if content == old[path]:
+            continue
+        require(CODE.fullmatch(path) and c.EDITABLE.fullmatch(path))
+        if path.startswith("plugins/"):
+            if initial is None:
+                cursor = ROOT/"cursor.json"
+                initial = release("initial", c.read(cursor)["initial"]) if cursor.is_file() else old
+            checked_patch(path, initial[path], content, denied, findings, preview=True)
+        else:
             scan_changes(path,old[path],content,denied,findings)
 
 
@@ -133,19 +183,18 @@ def plan(initial, old, new, denied):
         require(CODE.fullmatch(name) and c.EDITABLE.fullmatch(name))
         if name.startswith("plugins/"):
             # Never add a full server-only third-party file or unchanged context.
-            path = "extensions/patches/" + name.removeprefix("plugins/") + ".patch"
             prev = plugin_patch(name, initial[name], old[name])
-            content = plugin_patch(name, initial[name], new[name])
-            if content is not None:
-                scan(content, denied, path=path)
+            path, content = checked_patch(name, initial[name], new[name], denied, findings)
         else:
             path, prev, content = name, old[name], new[name]
             scan_changes(path, prev, content, denied, findings)
         files[path] = (prev, content)
     # Do not contact the model if any file in the batch failed a hard check.
     if findings:
-        if not privacy_review.approve([fact for _,_,fact in findings]):
-            raise blocked_at(*findings[0][:2],reason="模型复核未全部通过，未推送，请在服务器核查")
+        approved, index, reason = privacy_review.assess([fact for _,_,fact in findings])
+        if approved is not True:
+            location = findings[index][:2] if index is not None else (None, None)
+            raise blocked_at(*location, reason=reason)
         print("Privacy review accepted",len(findings),"structural findings",flush=True)
     return files
 

@@ -1,4 +1,4 @@
-"""Private Unix socket RPC. No access to QQ credentials, Codex or arbitrary targets."""
+"""Private Unix socket RPC. Media workers receive no QQ or model credentials."""
 import asyncio
 import json
 import logging
@@ -61,6 +61,372 @@ if __name__ == "__main__" and sys.argv[1:] == ["--image-preview"]:
     sys.exit(0)
 
 
+# One short-lived worker per source, before importing any private plugin modules.
+# The decoder only receives an anonymous, seekable descriptor. It cannot open
+# embedded links or filenames, and never sees a URL as an ffmpeg argument.
+MIB = 1024 * 1024
+MEDIA_BYTES = 32 * MIB
+MEDIA_SECONDS = 600
+VIDEO_SAMPLES = 24
+
+
+def media_host(host, suffixes):
+    return any(host == suffix or host.endswith("." + suffix) for suffix in suffixes)
+
+
+def public_ip(value):
+    import ipaddress
+    ip = ipaddress.ip_address(value)
+    if (not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+            or ip.is_loopback or ip.is_link_local or "%" in value):
+        return False
+    if ip.version == 6:
+        # Reject mapped, translated, tunneled and scoped addresses even when
+        # the host resolver considers the IPv6 prefix routable.
+        return (ip in ipaddress.ip_network("2000::/3")
+                and not ip.is_site_local and ip.sixtofour is None
+                and ip.teredo is None and ip not in ipaddress.ip_network("2001::/23"))
+    return not ip.is_private
+
+
+def media_url(raw, domains=()):
+    from urllib.parse import urlsplit
+    if not raw or len(raw) > 4096 or "\\" in raw or any(ord(c) < 33 for c in raw):
+        raise ValueError
+    u = urlsplit(raw)
+    host = u.hostname or ""
+    if (u.scheme not in ("http", "https") or u.username is not None or not host
+            or u.port not in (None, 443 if u.scheme == "https" else 80)
+            or not host.isascii() or "%" in host or host.endswith(".")
+            or media_host(host, ("local", "localhost", "internal", "home.arpa"))
+            or (domains and not media_host(host, domains))):
+        raise ValueError
+    return u
+
+
+def public_get(raw, limit, domains=(), *, referer=None, short=False):
+    """Pin connections to checked numeric addresses and validate every hop."""
+    import http.client
+    import socket
+    import ssl
+    from urllib.parse import quote, urljoin
+    for _ in range(5):
+        u = media_url(raw, domains)
+        host = u.hostname
+        if short and media_host(host, ("bilibili.com",)):
+            return raw
+        port = 443 if u.scheme == "https" else 80
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        if not addresses or not all(public_ip(a[4][0]) for a in addresses):
+            raise ValueError
+        headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36",
+                   "Accept": "*/*", "Accept-Encoding": "identity", "Connection": "close"}
+        if referer:
+            headers["Referer"] = referer
+        # Never let a failed or closed socket re-resolve the hostname.
+        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        conn = cls(host, port, timeout=7)
+        conn.auto_open = False
+        try:
+            for family, kind, proto, _, addr in sorted(addresses, key=lambda a: a[0] != socket.AF_INET)[:3]:
+                sock = socket.socket(family, kind, proto)
+                try:
+                    sock.settimeout(7)
+                    sock.connect(addr)
+                    if u.scheme == "https":
+                        sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+                    conn.sock = sock
+                    break
+                except OSError:
+                    sock.close()
+            if conn.sock is None:
+                raise OSError
+            target = quote(u.path or "/", safe="/%:@!$&'()*+,;=-._~")
+            if u.query:
+                target += "?" + quote(u.query, safe="/?%:@!$&'()*+,;=-._~")
+            conn.request("GET", target, headers=headers)
+            with conn.getresponse() as r:
+                if r.status in (301, 302, 303, 307, 308) and r.getheader("Location"):
+                    new = urljoin(raw, r.getheader("Location"))
+                    if u.scheme == "https" and media_url(new, domains).scheme != "https":
+                        raise ValueError
+                    raw = new
+                    continue
+                if short or r.status != 200 or r.getheader("Content-Encoding", "identity").lower() != "identity":
+                    raise ValueError
+                if r.length is not None and r.length > limit:
+                    raise ValueError
+                data = r.read(limit + 1)
+                if 0 < len(data) <= limit:
+                    return data
+                raise ValueError
+        finally:
+            conn.close()
+    raise ValueError
+
+
+def bili_parts(raw):
+    """Only public video pages. Discard share tracking and preserve the part."""
+    from urllib.parse import parse_qs
+    import re
+    sites = ("bilibili.com", "b23.tv")
+    u = media_url(raw, sites)
+    if media_host(u.hostname, ("b23.tv",)):
+        if not re.fullmatch(r"/[A-Za-z0-9_-]{3,40}/?", u.path):
+            raise ValueError
+        raw = public_get(u._replace(scheme="https", query="", fragment="").geturl(),
+                         0, sites, short=True)
+        u = media_url(raw, ("bilibili.com",))
+    match = re.fullmatch(r"/video/(BV[A-Za-z0-9]{10}|av[0-9]{1,16})/?", u.path, re.I)
+    part = parse_qs(u.query).get("p", ["1"])[0]
+    if not match or not part.isdecimal() or not 1 <= int(part) <= 9999:
+        raise ValueError
+    return match[1], int(part)
+
+
+def bili_media(raw):
+    from urllib.parse import urlencode, urlunsplit
+    code, part = bili_parts(raw)
+    page = urlunsplit(("https", "www.bilibili.com", "/video/" + code, urlencode({"p":part}), ""))
+
+    def api(path, args):
+        url = urlunsplit(("https", "api.bilibili.com", "/x/" + path, urlencode(args), ""))
+        info = json.loads(public_get(url, 2 * MIB, ("api.bilibili.com",), referer=page))
+        if info.get("code") != 0 or not isinstance(info.get("data"), dict):
+            raise ValueError
+        return info["data"]
+
+    ident = {"aid": code[2:]} if code.lower().startswith("av") else {"bvid": "BV" + code[2:]}
+    meta = api("web-interface/view", ident)
+    rights = meta.get("rights") or {}
+    if (meta.get("state", 0) != 0 or meta.get("is_chargeable_season")
+            or meta.get("redirect_url") or meta.get("is_upower_exclusive")
+            or any(rights.get(key) for key in ("pay", "is_stein_gate", "is_ogv", "is_cooperation_pay"))
+            or meta.get("tid") in (3, 28, 31, 30, 59, 193, 29, 130)):
+        raise ValueError
+    cid = next(int(p["cid"]) for p in meta["pages"] if p["page"] == part)
+    play = api("player/playurl", dict(ident, cid=cid, qn=16, fnval=16, fourk=0))
+    if any(play.get(k) for k in ("is_preview", "is_drm", "need_vip", "need_login")):
+        raise ValueError
+
+    def stream(track, size):
+        url = track.get("baseUrl") or track.get("base_url") or track.get("url")
+        if not url or track.get("drm_tech_type"):
+            raise ValueError
+        return public_get(url, size, ("bilivideo.com", "bilivideo.cn", "bilibili.com"), referer=page)
+
+    if play.get("durl") and len(play["durl"]) == 1:
+        return stream(play["durl"][0], MEDIA_BYTES), None
+    dash = play["dash"]
+    video = min(dash.get("video") or [], key=lambda v: (
+        int(v.get("height") or 0) > 480, not v.get("codecs", "").startswith("avc"), v["bandwidth"]))
+    audio = min(dash.get("audio") or [None], key=lambda a: a["bandwidth"] if a else 0)
+    sound = stream(audio, MEDIA_BYTES // 2) if audio else None
+    return stream(video, MEDIA_BYTES), sound
+
+
+def media_format(raw):
+    # Reject playlists, archives, subtitles, documents and external manifests.
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WAVE":
+        return "wav"
+    if raw.startswith(bytes.fromhex("1A 45 DF A3")):
+        return "matroska"
+    if raw[4:8] == b"ftyp":
+        return "mov"
+    for sig, kind in ((b"OggS", "ogg"), (b"fLaC", "flac"), (b"#!AMR", "amr"),
+                      (b"ID3", "mp3"), (b"FLV", "flv")):
+        if raw.startswith(sig):
+            return kind
+    if len(raw) > 8 and raw[0] == 255 and raw[1] & 224 == 224:
+        return "aac" if raw[1] & 6 == 0 else "mp3"
+    raise ValueError
+
+
+def media_tracks(raw, budget, sound_only=False):
+    import io
+    import math
+    import subprocess
+    import tempfile
+    from PIL import Image, ImageDraw
+    if not budget or not 0 < len(raw) <= MEDIA_BYTES:
+        raise ValueError
+    if raw.startswith((b"\x02#!SILK_V3", b"#!SILK_V3")):
+        import pysilk
+        import wave
+        if len(raw) > 2 * MIB:
+            raise ValueError
+        pcm, wav = io.BytesIO(), io.BytesIO()
+        pysilk.decode(io.BytesIO(raw), pcm, 24 * 1000)
+        with wave.open(wav, "wb") as w:
+            w.setparams((1, 2, 24 * 1000, 0, "NONE", "NONE"))
+            w.writeframes(pcm.getvalue())
+        raw = wav.getvalue()
+    kind = media_format(raw)
+    audio, sheets, times = b"", [], []
+    with tempfile.TemporaryFile() as f:
+        f.write(raw)
+        fd = f.fileno()
+
+        def run(tool, *options):
+            f.seek(0)
+            cmd = [tool, "-v", "error", "-threads", "1", "-protocol_whitelist", "fd",
+                   "-f", kind, "-fd", str(fd), "-i", "fd:", *options]
+            return subprocess.run(cmd, pass_fds=(fd,), stdin=subprocess.DEVNULL, check=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=22).stdout
+
+        info = json.loads(run("ffprobe", "-show_entries",
+                              "format=duration:stream=codec_type,width,height,duration,channels:stream_disposition=attached_pic",
+                              "-of", "json"))
+        tracks = info.get("streams", [])
+        if len(tracks) > 12:
+            raise ValueError
+        track = next((t for t in tracks if t.get("codec_type") == "audio"), None)
+        pictures = [t for t in tracks if t.get("codec_type") == "video"
+                    and not t.get("disposition", {}).get("attached_pic")]
+        if not pictures and not track:
+            raise ValueError
+        full = float(info.get("format", {}).get("duration") or
+                     max((float(s.get("duration") or 0) for s in tracks), default=0))
+        if not math.isfinite(full) or full < 0:
+            raise ValueError
+        span = min(full or budget, budget)
+        if pictures and not sound_only:
+            if any(not 0 < int(t["width"]) * int(t["height"]) <= 9 * MIB for t in pictures):
+                raise ValueError
+            n = min(VIDEO_SAMPLES, max(1, math.ceil(span)))
+            # Include the ending of long clips rather than skipping the last
+            # sampling interval. Frame times are approximate, not seek points.
+            last = max(1, round((span - min(1, span/n)) * 1000))
+            step = last / ((n - 1) * 1000) if n > 1 else span
+            rate = 1 / step
+            width, height = 480, 336
+            size = width * height * 3
+            filters = (f"setpts=PTS-STARTPTS,trim=duration={span:.5f},"
+                       f"fps={rate:.9f}:start_time=0:round=up,"
+                       f"scale={width}:{height}:force_original_aspect_ratio=1,"
+                       f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+            frames = run("ffmpeg", "-filter_threads", "1", "-map", "0:V:0", "-an",
+                         "-vf", filters, "-frames:v", str(n), "-threads", "1",
+                         "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1")
+            count = len(frames) // size
+            if not 0 < count <= n or len(frames) != count * size:
+                raise ValueError
+            for start in range(0, count, 6):
+                cells = min(6, count - start)
+                cols = min(3, cells)
+                sheet = Image.new("RGB", (width * cols, (height + 20) * math.ceil(cells / cols)))
+                draw = ImageDraw.Draw(sheet)
+                for k in range(cells):
+                    index = start + k
+                    at = round(index * step, 1)
+                    times.append(at)
+                    x, y = k % cols * width, k // cols * (height + 20)
+                    frame = Image.frombytes("RGB", (width, height), frames[index*size:(index+1)*size])
+                    sheet.paste(frame, (x, y))
+                    draw.text((x+6, y+height+2), f"{int(at//60):02d}:{at%60:04.1f}", fill="white")
+                out = io.BytesIO()
+                sheet.save(out, format="JPEG", quality=88)
+                sheets.append(out.getvalue())
+        if track:
+            channels = 1 if track.get("channels") == 1 else 2
+            rate = 24 * 1000
+            opts = ["-map", "0:a:0", "-map_metadata", "-1", "-vn", "-sn", "-dn",
+                    "-ar", str(rate), "-ac", str(channels)]
+            # Short voice notes need no additional lossy compression. Leave
+            # headroom for multiple clips and a contact sheet in the same turn.
+            if full and span * channels <= 150:
+                import wave
+                pcm = run("ffmpeg", *opts, "-t", str(span), "-f", "s16le", "pipe:1")
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as w:
+                    w.setparams((channels, 2, rate, 0, "NONE", "NONE"))
+                    w.writeframes(pcm)
+                audio = buf.getvalue()
+            else:
+                audio = run("ffmpeg", *opts, "-t", str(span), "-codec:a", "libmp3lame",
+                            "-b:a", "96k", "-f", "mp3", "pipe:1")
+            if not 128 <= len(audio) <= 8 * MIB:
+                raise ValueError
+            # Constant bitrate provides an estimate when containers lack duration.
+            if not full:
+                span = min(span, len(audio) / (12 * 1000))
+        return audio, sheets, times, span, (not full or full > budget + 0.05)
+
+
+def inspect_media(mode, budget, payload):
+    if not 0 < budget <= MEDIA_SECONDS:
+        raise ValueError
+    extra = None
+    if mode == 1:
+        raw = payload
+    elif mode in (2, 3):
+        link = payload.decode()
+        host = media_url(link).hostname
+        if mode == 2:
+            raw = public_get(link, MEDIA_BYTES, ("qq.com", "qpic.cn", "gtimg.cn", "qlogo.cn"))
+        elif media_host(host, ("b23.tv", "bilibili.com")):
+            raw, extra = bili_media(link)
+        else:
+            raw = public_get(link, MEDIA_BYTES)
+    else:
+        raise ValueError
+    audio, sheets, times, span, clipped = media_tracks(raw, budget)
+    if extra:
+        audio, _, _, length, partial = media_tracks(extra, budget, True)
+        if not audio:
+            raise ValueError
+        span, clipped = max(length, span), partial or clipped
+    meta = json.dumps(dict(seconds=span, clipped=clipped, times=times, audio=len(audio),
+                           sheets=[len(img) for img in sheets]), allow_nan=False).encode()
+    return struct.pack(">I", len(meta)) + meta + audio + b"".join(sheets)
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--media-input"]:
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (560*MIB,)*2)
+    resource.setrlimit(resource.RLIMIT_CPU, (25,)*2)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (MEDIA_BYTES,)*2)
+    header = sys.stdin.buffer.read(12)
+    mode, seconds, size = struct.unpack(">III", header)
+    if not 0 < size <= (MEDIA_BYTES if mode == 1 else 4096):
+        raise ValueError
+    raw = sys.stdin.buffer.read(size)
+    if len(raw) != size:
+        raise ValueError
+    sys.stdout.buffer.write(inspect_media(mode, seconds, raw))
+    sys.exit(0)
+
+
+MEDIA_SLOT = asyncio.Semaphore(1)
+
+
+async def send_media(reader, writer):
+    header = await asyncio.wait_for(reader.readexactly(12), 3)
+    mode, seconds, size = struct.unpack(">III", header)
+    if (mode not in (1, 2, 3) or not 0 < seconds <= MEDIA_SECONDS
+            or not 0 < size <= (MEDIA_BYTES if mode == 1 else 4096)):
+        return
+    async with MEDIA_SLOT:
+        body = await asyncio.wait_for(reader.readexactly(size), 6)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-B", __file__, "--media-input",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env={"OPENBLAS_NUM_THREADS":"1"},
+            cwd="/tmp", process_group=0)
+        try:
+            data, _ = await asyncio.wait_for(proc.communicate(header + body), 54)
+            if proc.returncode == 0 and 4 < len(data) <= 16*MIB:
+                writer.write(data)
+                await asyncio.wait_for(writer.drain(), 6)
+        finally:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+
+
 PREVIEW_SLOT = asyncio.Semaphore(1)
 
 
@@ -112,6 +478,9 @@ async def serve(app,reader,writer):
         line=await asyncio.wait_for(reader.readline(),5)
         if line == b"image-preview-v1\n":
             await send_preview(reader,writer)
+            return
+        if line == b"media-input-v1\n":
+            await asyncio.wait_for(send_media(reader,writer), 64)
             return
         req=json.loads(line)
         if req.get("owner")!=OWNER:

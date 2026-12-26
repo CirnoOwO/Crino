@@ -12,7 +12,7 @@
 mod approvals;
 
 use crate::core::config::AppConfig;
-use crate::runtime::common::media::collect_media_image_paths;
+use crate::runtime::common::media::{collect_media_image_paths, qq_audio_paths};
 use crate::runtime::common::{
     guest_policy::GuestPolicy,
     is_cancelled,
@@ -295,6 +295,9 @@ async fn run_turn_session(
             "type": "localImage",
             "path": img.to_string_lossy(),
         }));
+    }
+    for audio in qq_audio_paths(opts.media_dir) {
+        input.push(json!({"type":"localAudio", "path":audio.to_string_lossy()}));
     }
 
     let mut turn_params = json!({
@@ -1726,6 +1729,16 @@ pub(crate) mod qq_quota {
         }
         rule.commit(dir, at)?;
         Ok(json!({"ok":true, "revision":rule.revision}))
+    }
+
+    // Skip costly decoding for already exhausted accounts. Meter::acquire
+    // still enforces the actual limit when this turn reaches the model.
+    pub(crate) fn media_limit(dir: &Path, uid: i64, at: u64) -> Option<String> {
+        let Ok(_lock) = RULE_LOCK.lock() else { return Some(BUSY.to_string()); };
+        match Ledger::load(&dir.join(BOOK_FILE)) {
+            Ok(book) => book.limit(uid, at),
+            Err(_) => Some("暂时查不到额度，稍后再试吧！".into()),
+        }
     }
 
     pub(crate) fn balance(dir: &Path, uid: i64, at: u64) -> Result<String, &'static str> {

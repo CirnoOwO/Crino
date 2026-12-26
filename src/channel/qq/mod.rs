@@ -1724,6 +1724,14 @@ fn parse_incoming_segments(event: &MsgEvent) -> IncomingParsed {
         }
     }
 
+    #[cfg(unix)]
+    if text.trim().is_empty() && let Some(part) = event.message.iter().find(|s|
+        extensions::listening::native(&s.kind, &s.data))
+    {
+        text = match part.kind.as_str() {
+            "record" => "[语音]", "json" => "[B站视频]", "file" => "[音视频文件]", _ => "[视频]",
+        }.to_owned();
+    }
     if text.is_empty() {
         if let Some(raw) = event.borrow_text() {
             text = raw.to_string();
@@ -1769,6 +1777,8 @@ fn extract_quoted_text(data: &Value) -> String {
                 "image" => out.push_str("[图片]"),
                 "record" => out.push_str("[语音]"),
                 "video" => out.push_str("[视频]"),
+                #[cfg(unix)]
+                "json" if sdata.and_then(extensions::listening::card).is_some() => out.push_str("[B站视频]"),
                 "file" => out.push_str("[文件]"),
                 "forward" => out.push_str("[合并转发]"),
                 "face" => out.push_str(&format_face_segment(sdata.unwrap_or(&Value::Null))),
@@ -1926,11 +1936,17 @@ async fn expand_quoted_forwards(bot: &RuntimeBot, quoted: &mut QuotedMessage) {
 struct IncomingMedia {
     id: i32,
     forwarded: Arc<[Value]>,
+    #[cfg(unix)]
+    has_playback: bool,
 }
 
 impl From<i32> for IncomingMedia {
     fn from(id: i32) -> Self {
-        Self { id, forwarded: Arc::default() }
+        Self {
+            id, forwarded: Arc::default(),
+            #[cfg(unix)]
+            has_playback: false,
+        }
     }
 }
 
@@ -1947,6 +1963,12 @@ async fn prepare_incoming_media(
 ) -> Option<Vec<IncomingMedia>> {
     let mut media = IncomingMedia::from(event.message_id);
     let mut visual = incoming.has_direct_visual_media();
+    #[cfg(unix)]
+    {
+        media.has_playback = extensions::listening::has_input(&event.original_json,
+            extensions::listening::listening_request(prompt));
+        visual |= media.has_playback;
+    }
     if !incoming.forward_refs.is_empty() {
         let fetcher = BotForwardFetcher(bot);
         let expanded = tokio::select! {
@@ -2078,7 +2100,7 @@ impl TempMediaDir {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for sub in ["quoted", "incoming", "qq-vision"] {
+            for sub in ["quoted", "incoming", "qq-vision", "qq-audio"] {
                 let p = self.root.join(sub);
                 if p.exists() {
                     let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o555));
@@ -6965,10 +6987,15 @@ mod memory {
     }
 
     #[cfg(unix)]
-    pub(super) async fn portrait(
-        cfg: &AppConfig, bot: &RuntimeBot, me: i64, group: i64, uid: i64,
-    ) -> Option<Vec<&'static str>> {
-        if group <= 0 || uid <= 0 || uid == me || cfg.is_ignored_user(uid) {
+    pub(super) fn drawing_teacher(cfg: &AppConfig, event: &MsgEvent) -> bool {
+        selected(cfg, event).is_ok_and(|choice| choice.role == Voice::Keine)
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn portraits(
+        cfg: &AppConfig, bot: &RuntimeBot, me: i64, group: i64, ids: &[i64],
+    ) -> Option<Vec<Vec<&'static str>>> {
+        if group <= 0 || ids.iter().any(|&uid| uid <= 0 || uid == me || cfg.is_ignored_user(uid)) {
             return None;
         }
         // Verify membership in this group before looking up any scoped profile.
@@ -6977,20 +7004,23 @@ mod memory {
         let response = tokio::time::timeout(Duration::from_secs(5),
             bot.send_api_return("get_group_member_list", args)).await.ok()?.ok()?;
         if response.retcode != 0 { return None; }
-        let member = response.data.as_array()?.iter().find(|m| {
+        let roster = response.data.as_array()?;
+        let members = ids.iter().map(|&uid| roster.iter().find(|m| {
             json_i64(m.get("user_id")) == Some(uid)
                 && (m.get("group_id").is_none() || json_i64(m.get("group_id")) == Some(group))
-        })?;
-        let card = roster_label(member).map(|(_, v)| v).unwrap_or_default();
-        let mut fields = Fields::new();
-        let scope = Scope {
-            root: cfg.state_dir.join("qq-memory").join(me.to_string()),
-            bot: me, sender: uid, group: Some(group), owner: cfg.is_owner(uid), friend_qa: false,
-        };
-        if enabled(cfg) && let Ok(p) = Profile::open(&scope.profile(uid)) && p.active {
-            fields = p.fields();
-        }
-        Some(portrait_cues(&card, &fields))
+        })).collect::<Option<Vec<_>>>()?;
+        Some(ids.iter().zip(members).map(|(&uid, member)| {
+            let card = roster_label(member).map(|(_, v)| v).unwrap_or_default();
+            let mut fields = Fields::new();
+            let scope = Scope {
+                root: cfg.state_dir.join("qq-memory").join(me.to_string()),
+                bot: me, sender: uid, group: Some(group), owner: cfg.is_owner(uid), friend_qa: false,
+            };
+            if enabled(cfg) && let Ok(p) = Profile::open(&scope.profile(uid)) && p.active {
+                fields = p.fields();
+            }
+            portrait_cues(&card, &fields)
+        }).collect())
     }
 
     #[cfg(all(test, unix))]
@@ -8700,6 +8730,10 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 && (owner || (memory::enabled(&ctx.cfg)
                     && memory::Scope::new(&ctx.cfg, &event).authentic(&event)
                     && event.message.iter().all(|s| matches!(s.kind.as_str(),"text"|"image"|"face"|"reply"|"forward")
+                        || {
+                            #[cfg(unix)] { extensions::listening::native(&s.kind, &s.data) }
+                            #[cfg(not(unix))] { false }
+                        }
                         || (s.kind == "xml" && s.data["data"].as_str().is_some_and(is_view_multi_msg_xml))
                         || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id)))))
         };
@@ -8732,25 +8766,20 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             }
             // In a public reply QQ may prepend an @ to the quoted author.
             // Explicit mentions may address the bot even when replying to a peer.
-            let body = if !setup && incoming.reply_msg_id.is_some() && !incoming.is_at_bot {
-                event.message.iter().filter(|s| s.kind == "text")
-                    .filter_map(|s| s.data.get("text").and_then(Value::as_str)).collect::<String>()
-            } else {
-                incoming.text.clone()
-            };
-            let typed = extensions::text_mention(&policy, setup, &incoming.text)
-                .or_else(|| extensions::text_mention(&policy, setup, &body));
             if let Some(other) = extensions::other_address(&event.original_json, &policy, setup, event.self_id)
                 && (replies > 0 || incoming.is_at_bot)
             {
                 // Preserve QQ's automatic peer-author mention only when a
                 // separate bot mention and the original author both verify.
-                if other <= 0 || (!incoming.is_at_bot && typed.is_none()) { return; }
+                if other <= 0 { return; }
+                let Some(rest) = incoming.text.trim_start().strip_prefix(&format!("[at:{other}]")) else { return };
+                if !incoming.is_at_bot && (setup || extensions::text_mention(&policy, setup, rest).is_none()) { return; }
                 let Some(id) = incoming.reply_msg_id else { return };
                 direct_reply = fetch_quoted_message(&bot, id, event.group_id, None).await;
                 if direct_reply.as_ref().and_then(|q| q.sender_id) != Some(other) { return; }
+                incoming.text = rest.trim_start().to_owned();
             }
-            if let Some(rest) = typed {
+            if let Some(rest) = extensions::text_mention(&policy, setup, &incoming.text) {
                 incoming.text = rest.to_owned();
                 incoming.is_at_bot = true;
             }
@@ -10972,6 +11001,25 @@ async fn run_ask_core(
         }
     }
 
+    // The Docker stack shares the private plugin socket, not qqcli's host paths.
+    let native_images = cfg!(unix) && std::env::var_os("CIRNO_PLUGIN_SOCKET").is_some()
+        && !qqcli_bin_path().is_file();
+    #[cfg(unix)]
+    let listening = extensions::listening::listening_request(prompt);
+    #[cfg(unix)]
+    let has_av = native_images && (extensions::listening::has_input(&event.original_json,listening)
+        || incoming_media.iter().any(|item| item.has_playback)
+        || quoted_chain.iter().any(|q| q.raw_data.as_ref()
+            .is_some_and(|d| extensions::listening::has_input(d,listening))));
+    #[cfg(not(unix))]
+    let has_av = false;
+    if has_av && let Some(uid) = qq_quota_account(&ctx.cfg, &event)
+        && let Some(reason) = crate::runtime::qq_quota::media_limit(&ctx.cfg.state_dir,uid,now_unix_secs())
+    {
+        if !is_cancelled(&cancel_rx) { send_reply(&event,&reason); }
+        return;
+    }
+
     let progress_guard = if full_access && !is_side_branch {
         TempProgressFile::new().ok()
     } else {
@@ -11088,9 +11136,6 @@ async fn run_ask_core(
     } else {
         Some(GuestScope::Private(event.user_id))
     };
-    // The Docker stack shares the private plugin socket, not qqcli's host paths.
-    let native_images = cfg!(unix) && std::env::var_os("CIRNO_PLUGIN_SOCKET").is_some()
-        && !qqcli_bin_path().is_file();
     let quoted_img_msg_ids: Vec<i32> = quoted_chain
         .iter()
         .filter_map(|q| if q.has_visual_media() { q.msg_id } else { None })
@@ -11098,12 +11143,13 @@ async fn run_ask_core(
     let mut media_guard: Option<TempMediaDir> = None;
     let mut attached_images: Vec<(String, PathBuf)> = Vec::new();
     let mut media_notice = String::new();
-    if !quoted_img_msg_ids.is_empty() || !incoming_media.is_empty() || guest_scope.is_some() {
+    let mut playback_notice = String::new();
+    if has_av || !quoted_img_msg_ids.is_empty() || !incoming_media.is_empty() || guest_scope.is_some() {
         if let Ok(guard) = TempMediaDir::new() {
             #[cfg(unix)]
             if native_images {
-                (attached_images, media_notice) = extensions::vision::collect_chat(
-                    &bot, &event, quoted_chain, incoming_media, guard.path(), &mut cancel_rx,
+                (attached_images, media_notice, playback_notice) = extensions::vision::collect_chat(
+                    &bot, &event, quoted_chain, incoming_media, guard.path(), &mut cancel_rx, listening,
                 ).await;
             }
             for qid in quoted_img_msg_ids.into_iter().filter(|_| !native_images) {
@@ -11287,13 +11333,21 @@ async fn run_ask_core(
             if is_cancelled(&cancel_rx) {
                 return;
             }
-            if !attached_images.is_empty() || guest_scope.is_some() {
+            if !attached_images.is_empty() || guest_scope.is_some() || guard.path().join("qq-audio").is_dir() {
                 guard.lock_readonly();
                 media_guard = Some(guard);
             }
         }
     }
 
+    if has_av && attached_images.is_empty() && !media_guard.as_ref()
+        .is_some_and(|d| d.path().join("qq-audio/0.wav").is_file() || d.path().join("qq-audio/0.mp3").is_file()) {
+        if let Some(task) = hb_handle { task.abort(); }
+        if !is_cancelled(&cancel_rx) {
+            send_reply(&event,"这次没能读到音视频。可能链接受限、文件太大或格式不支持，请直接发原文件或短一点的片段吧。");
+        }
+        return;
+    }
     let mut plan = prefix::Plan::new(
         &event, chat_key, model.as_deref().unwrap_or("default"), active_uuid.as_deref(),
     );
@@ -11640,6 +11694,10 @@ async fn run_ask_core(
         ));
     }
     model_prompt.push_str(prompt);
+    #[cfg(unix)]
+    if native_images && (has_av || !media_notice.is_empty()) {
+        model_prompt = extensions::listening::redact(&model_prompt,listening);
+    }
 
     let repo_ids: Vec<&str> = matched_repos
         .iter()
@@ -11780,6 +11838,9 @@ async fn run_ask_core(
                     } else {
                         stripped_resp.clone()
                     };
+                    if !playback_notice.is_empty() {
+                        final_text.push_str(&format!("\n（{playback_notice}）"));
+                    }
                     if loop_guidance.strip_quote_and_at_sender {
                         quote_target = None;
                         final_text = strip_at_for_user(&final_text, event.user_id);

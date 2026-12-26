@@ -2,6 +2,8 @@
 Mount this script as /check.py in both containers. Start 'decoder' in the plugin image
 with the candidate server mounted at /runtime/server.py. Run 'chat' in the bot image.
 Use the bundled test template and no account mounts. Both containers run offline.
+For chat --av, prepare the shared directory with test_media_worker.py --fixtures
+before running the two containers. Never use real messages for these tests.
 """
 import asyncio
 import base64
@@ -45,6 +47,10 @@ def mock_model():
         if method == "turn/start":
             inputs = msg["params"]["input"]
             paths = [item["path"] for item in inputs if item["type"] == "localImage"]
+            sounds = [item["path"] for item in inputs if item["type"] == "localAudio"]
+            if sounds or (ROOT / "av-test").exists():
+                assert all(Path(p).read_bytes().startswith((b"RIFF",b"ID3")) for p in sounds)
+                (ROOT / "sound.json").write_text(json.dumps(sounds))
             hashes = [digest(Path(p).read_bytes()) for p in paths]
             text = next(item["text"] for item in inputs if item["type"] == "text")
             (ROOT / "prompt.txt").write_text(text)
@@ -112,7 +118,7 @@ async def chat():
     host, port = "localhost", 8765
     def inline(name):
         return "base64://" + base64.b64encode((ROOT/name).read_bytes()).decode()
-    forward_reads = []
+    forward_reads, records, rosters = [], [], []
     live = "--live-model" in sys.argv
     def pic(name):
         return dict(type="image", data=dict(file=name))
@@ -142,6 +148,14 @@ async def chat():
                     data["nickname"] = "Cirno"
                 elif action=="get_group_msg_history":
                     data=dict(messages=[])
+                elif action=="get_group_member_list":
+                    assert args["group_id"]==room
+                    rosters.append(room)
+                    data=[]
+                    for who,card in [(member,"雪"),(author,"羊"),(author+1,"猫")]:
+                        row=dict(card=card)
+                        row["user_id"],row["group_id"]=who,room
+                        data.append(row)
                 elif action=="get_msg":
                     mid=int(args["message_id"])
                     lookups.append(mid)
@@ -162,15 +176,26 @@ async def chat():
                         gid,parts=room+1,[merged(id="blocked")]
                     elif mid==56:
                         uid,parts=bot,[ref(55),words("上一条")]
+                    elif mid in (71,72,73,74,75,76,77):
+                        parts=[voice()]
+                        if mid==72: gid+=1
+                        if mid==73: uid,parts=bot,[ref(71),words("收到。")]
+                        if mid==74: parts=[words(test_url)]
+                        if mid==75: parts=[movie()]
+                        if mid==76: parts=[dict(type="record", data=dict(file="/tmp/untrusted"))]
                     else:
                         raise AssertionError(mid)
                     data=dict(message_type="group", message_id=mid, sender=dict(nickname="Author"),
                               message=parts)
-                    if mid==54:
+                    if mid in (54,77):
                         data["message_type"]="private"
                     else:
                         data["group_id"]=gid
                     data["sender"]["user_id"]=uid
+                elif action=="get_record":
+                    assert args["file"]=="demo.silk" and args["out_format"]=="wav"
+                    records.append("record")
+                    data=dict(base64=inline("sample.wav"))
                 elif action=="get_forward_msg":
                     key=args.get("id") or args["message_id"]
                     forward_reads.append(key)
@@ -199,6 +224,149 @@ async def chat():
         return dict(type="at",data=data)
 
     many = ["still.png"]*10 + ["motion.gif","still.png","long.gif"]
+    test_url = "https" + "://media.invalid/demo.mp3?part=private-marker"
+
+    def voice():
+        return dict(type="record",data=dict(file="demo.silk"))
+
+    def movie(name="sample.mp4"):
+        return dict(type="video",data=dict(file=inline(name)))
+
+    async def portrait_case():
+        # Two distinct people, a repeated address, and no implicit third person.
+        parts=[mention(bot),words("请帮我给"),mention(author),words("和"),mention(author+1),
+               words("画张雪地合照。"),mention(author),words("戴红围巾站左边，另一位戴蓝围巾站右边。")]
+        event=dict(time=int(time.time()),post_type="message",message_type="group",sub_type="normal",
+                   self_id=bot,sender=dict(nickname="Tester"),font=0,message_id=381,
+                   message=parts,raw_message="")
+        event["sender"]["user_id"]=event["user_id"]=member
+        event["group_id"]=room
+        for ws in list(peers):
+            await ws.send(json.dumps(event))
+        for idx in range(3):
+            reply = await asyncio.wait_for(replies.get(),400 if idx else 65)
+            assert reply.get("group_id")==room
+            msg=reply["message"]
+            assert msg[0]["type"]=="reply" and int(msg[0]["data"]["id"])==381
+            if idx < 2:
+                assert ["帮你画","画好啦"][idx] in msg[1]["data"]["text"]
+                continue
+            assert msg[1]["type"]=="image"
+            image=base64.b64decode(msg[1]["data"]["file"].removeprefix("base64://"),validate=True)
+            assert image.startswith(bytes.fromhex("89 50 4E 47")) and len(image)>1024
+            (ROOT/"demo-portrait.png").write_bytes(image)
+        await asyncio.sleep(.5)
+        ledger=json.loads(Path("state/qq-art-day.json").read_text())
+        assert ledger["sent"]==[dict(uid=member,room=room,mid=381)]
+        assert rosters==[room] and replies.empty()
+        print("PASS ordered group portrait, one roster, PNG, one charge",len(image),flush=True)
+
+    async def av_cases():
+        (ROOT / "av-test").touch()
+        at, other, ask = mention(bot), mention(author), words("听听这段说了什么")
+        check = words("说出画面开始和最后的颜色，以及原声里有什么动物。请只回答一行。")
+        compare = words("分别说说第一段和第二段录音里提到了什么，按顺序只回一行。")
+        fruit = dict(type="record",data=dict(file=inline("fruit.wav")))
+        card = dict(type="json",data=dict(data=json.dumps(dict(meta=dict(
+            detail_1=dict(qqdocurl="https"+"://b23.tv/testOnly"))))))
+        # id, segments, sender, private, expected audio and video sheets, calls
+        cases = [
+            (1, [at,voice()], member, False, 1,0,1),
+            (2, [voice()], member, False, None,0,0),
+            (3, [ref(71),ask], member, False, None,0,0),
+            (4, [ref(71),other,at,ask], member, False, 1,0,1),
+            (5, [ref(72),at,ask], member, False, None,0,0),
+            (6, [ref(73),ask], member, False, 1,0,1),
+            (7, [ref(73),other,ask], member, False, None,0,0),
+            (8, [voice()], member, True, 1,0,1),
+            (9, [voice()], author, True, None,0,0),
+            (10,[ref(77),ask], member, True, None,0,0),
+            (11,[ref(75),at,check], member, False, 1,2,0),
+            (12,[at,movie("silent.webm"),check], member, False, 0,2,0),
+            (13,[at,voice(),movie(),voice(),ask], member, False, 2,2,1),
+            (14,[at,dict(type="record",data=dict(file=inline("sample.silk")))], member, False, 1,0,0),
+            (15,[at,voice(),words("对比这两段"),ref(74)], member, False, 1,0,1),
+            (16,[ref(75),other,words("@Cirno 这段视频说的是什么")], member, False, 1,2,0),
+            (17,[at,voice()], member, False, 0,0,0),
+            (18,[at,voice(),fruit,compare], member+20, False, 2,0,1),
+            (19,[at,ref(76),ask], member+21, False, 0,0,0),
+            (20,[at,card,words("讲了什么？")], member+22, False, 0,0,0),
+            (21,[at,words("去听 "+test_url)], member+23, False, 0,0,0),
+            (22,[at,movie(),check], member+24, False, 1,2,0),
+            (23,[at,dict(type="file",data=dict(name="demo.wav",file=inline("sample.wav")))], member+25, False, 1,0,0),
+            (24,[ref(71),other,words("@Cirno 听听这段")], member+26, False, 1,0,1),
+        ]
+        if live:
+            cases = [cases[10],cases[17]]
+        else:
+            long_clip = dict(type="file",data=dict(name="long.mp3",file=inline("long.mp3")))
+            cases.extend([
+                (25,[at,long_clip,voice(),ask],member+27,False,1,0,0),
+                (26,[at,voice(),long_clip,ask],member+28,False,2,0,1),
+            ])
+        for n,parts,uid,dm,tracks,pages,count in cases:
+            # The mock model has no usage report, so four synthetic calls
+            # exhaust the first member. Verify the gate and use fresh speakers.
+            if 11 <= n <= 16:
+                uid += n
+            records.clear()
+            for key in ("turn.json", "sound.json", "prompt.txt"):
+                (ROOT/key).unlink(missing_ok=True)
+            e=dict(time=int(time.time()),post_type="message",message_type="private" if dm else "group",
+                   sub_type="friend" if dm else "normal",self_id=bot,sender=dict(nickname="Tester"),
+                   font=0,message_id=300+n,message=parts,raw_message="")
+            e["sender"]["user_id"]=e["user_id"]=uid
+            if not dm: e["group_id"]=room
+            for ws in list(peers):
+                await ws.send(json.dumps(e))
+            if tracks is None:
+                await asyncio.sleep(1.6)
+                assert not records and replies.empty() and not (ROOT/"turn.json").exists(), n
+                print("PASS AV ignored",n,flush=True)
+                continue
+            result=await asyncio.wait_for(replies.get(),100 if live else 25)
+            assert len(records)==count,n
+            assert result.get("user_id" if dm else "group_id")== (member if dm else room)
+            if n==17:
+                assert "额度" in str(result["message"]) and not (ROOT/"turn.json").exists()
+                print("PASS quota gates media before get_record",flush=True)
+                continue
+            if n in (19,20,21):
+                assert "没能读到" in str(result["message"]) and not (ROOT/"turn.json").exists(),n
+                print("PASS no false claim on unavailable AV",n,flush=True)
+                continue
+            if live:
+                body="".join(s["data"]["text"] for s in result["message"] if s["type"]=="text")
+                print("Synthetic AV reply",body[:125],flush=True)
+                if n==11:
+                    assert "红" in body and "蓝" in body and "猫" in body
+                else:
+                    assert "猫" in body and "苹果" in body and body.index("猫") < body.index("苹果")
+                continue
+            assert (ROOT/"turn.json").exists(), (n,[s["data"].get("text","")[:65] for s in result["message"]])
+            _,hashes,paths=json.loads((ROOT/"turn.json").read_text())
+            sounds=json.loads((ROOT/"sound.json").read_text())
+            note=(ROOT/"prompt.txt").read_text()
+            assert len(sounds)==tracks and len(hashes)==pages, (n,len(sounds),len(hashes))
+            assert all(k not in note for k in ["base64://","demo.silk","private-marker"])
+            if n==12: assert "无音轨" in note
+            if n==13: assert "仅处理前两段" in note and "仅处理前两段" in str(result["message"])
+            if n==15: assert "未能读取" in note and "引用消息的音视频链接" in note
+            if n in (25,26):
+                import re
+                reply = "".join(s["data"]["text"] for s in result["message"] if s["type"]=="text")
+                duration = float(re.search("仅读取开头约([0-9]+)秒",reply)[1])
+                assert sounds[-1].endswith(".mp3") and "仅读取开头" in note
+                if n==25:
+                    assert duration==600 and "第二段未读" in reply
+                else:
+                    elapsed = float(re.search("语音读取([0-9.]+)秒",note)[1])
+                    assert 599 <= elapsed+duration <= 600.1
+                    assert duration<600 and sounds[0].endswith(".wav")
+            await asyncio.sleep(.25)
+            assert not any(Path(p).exists() for p in sounds+paths)
+            print("PASS AV inputs + cleanup",n,tracks,pages,flush=True)
+
     async def send(mid):
         question="请按顺序描述色块的变化。"
         if mid==46:
@@ -269,7 +437,9 @@ async def chat():
         Path("mentions.json").write_text(json.dumps(dict(group=room+1,public_mentions=True,aliases=["TestBot"])))
         os.environ.update(CIRNO_DECISION_SOCKET=td+"/decision.sock",CIRNO_PLUGIN_SOCKET=str(SOCKET),CIRNO_QQ_MEMORY="1")
         expected=json.loads((ROOT/"expected.json").read_text())
-        async with await asyncio.start_unix_server(decision,td+"/decision.sock"), websockets.serve(onebot,host,port):
+        # A 10 MiB drawing also has base64 and OneBot JSON overhead.
+        async with await asyncio.start_unix_server(decision,td+"/decision.sock"), websockets.serve(
+                onebot,host,port,max_size=16*1024*1024):
             proc=await asyncio.create_subprocess_exec("cirno")
             try:
                 for _ in range(60):
@@ -277,6 +447,12 @@ async def chat():
                     await asyncio.sleep(.1)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--av" in sys.argv:
+                    await av_cases()
+                    return
+                if "--portrait" in sys.argv:
+                    await portrait_case()
+                    return
                 nested=["still.png","long.gif"]
                 cases=[(46,"motion",nested),(47,"motion",nested)]
                 if not live:

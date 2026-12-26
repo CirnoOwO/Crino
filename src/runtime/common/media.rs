@@ -67,6 +67,19 @@ pub fn collect_media_image_paths(media_dir: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
+/// Only consume ordered, transcoded soundtracks written for this QQ turn.
+/// Do not search arbitrary directories or follow a symlink to a different file.
+pub fn qq_audio_paths(media_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(dir) = media_dir.map(|p| p.join("qq-audio")) else { return Vec::new() };
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) { return Vec::new(); }
+    (0..2).map(|i| {
+        let wav = dir.join(format!("{i}.wav"));
+        if wav.symlink_metadata().is_ok() { wav } else { dir.join(format!("{i}.mp3")) }
+    }).take_while(|p| {
+        p.symlink_metadata().is_ok_and(|m| m.is_file() && (128..=8*1024*1024).contains(&m.len()))
+    }).collect()
+}
+
 /// Shared by ACP and HTTP. Codex accepts local paths without reading the files.
 pub fn inline_images(media_dir: Option<&Path>) -> impl Iterator<Item = (&'static str, String)> {
     collect_media_image_paths(media_dir)
@@ -84,6 +97,20 @@ pub fn inline_images(media_dir: Option<&Path>) -> impl Iterator<Item = (&'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_turn_audio() {
+        let root = std::env::temp_dir().join(format!("cirno-sound-{}", std::process::id()));
+        let dir = root.join("qq-audio");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("0.mp3");
+        fs::write(root.join("other.mp3"), [0; 160]).unwrap();
+        fs::write(&file, [0; 160]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("other.mp3"), dir.join("1.mp3")).unwrap();
+        assert_eq!(qq_audio_paths(Some(&root)), vec![file]);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn ordered_qq_album_over_ten() {

@@ -17,7 +17,7 @@ const ControlDesk = (() => {
     search: ["联网检索", "globe", "配置聊天时对公开网页的访问。"],
     repeat: ["群聊复读", "again", "设置跟读条件和冷却时间，同一轮只跟读一次。"],
     drawing: ["绘图与改图", "artwork", "管理新订单和排队规则。每人同时最多一单。"],
-    stickersTab: ["表情包", "smile", "管理表情图库和标签，调整自动发送概率与频率。", "表情图库"],
+    stickersTab: ["表情包", "smile", "管理表情图库和标签，设置 QQ 手动收录与自动发送。", "表情图库"],
     vision: ["识图与转发", "photo", "管理图片、动图和合并转发的读取。"],
     media: ["音频与视频", "film", "选择可读取的媒体来源，限制每轮处理量。"],
     skland: ["森空岛", "leaf", "配置签到指令、定时签到与私聊报告。", "白名单"],
@@ -311,6 +311,34 @@ const ControlDesk = (() => {
       if(item.hint) info.append(node("p","",item.hint));
       const right=node("div","settingValue");
       const setting=node("div","settingRow");
+      if(key==="collect" && active==="stickersTab"){
+        // Pinning an explicit choice must work even when it matches the global value.
+        setting.classList.add("collectionRow");
+        const choices=node("div","period configBar");
+        choices.id="pref-"+key;
+        choices.setAttribute("role","group");
+        choices.setAttribute("aria-label",item.title);
+        const options=[["开启",true],["关闭",false]];
+        if(!global) options.unshift([inheritedValue?"继承 · 开":"继承 · 关",undefined]);
+        const mark=()=>{
+          const selected=global?(overrides[key]??item.default):overrides[key];
+          options.forEach(([,choice],i)=>choices.children[i].setAttribute("aria-pressed",choice===selected));
+        };
+        for(const [label,choice] of options){
+          const btn=button(label,()=>{
+            if(choice===undefined || (global && choice===item.default)) delete overrides[key];
+            else overrides[key]=choice;
+            mark();
+            redraw();
+          });
+          btn.disabled=expired;
+          choices.append(btn);
+        }
+        mark();
+        setting.append(info,choices);
+        block.append(setting);
+        continue;
+      }
       const drawValue=()=>{
         const value=overrides[key]??inheritedValue;
         right.replaceChildren();

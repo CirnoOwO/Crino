@@ -278,6 +278,26 @@ mod notices {
                     "咱找到了，博客表情库里已经有这张啦，没有重复添加。",
                     "老师核对过了，博客表情库已有这张表情，没有重复添加。",
                 ),
+                "无法核实本群引用消息，未发布。" => (
+                    "咱没找到本群的原消息，未发布。重新引用一下那张图吧！",
+                    "老师无法核实本群的引用消息，未发布。请重新引用本群的原图。",
+                ),
+                "请引用本群的一张普通图片或动图，不能是闪照或多图。未发布。" => (
+                    "咱一次只能收一张普通图片或动图，闪照和多图都不行哦。这次未发布。",
+                    "老师需要一张普通图片或动图，不能是闪照或多图。请检查引用的消息，本次未发布。",
+                ),
+                "无法读取原图，请确认图片仍可查看且不超过 10 MiB。未发布。" => (
+                    "咱没能读到原图，未发布。看看图片还能不能打开，大小别超过 10 MiB 哦！",
+                    "老师无法读取原图，未发布。请确认图片仍可查看，且大小不超过 10 MiB。",
+                ),
+                "图片或标题无效，未发布。" => (
+                    "咱没能识别这张图或它的标题，未发布。换张图或改个标题试试吧！",
+                    "老师检查到图片或标题无效，未发布。请核对后再试。",
+                ),
+                "暂时无法确认博客发布结果，请先核对表情库，避免重复提交。" => (
+                    "咱还没收到博客的发布确认。先看看表情库里有没有这张，别急着重复提交哦！",
+                    "老师暂时无法确认博客发布结果，请先核对表情库，避免重复提交。",
+                ),
                 "插件暂时无法确认处理结果，请先查状态，避免重复提交。" => (
                     "咱暂时没法确认插件处理结果，先查状态吧，别重复提交哦！",
                     "老师还无法确认插件处理结果，请先查询状态，避免重复提交。",
@@ -308,9 +328,6 @@ mod notices {
                     }
                     if text.starts_with("当前有任务在跑") || text.starts_with("前台现在空闲") {
                         return self.details("咱查了一下进度！", "老师把当前进度列在下面。", text);
-                    }
-                    if text.starts_with("要将图片公开发布到博客") {
-                        return self.details("想让咱收藏表情吗？先看一下公开发布的要求哦。", "老师先说明一下公开发布的步骤。", text);
                     }
                     if text.starts_with("好友申请")
                         || text.starts_with("QQ 未确认")
@@ -9572,7 +9589,10 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 // separate bot mention and the original author both verify.
                 if other <= 0 { return; }
                 let Some(rest) = incoming.text.trim_start().strip_prefix(&format!("[at:{other}]")) else { return };
-                if !incoming.is_at_bot && (setup || extensions::text_mention(&policy, setup, rest).is_none()) { return; }
+                if !incoming.is_at_bot {
+                    let Some(body) = extensions::text_mention(&policy, setup, rest) else { return };
+                    if !prefs.on("typed") || (setup && !extensions::emoji::group_command(body.trim())) { return; }
+                }
                 let Some(id) = incoming.reply_msg_id else { return };
                 direct_reply = fetch_quoted_message(&bot, id, event.group_id, None).await;
                 if direct_reply.as_ref().and_then(|q| q.sender_id) != Some(other) { return; }

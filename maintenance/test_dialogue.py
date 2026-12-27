@@ -274,6 +274,18 @@ class Dialogue(unittest.TestCase):
         daemon.execute(req,self.replies.append,self.router.begin(req))
         return self.router.claimed((55,self.index))
 
+    def test_skip_sticker_commands(self):
+        ref = dict(type="reply", data=dict(id="3"))
+        for text in ("存表情包", "添加表情"):
+            event = group_message(text)
+            typed = dict(type="text", data=dict(text="@Cirno "+text))
+            for parts in (event["message"], [ref,*event["message"]], [ref,typed], [ref,event["message"][-1]]):
+                self.assertIsNone(listener.request(event | dict(message=parts), 11, 22, 105, 55, True))
+        for text in ("存表情包","公开添加表情","发布表情：冰块"):
+            private = message() | dict(message=[dict(type="text",data=dict(text=text))])
+            self.assertIsNone(listener.request(private, 11, 22, 105, 55, True))
+        self.assertIsNotNone(listener.request(group_message("修改存表情包的提示"),11,22,105,55,True))
+
     def test_skip_art_and_other_address(self):
         ref = dict(type="reply", data=dict(id="123"))
         for text in ("绘图进度", "取消绘图", "@Other 重新画图", "＠另一个助手 修改图片"):

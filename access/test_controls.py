@@ -65,6 +65,23 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(book["epochs"]["groups"]["4"],6)
         self.assertEqual(self.save(scope="groups", id="4", page="media"),book)
 
+    def test_collect_override(self):
+        page = "stickersTab"
+        self.assertTrue(controls.PAGES[page]["collect"]["default"])
+        local = dict(scope="groups", id="4", page=page)
+        self.save(**local, values=dict(collect=True, emoji=False))
+        self.save(scope="friends", id="4", page=page, values=dict(collect=False))
+        self.save(page=page, values=dict(collect=False))
+        book = controls.read(self.path, self.data)
+        self.assertEqual(book["groups"]["4"], dict(collect=True, emoji=False))
+        self.assertEqual(book["friends"]["4"], dict(collect=False))
+        book = self.save(**local, values=dict(emoji=False))
+        self.assertEqual(book["groups"]["4"], dict(emoji=False))
+        self.assertEqual(book["defaults"], dict(collect=False))
+        self.assertEqual(book, controls.read(self.path, self.data))
+        with self.assertRaises(controls.Invalid):
+            self.save(**local, values=dict(collect=1))
+
     def test_workshop_global_control_is_independent(self):
         field = controls.PAGES["admin"]["workshopNotes"]
         self.assertEqual(field["scope"], "global")

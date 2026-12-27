@@ -221,7 +221,9 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         text = body
     elif kind == "group" and not ats and quote is None:
         return
-    if text in ("绘图进度", "取消绘图"):
+    if text in ("绘图进度", "取消绘图", "存表情包", "添加表情"):
+        return
+    if kind == "private" and text.startswith(("公开添加表情", "发布表情")):
         return
     if text.startswith("切换人格") or profile_command(text) or (quote is None and memory_command(text)):
         return

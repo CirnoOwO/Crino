@@ -161,6 +161,8 @@ pub async fn message_route(event: &MsgEvent, text: &str) -> MessageRoute {
         return MessageRoute::Unknown;
     };
     let text = text.trim();
+    // The independent listener reserves the same commands for the local plugin.
+    if emoji::command(event.is_group(), text) { return MessageRoute::Unknown; }
     // A reply to the current clarification can be ordinary text, including a question.
     // Only the owner in the designated group can enter this branch.
     let setup_quote = event.is_group() && event.message.iter().any(|s| s.kind == "reply")
@@ -3122,11 +3124,11 @@ pub(super) mod emoji {
         Quote(i64, i32),
     }
 
-    fn group_command(text: &str) -> bool {
+    pub(in super::super) fn group_command(text: &str) -> bool {
         matches!(text, "存表情包" | "添加表情")
     }
 
-    fn publish_source(raw: &Value, owners: &HashSet<i64>, bot_id: i64, setup: Option<i64>,
+    fn publish_source(raw: &Value, owners: &HashSet<i64>, bot_id: i64, policy: Option<&Value>,
                       mut verified: Option<&QuotedMessage>) -> Option<Source> {
         let uid = json_i64(raw.get("user_id"))?;
         if uid <= 0 || bot_id <= 0 || uid == bot_id || owners.len() != 1 || !owners.contains(&uid)
@@ -3134,11 +3136,13 @@ pub(super) mod emoji {
             || json_i64(raw.pointer("/sender/user_id")) != Some(uid)
             || json_i64(raw.get("self_id")) != Some(bot_id)
             || raw.get("anonymous").is_some_and(|v| !v.is_null()) { return None; }
+        let setup = policy.and_then(|p| p["group"].as_i64()).filter(|id| *id > 0);
         let group = match (raw.get("message_type")?.as_str()?, raw.get("sub_type")?.as_str()?) {
             ("private", "friend") if raw.get("group_id").is_none_or(Value::is_null) => None,
             ("group", "normal") => {
                 let gid = json_i64(raw.get("group_id"))?;
-                if gid <= 0 || setup? <= 0 || setup == Some(gid) { return None; }
+                // Both kinds of groups require a verified group policy and the same owner.
+                if gid <= 0 || setup.is_none() { return None; }
                 Some(gid)
             }
             _ => return None,
@@ -3168,7 +3172,10 @@ pub(super) mod emoji {
                 _ => return None,
             }
         }
-        let typed = public_body(&body);
+        let typed = match group {
+            Some(gid) => text_mention(policy?, setup == Some(gid), &body),
+            None => public_body(&body),
+        };
         let body = typed.unwrap_or(&body).trim();
         if let Some(gid) = group {
             if !(at || typed.is_some()) || !group_command(body) { return None; }
@@ -3301,38 +3308,69 @@ pub(super) mod emoji {
         }
     }
 
-    pub(in super::super) async fn handle(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent,
-        incoming: &IncomingParsed, verified: Option<&QuotedMessage>, cancel: &watch::Receiver<bool>) -> bool {
-        let text = public_body(&incoming.text).unwrap_or(&incoming.text).trim();
-        if event.is_group() {
-            if !group_command(text) { return false; }
-            // A direct reply to the bot allows chat, never an implicit public upload.
-            if !incoming.is_at_bot { return true; }
-        } else if !(group_command(text) || text.starts_with("公开添加表情") || text.starts_with("发布表情")) {
-            return false;
-        }
-        if cfg.owner_qq.len() != 1 || !cfg.is_owner(event.user_id) || is_cancelled(cancel) { return true; }
-        if !features::get(event).on("collect") { return true; }
-        let setup = if event.is_group() { mention_policy().and_then(|p| p["group"].as_i64()) } else { None };
+    pub(super) fn command(group: bool, text: &str) -> bool {
+        let body = public_body(text).unwrap_or(text).trim();
+        group_command(body) || (!group && (body.starts_with("公开添加表情") || body.starts_with("发布表情")))
+    }
+
+    fn selection(cfg: &AppConfig, event: &MsgEvent, incoming: &IncomingParsed,
+                 verified: Option<&QuotedMessage>) -> Option<Source> {
         let raw = &event.original_json;
         if json_i64(raw.get("user_id")) != Some(event.user_id)
+            || json_i64(raw.pointer("/sender/user_id")) != Some(event.user_id)
+            || json_i64(raw.get("self_id")) != Some(event.self_id)
+            || raw["post_type"] != "message" || !raw["anonymous"].is_null()
             || json_i64(raw.get("message_id")) != Some(i64::from(event.message_id))
-            || json_i64(raw.get("group_id")) != event.group_id { return true; }
-        let Some(source) = publish_source(raw, &cfg.owner_qq, event.self_id, setup, verified) else {
-            if !event.is_group() && event.sub_type == "friend" && event.group_id.is_none() {
-                send_reply(event, "要将图片公开发布到博客，请在同一条好友私聊消息中附一张图片并写「公开添加表情」，也可写「公开添加表情：标题」（1–80 字）。");
-            } else if event.is_group() && setup.is_some() && setup != event.group_id && incoming.reply_msg_id.is_none() {
+            || json_i64(raw.get("group_id")) != event.group_id { return None; }
+        // An implicit reply is enough for chat, never for a public upload.
+        if event.is_group() && !incoming.is_at_bot {
+            if verified.is_some() && group_command(incoming.text.trim()) {
                 send_as(event,
-                    "咱还没存哦！请引用本群的一张表情，再 @ 咱发「存表情包」。收录后会公开到博客。",
-                    "老师还没有收录。请引用本群的一张表情，再 @ 老师发「存表情包」。收录后会公开到博客。");
+                    "咱没发布哦！存到博客要明确 @ 咱，再发「存表情包」。",
+                    "老师没有发布。公开收录需要在引用图片时明确 @ 老师并发送「存表情包」。");
             }
-            return true;
+            return None;
+        }
+        if !features::get(event).on("collect") {
+            send_as(event,
+                "咱这边的「QQ 添加表情」关着呢，未发布。去管理台的「表情包 → 功能设置」开启吧！",
+                "老师查过了，这个会话的「QQ 添加表情」已关闭，未发布。请在管理台「表情包 → 功能设置」中开启。");
+            return None;
+        }
+        let policy = if event.is_group() {
+            let Some(policy) = mention_policy() else {
+                send_as(event,
+                    "咱暂时没法核对群设置，未发布。等一会儿再试吧！",
+                    "老师暂时无法核实群设置，未发布。请稍后再试。");
+                return None;
+            };
+            Some(policy)
+        } else { None };
+        let Some(source) = publish_source(raw, &cfg.owner_qq, event.self_id, policy.as_ref(), verified) else {
+            if !event.is_group() && event.sub_type == "friend" && event.group_id.is_none() {
+                send_as(event,
+                    "咱还没存哦！请在同一条私聊消息里带一张图，写「公开添加表情」或「公开添加表情：标题」（1–80 字），图片会公开到博客。",
+                    "老师还没有发布。请在同一条私聊消息里附一张图片，写「公开添加表情」或「公开添加表情：标题」（1–80 字）。收录后图片会公开到博客。");
+            } else if event.is_group() {
+                send_as(event,
+                    "咱还没存哦！请引用本群的一张表情，只 @ 咱发「存表情包」。收录后会公开到博客。",
+                    "老师还没有收录。请引用本群的一张表情，只 @ 老师并发送「存表情包」。收录后会公开到博客。");
+            }
+            return None;
         };
         match &source {
-            Source::Direct(_, _) if event.is_group() || event.sub_type != "friend" || event.group_id.is_some() => return true,
-            Source::Quote(gid, _) if !event.is_group() || event.group_id != Some(*gid) || event.sub_type != "normal" => return true,
+            Source::Direct(_, _) if event.is_group() || event.sub_type != "friend" || event.group_id.is_some() => return None,
+            Source::Quote(gid, _) if !event.is_group() || event.group_id != Some(*gid) || event.sub_type != "normal" => return None,
             _ => {}
         }
+        Some(source)
+    }
+
+    pub(in super::super) async fn handle(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent,
+        incoming: &IncomingParsed, verified: Option<&QuotedMessage>, cancel: &watch::Receiver<bool>) -> bool {
+        if !command(event.is_group(), &incoming.text) { return false; }
+        if cfg.owner_qq.len() != 1 || !cfg.is_owner(event.user_id) || is_cancelled(cancel) { return true; }
+        let Some(source) = selection(cfg, event, incoming, verified) else { return true; };
         let result = publish(bot, source, verified, cancel).await;
         if !is_cancelled(cancel) { send_reply(event, result); }
         true
@@ -3486,23 +3524,31 @@ pub(super) mod emoji {
             let original = json!({"message_type":"group","group_id":3,"message_id":4,
                 "sender":{"user_id":6},"message":[{"type":"image","data":{"base64":gif}}]});
             let verified = parse_quoted_from_data(&original).unwrap();
-            let parse = |v: &Value| publish_source(v, &owners, 2, Some(5), Some(&verified));
+            let ordinary = json!({"group":5});
+            let setup = json!({"group":3,"aliases":["TestBot"]});
+            let parse = |v: &Value| publish_source(v, &owners, 2, Some(&ordinary), Some(&verified));
             let cmd = text(" 存表情包 ");
             let ok = raw(vec![reply.clone(), at(2), cmd.clone()]);
             assert_eq!(parse(&ok), Some(Source::Quote(3,4)));
-            assert!(publish_source(&ok, &owners, 2, Some(3), None).is_none());
-            assert!(publish_source(&ok, &HashSet::from([7]), 2, Some(5), None).is_none());
+            assert_eq!(publish_source(&ok, &owners, 2, Some(&setup), None), Some(Source::Quote(3,4)));
+            assert!(publish_source(&ok, &owners, 2, None, None).is_none());
+            assert!(publish_source(&ok, &owners, 2, Some(&json!({"group":0})), None).is_none());
+            let alias = raw(vec![reply.clone(), text("@TestBot 存表情包")]);
+            assert_eq!(publish_source(&alias, &owners, 2, Some(&setup), None), Some(Source::Quote(3,4)));
+            assert!(parse(&alias).is_none());
+            assert!(publish_source(&ok, &HashSet::from([7]), 2, Some(&setup), None).is_none());
+            assert!(publish_source(&ok, &HashSet::from([7]), 2, Some(&ordinary), None).is_none());
             for name in ["琪露诺","Cirno","cirno","9","⑨","慧音"] {
                 let typed = text(&format!("@{name} 存表情包"));
                 let msg = raw(vec![reply.clone(), typed.clone()]);
-                assert_eq!(publish_source(&msg, &owners, 2, Some(5), None), Some(Source::Quote(3,4)));
+                assert_eq!(publish_source(&msg, &owners, 2, Some(&ordinary), None), Some(Source::Quote(3,4)));
                 assert_eq!(parse(&raw(vec![reply.clone(), at(6), typed])), Some(Source::Quote(3,4)));
             }
             let auto = raw(vec![reply.clone(), at(6), at(2), cmd.clone()]);
             let Some(Source::Quote(gid, id)) = parse(&auto) else { panic!("missing sticker source") };
             let selected = quoted_image(&original, gid, id).unwrap();
             assert_eq!(original_image(&selected).await, Some(gif));
-            assert!(publish_source(&auto, &owners, 2, Some(5), None).is_none());
+            assert!(publish_source(&auto, &owners, 2, Some(&ordinary), None).is_none());
             for parts in [
                 vec![reply.clone(), cmd.clone()],
                 vec![at(2), cmd.clone()],
@@ -3515,12 +3561,14 @@ pub(super) mod emoji {
                 vec![reply.clone(), text("@cirno 存表情包吗")],
                 vec![reply.clone(), text("@other 存表情包")],
             ] {
-                assert!(parse(&raw(parts)).is_none());
+                let rejected = raw(parts);
+                assert!(parse(&rejected).is_none());
+                assert!(publish_source(&rejected, &owners, 2, Some(&setup), Some(&verified)).is_none());
             }
             let mut other = original;
             other["group_id"] = json!(7);
             let wrong = parse_quoted_from_data(&other).unwrap();
-            assert!(publish_source(&auto, &owners, 2, Some(5), Some(&wrong)).is_none());
+            assert!(publish_source(&auto, &owners, 2, Some(&ordinary), Some(&wrong)).is_none());
             let mut private = raw(vec![json!({"type":"image","data":{"file":"test.gif"}}), cmd]);
             private.as_object_mut().unwrap().remove("group_id");
             private["message_type"] = json!("private");
@@ -3545,36 +3593,38 @@ pub(super) mod emoji {
 
         #[test]
         fn strict_publish_authority_and_sources() {
+            let ordinary = json!({"group":5});
+            let setup = json!({"group":3});
             let owners = HashSet::from([1]);
             let mut raw = json!({"user_id":1,"sender":{"user_id":1},"self_id":2,"post_type":"message",
                 "message_type":"group","sub_type":"normal","group_id":3,"message":[
                 {"type":"reply","data":{"id":"4"}},{"type":"at","data":{"qq":"2"}},
                 {"type":"text","data":{"text":" 添加表情 "}}]});
-            assert_eq!(publish_source(&raw, &owners, 2, Some(5), None), Some(Source::Quote(3, 4)));
-            assert!(publish_source(&raw, &owners, 2, Some(3), None).is_none());
+            assert_eq!(publish_source(&raw, &owners, 2, Some(&ordinary), None), Some(Source::Quote(3, 4)));
+            assert_eq!(publish_source(&raw, &owners, 2, Some(&setup), None), Some(Source::Quote(3,4)));
             assert!(publish_source(&raw, &owners, 2, None, None).is_none());
-            assert!(publish_source(&raw, &HashSet::from([8]), 2, Some(5), None).is_none());
-            assert!(publish_source(&raw, &HashSet::from([1,8]), 2, Some(5), None).is_none());
+            assert!(publish_source(&raw, &HashSet::from([8]), 2, Some(&ordinary), None).is_none());
+            assert!(publish_source(&raw, &HashSet::from([1,8]), 2, Some(&ordinary), None).is_none());
             for index in 0..3 {
                 let mut missing = raw.clone();
                 missing["message"].as_array_mut().unwrap().remove(index);
-                assert!(publish_source(&missing, &owners, 2, Some(5), None).is_none());
+                assert!(publish_source(&missing, &owners, 2, Some(&ordinary), None).is_none());
             }
             for name in ["琪露诺", "Cirno", "cirno", "9", "⑨"] {
                 let mut typed = raw.clone();
                 typed["message"].as_array_mut().unwrap().remove(1);
                 typed["message"][1]["data"]["text"] = json!(format!("@{name} 添加表情"));
-                assert_eq!(publish_source(&typed, &owners, 2, Some(5), None), Some(Source::Quote(3,4)));
-                assert!(publish_source(&typed, &owners, 2, Some(3), None).is_none());
-                assert!(publish_source(&typed, &HashSet::from([8]), 2, Some(5), None).is_none());
+                assert_eq!(publish_source(&typed, &owners, 2, Some(&ordinary), None), Some(Source::Quote(3,4)));
+                assert_eq!(publish_source(&typed, &owners, 2, Some(&setup), None), Some(Source::Quote(3,4)));
+                assert!(publish_source(&typed, &HashSet::from([8]), 2, Some(&ordinary), None).is_none());
                 typed["message"].as_array_mut().unwrap().remove(0);
-                assert!(publish_source(&typed, &owners, 2, Some(5), None).is_none());
+                assert!(publish_source(&typed, &owners, 2, Some(&ordinary), None).is_none());
             }
             raw["message"][2]["data"]["text"] = json!("请添加表情");
-            assert!(publish_source(&raw, &owners, 2, Some(5), None).is_none());
+            assert!(publish_source(&raw, &owners, 2, Some(&ordinary), None).is_none());
             raw["message"][2]["data"]["text"] = json!("添加表情");
             raw["message"][1]["data"]["qq"] = json!("all");
-            assert!(publish_source(&raw, &owners, 2, Some(5), None).is_none());
+            assert!(publish_source(&raw, &owners, 2, Some(&ordinary), None).is_none());
             let quote = json!({"message_type":"group","group_id":3,"message_id":4,"message":[
                 {"type":"text","data":{"text":"此内容不得上传"}},{"type":"image","data":{"file":"test.png"}}]});
             assert_eq!(quoted_image(&quote, 3, 4), Some(json!({"file":"test.png"})));
@@ -3760,13 +3810,14 @@ pub(super) mod emoji {
                 {"type":"text","data":{"text":"添加表情"}}]});
             let mut forged = raw.clone();
             forged["sender"]["user_id"] = json!(9);
-            assert!(publish_source(&forged, &owners, 2, Some(5), None).is_none());
+            let ordinary = json!({"group":5});
+            assert!(publish_source(&forged, &owners, 2, Some(&ordinary), None).is_none());
             forged["user_id"] = json!(9);
             forged["sender"]["role"] = json!("owner");
-            assert!(publish_source(&forged, &owners, 2, Some(5), None).is_none());
+            assert!(publish_source(&forged, &owners, 2, Some(&ordinary), None).is_none());
             let mut extra = raw.clone();
             extra["message"].as_array_mut().unwrap().push(json!({"type":"image","data":{}}));
-            assert!(publish_source(&extra, &owners, 2, Some(5), None).is_none());
+            assert!(publish_source(&extra, &owners, 2, Some(&ordinary), None).is_none());
             let multiple = json!({"message_type":"group","group_id":3,"message_id":4,"message":[
                 {"type":"image","data":{}},{"type":"image","data":{}}]});
             assert!(quoted_image(&multiple, 3, 4).is_none());

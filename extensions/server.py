@@ -66,8 +66,21 @@ if __name__ == "__main__" and sys.argv[1:] == ["--image-preview"]:
 # embedded links or filenames, and never sees a URL as an ffmpeg argument.
 MIB = 1024 * 1024
 MEDIA_BYTES = 32 * MIB
-MEDIA_SECONDS = 600
+MEDIA_SECONDS = 20 * 60
 VIDEO_SAMPLES = 24
+MEDIA_TIMEOUT = 92
+
+
+class MediaTooLarge(ValueError):
+    """The selected input cannot fit the bounded decoder."""
+
+
+class MediaFormat(ValueError):
+    """The bytes are not a supported, decodable audio or video file."""
+
+
+class NoRange(ValueError):
+    """A CDN did not return the requested span of a public DASH track."""
 
 
 def media_host(host, suffixes):
@@ -104,9 +117,10 @@ def media_url(raw, domains=()):
     return u
 
 
-def public_get(raw, limit, domains=(), *, referer=None, short=False):
+def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None):
     """Pin connections to checked numeric addresses and validate every hop."""
     import http.client
+    import re
     import socket
     import ssl
     from urllib.parse import quote, urljoin
@@ -123,10 +137,16 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False):
                    "Accept": "*/*", "Accept-Encoding": "identity", "Connection": "close"}
         if referer:
             headers["Referer"] = referer
+        if span is not None:
+            start, stop = span
+            if not 0 <= start < stop <= limit:
+                raise MediaTooLarge
+            headers["Range"] = f"bytes={start}-{stop-1}"
         # Never let a failed or closed socket re-resolve the hostname.
         cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
         conn = cls(host, port, timeout=7)
         conn.auto_open = False
+        timed_out = False
         try:
             for family, kind, proto, _, addr in sorted(addresses, key=lambda a: a[0] != socket.AF_INET)[:3]:
                 sock = socket.socket(family, kind, proto)
@@ -137,9 +157,12 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False):
                         sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
                     conn.sock = sock
                     break
-                except OSError:
+                except OSError as exc:
+                    timed_out |= isinstance(exc, TimeoutError)
                     sock.close()
             if conn.sock is None:
+                if timed_out:
+                    raise TimeoutError
                 raise OSError
             target = quote(u.path or "/", safe="/%:@!$&'()*+,;=-._~")
             if u.query:
@@ -152,14 +175,36 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False):
                         raise ValueError
                     raw = new
                     continue
-                if short or r.status != 200 or r.getheader("Content-Encoding", "identity").lower() != "identity":
+                if r.status in (408, 504):
+                    raise TimeoutError
+                if r.status == 413:
+                    raise MediaTooLarge
+                if short or r.getheader("Content-Encoding", "identity").lower() != "identity":
+                    raise ValueError
+                if span is not None:
+                    if r.status in (200, 416):
+                        raise NoRange
+                    if r.status != 206:
+                        raise ValueError
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.getheader("Content-Range", ""))
+                    if not match or (int(match[1]), int(match[2])+1) != span or int(match[3]) < stop:
+                        raise NoRange
+                    if r.length is not None and r.length != stop-start:
+                        raise NoRange
+                    data = r.read(stop-start+1)
+                    if len(data) != stop-start:
+                        raise NoRange
+                    return data
+                if r.status != 200:
                     raise ValueError
                 if r.length is not None and r.length > limit:
-                    raise ValueError
+                    raise MediaTooLarge
                 data = r.read(limit + 1)
-                if 0 < len(data) <= limit:
+                if len(data) > limit:
+                    raise MediaTooLarge
+                if data:
                     return data
-                raise ValueError
+                raise MediaFormat
         finally:
             conn.close()
     raise ValueError
@@ -184,7 +229,59 @@ def bili_parts(raw):
     return match[1], int(part)
 
 
-def bili_media(raw):
+def segment_end(index, start, seconds, limit):
+    """Return an exclusive byte offset ending on a complete ISO BMFF fragment."""
+    if len(index) < 32 or index[4:8] != b"sidx" or index[8] not in (0, 1):
+        raise NoRange
+    if int.from_bytes(index[:4], "big") != len(index):
+        raise NoRange
+    scale = int.from_bytes(index[16:20], "big")
+    # Version 1 uses two 64-bit fields for earliest time and first offset.
+    width = 8 if index[8] else 4
+    pos = 20 + 2 * width
+    offset = start + len(index) + int.from_bytes(index[pos-width:pos], "big")
+    count = int.from_bytes(index[pos+2:pos+4], "big")
+    pos += 4
+    if not scale or not count or pos + count * 12 != len(index):
+        raise NoRange
+    elapsed = 0
+    for size, duration, _ in struct.iter_unpack(">III", index[pos:]):
+        # Reject hierarchical references. Never follow untrusted offsets to
+        # other resources or fetch arbitrary ranges beyond the byte budget.
+        if not 0 < size < (1 << 31) or not duration:
+            raise NoRange
+        offset += size
+        if offset > limit:
+            raise MediaTooLarge
+        elapsed += duration
+        if elapsed >= seconds * scale:
+            return offset
+    raise NoRange
+
+
+def bili_track(track, page, limit, seconds=None):
+    import re
+    url = track.get("baseUrl") or track.get("base_url") or track.get("url")
+    if not url or track.get("drm_tech_type"):
+        raise ValueError
+    hosts = ("bilivideo.com", "bilivideo.cn", "bilibili.com")
+    base = track.get("SegmentBase") or track.get("segment_base") or {}
+    extent = base.get("indexRange") or base.get("index_range") or ""
+    if seconds is not None and re.fullmatch(r"[0-9]{1,7}-[0-9]{1,7}", extent):
+        start, last = map(int, extent.split("-"))
+        head = last + 1
+        if 0 < start < head <= 256 * 1024:
+            try:
+                data = public_get(url, limit, hosts, referer=page, span=(0, head))
+                end = segment_end(data[start:], start, seconds, limit)
+                return data + public_get(url, limit, hosts, referer=page, span=(head, end))
+            except NoRange:
+                # Some mirrors only serve complete objects. The same limit applies.
+                pass
+    return public_get(url, limit, hosts, referer=page)
+
+
+def bili_media(raw, budget=MEDIA_SECONDS):
     from urllib.parse import urlencode, urlunsplit
     code, part = bili_parts(raw)
     page = urlunsplit(("https", "www.bilibili.com", "/video/" + code, urlencode({"p":part}), ""))
@@ -209,20 +306,33 @@ def bili_media(raw):
     if any(play.get(k) for k in ("is_preview", "is_drm", "need_vip", "need_login")):
         raise ValueError
 
-    def stream(track, size):
-        url = track.get("baseUrl") or track.get("base_url") or track.get("url")
-        if not url or track.get("drm_tech_type"):
-            raise ValueError
-        return public_get(url, size, ("bilivideo.com", "bilivideo.cn", "bilibili.com"), referer=page)
-
+    duration = float(play.get("timelength") or 0) / 1000
+    prefix = budget if duration > budget else None
     if play.get("durl") and len(play["durl"]) == 1:
-        return stream(play["durl"][0], MEDIA_BYTES), None
+        return bili_track(play["durl"][0], page, MEDIA_BYTES), None, bool(prefix)
     dash = play["dash"]
-    video = min(dash.get("video") or [], key=lambda v: (
-        int(v.get("height") or 0) > 480, not v.get("codecs", "").startswith("avc"), v["bandwidth"]))
-    audio = min(dash.get("audio") or [None], key=lambda a: a["bandwidth"] if a else 0)
-    sound = stream(audio, MEDIA_BYTES // 2) if audio else None
-    return stream(video, MEDIA_BYTES), sound
+    if not duration and float(dash.get("duration") or 0) > budget:
+        prefix = budget
+
+    def smallest(tracks, limit):
+        # Codec preference must not hide a smaller usable stream. Bandwidth
+        # is only a hint, so retry other encodings on an actual size error.
+        options = sorted((v for v in tracks if not v.get("drm_tech_type")), key=lambda v: (
+            int(v.get("height") or 0) > 480,
+            int(v.get("bandwidth") or 0) or float("inf"),
+            not v.get("codecs", "").startswith("avc")))
+        if not options:
+            raise ValueError
+        for track in options[:4]:
+            try:
+                return bili_track(track, page, limit, prefix)
+            except MediaTooLarge:
+                continue
+        raise MediaTooLarge
+
+    video = smallest(dash.get("video") or [], MEDIA_BYTES)
+    audio = smallest(dash["audio"], MEDIA_BYTES // 2) if dash.get("audio") else None
+    return video, audio, bool(prefix)
 
 
 def media_format(raw):
@@ -248,13 +358,15 @@ def media_tracks(raw, budget, sound_only=False):
     import subprocess
     import tempfile
     from PIL import Image, ImageDraw
-    if not budget or not 0 < len(raw) <= MEDIA_BYTES:
-        raise ValueError
+    if len(raw) > MEDIA_BYTES:
+        raise MediaTooLarge
+    if not budget or not raw:
+        raise MediaFormat
     if raw.startswith((b"\x02#!SILK_V3", b"#!SILK_V3")):
         import pysilk
         import wave
         if len(raw) > 2 * MIB:
-            raise ValueError
+            raise MediaTooLarge
         pcm, wav = io.BytesIO(), io.BytesIO()
         pysilk.decode(io.BytesIO(raw), pcm, 24 * 1000)
         with wave.open(wav, "wb") as w:
@@ -272,7 +384,7 @@ def media_tracks(raw, budget, sound_only=False):
             cmd = [tool, "-v", "error", "-threads", "1", "-protocol_whitelist", "fd",
                    "-f", kind, "-fd", str(fd), "-i", "fd:", *options]
             return subprocess.run(cmd, pass_fds=(fd,), stdin=subprocess.DEVNULL, check=True,
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=22).stdout
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=44).stdout
 
         info = json.loads(run("ffprobe", "-show_entries",
                               "format=duration:stream=codec_type,width,height,duration,channels:stream_disposition=attached_pic",
@@ -292,7 +404,7 @@ def media_tracks(raw, budget, sound_only=False):
         span = min(full or budget, budget)
         if pictures and not sound_only:
             if any(not 0 < int(t["width"]) * int(t["height"]) <= 9 * MIB for t in pictures):
-                raise ValueError
+                raise MediaTooLarge
             n = min(VIDEO_SAMPLES, max(1, math.ceil(span)))
             # Include the ending of long clips rather than skipping the last
             # sampling interval. Frame times are approximate, not seek points.
@@ -343,13 +455,25 @@ def media_tracks(raw, budget, sound_only=False):
                     w.writeframes(pcm)
                 audio = buf.getvalue()
             else:
+                # Keep even a full twenty minutes within the existing 8 MiB
+                # localAudio envelope. Preserve stereo and the short-clip rate.
+                kbps = 96 if span <= 600 else 64 if span <= 900 else 48
+                # MP3 encoder delay/padding can push exactly 20 minutes over
+                # the model's limit. Keep the whole source interval, including
+                # its tail. A 0.025% clock adjustment leaves room for padding
+                # on both tracks even when two clips share the allowance.
+                clock = rate + 6 if span >= 590 else rate
+                if clock != rate:
+                    opts.extend(["-filter_threads", "1", "-af",
+                                 f"atrim=duration={span},aresample={rate},asetrate={clock},aresample={rate}"])
                 audio = run("ffmpeg", *opts, "-t", str(span), "-codec:a", "libmp3lame",
-                            "-b:a", "96k", "-f", "mp3", "pipe:1")
-            if not 128 <= len(audio) <= 8 * MIB:
-                raise ValueError
-            # Constant bitrate provides an estimate when containers lack duration.
-            if not full:
-                span = min(span, len(audio) / (12 * 1000))
+                            "-b:a", f"{kbps}k", "-f", "mp3", "pipe:1")
+                if not full:
+                    span = min(span, len(audio) / (kbps * 125) * clock / rate)
+            if len(audio) > 8 * MIB:
+                raise MediaTooLarge
+            if len(audio) < 128:
+                raise MediaFormat
         return audio, sheets, times, span, (not full or full > budget + 0.05)
 
 
@@ -357,6 +481,7 @@ def inspect_media(mode, budget, payload):
     if not 0 < budget <= MEDIA_SECONDS:
         raise ValueError
     extra = None
+    shortened = False
     if mode == 1:
         raw = payload
     elif mode in (2, 3):
@@ -365,26 +490,58 @@ def inspect_media(mode, budget, payload):
         if mode == 2:
             raw = public_get(link, MEDIA_BYTES, ("qq.com", "qpic.cn", "gtimg.cn", "qlogo.cn"))
         elif media_host(host, ("b23.tv", "bilibili.com")):
-            raw, extra = bili_media(link)
+            raw, extra, shortened = bili_media(link, budget)
         else:
             raw = public_get(link, MEDIA_BYTES)
     else:
         raise ValueError
-    audio, sheets, times, span, clipped = media_tracks(raw, budget)
-    if extra:
-        audio, _, _, length, partial = media_tracks(extra, budget, True)
-        if not audio:
-            raise ValueError
-        span, clipped = max(length, span), partial or clipped
-    meta = json.dumps(dict(seconds=span, clipped=clipped, times=times, audio=len(audio),
+    try:
+        audio, sheets, times, span, clipped = media_tracks(raw, budget)
+        if extra:
+            audio, _, _, length, partial = media_tracks(extra, budget, True)
+            if not audio:
+                raise MediaFormat
+            span, clipped = max(length, span), partial or clipped
+    except (MediaTooLarge, TimeoutError, OSError, MemoryError):
+        raise
+    except (ValueError, RuntimeError, KeyError, OverflowError) as exc:
+        raise MediaFormat from exc
+    meta = json.dumps(dict(seconds=span, clipped=clipped or shortened, times=times, audio=len(audio),
                            sheets=[len(img) for img in sheets]), allow_nan=False).encode()
     return struct.pack(">I", len(meta)) + meta + audio + b"".join(sheets)
+
+
+def media_error(reason):
+    # Never pass through a URL, a decoder message or any data from the input.
+    assert reason in ("timeout", "size", "format", "unavailable", "service")
+    header = json.dumps({"error": reason}).encode()
+    return struct.pack(">I", len(header)) + header
+
+
+def media_response(mode, budget, payload):
+    import subprocess
+    try:
+        return inspect_media(mode, budget, payload)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return media_error("timeout")
+    except (MediaTooLarge, MemoryError):
+        return media_error("size")
+    except subprocess.CalledProcessError as exc:
+        return media_error("timeout" if exc.returncode == -signal.SIGXCPU else "format")
+    except MediaFormat:
+        return media_error("format")
+    except FileNotFoundError:
+        return media_error("service")
+    except (OSError, ValueError, LookupError, TypeError, StopIteration):
+        return media_error("unavailable")
+    except Exception:
+        return media_error("service")
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--media-input"]:
     import resource
     resource.setrlimit(resource.RLIMIT_AS, (560*MIB,)*2)
-    resource.setrlimit(resource.RLIMIT_CPU, (25,)*2)
+    resource.setrlimit(resource.RLIMIT_CPU, (46, 48))
     resource.setrlimit(resource.RLIMIT_FSIZE, (MEDIA_BYTES,)*2)
     header = sys.stdin.buffer.read(12)
     mode, seconds, size = struct.unpack(">III", header)
@@ -393,7 +550,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--media-input"]:
     raw = sys.stdin.buffer.read(size)
     if len(raw) != size:
         raise ValueError
-    sys.stdout.buffer.write(inspect_media(mode, seconds, raw))
+    sys.stdout.buffer.write(media_response(mode, seconds, raw))
     sys.exit(0)
 
 
@@ -414,10 +571,13 @@ async def send_media(reader, writer):
             stderr=asyncio.subprocess.DEVNULL, env={"OPENBLAS_NUM_THREADS":"1"},
             cwd="/tmp", process_group=0)
         try:
-            data, _ = await asyncio.wait_for(proc.communicate(header + body), 54)
-            if proc.returncode == 0 and 4 < len(data) <= 16*MIB:
-                writer.write(data)
-                await asyncio.wait_for(writer.drain(), 6)
+            data, _ = await asyncio.wait_for(proc.communicate(header + body), MEDIA_TIMEOUT)
+            if proc.returncode == -signal.SIGXCPU:
+                data = media_error("timeout")
+            elif proc.returncode != 0 or not 4 < len(data) <= 16*MIB:
+                data = media_error("service")
+            writer.write(data)
+            await asyncio.wait_for(writer.drain(), 6)
         finally:
             if proc.returncode is None:
                 try:
@@ -480,7 +640,12 @@ async def serve(app,reader,writer):
             await send_preview(reader,writer)
             return
         if line == b"media-input-v1\n":
-            await asyncio.wait_for(send_media(reader,writer), 64)
+            try:
+                await asyncio.wait_for(send_media(reader,writer), MEDIA_TIMEOUT + 12)
+            except asyncio.TimeoutError:
+                if not writer.is_closing():
+                    writer.write(media_error("timeout"))
+                    await asyncio.wait_for(writer.drain(), 2)
             return
         req=json.loads(line)
         if req.get("owner")!=OWNER:

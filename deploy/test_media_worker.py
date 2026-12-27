@@ -46,7 +46,7 @@ def make_files(root):
        "-map","[v]","-map","2:a","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","sample.mp4")
     ff("-i","sample.mp4","-an","silent.webm")
     ff("-f","lavfi","-i","color=green:s=80x60:r=2:d=35","-an","long.webm")
-    ff("-f","lavfi","-i","anullsrc=r=16k:cl=mono","-t","605","-b:a","32k","long.mp3")
+    ff("-f","lavfi","-i","anullsrc=r=16k:cl=stereo","-t","1205","-b:a","32k","long.mp3")
 
 
 def link(host="unit.invalid", path="/file.mp4", query=""):
@@ -96,9 +96,9 @@ class Transport(unittest.TestCase):
         track = dict(baseUrl=link("media.bilivideo.com"),bandwidth=4)
         answers = [page, json.dumps(dict(code=0,data=dict(pages=[dict(cid=7,page=2)]))),
                    json.dumps(dict(code=0,data=dict(dash=dict(video=[track],audio=[track])))),
-                   b"sound", b"frames"]
+                   b"frames", b"sound"]
         with patch.object(worker,"public_get",side_effect=answers) as get:
-            self.assertEqual(worker.bili_media(link("b23.tv","/abc")), (b"frames",b"sound"))
+            self.assertEqual(worker.bili_media(link("b23.tv","/abc")), (b"frames",b"sound",False))
             self.assertIn("cid=7", get.call_args_list[2].args[0])
             self.assertNotIn("tracking",str(get.call_args_list))
 
@@ -168,11 +168,117 @@ class Decode(unittest.TestCase):
         self.assertAlmostEqual(len(audio)/(12*1000),600,delta=0.2)
         self.assertTrue(audio.startswith(b"ID3"))
 
+    def test_twenty_minute_audio(self):
+        raw=(self.root/"long.mp3").read_bytes()
+        for seconds, kbps in [(843,64),(1200,48)]:
+            packet=worker.inspect_media(1,seconds,raw)
+            size,=struct.unpack(">I",packet[:4])
+            header=json.loads(packet[4:4+size])
+            self.assertEqual(header["seconds"],seconds)
+            self.assertTrue(header["clipped"])
+            self.assertLessEqual(header["audio"],8*worker.MIB)
+            duration = header["audio"] / (125 * kbps)
+            self.assertAlmostEqual(duration,seconds,delta=.35)
+            if seconds == 1200:
+                self.assertLess(duration,seconds)
+                # Verify actual playback length too, including MP3 padding.
+                pcm = subprocess.run(["ffmpeg","-v","error","-f","mp3","-i","pipe:0",
+                                      "-ac","1","-ar","8000","-f","s16le","pipe:1"],
+                                     input=packet[4+size:],capture_output=True,check=True,timeout=20).stdout
+                self.assertTrue(seconds-0.4 < len(pcm)/(2*8000) <= seconds)
+
     def test_invalid(self):
         for data in [b"#EXTM3U", b"<html>", b"ffconcat version 1.0", b""]:
             self.assertRaises(ValueError,worker.inspect_media,1,3,data)
-        self.assertRaises(ValueError,worker.inspect_media,1,601,b"RIFF")
+        self.assertRaises(ValueError,worker.inspect_media,1,1201,b"RIFF")
         self.assertRaises(ValueError,worker.inspect_media,4,1,b"unsupported")
+
+
+class MediaErrors(unittest.TestCase):
+    def assert_error(self, packet, reason):
+        self.assertEqual(struct.unpack(">I",packet[:4])[0],len(packet)-4)
+        self.assertEqual(json.loads(packet[4:]),dict(error=reason))
+
+    def test_safe_error_types(self):
+        for exc,reason in [(TimeoutError("private"),"timeout"),
+                           (subprocess.TimeoutExpired("sensitive",1),"timeout"),
+                           (worker.MediaTooLarge("data"),"size"),
+                           (subprocess.CalledProcessError(1,"hidden"),"format"),
+                           (PermissionError("forbidden"),"unavailable")]:
+            with patch.object(worker,"inspect_media",side_effect=exc):
+                self.assert_error(worker.media_response(1,30,b"testing"),reason)
+        self.assert_error(worker.media_response(1,30,b"broken media"),"format")
+        with patch.object(worker,"MEDIA_BYTES",4):
+            self.assert_error(worker.media_response(1,20,b"oversized"),"size")
+
+
+class Segments(unittest.TestCase):
+    def api(self, tracks, seconds=843):
+        return [json.dumps(dict(code=0,data=dict(pages=[dict(cid=8,page=1)]))),
+                json.dumps(dict(code=0,data=dict(timelength=seconds*1000,dash=dict(video=tracks))))]
+
+    def test_smaller_stream_wins(self):
+        page=link("www.bilibili.com","/video/BV"+"b"*10)
+        large=dict(baseUrl=link("a.bilivideo.com"),bandwidth=540*1000,codecs="avc1",height=360)
+        small=dict(baseUrl=link("b.bilivideo.com"),bandwidth=285*1000,codecs="hvc1",height=360)
+        with patch.object(worker,"public_get",side_effect=self.api([large,small])+[b"v"]) as get:
+            self.assertEqual(worker.bili_media(page),(b"v",None,False))
+            self.assertEqual(get.call_args.args[0],small["baseUrl"])
+
+    def test_retry_on_actual_size_only(self):
+        page=link("www.bilibili.com","/video/BV"+"a"*10)
+        tracks=[dict(baseUrl=link(f"{x}.bilivideo.com"),bandwidth=x) for x in (1,2)]
+        with patch.object(worker,"public_get",side_effect=self.api(tracks)+[worker.MediaTooLarge(),b"v"]) as get:
+            self.assertEqual(worker.bili_media(page)[0],b"v")
+            self.assertEqual(get.call_args.args[0],tracks[1]["baseUrl"])
+        with patch.object(worker,"public_get",side_effect=self.api(tracks)+[worker.MediaTooLarge()]*2):
+            self.assertRaises(worker.MediaTooLarge,worker.bili_media,page)
+        with patch.object(worker,"public_get",side_effect=self.api(tracks)+[TimeoutError()]):
+            self.assertRaises(TimeoutError,worker.bili_media,page)
+
+    def index(self, version=0):
+        offsets=struct.pack(">QQ" if version else ">II",0,0)
+        refs=b"".join(struct.pack(">III",size,10,0) for size in (12,17,20))
+        payload=struct.pack(">III",version<<24,1,1)+offsets+struct.pack(">HH",0,3)+refs
+        return struct.pack(">I4s",8+len(payload),b"sidx")+payload
+
+    def test_only_complete_segments(self):
+        for version in (0,1):
+            index=self.index(version)
+            start=16
+            offset=len(index)+start
+            track=dict(baseUrl=link("a.bilivideo.com"),SegmentBase=dict(indexRange=f"{start}-{offset-1}"))
+            self.assertEqual(worker.segment_end(index,start,10,1024),offset+12)
+            self.assertRaises(worker.MediaTooLarge,worker.segment_end,index,start,11,offset+12)
+            with patch.object(worker,"public_get",side_effect=[bytes(start)+index,bytes(29)]) as get:
+                raw=worker.bili_track(track,"page",1024,11)
+                self.assertEqual(len(raw),offset+29)
+                self.assertEqual([c.kwargs["span"] for c in get.call_args_list],[(0,offset),(offset,offset+29)])
+
+    def test_corrupt_or_nested_index(self):
+        good=self.index()
+        nested=bytearray(good)
+        nested[32]=128
+        for bad in [good[:-1],bytes(16),nested,good[:16]+bytes(4)+good[20:]]:
+            self.assertRaises(worker.NoRange,worker.segment_end,bad,5,12,1024)
+
+    def test_validate_ranges(self):
+        rows=[(socket.AF_INET6,socket.SOCK_STREAM,0,"",("2606:4700:4700::1111",443,0,0))]
+        res=Mock(status=206,length=8)
+        res.read.return_value=bytes(8)
+        with (patch("socket.getaddrinfo",return_value=rows),patch("socket.socket"),
+              patch("ssl.create_default_context"),patch("http.client.HTTPSConnection") as conn):
+            conn.return_value.getresponse.return_value.__enter__.return_value=res
+            for extent in ("bytes 0-7/99","bytes 1-8/99"):
+                res.getheader.side_effect=lambda k,d=None: extent if k=="Content-Range" else d
+                if extent.startswith("bytes 0"):
+                    self.assertEqual(worker.public_get(link(),12,span=(0,8)),bytes(8))
+                    self.assertEqual(conn.return_value.request.call_args.kwargs["headers"]["Range"],"bytes=0-7")
+                else:
+                    self.assertRaises(worker.NoRange,worker.public_get,link(),12,span=(0,8))
+            res.status=200
+            self.assertRaises(worker.NoRange,worker.public_get,link(),12,span=(0,8))
+            self.assertRaises(worker.MediaTooLarge,worker.public_get,link(),12,span=(0,13))
 
 
 if __name__=="__main__":

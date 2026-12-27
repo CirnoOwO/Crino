@@ -193,6 +193,9 @@ async def chat():
                         data["group_id"]=gid
                     data["sender"]["user_id"]=uid
                 elif action=="get_record":
+                    if args["file"]=="delayed.silk":
+                        records.append("delayed")
+                        continue  # No response. Exercise the actual OneBot timeout.
                     assert args["file"]=="demo.silk" and args["out_format"]=="wav"
                     records.append("record")
                     data=dict(base64=inline("sample.wav"))
@@ -300,15 +303,33 @@ async def chat():
             cases = [cases[10],cases[17]]
         else:
             long_clip = dict(type="file",data=dict(name="long.mp3",file=inline("long.mp3")))
+            def blob(raw):
+                return dict(type="record",data=dict(base64=base64.b64encode(raw).decode()))
+            large = blob(b"\x02#!SILK_V3"+bytes(2*1024*1024))
+            bad = blob(b"broken media, private-marker")
+            delayed = dict(type="record",data=dict(file="delayed.silk"))
             cases.extend([
                 (25,[at,long_clip,voice(),ask],member+27,False,1,0,0),
                 (26,[at,voice(),long_clip,ask],member+28,False,2,0,1),
+                (27,[at,large,ask],member+29,False,0,0,0),
+                (28,[at,bad,ask],member+30,False,0,0,0),
+                (29,[at,delayed,ask],member+31,False,0,0,1),
+                (30,[at,large,bad,ask],member+32,False,0,0,0),
+                (31,[at,large,ask],member+33,False,0,0,0),
+                (32,[at,bad,ask],member+34,False,0,0,0),
+                (33,[at,delayed,ask],member+35,False,0,0,1),
+                (34,[at,voice(),bad,ask],member+36,False,1,0,1),
             ])
         for n,parts,uid,dm,tracks,pages,count in cases:
             # The mock model has no usage report, so four synthetic calls
             # exhaust the first member. Verify the gate and use fresh speakers.
             if 11 <= n <= 16:
                 uid += n
+            if n==31:
+                setting=book/"voices.json"
+                config=json.loads(setting.read_text())
+                config["groups"][str(room)]=dict(role="keine",dm=False,epoch=2,last=None)
+                setting.write_text(json.dumps(config))
             records.clear()
             for key in ("turn.json", "sound.json", "prompt.txt"):
                 (ROOT/key).unlink(missing_ok=True)
@@ -335,6 +356,15 @@ async def chat():
                 assert "没能读到" in str(result["message"]) and not (ROOT/"turn.json").exists(),n
                 print("PASS no false claim on unavailable AV",n,flush=True)
                 continue
+            if 27 <= n <= 33:
+                text = "".join(s["data"]["text"] for s in result["message"] if s["type"]=="text")
+                assert not (ROOT/"turn.json").exists() and "private-marker" not in text,n
+                assert ("老师" if n>=31 else "咱") in text,(n,text)
+                for word,expected in (("太大",(27,30,31)),("格式",(28,30,32)),("超时",(29,33))):
+                    assert (word in text)==(n in expected),(n,text)
+                if n==30: assert "第1段" in text and "第2段" in text
+                print("PASS separate error and voice",n,flush=True)
+                continue
             if live:
                 body="".join(s["data"]["text"] for s in result["message"] if s["type"]=="text")
                 print("Synthetic AV reply",body[:125],flush=True)
@@ -352,17 +382,21 @@ async def chat():
             if n==12: assert "无音轨" in note
             if n==13: assert "仅处理前两段" in note and "仅处理前两段" in str(result["message"])
             if n==15: assert "未能读取" in note and "引用消息的音视频链接" in note
+            if n==34:
+                reply = str(result["message"])
+                if "第2段" not in reply: reply += str((await asyncio.wait_for(replies.get(),5))["message"])
+                assert "第2段" in reply and "老师" in reply and "格式" in reply and "private-marker" not in reply
             if n in (25,26):
                 import re
                 reply = "".join(s["data"]["text"] for s in result["message"] if s["type"]=="text")
                 duration = float(re.search("仅读取开头约([0-9]+)秒",reply)[1])
                 assert sounds[-1].endswith(".mp3") and "仅读取开头" in note
                 if n==25:
-                    assert duration==600 and "第二段未读" in reply
+                    assert duration==1200 and "第二段未读" in reply
                 else:
                     elapsed = float(re.search("语音读取([0-9.]+)秒",note)[1])
-                    assert 599 <= elapsed+duration <= 600.1
-                    assert duration<600 and sounds[0].endswith(".wav")
+                    assert 1199 <= elapsed+duration <= 1200.1
+                    assert duration<1200 and sounds[0].endswith(".wav")
             await asyncio.sleep(.25)
             assert not any(Path(p).exists() for p in sounds+paths)
             print("PASS AV inputs + cleanup",n,tracks,pages,flush=True)

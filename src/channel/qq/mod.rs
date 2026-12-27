@@ -1930,6 +1930,50 @@ async fn expand_quoted_forwards(bot: &RuntimeBot, quoted: &mut QuotedMessage) {
     }
 }
 
+/// Fixed wire codes only. Decoder diagnostics and signed URLs stay out of QQ.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum MediaFault { Timeout, Size, Format, Unavailable, Service }
+
+impl MediaFault {
+    fn line(self, teacher: bool) -> &'static str {
+        match (self, teacher) {
+            (Self::Timeout, false) => "咱等到冰都化啦！读取超时了，等会儿再试吧！",
+            (Self::Size, false) => "呜哇，文件太大啦！剪短一点再发给咱吧！",
+            (Self::Format, false) => "咱读不懂这个格式，换个格式再发一次吧！",
+            (Self::Unavailable, false) => "咱没能读到这段，换个公开地址试试吧！",
+            (Self::Service, false) => "咱这边的播放器打了个盹，等会儿再试吧！",
+            (Self::Timeout, true) => "这次读取超时了。请稍后重试，或把想讨论的片段单独发给老师。",
+            (Self::Size, true) => "文件太大了。请降低清晰度，或只截取需要讲解的部分发给老师。",
+            (Self::Format, true) => "老师没能解码这个文件。请检查格式或文件是否完整，视频可换成 MP4，音频可换成 MP3。",
+            (Self::Unavailable, true) => "老师暂时无法访问这段内容。请确认链接能公开打开，或直接发送文件。",
+            (Self::Service, true) => "老师这边的播放器暂时不可用，请稍后再试。",
+        }
+    }
+}
+
+#[derive(Default)]
+struct MediaReport {
+    notes: String,
+    faults: Vec<(usize, MediaFault)>,
+}
+
+impl MediaReport {
+    fn render(&self, teacher: bool, none_read: bool) -> String {
+        let mut result = self.notes.clone();
+        if none_read && self.faults.is_empty() {
+            result.push_str(MediaFault::Service.line(teacher));
+        }
+        for &(n, reason) in &self.faults {
+            if !none_read || self.faults.len() > 1 {
+                result.push_str(&format!("第{n}段，"));
+            }
+            result.push_str(reason.line(teacher));
+        }
+        result
+    }
+}
+
 /// A message's resolved media travels with it through batching, cancellation and rerouting.
 /// Forward nodes are not independently addressable chat messages. Never look up their IDs.
 #[derive(Clone, Debug)]
@@ -11143,12 +11187,12 @@ async fn run_ask_core(
     let mut media_guard: Option<TempMediaDir> = None;
     let mut attached_images: Vec<(String, PathBuf)> = Vec::new();
     let mut media_notice = String::new();
-    let mut playback_notice = String::new();
+    let mut playback = MediaReport::default();
     if has_av || !quoted_img_msg_ids.is_empty() || !incoming_media.is_empty() || guest_scope.is_some() {
         if let Ok(guard) = TempMediaDir::new() {
             #[cfg(unix)]
             if native_images {
-                (attached_images, media_notice, playback_notice) = extensions::vision::collect_chat(
+                (attached_images, media_notice, playback) = extensions::vision::collect_chat(
                     &bot, &event, quoted_chain, incoming_media, guard.path(), &mut cancel_rx, listening,
                 ).await;
             }
@@ -11340,14 +11384,9 @@ async fn run_ask_core(
         }
     }
 
-    if has_av && attached_images.is_empty() && !media_guard.as_ref()
-        .is_some_and(|d| d.path().join("qq-audio/0.wav").is_file() || d.path().join("qq-audio/0.mp3").is_file()) {
-        if let Some(task) = hb_handle { task.abort(); }
-        if !is_cancelled(&cancel_rx) {
-            send_reply(&event,"这次没能读到音视频。可能链接受限、文件太大或格式不支持，请直接发原文件或短一点的片段吧。");
-        }
-        return;
-    }
+    let none_read = has_av && attached_images.is_empty() && !media_guard.as_ref()
+        .is_some_and(|d| d.path().join("qq-audio/0.wav").is_file() || d.path().join("qq-audio/0.mp3").is_file());
+    if none_read && let Some(task) = hb_handle.as_ref() { task.abort(); }
     let mut plan = prefix::Plan::new(
         &event, chat_key, model.as_deref().unwrap_or("default"), active_uuid.as_deref(),
     );
@@ -11357,11 +11396,19 @@ async fn run_ask_core(
     let mut room_block = None;
     let profile_scope = memory::enabled(&ctx.cfg).then(|| memory::Scope::new(&ctx.cfg, &event));
     let mut teacher = false;
-    if let Some(scope) = &profile_scope {
+    if profile_scope.is_some() {
         let base = chat_scope_key(full_access, event.is_group(), event.group_id, event.user_id);
         let Ok((key, chosen)) = memory::dialogue(&ctx.cfg, &event, &base) else { return };
         if key != chat_key { return; }
         teacher = chosen;
+    }
+    let playback_notice = playback.render(teacher, none_read);
+    if none_read {
+        if is_cancelled(&cancel_rx) { return; }
+        send_reply(&event, &playback_notice);
+        return;
+    }
+    if let Some(scope) = &profile_scope {
         profile_text = scope.profiles(&ctx.cfg, &event, &quoted_chain);
     }
     let mut matched_repos = Vec::new();

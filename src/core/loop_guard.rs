@@ -482,8 +482,8 @@ mod tests {
     fn fast_quote_only_bot_hits_breaker_then_cooldown_while_explicit_at_bypasses() {
         let guard = GroupLoopGuard::new();
         let t0 = Instant::now();
-        let gid = 100001;
-        let bot_b = 3000000001;
+        let gid = 41;
+        let bot_b = 81;
 
         // Turn 1: fresh quote-only trigger -> normal, no breaker yet.
         let d1 = guard.evaluate_trigger_at(gid, bot_b, false, true, 60, t0);
@@ -560,8 +560,8 @@ mod tests {
     fn normal_slow_human_quote_chat_is_never_dropped() {
         let guard = GroupLoopGuard::new();
         let mut now = Instant::now();
-        let gid = 100002;
-        let human = 123456789;
+        let gid = 42;
+        let human = 18;
 
         // 7 turns of normal human Q&A via quote-reply (~25s per turn, short 12-char questions).
         for turn in 1..=7 {
@@ -585,8 +585,8 @@ mod tests {
     fn coalesced_multi_message_burst_counts_once_per_turn() {
         let guard = GroupLoopGuard::new();
         let t0 = Instant::now();
-        let gid = 100003;
-        let user = 555666;
+        let gid = 43;
+        let user = 12;
 
         // User sends 4 quote messages in 2 seconds before cirno replies once.
         for i in 0..4 {
@@ -606,9 +606,9 @@ mod tests {
     fn normal_slow_human_explicit_at_with_or_without_bystanders_is_never_stripped() {
         let guard = GroupLoopGuard::new();
         let mut now = Instant::now();
-        let gid = 100005;
-        let human = 222333444;
-        let bystander = 555666777;
+        let gid = 45;
+        let human = 13;
+        let bystander = 14;
 
         for turn in 1..=6 {
             let d = guard.evaluate_trigger_at(gid, human, true, true, 14, now);
@@ -640,9 +640,9 @@ mod tests {
     fn normal_human_quote_chat_interrupted_by_bystanders_keeps_quote_until_window_limit() {
         let guard = GroupLoopGuard::new();
         let mut now = Instant::now();
-        let gid = 100006;
-        let human = 333444555;
-        let bystander = 666777888;
+        let gid = 46;
+        let human = 15;
+        let bystander = 16;
 
         // 4 slow quote-only turns with bystanders speaking between every turn -> never stripped.
         for turn in 1..=4 {
@@ -670,9 +670,9 @@ mod tests {
     fn bystander_resets_uninterrupted_but_fast_bot_still_triggers_breaker() {
         let guard = GroupLoopGuard::new();
         let mut now = Instant::now();
-        let gid = 100004;
-        let bot_b = 900001;
-        let bystander = 800002;
+        let gid = 44;
+        let bot_b = 82;
+        let bystander = 17;
 
         for turn in 1..=3 {
             let d = guard.evaluate_trigger_at(gid, bot_b, false, true, 70, now);
@@ -700,8 +700,8 @@ mod tests {
     fn extreme_automated_at_flood_triggers_hard_cooldown() {
         let guard = GroupLoopGuard::new();
         let mut now = Instant::now();
-        let gid = 100004;
-        let rogue_bot = 900099;
+        let gid = 44;
+        let rogue_bot = 89;
 
         for turn in 1..=7 {
             let d = guard.evaluate_trigger_at(gid, rogue_bot, true, false, 100, now);
@@ -719,15 +719,15 @@ mod tests {
     #[test]
     fn strip_at_for_user_removes_only_target_user_mentions() {
         assert_eq!(
-            strip_at_for_user("[at:12345] 你好呀 [at:99999]", 12345),
-            "你好呀 [at:99999]"
+            strip_at_for_user("[at:11] 你好呀 [at:19]", 11),
+            "你好呀 [at:19]"
         );
         assert_eq!(
-            strip_at_for_user("哈哈 [CQ:at,qq=12345] 没事啦\n第二行 [sticker:hi]", 12345),
+            strip_at_for_user("哈哈 [CQ:at,qq=11] 没事啦\n第二行 [sticker:hi]", 11),
             "哈哈 没事啦\n第二行 [sticker:hi]"
         );
         assert_eq!(
-            strip_at_for_user("普通回复没带at", 12345),
+            strip_at_for_user("普通回复没带at", 11),
             "普通回复没带at"
         );
     }

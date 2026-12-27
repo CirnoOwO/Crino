@@ -183,8 +183,8 @@ To connect a **Telegram Bot** (standalone or concurrently alongside QQ):
 [telegram]
 enabled = true
 allow_all = false              # Default-deny: unapproved users/groups require owner whitelist approval
-bot_token = "123456789:AAH..." # Or export TELEGRAM_BOT_TOKEN
-owner_ids = [123456789]        # Your Telegram numeric user ID
+bot_token = ""        # Export TELEGRAM_BOT_TOKEN or set it in your private copy
+owner_ids = []        # Add your Telegram numeric user ID in the private copy
 notify_owner_on_qq = true      # Forward pending requests to owner_qq when running alongside QQ
 debounce_ms = 1500
 streaming = true               # Live-edit replies as tokens stream in (works with agy / OpenAI / Claude)

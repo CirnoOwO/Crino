@@ -183,8 +183,8 @@ cargo build --release
 [telegram]
 enabled = true
 allow_all = false              # 默认拒绝模式：未加白用户与群聊需管理员审核通过
-bot_token = "123456789:AAH..." # 或设置环境变量 TELEGRAM_BOT_TOKEN
-owner_ids = [123456789]        # 你的 Telegram 数字用户 ID
+bot_token = ""        # 设置环境变量 TELEGRAM_BOT_TOKEN 或在私有配置里填写
+owner_ids = []        # 在私有配置中填入你的 Telegram 数字用户 ID
 notify_owner_on_qq = true      # 同时配置了 QQ 时，新白名单申请会同步通知 owner_qq
 debounce_ms = 1500
 streaming = true               # 随 token 输出实时编辑消息（支持 agy / OpenAI / Claude）

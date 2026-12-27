@@ -740,13 +740,13 @@ mod tests {
             "outer-id".to_string(),
             vec![
                 serde_json::json!({
-                    "user_id": 1001,
-                    "sender": { "user_id": 1001, "nickname": "Alice", "card": "" },
+                    "user_id": 11,
+                    "sender": { "user_id": 11, "nickname": "Alice", "card": "" },
                     "message": [{ "type": "text", "data": { "text": "外层第一条" } }]
                 }),
                 serde_json::json!({
-                    "user_id": 1002,
-                    "sender": { "user_id": 1002, "nickname": "Bob", "card": "群友Bob" },
+                    "user_id": 12,
+                    "sender": { "user_id": 12, "nickname": "Bob", "card": "群友Bob" },
                     "message": [{ "type": "forward", "data": { "id": "inner-id" } }]
                 }),
             ],
@@ -755,8 +755,8 @@ mod tests {
             "inner-id".to_string(),
             vec![
                 serde_json::json!({
-                    "user_id": 1003,
-                    "sender": { "user_id": 1003, "nickname": "Carol" },
+                    "user_id": 13,
+                    "sender": { "user_id": 13, "nickname": "Carol" },
                     "message": [
                         { "type": "text", "data": { "text": "里层消息" } },
                         {
@@ -766,7 +766,7 @@ mod tests {
                                     {
                                         "type": "node",
                                         "data": {
-                                            "user_id": 1004,
+                                            "user_id": 14,
                                             "nickname": "Dave",
                                             "content": [{ "type": "text", "data": { "text": "第三层内联消息" } }]
                                         }
@@ -785,10 +785,10 @@ mod tests {
         });
         let ForwardContent { text, has_forward: has_fwd, .. } = render_message_with_forwards(&msg_data, &fetcher).await;
         assert!(has_fwd);
-        assert!(text.contains("Alice(1001): 外层第一条"));
-        assert!(text.contains("群友Bob(1002): [合并转发 (1条):"));
-        assert!(text.contains("Carol(1003): 里层消息"));
-        assert!(text.contains("Dave(1004): 第三层内联消息"));
+        assert!(text.contains("Alice(11): 外层第一条"));
+        assert!(text.contains("群友Bob(12): [合并转发 (1条):"));
+        assert!(text.contains("Carol(13): 里层消息"));
+        assert!(text.contains("Dave(14): 第三层内联消息"));
     }
 
     #[tokio::test]
@@ -842,7 +842,7 @@ mod tests {
         map.insert(
             "a7b73db7-6782-42ad-88aa-98367ec898af".to_string(),
             vec![serde_json::json!({
-                "user_id": 999,
+                "user_id": 19,
                 "sender": { "nickname": "随波逐流的鱼" },
                 "message": [{ "type": "text", "data": { "text": "完整展开后的内容" } }]
             })],

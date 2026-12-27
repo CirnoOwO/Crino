@@ -456,7 +456,7 @@ mod tests {
             "你好",
             Some("  测试助手完整人设  "),
             Some(light),
-            Some("好友 Alice (ID: 200002)"),
+            Some("好友 Alice (ID: 11)"),
             true,
             false,
             None,
@@ -466,7 +466,7 @@ mod tests {
         assert!(injected.contains("<soul>"));
         assert!(injected.contains("测试助手完整人设"));
         assert!(injected.contains("<memory>"));
-        assert!(injected.contains("200002"));
+        assert!(injected.contains("Alice (ID: 11)"));
         assert!(injected.ends_with("用户消息：\n你好"));
         let h1 = h1.expect("new session should return soul hash");
 
@@ -475,7 +475,7 @@ mod tests {
             "继续",
             Some("测试助手完整人设"),
             Some(light),
-            Some("好友 Alice (ID: 200002)"),
+            Some("好友 Alice (ID: 11)"),
             false,
             false,
             Some(&h1),
@@ -494,7 +494,7 @@ mod tests {
             "压缩后继续",
             Some("测试助手完整人设"),
             Some(light),
-            Some("好友 Alice (ID: 200002)"),
+            Some("好友 Alice (ID: 11)"),
             false,
             true,
             Some(&h1),
@@ -510,7 +510,7 @@ mod tests {
             "再聊聊",
             Some("测试助手完整人设"),
             Some(light),
-            Some("好友 Alice (ID: 200002)\n新人物 Bob"),
+            Some("好友 Alice (ID: 11)\n新人物 Bob"),
             false,
             false,
             Some(&h1),
@@ -528,7 +528,7 @@ mod tests {
             "第6轮",
             Some("测试助手完整人设"),
             Some(light),
-            Some("好友 Alice (ID: 200002)"),
+            Some("好友 Alice (ID: 11)"),
             false,
             false,
             Some(&h1),

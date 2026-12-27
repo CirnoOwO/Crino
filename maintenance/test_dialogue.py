@@ -600,7 +600,8 @@ class Dialogue(unittest.TestCase):
         self.generate.assert_called_once()
         code=c.read(c.STATE)["pending"]["code"]
         self.assertTrue(self.send("同意"))
-        self.assertTrue(self.send("确认部署 0000000000" if code!="0000000000" else "确认部署 1111111111"))
+        wrong = ("0" if code[0] != "0" else "1") + code[1:]
+        self.assertTrue(self.send("确认部署 " + wrong))
         self.assertTrue(self.send("确认部署 "+code,None))
         self.deploy.assert_not_called()
         self.assertTrue(self.send("查看差异 1"))

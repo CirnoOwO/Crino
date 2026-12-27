@@ -78,7 +78,6 @@ PLACEHOLDER_HINTS = (
     "dummy",
     "fake",
     "abcdef",
-    "123456789:aah_abcdef",
     "<your",
     "${",
     "{{",
@@ -319,7 +318,7 @@ def scan_repo(repo: pathlib.Path, mode: str, local_rules: list[LocalRule]) -> li
 def self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="secret-guard-test-") as td:
         p = pathlib.Path(td) / "patterns.txt"
-        p.write_text("owner_qq::9988776655\nil:SecretNickName\nregex:corp-[0-9]{4}\n", encoding="utf-8")
+        p.write_text("owner_qq::17\nil:SecretNickName\nregex:corp-[0-9]{4}\n", encoding="utf-8")
         rules = load_local_rules(p)
         assert len(rules) == 3
 
@@ -329,26 +328,29 @@ def self_test() -> int:
         assert check_forbidden_path(".env.example") is None
         assert check_forbidden_path("data/state.json") is not None
         for private in ("deploy/addons/settings/config.json", "deploy/private/persona/SOUL.md",
-                        "backup/onebot_123.json", "old/electricity.db-wal", "private.tar.gz"):
+                        "backup/onebot_17.json", "old/electricity.db-wal", "private.tar.gz"):
             assert check_forbidden_path(private) is not None
         assert check_forbidden_path("deploy/cirno.template.toml") is None
 
-        f1 = scan_text("src/demo.rs", 'let tok = "123456789:AAH_real_secret_token_payload_987654321";', rules)
+        # Exercise the minimum token shape with an impossible all-zero bot ID.
+        prefix = "0" * 8 + ":"
+        f1 = scan_text("src/demo.rs", prefix + "x" * 30, rules)
         assert any(f.rule == "telegram-bot-token" for f in f1), f1
 
-        f2 = scan_text("src/demo.rs", 'let tok = "123456789:AAH_abcdefghijklmnopqrstuvwxyz123";', rules)
+        f2 = scan_text("src/demo.rs", prefix + "example_" + "x" * 22, rules)
         assert not f2, f2
 
-        f3 = scan_text("src/demo.rs", 'let id = "9988776655";\nlet x = "secretnickname";\nlet c = "corp-2026";', rules)
+        f3 = scan_text("src/demo.rs", 'let id = "17";\nlet x = "secretnickname";\nlet c = "corp-2026";', rules)
         assert len(f3) == 3, f3
 
         f4 = scan_text("src/demo.rs", 'let p = "/Users/alice/project";', rules)
         assert not f4, f4
 
-        f5 = scan_text("src/demo.rs", 'let p = "/Users/realperson/project";', rules)
+        home = pathlib.PurePosixPath("/Users", "unit-check", "project")
+        f5 = scan_text("src/demo.rs", str(home), rules)
         assert any(f.rule == "personal-macos-home-path" for f in f5), f5
 
-        f6 = scan_text("src/demo.rs", 'let p = "/Users/realperson/project"; // secret-guard: allow', rules)
+        f6 = scan_text("src/demo.rs", f"{home} // secret-guard: allow", rules)
         assert not f6, f6
 
     print("SECRET_GUARD_SELF_TEST_PASS")

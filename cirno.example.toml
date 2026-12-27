@@ -103,8 +103,8 @@ router_timeout_secs = 20
 # ---------------------------------------------------------------------------
 # 6. Access Control (Replace with real numeric IDs for QQ / OneBot)
 # ---------------------------------------------------------------------------
-# Owners: full tool access, admin commands, and approval notifications
-owner_qq = [123456789]
+# Required for owner-only QQ access. Set the numeric owner ID in the private copy.
+owner_qq = []
 # Keep the owner gate. Enable the optional exception for direct group @mentions.
 owner_private_only = true
 allow_owner_group_mentions = false
@@ -126,7 +126,7 @@ ignored_users = []
 # 7. Group Chat Context Injection
 # ---------------------------------------------------------------------------
 # Groups where recent cached chat history is automatically injected on @mention
-group_context_groups = [100000001]
+group_context_groups = []
 group_context_default_limit = 15
 group_context_max_chars = 3000
 
@@ -136,14 +136,14 @@ banter_groups = []
 # banter_prompt_path = "~/.cirno/BANTER.md"  # Optional hot-reloaded custom prompt override
 
 [group_context_limits]
-# "100000001" = 25
+# "<group-id>" = 25
 
 # Per-group long reply auto-fold whitelist (hot-reloaded):
 # Maps group ID -> minimum visible text char count to fold into a QQ merged
 # forward message (`send_group_forward_msg`). Unlisted groups or threshold = 0
 # keep normal plain bubbles.
 [group_forward_thresholds]
-# "100000001" = 100
+# "<group-id>" = 100
 
 # ---------------------------------------------------------------------------
 # 8. Read-Only Group Repository Inspection (reposcope)
@@ -153,7 +153,7 @@ banter_groups = []
 # id = "my-project"
 # name = "My Open-Source Project"
 # path = "~/workspace/my-project"
-# groups = [100000001]
+# groups = []  # Add numeric group IDs in the private copy.
 # group_name_keywords = ["my-project"]
 # auto_pull_secs = 300
 # allow_all_guests = false
@@ -167,7 +167,7 @@ banter_groups = []
 # [[group_join_rules]]
 # name = "approve-valid-keyword"
 # enabled = true
-# groups = [100000001]
+# groups = []  # Add numeric group IDs in the private copy.
 # match_target = "answer"              # "answer" (after 答案：) or "comment"
 # case_sensitive = false
 # contains_any = ["passphrase"]
@@ -244,7 +244,7 @@ enabled = false                        # Set true to run Telegram alongside QQ i
 allow_all = false                      # Default-deny: require owner whitelist approval before anyone can chat
 bot_token = ""                         # From @BotFather, or set TELEGRAM_BOT_TOKEN
 api_base = "https://api.telegram.org"  # Or set TELEGRAM_API_BASE for a custom reverse proxy
-owner_ids = [123456789]                # Telegram numeric user IDs with full owner permissions & /allow /deny commands
+owner_ids = []                         # Telegram numeric user IDs with full owner permissions & /allow /deny commands
 full_access_ids = []
 allowed_users = []                     # Static whitelisted Telegram user IDs (also supports runtime /allow)
 allowed_chats = []                     # Static whitelisted Telegram group/chat IDs (also supports runtime /allow)

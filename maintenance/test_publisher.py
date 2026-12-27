@@ -265,10 +265,12 @@ class Privacy(unittest.TestCase):
         self.assertNotIn("重试",c.deployment_status(state))
 
     def test_private_inputs(self):
-        for sample in ["group_id = 100" + "001", "owner_qq = [99]", "u@sample.invalid",
+        # Zeroes exercise long and separated digits without representing a subscriber.
+        digits = "0" * 11
+        for sample in ["group_id = 41", "owner_qq = [99]", "u@sample.invalid",
                        "密码：示例", "token = 'example'", "sk-"+"x"*30, 'session_id="x"',
-                       "http://localhost/example", "139" + "1234" + "5678",
-                       "群号 １２３４５６", "q\u200bq", "private-name", "key="+"a"*60]:
+                       "http://localhost/example", digits, " ".join(digits),
+                       "群号 " + "０" * 6, "q\u200bq", "private-name", "key="+"a"*60]:
             with self.subTest(case=sample[:2]):
                 self.assertRaises(p.Blocked,p.scan,sample,["private-name"])
         p.scan('print("查询历史记录")\n',[])

@@ -223,11 +223,11 @@ def self_test() -> int:
                 "denied_users": [],
                 "denied_chats": [],
                 "pending": {
-                    "4242": {
-                        "target_id": 4242,
+                    "12": {
+                        "target_id": 12,
                         "is_group": False,
-                        "chat_id": 4242,
-                        "sender_id": 4242,
+                        "chat_id": 12,
+                        "sender_id": 12,
                         "sender_name": "Tester",
                         "first_message": "hello",
                         "requested_at_unix": 1,
@@ -237,15 +237,15 @@ def self_test() -> int:
                 },
             },
         )
-        assert cmd_allow(p, 4242, notify=False) == 0
+        assert cmd_allow(p, 12, notify=False) == 0
         d = load_data(p)
-        assert 4242 in d["approved_users"] and "4242" not in d["pending"]
-        assert cmd_deny(p, -100999) == 0
+        assert 12 in d["approved_users"] and "12" not in d["pending"]
+        assert cmd_deny(p, -41) == 0
         d = load_data(p)
-        assert -100999 in d["denied_chats"]
-        assert cmd_revoke(p, 4242) == 0
+        assert -41 in d["denied_chats"]
+        assert cmd_revoke(p, 12) == 0
         d = load_data(p)
-        assert 4242 not in d["approved_users"]
+        assert 12 not in d["approved_users"]
     print("TG_ACCESS_SELF_TEST_PASS")
     return 0
 

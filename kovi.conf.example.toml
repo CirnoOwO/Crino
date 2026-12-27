@@ -2,7 +2,8 @@
 # Copy to `./kovi.conf.toml` (gitignored) and set your OneBot server credentials.
 
 [config]
-main_admin = 123456789
+# Replace the unset value in the private copy before starting the bot.
+main_admin = 0
 admins = []
 debug = false
 

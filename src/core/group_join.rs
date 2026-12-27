@@ -162,8 +162,8 @@ mod tests {
         let item1 = ScheduledGroupJoin {
             flag: "slreq:1:100".to_string(),
             sub_type: "add".to_string(),
-            group_id: 100001,
-            user_id: 12345,
+            group_id: 41,
+            user_id: 11,
             rule_name: "1群满员".to_string(),
             action: GroupJoinAction::Reject,
             reason: "已满 请加2群".to_string(),

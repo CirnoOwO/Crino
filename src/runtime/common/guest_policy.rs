@@ -330,18 +330,18 @@ mod tests {
             deny_all: false,
             media_dir: Some(media.clone()),
             guest_skills_dir: None,
-            guest_scope: Some(GuestScope::Group(10001)),
+            guest_scope: Some(GuestScope::Group(41)),
             repo_ids: vec!["cirno".to_string()],
             tools: test_tools(),
         };
 
         let ok_qq = format!(
-            "/opt/cirno/scripts/channels/qq/qqscope --scope group:10001 --media-dir {} history --limit 10",
+            "/opt/cirno/scripts/channels/qq/qqscope --scope group:41 --media-dir {} history --limit 10",
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_qq));
         let ok_qq_sync = format!(
-            "/opt/cirno/scripts/channels/qq/qqscope --scope group:10001 --media-dir {} sync --since 7d --max-pages 30",
+            "/opt/cirno/scripts/channels/qq/qqscope --scope group:41 --media-dir {} sync --since 7d --max-pages 30",
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_qq_sync));
@@ -384,7 +384,7 @@ mod tests {
         assert!(!policy.is_allowed_command(&format!("{ok_qq} | head")));
         assert!(!policy.is_allowed_command("ls -la /Users"));
         assert!(!policy.is_allowed_command(
-            "/opt/cirno/scripts/channels/qq/qqscope --scope group:99999 --media-dir /tmp history"
+            "/opt/cirno/scripts/channels/qq/qqscope --scope group:49 --media-dir /tmp history"
         ));
 
         // Scoped repo allowed, unauthorized repo blocked.

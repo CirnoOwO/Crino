@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -9,7 +10,8 @@ from pathlib import Path
 
 import websockets
 
-OWNER, BOT = 123456789, 87654321
+OWNER, BOT = 11, 81
+CHAT_GROUP, SETUP_GROUP = 41, 42
 if "--plugins" in sys.argv:
     import tomllib
     OWNER, = tomllib.loads(Path("/test-owner.toml").read_text())["owner_qq"]
@@ -50,7 +52,7 @@ async def run():
                 if action == "get_msg":
                     mid = int(args["message_id"])
                     lookups.append(mid)
-                    data = dict(message_type="group",group_id=998876 if mid != 509 else 998877,
+                    data = dict(message_type="group",group_id=CHAT_GROUP if mid != 509 else SETUP_GROUP,
                                 message_id=mid,sender=dict(user_id=OWNER+3,nickname="Other"),
                                 message=[dict(type="text",data=dict(text=f"测试数字是{mid}。"))])
                     if mid in (520,521,522,523,524):
@@ -77,7 +79,7 @@ async def run():
         finally:
             peers.discard(ws)
 
-    async def send(mid, text, uid=OWNER, kind="private", subtype="friend", mention=BOT, quote=False, gid=998877):
+    async def send(mid, text, uid=OWNER, kind="private", subtype="friend", mention=BOT, quote=False, gid=SETUP_GROUP):
         msg = [{"type":"text", "data":{"text": text}}]
         o = dict(time=int(time.time()), self_id=BOT, post_type="message", message_type=kind,
                  sub_type=subtype, message_id=mid, user_id=uid, raw_message=text,
@@ -101,7 +103,7 @@ async def run():
         return msg if isinstance(msg,str) else "".join(
             x["data"]["text"] for x in msg if x["type"]=="text")
 
-    async def group_reply(timeout=8,gid=998877):
+    async def group_reply(timeout=8,gid=SETUP_GROUP):
         action, params = await asyncio.wait_for(replies.get(), timeout)
         assert action in ("send_group_msg","send_msg") and params.get("group_id")==gid, action
         msg=params["message"]
@@ -117,10 +119,12 @@ async def run():
         if "--mentions" in sys.argv and "allow_owner_group_mentions" not in config:
             config = "allow_owner_group_mentions = true\n" + config
         mentions = "allow_owner_group_mentions = true" in config
-        Path("cirno.toml").write_text(config.replace("123456789",str(OWNER)))
+        config, count = re.subn(r"(?m)^owner_qq = .*?$", f"owner_qq = [{OWNER}]", config)
+        assert count == 1
+        Path("cirno.toml").write_text(config)
         Path("kovi.plugin.toml").write_bytes(Path("/app/kovi.plugin.toml").read_bytes())
-        Path("kovi.conf.toml").write_text("""[config]
-main_admin=123456789
+        Path("kovi.conf.toml").write_text(f"""[config]
+main_admin={OWNER}
 admins=[]
 debug=false
 [server]
@@ -130,11 +134,11 @@ path="/"
 all_in_one=true
 secure=false
 access_token="dummy"
-""".replace("123456789",str(OWNER)))
+""")
         decisions = []
         if "--dialogue" in sys.argv:
             os.environ["CIRNO_DECISION_SOCKET"] = td + "/decision.sock"
-            Path("mentions.json").write_text(json.dumps(dict(group=998877,public_mentions=True,aliases=["琪露诺","TestBot"])))
+            Path("mentions.json").write_text(json.dumps(dict(group=SETUP_GROUP,public_mentions=True,aliases=["琪露诺","TestBot"])))
             async def decide(reader, writer):
                 key = (await reader.readline()).decode().strip()
                 decisions.append(key)
@@ -656,7 +660,7 @@ access_token="dummy"
                 await send(2,"/9",uid=OWNER+1 if mentions else OWNER,kind="group",subtype="normal")
                 for i,who in enumerate((None,"all",BOT+2)):
                     await send(30+i,"/9",kind="group",subtype="normal",mention=who)
-                await send(33,"别人说 @琪露诺 你好",kind="group",subtype="normal",mention=None,gid=998876)
+                await send(33,"别人说 @琪露诺 你好",kind="group",subtype="normal",mention=None,gid=CHAT_GROUP)
                 await send(34,"/9",kind="group",subtype="normal",mention=None,quote=True)
                 for i,text in enumerate(("/9skdstatus","/skd","网易签到","电费","/9 电费 刷新","插件","/9 jobs")):
                     await send(40+i,text,kind="group",subtype="normal")
@@ -677,7 +681,7 @@ access_token="dummy"
                     await send(76,"同意",kind="group",subtype="normal",quote=True)
                     await send(77,"＠TestBot：同意",kind="group",subtype="normal",mention=None,quote=True)
                     await send(78,"@琪露诺 /9",uid=OWNER+1,kind="group",subtype="normal",mention=None)
-                    await send(79,"@TestBot /9",kind="group",subtype="normal",mention=None,gid=998876)
+                    await send(79,"@TestBot /9",kind="group",subtype="normal",mention=None,gid=CHAT_GROUP)
                     await send(80,"@琪露诺酱 /9",kind="group",subtype="normal",mention=None)
                     await send(81,"@琪露诺 /9",kind="group",subtype="normal",mention=BOT+2)
                     await send(82,"@琪露诺 电费",kind="group",subtype="normal",mention=None)
@@ -695,27 +699,27 @@ access_token="dummy"
                     await send(103,"所有人共享，具体数值你建议怎么定？",kind="group",subtype="normal",quote=True)
                     await send(104,"@琪露诺 就按你这样子修改吧",kind="group",subtype="normal",mention=None,quote=True)
                     for mid, txt, at, ref, gid in [
-                        (91, "你好",BOT,501,998877), (92,"@琪露诺 你好",None,502,998877),
-                        (93,"你好",None,False,998876), (94,"@琪露诺酱 你好",None,False,998876),
-                        (95,"你好",None,503,998876), (96,"你好",BOT+2,504,998876),
-                        (97,"@TestBot 你好",None,510,998876), (98,"/维护 状态",BOT,511,998876),
-                        (99,"@琪露诺 电费",None,512,998876), (100,"@琪露诺 /9 stop",None,507,998876),
-                        (101,"/9 new",BOT,508,998876), (102,"@琪露诺 你好",None,509,998876),
+                        (91, "你好",BOT,501,SETUP_GROUP), (92,"@琪露诺 你好",None,502,SETUP_GROUP),
+                        (93,"你好",None,False,CHAT_GROUP), (94,"@琪露诺酱 你好",None,False,CHAT_GROUP),
+                        (95,"你好",None,503,CHAT_GROUP), (96,"你好",BOT+2,504,CHAT_GROUP),
+                        (97,"@TestBot 你好",None,510,CHAT_GROUP), (98,"/维护 状态",BOT,511,CHAT_GROUP),
+                        (99,"@琪露诺 电费",None,512,CHAT_GROUP), (100,"@琪露诺 /9 stop",None,507,CHAT_GROUP),
+                        (101,"/9 new",BOT,508,CHAT_GROUP), (102,"@琪露诺 你好",None,509,CHAT_GROUP),
                     ]:
                         await send(mid,txt,uid=OWNER+1,kind="group",subtype="normal",mention=at,quote=ref,gid=gid)
                 await asyncio.sleep(1.5)
                 if "--dialogue" in sys.argv:
-                    assert "0 70" in decisions and "998877 71" in decisions
-                    assert all(f"998877 {n}" in decisions for n in (75,76,77,83,84))
+                    assert "0 70" in decisions and f"{SETUP_GROUP} 71" in decisions
+                    assert all(f"{SETUP_GROUP} {n}" in decisions for n in (75,76,77,83,84))
                     assert not any(k.endswith((" 33"," 78"," 79"," 80"," 81")) for k in decisions)
                     assert not any(k.endswith((" 72"," 73"," 74")) for k in decisions)
                     assert not any(k.endswith((" 88"," 89"," 90")) for k in decisions)
-                    assert all(decisions.count(f"998877 {n}")==1 for n in (103,104))
+                    assert all(decisions.count(f"{SETUP_GROUP} {n}")==1 for n in (103,104))
                     setup=json.loads(Path("mentions.json").read_text())["group"]
                     assert all(decisions.count(f"{setup} {n}")==1 for n in (105,106))
                     # Redirected replies (native and typed) skip the quote lookup entirely.
                     assert sorted(lookups)==[503,505,507,508,509], lookups
-                    assert not any(k.startswith("998876 ") for k in decisions)
+                    assert not any(k.startswith(f"{CHAT_GROUP} ") for k in decisions)
                     print("PASS guest reply gate and cross-group quote rejection",flush=True)
                     print("PASS maintenance gate before chat and after owner/mention checks",flush=True)
                 assert replies.empty(), "unexpected reply to blocked event"
@@ -840,8 +844,8 @@ access_token="dummy"
                     print("PASS private electricity dashboard",len(image["data"]["file"]))
                 if "--public-web" in sys.argv:
                     await send(201,"请读 https://www.rfc-editor.org/rfc/rfc9110.html 第 15.5.19 节，仅一条回复给出英文标题和原文链接。",
-                               uid=OWNER+1,kind="group",subtype="normal",gid=998876)
-                    answer = await group_reply(155,998876)
+                               uid=OWNER+1,kind="group",subtype="normal",gid=CHAT_GROUP)
+                    answer = await group_reply(155,CHAT_GROUP)
                     assert "unused" in answer.lower() and "rfc-editor.org" in answer, "public page"
                     print("PASS guest public page",flush=True)
                     await send(202,"Rust 目前最新稳定版是哪版？仅一条回复给出版本号和 Rust 官方发布公告原文链接。")
@@ -851,13 +855,13 @@ access_token="dummy"
                 if "--guest-model" in sys.argv:
                     for n,at,prefix,answer in [(111,BOT,"","63"),(112,None,"@琪露诺 ","52")]:
                         await send(n,prefix+"仅回答数字 "+answer,uid=OWNER+1,kind="group",
-                                   subtype="normal",mention=at,gid=998876)
-                        assert answer in await group_reply(155,998876)
+                                   subtype="normal",mention=at,gid=CHAT_GROUP)
+                        assert answer in await group_reply(155,CHAT_GROUP)
                         print("PASS real model guest standalone", "direct" if at else "text", flush=True)
                     for ref, at, prefix in [(515,BOT,""),(516,None,"@琪露诺 ")]:
                         await send(ref+100,prefix+"只回复这条引用里的测试数字。",uid=OWNER+1,kind="group",
-                                   subtype="normal",mention=at,quote=ref,gid=998876)
-                        actual=await group_reply(155,998876)
+                                   subtype="normal",mention=at,quote=ref,gid=CHAT_GROUP)
+                        actual=await group_reply(155,CHAT_GROUP)
                         assert str(ref) in actual, "missing quoted content"
                         print("PASS real model guest reply", "direct" if at else "text", flush=True)
                 if "--live-model" in sys.argv:
@@ -874,7 +878,7 @@ access_token="dummy"
                         print("PASS group Codex reply",flush=True)
                         state=json.loads(Path("state.json").read_text())
                         private=state["chats"][f"owner:private:{OWNER}"]["active_uuid"]
-                        group=state["chats"]["group:998877"]["active_uuid"]
+                        group=state["chats"][f"group:{SETUP_GROUP}"]["active_uuid"]
                         assert private and group and private != group
                         print("PASS separate private and group sessions",flush=True)
             finally:

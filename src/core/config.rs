@@ -2314,40 +2314,40 @@ mod tests {
     #[test]
     fn full_access_list_grants_only_listed_and_owner() {
         let mut cfg = test_app_config();
-        cfg.owner_qq = HashSet::from([200001]);
-        cfg.full_access_qq = HashSet::from([200001, 200002]);
-        cfg.short_bubble_qq = HashSet::from([200002]);
-        cfg.banter_groups = HashSet::from([100001]);
-        cfg.group_context_groups = HashSet::from([100001, 100002, 100003]);
-        cfg.group_context_limits = HashMap::from([(100001, 30), (100002, 0)]);
-        cfg.group_forward_thresholds = HashMap::from([(100001, 100), (100002, 0)]);
-        cfg.ignored_users = HashSet::from([200001, 3000000001]);
+        cfg.owner_qq = HashSet::from([11]);
+        cfg.full_access_qq = HashSet::from([11, 12]);
+        cfg.short_bubble_qq = HashSet::from([12]);
+        cfg.banter_groups = HashSet::from([41]);
+        cfg.group_context_groups = HashSet::from([41, 42, 43]);
+        cfg.group_context_limits = HashMap::from([(41, 30), (42, 0)]);
+        cfg.group_forward_thresholds = HashMap::from([(41, 100), (42, 0)]);
+        cfg.ignored_users = HashSet::from([11, 81]);
 
-        assert!(cfg.is_owner(200001));
-        assert!(!cfg.is_owner(200002));
-        assert!(cfg.has_full_access(200001));
-        assert!(cfg.has_full_access(200002));
-        assert!(!cfg.has_full_access(123456789));
+        assert!(cfg.is_owner(11));
+        assert!(!cfg.is_owner(12));
+        assert!(cfg.has_full_access(11));
+        assert!(cfg.has_full_access(12));
+        assert!(!cfg.has_full_access(18));
         // Full-access / owner users can never be accidentally ignored.
-        assert!(!cfg.is_ignored_user(200001));
-        assert!(cfg.is_allowed(true, Some(100001), 200001));
+        assert!(!cfg.is_ignored_user(11));
+        assert!(cfg.is_allowed(true, Some(41), 11));
         // Listed non-privileged users (e.g. other bots) are ignored in both group and private chats.
-        assert!(cfg.is_ignored_user(3000000001));
-        assert!(!cfg.is_allowed(true, Some(100001), 3000000001));
-        assert!(!cfg.is_allowed(false, None, 3000000001));
-        assert!(!cfg.is_ignored_user(123456789));
-        assert!(cfg.is_allowed(true, Some(100001), 123456789));
-        assert!(cfg.prefers_short_bubbles(200002));
-        assert!(!cfg.prefers_short_bubbles(200001));
-        assert!(cfg.allows_banter_in_group(100001));
-        assert!(!cfg.allows_banter_in_group(100002));
-        assert_eq!(cfg.group_context_limit(100001), Some(30));
-        assert_eq!(cfg.group_context_limit(100003), Some(15));
-        assert_eq!(cfg.group_context_limit(100002), None);
-        assert_eq!(cfg.group_context_limit(100099), None);
-        assert_eq!(cfg.group_forward_threshold(100001), Some(100));
-        assert_eq!(cfg.group_forward_threshold(100002), None);
-        assert_eq!(cfg.group_forward_threshold(100099), None);
+        assert!(cfg.is_ignored_user(81));
+        assert!(!cfg.is_allowed(true, Some(41), 81));
+        assert!(!cfg.is_allowed(false, None, 81));
+        assert!(!cfg.is_ignored_user(18));
+        assert!(cfg.is_allowed(true, Some(41), 18));
+        assert!(cfg.prefers_short_bubbles(12));
+        assert!(!cfg.prefers_short_bubbles(11));
+        assert!(cfg.allows_banter_in_group(41));
+        assert!(!cfg.allows_banter_in_group(42));
+        assert_eq!(cfg.group_context_limit(41), Some(30));
+        assert_eq!(cfg.group_context_limit(43), Some(15));
+        assert_eq!(cfg.group_context_limit(42), None);
+        assert_eq!(cfg.group_context_limit(49), None);
+        assert_eq!(cfg.group_forward_threshold(41), Some(100));
+        assert_eq!(cfg.group_forward_threshold(42), None);
+        assert_eq!(cfg.group_forward_threshold(49), None);
     }
 
     #[test]
@@ -2364,20 +2364,20 @@ mod tests {
         fs::write(
             &path,
             r#"
-banter_groups = [100001]
+banter_groups = [41]
 banter_prompt_path = "/tmp/banter-v1.md"
 guest_skills_source_dir = "/tmp/skills-v1"
 guest_allowed_skills = ["chuanzi-banter", "../escape", "bilibili", "bilibili"]
 guest_image_gen_cooldown_secs = 600
-short_bubble_qq = [200002]
-ignored_users = [300001]
-group_context_groups = [100001]
+short_bubble_qq = [12]
+ignored_users = [82]
+group_context_groups = [41]
 group_context_default_limit = 12
 group_context_max_chars = 2400
 
 [group_forward_thresholds]
-"100001" = 100
-"100002" = 0
+"41" = 100
+"42" = 0
 "#,
         )
         .unwrap();
@@ -2385,8 +2385,8 @@ group_context_max_chars = 2400
         let mut cfg = test_app_config();
         cfg.config_path = Some(path.clone());
 
-        assert!(cfg.allows_banter_in_group(100001));
-        assert!(!cfg.allows_banter_in_group(100002));
+        assert!(cfg.allows_banter_in_group(41));
+        assert!(!cfg.allows_banter_in_group(42));
         assert_eq!(
             cfg.banter_prompt_path(),
             Some(PathBuf::from("/tmp/banter-v1.md"))
@@ -2397,36 +2397,36 @@ group_context_max_chars = 2400
             vec!["chuanzi-banter".to_string(), "bilibili".to_string()]
         );
         assert_eq!(cfg.guest_image_gen_cooldown_secs(), 600);
-        assert!(cfg.prefers_short_bubbles(200002));
-        assert!(cfg.is_ignored_user(300001));
-        assert_eq!(cfg.group_context_limit(100001), Some(12));
+        assert!(cfg.prefers_short_bubbles(12));
+        assert!(cfg.is_ignored_user(82));
+        assert_eq!(cfg.group_context_limit(41), Some(12));
         assert_eq!(cfg.group_context_max_chars(), 2400);
-        assert_eq!(cfg.group_forward_threshold(100001), Some(100));
-        assert_eq!(cfg.group_forward_threshold(100002), None);
-        assert_eq!(cfg.group_forward_threshold(100099), None);
+        assert_eq!(cfg.group_forward_threshold(41), Some(100));
+        assert_eq!(cfg.group_forward_threshold(42), None);
+        assert_eq!(cfg.group_forward_threshold(49), None);
 
         // Edit config on disk -> immediate hot-reload without restarting.
         fs::write(
             &path,
             r#"
-banter_groups = [100001, 100002]
+banter_groups = [41, 42]
 banter_prompt_path = "/tmp/banter-v2.md"
 guest_skills_source_dir = "/tmp/skills-v2"
 guest_allowed_skills = ["xiaohongshu", "linuxdo"]
 guest_image_gen_cooldown_secs = 900
-short_bubble_qq = [200003]
+short_bubble_qq = [13]
 ignored_users = []
-group_context_groups = [100002]
+group_context_groups = [42]
 group_context_default_limit = 20
 group_context_max_chars = 4096
 
 [group_forward_thresholds]
-"100002" = 240
+"42" = 240
 "#,
         )
         .unwrap();
 
-        assert!(cfg.allows_banter_in_group(100002));
+        assert!(cfg.allows_banter_in_group(42));
         assert_eq!(
             cfg.banter_prompt_path(),
             Some(PathBuf::from("/tmp/banter-v2.md"))
@@ -2437,18 +2437,18 @@ group_context_max_chars = 4096
             vec!["xiaohongshu".to_string(), "linuxdo".to_string()]
         );
         assert_eq!(cfg.guest_image_gen_cooldown_secs(), 900);
-        assert_eq!(cfg.group_forward_threshold(100002), Some(240));
-        assert!(!cfg.prefers_short_bubbles(200002));
-        assert!(cfg.prefers_short_bubbles(200003));
-        assert!(!cfg.is_ignored_user(300001));
-        assert_eq!(cfg.group_context_limit(100002), Some(20));
+        assert_eq!(cfg.group_forward_threshold(42), Some(240));
+        assert!(!cfg.prefers_short_bubbles(12));
+        assert!(cfg.prefers_short_bubbles(13));
+        assert!(!cfg.is_ignored_user(82));
+        assert_eq!(cfg.group_context_limit(42), Some(20));
         assert_eq!(cfg.group_context_max_chars(), 4096);
-        assert_eq!(cfg.group_forward_threshold(100001), None);
-        assert_eq!(cfg.group_forward_threshold(100002), Some(240));
+        assert_eq!(cfg.group_forward_threshold(41), None);
+        assert_eq!(cfg.group_forward_threshold(42), Some(240));
 
         // Broken TOML during mid-edit must keep previous valid policy intact.
-        fs::write(&path, "banter_groups = [100001, broken_toml").unwrap();
-        assert!(cfg.allows_banter_in_group(100002));
+        fs::write(&path, "banter_groups = [41, broken_toml").unwrap();
+        assert!(cfg.allows_banter_in_group(42));
         assert_eq!(
             cfg.banter_prompt_path(),
             Some(PathBuf::from("/tmp/banter-v2.md"))
@@ -2459,7 +2459,7 @@ group_context_max_chars = 4096
             vec!["xiaohongshu".to_string(), "linuxdo".to_string()]
         );
         assert_eq!(cfg.guest_image_gen_cooldown_secs(), 900);
-        assert_eq!(cfg.group_forward_threshold(100002), Some(240));
+        assert_eq!(cfg.group_forward_threshold(42), Some(240));
 
         let _ = fs::remove_file(&path);
     }
@@ -2470,7 +2470,7 @@ group_context_max_chars = 4096
             id: "sample-docs".to_string(),
             name: "Sample Docs".to_string(),
             path: "/tmp/repos/sample-docs".to_string(),
-            groups: vec![100002, 100003],
+            groups: vec![42, 43],
             group_name_keywords: vec!["openlib".to_string(), "docs".to_string()],
             auto_pull_secs: 600,
             allow_all_guests: true,
@@ -2479,12 +2479,12 @@ group_context_max_chars = 4096
 
         assert!(GroupRepoConfig::is_valid_id(&repo.id));
         assert!(!GroupRepoConfig::is_valid_id("../bad"));
-        assert!(repo.matches(100002, None));
-        assert!(repo.matches(100003, Some("任意名字")));
-        assert!(repo.matches(999999999, Some("Sample OpenLib Docs 3")));
-        assert!(repo.matches(888888888, Some("OpenLib Docs Group 4")));
-        assert!(!repo.matches(100010, Some("OpenLib Ops")));
-        assert!(!repo.matches(100011, Some("General Dev Group")));
+        assert!(repo.matches(42, None));
+        assert!(repo.matches(43, Some("任意名字")));
+        assert!(repo.matches(57, Some("Sample OpenLib Docs 3")));
+        assert!(repo.matches(58, Some("OpenLib Docs Group 4")));
+        assert!(!repo.matches(50, Some("OpenLib Ops")));
+        assert!(!repo.matches(51, Some("General Dev Group")));
     }
 
     #[test]
@@ -2512,28 +2512,28 @@ group_context_max_chars = 4096
         let toml_str = r#"
 [[group_join_rules]]
 name = "1群满员延迟拒"
-groups = [100002]
+groups = [42]
 action = "reject"
 delay_secs = 600
 reason = "已满 请加2群"
 
 [[group_join_rules]]
 name = "2群完整域名秒过"
-groups = [100003]
+groups = [43]
 contains_all = ["docs.example.org"]
 action = "approve"
 delay_secs = 0
 
 [[group_join_rules]]
 name = "2群模糊词延迟过"
-groups = [100003]
+groups = [43]
 contains_all = ["example", "docs"]
 action = "approve"
 delay_secs = 600
 
 [[group_join_rules]]
 name = "2群其余搁置"
-groups = [100003]
+groups = [43]
 action = "hold"
 
 [[group_join_rules]]
@@ -2549,7 +2549,7 @@ action = "approve"
 
         // Group 1: always reject after 600s
         let r1 = cfg
-            .match_group_join_rule(100002, None, "问题：站点网址\n答案：https://docs.example.org/")
+            .match_group_join_rule(42, None, "问题：站点网址\n答案：https://docs.example.org/")
             .unwrap();
         assert_eq!(r1.action, GroupJoinAction::Reject);
         assert_eq!(r1.delay_secs, 600);
@@ -2557,27 +2557,27 @@ action = "approve"
 
         // Group 2: exact domain -> instant approve (case-insensitive)
         let r2_exact = cfg
-            .match_group_join_rule(100003, None, "问题：站点网址\n答案：HTTPS://DOCS.EXAMPLE.ORG/")
+            .match_group_join_rule(43, None, "问题：站点网址\n答案：HTTPS://DOCS.EXAMPLE.ORG/")
             .unwrap();
         assert_eq!(r2_exact.action, GroupJoinAction::Approve);
         assert_eq!(r2_exact.delay_secs, 0);
 
         // Group 2: contains both example and docs -> approve after 600s
         let r2_fuzzy = cfg
-            .match_group_join_rule(100003, None, "问题：站点网址\n答案：Example 的 Docs 网站")
+            .match_group_join_rule(43, None, "问题：站点网址\n答案：Example 的 Docs 网站")
             .unwrap();
         assert_eq!(r2_fuzzy.action, GroupJoinAction::Approve);
         assert_eq!(r2_fuzzy.delay_secs, 600);
 
         // Group 2: question mentions docs.example.org but answer does not -> hold
         let r2_q_trap = cfg
-            .match_group_join_rule(100003, None, "问题：请填docs.example.org\n答案：不知道")
+            .match_group_join_rule(43, None, "问题：请填docs.example.org\n答案：不知道")
             .unwrap();
         assert_eq!(r2_q_trap.action, GroupJoinAction::Hold);
 
         // Group 2: only example without docs -> hold
         let r2_partial = cfg
-            .match_group_join_rule(100003, None, "问题：站点网址\n答案：example.com")
+            .match_group_join_rule(43, None, "问题：站点网址\n答案：example.com")
             .unwrap();
         assert_eq!(r2_partial.action, GroupJoinAction::Hold);
 
@@ -2591,7 +2591,7 @@ action = "approve"
             .is_none());
 
         // Unrelated group -> None
-        assert!(cfg.match_group_join_rule(100099, Some("无关群"), "hello").is_none());
+        assert!(cfg.match_group_join_rule(49, Some("无关群"), "hello").is_none());
     }
 
     #[test]

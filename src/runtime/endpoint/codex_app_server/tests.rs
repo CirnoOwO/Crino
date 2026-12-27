@@ -161,7 +161,7 @@ async fn codex_app_server_streams_resumes_and_guards_guest_approvals() {
                 prompt: "TEST_APPROVAL_DENY",
                 conversation_id: Some("thr_existing"),
                 media_dir: Some(&dir),
-                guest_scope: Some(GuestScope::Group(1001)),
+                guest_scope: Some(GuestScope::Group(41)),
                 ..Default::default()
             },
             cancel_rx,

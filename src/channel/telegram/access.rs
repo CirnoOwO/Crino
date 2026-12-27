@@ -291,9 +291,9 @@ mod tests {
         let mut cfg = crate::core::config::test_app_config();
         cfg.channel_backend = crate::channel::ChannelKind::Telegram;
         cfg.telegram.enabled = true;
-        cfg.telegram.owner_ids.insert(1001);
-        cfg.telegram.allowed_users.insert(2002);
-        cfg.telegram.allowed_chats.insert(-1003003);
+        cfg.telegram.owner_ids.insert(11);
+        cfg.telegram.allowed_users.insert(12);
+        cfg.telegram.allowed_chats.insert(-41);
         cfg
     }
 
@@ -309,20 +309,20 @@ mod tests {
         let mut store = TelegramAccessStore::load(path.clone());
 
         // Static owner, static user, static group are allowed.
-        assert_eq!(store.check_access(&cfg, false, 1001, 1001), AccessVerdict::Allowed);
-        assert_eq!(store.check_access(&cfg, false, 2002, 2002), AccessVerdict::Allowed);
-        assert_eq!(store.check_access(&cfg, true, -1003003, 9999), AccessVerdict::Allowed);
+        assert_eq!(store.check_access(&cfg, false, 11, 11), AccessVerdict::Allowed);
+        assert_eq!(store.check_access(&cfg, false, 12, 12), AccessVerdict::Allowed);
+        assert_eq!(store.check_access(&cfg, true, -41, 19), AccessVerdict::Allowed);
 
         // Stranger DM & unapproved group are default-denied -> NeedsApproval.
-        assert_eq!(store.check_access(&cfg, false, 7777, 7777), AccessVerdict::NeedsApproval);
-        assert_eq!(store.check_access(&cfg, true, -1008888, 7777), AccessVerdict::NeedsApproval);
+        assert_eq!(store.check_access(&cfg, false, 17, 17), AccessVerdict::NeedsApproval);
+        assert_eq!(store.check_access(&cfg, true, -48, 17), AccessVerdict::NeedsApproval);
 
         // First pending request returns NewlyPending; second returns AlreadyPending.
         let r1 = store.record_pending(
             false,
-            7777,
+            17,
             None,
-            7777,
+            17,
             "Alice".to_string(),
             Some("alice".to_string()),
             "hi there",
@@ -330,9 +330,9 @@ mod tests {
         assert!(matches!(r1, RecordOutcome::NewlyPending(_)));
         let r2 = store.record_pending(
             false,
-            7777,
+            17,
             None,
-            7777,
+            17,
             "Alice".to_string(),
             Some("alice".to_string()),
             "hi again",
@@ -340,20 +340,20 @@ mod tests {
         assert!(matches!(r2, RecordOutcome::AlreadyPending));
 
         // Approve user -> immediately allowed and removed from pending.
-        let (is_group, prev) = store.approve(7777).expect("approve");
+        let (is_group, prev) = store.approve(17).expect("approve");
         assert!(!is_group);
         assert!(prev.is_some());
-        assert_eq!(store.check_access(&cfg, false, 7777, 7777), AccessVerdict::Allowed);
+        assert_eq!(store.check_access(&cfg, false, 17, 17), AccessVerdict::Allowed);
         assert!(store.list_pending().is_empty());
 
         // External file edit hot-reloads on next check_access.
         let mut external = TelegramAccessStore::load(path.clone());
-        external.deny(7777).expect("deny externally");
-        assert_eq!(store.check_access(&cfg, false, 7777, 7777), AccessVerdict::Denied);
+        external.deny(17).expect("deny externally");
+        assert_eq!(store.check_access(&cfg, false, 17, 17), AccessVerdict::Denied);
 
         // Revoke restores NeedsApproval.
-        assert!(store.revoke(7777).expect("revoke"));
-        assert_eq!(store.check_access(&cfg, false, 7777, 7777), AccessVerdict::NeedsApproval);
+        assert!(store.revoke(17).expect("revoke"));
+        assert_eq!(store.check_access(&cfg, false, 17, 17), AccessVerdict::NeedsApproval);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

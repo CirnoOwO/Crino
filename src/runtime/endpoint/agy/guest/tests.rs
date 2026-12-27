@@ -82,7 +82,7 @@ fn guest_scoped_settings_lock_command_regex_to_scope_and_dir() {
     let tools = test_tools();
     let json_str = build_guest_scoped_settings(
         Path::new("/tmp/cirno-media/turn-99"),
-        Some(GuestScope::Group(100001)),
+        Some(GuestScope::Group(41)),
         &[],
         &tools,
     );
@@ -95,7 +95,7 @@ fn guest_scoped_settings_lock_command_regex_to_scope_and_dir() {
         .filter_map(|x| x.as_str())
         .collect();
     let expected_rule = format!(
-        "command(regex:^/opt/cirno/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/cirno-media/turn-99 (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate){SAFE_GUEST_CMD_ARGS_RE})"
+        "command(regex:^/opt/cirno/scripts/channels/qq/qqscope --scope group:41 --media-dir /tmp/cirno-media/turn-99 (history|search|sync|msg|members|essence|files|file-get|forward|download|react|escalate){SAFE_GUEST_CMD_ARGS_RE})"
     );
     assert!(
         allow.contains(&expected_rule.as_str()),
@@ -162,7 +162,7 @@ fn guest_scoped_settings_include_reposcope_only_for_granted_repos() {
     let tools = test_tools();
     let json_str = build_guest_scoped_settings(
         Path::new("/tmp/cirno-media/turn-100"),
-        Some(GuestScope::Group(100002)),
+        Some(GuestScope::Group(42)),
         &["sample-docs"],
         &tools,
     );
@@ -356,7 +356,7 @@ fn guest_scoped_settings_allow_guest_skills_dir_and_content_scopes_while_denying
     tools.guest_skills_dir = Some(std::path::PathBuf::from("/tmp/cirno-guest-skills"));
     let json_str = build_guest_scoped_settings(
         Path::new("/tmp/cirno-media/turn-99"),
-        Some(GuestScope::Group(100001)),
+        Some(GuestScope::Group(41)),
         &[],
         &tools,
     );

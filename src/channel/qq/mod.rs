@@ -5577,7 +5577,7 @@ mod friend_requests {
             assert_eq!(parse(&raw, 9, 8, 42), Some(quoted(51, true)));
             assert!(parse(&raw, 10, 8, 42).is_none());
             for (key, value) in [("message_type", json!("group")), ("sub_type", json!("group")),
-                ("group_id", json!(100)), ("sender", json!({"user_id":10})), ("post_type", json!("message_sent"))] {
+                ("group_id", json!(40)), ("sender", json!({"user_id":10})), ("post_type", json!("message_sent"))] {
                 let mut bad = raw.clone();
                 bad[key] = value;
                 assert!(parse(&bad, 9, 8, 42).is_none());
@@ -13265,11 +13265,11 @@ mod tests {
         let from_sender = serde_json::json!({
             "message_type": "private",
             "sub_type": "group",
-            "sender": { "user_id": 200003, "group_id": 100003 }
+            "sender": { "user_id": 13, "group_id": 43 }
         });
         assert_eq!(
             extract_temp_session_group_id("group", None, &from_sender),
-            Some(100003)
+            Some(43)
         );
         assert_eq!(
             extract_temp_session_group_id("friend", None, &from_sender),
@@ -13278,15 +13278,15 @@ mod tests {
         let from_temp_source = serde_json::json!({
             "message_type": "private",
             "sub_type": "group",
-            "temp_source": 100002
+            "temp_source": 42
         });
         assert_eq!(
             extract_temp_session_group_id("group", None, &from_temp_source),
-            Some(100002)
+            Some(42)
         );
         assert_eq!(
-            extract_temp_session_group_id("group", Some(100003), &serde_json::json!({})),
-            Some(100003)
+            extract_temp_session_group_id("group", Some(43), &serde_json::json!({})),
+            Some(43)
         );
     }
 
@@ -13308,27 +13308,27 @@ mod tests {
 
     #[test]
     fn parses_at_tags_and_builds_messages() {
-        let parts = parse_at_parts("喊一下[at:200002]晚上吃饭，还有[CQ:at,qq=200001]和[at:bad]");
+        let parts = parse_at_parts("喊一下[at:12]晚上吃饭，还有[CQ:at,qq=11]和[at:bad]");
         assert_eq!(
             parts,
             vec![
                 MsgPart::Text("喊一下"),
-                MsgPart::At("200002"),
+                MsgPart::At("12"),
                 MsgPart::Text("晚上吃饭，还有"),
-                MsgPart::At("200001"),
+                MsgPart::At("11"),
                 MsgPart::Text("和[at:bad]"),
             ]
         );
 
-        let group_msg = build_qq_message("[at:200002]走起", true);
+        let group_msg = build_qq_message("[at:12]走起", true);
         let kinds: Vec<&str> = group_msg.iter().map(|s| s.kind.as_str()).collect();
         assert_eq!(kinds, vec!["at", "text", "text"]);
         assert_eq!(
             group_msg.iter().next().unwrap().data.get("qq").and_then(|v| v.as_str()),
-            Some("200002")
+            Some("12")
         );
 
-        let priv_msg = build_qq_message("[at:200002] 晚上吃饭", false);
+        let priv_msg = build_qq_message("[at:12] 晚上吃饭", false);
         let priv_kinds: Vec<&str> = priv_msg.iter().map(|s| s.kind.as_str()).collect();
         assert_eq!(priv_kinds, vec!["text"]);
         assert_eq!(
@@ -13404,7 +13404,7 @@ mod tests {
         assert!(is_message_empty(&missing));
 
         let mixed_group =
-            build_qq_message_with_stickers_dir("[at:200002]来啦 [sticker:happy]", true, &tmp);
+            build_qq_message_with_stickers_dir("[at:12]来啦 [sticker:happy]", true, &tmp);
         let kinds: Vec<&str> = mixed_group.iter().map(|s| s.kind.as_str()).collect();
         assert_eq!(kinds, vec!["at", "text", "text", "image"]);
 
@@ -13625,7 +13625,7 @@ mod tests {
                 .as_nanos()
         ));
         let alive_dir = base.join(format!("turn-{}-1", std::process::id()));
-        let dead_dir = base.join("turn-999999-2");
+        let dead_dir = base.join("turn-9999-2");
         std::fs::create_dir_all(alive_dir.join("incoming")).unwrap();
         std::fs::create_dir_all(dead_dir.join("incoming")).unwrap();
         std::fs::write(dead_dir.join("incoming/0_anim_frames.png"), b"png").unwrap();
@@ -13650,15 +13650,15 @@ mod tests {
     #[test]
     fn parses_quoted_message_from_get_msg_payload() {
         let payload = serde_json::json!({
-            "user_id": 200000i64,
+            "user_id": 81i64,
             "sender": {
-                "user_id": 200000i64,
+                "user_id": 81i64,
                 "nickname": "cirno",
                 "card": ""
             },
             "message": [
                 { "type": "text", "data": { "text": "第一句 " } },
-                { "type": "at", "data": { "qq": "200002" } },
+                { "type": "at", "data": { "qq": "12" } },
                 { "type": "image", "data": { "file": "a.png" } }
             ],
             "raw_message": "fallback"
@@ -13666,9 +13666,9 @@ mod tests {
         let q = parse_quoted_from_data(&payload).expect("should parse quote");
         assert_eq!(q.msg_id, None);
         assert!(q.has_images);
-        assert_eq!(q.sender_id, Some(200000));
+        assert_eq!(q.sender_id, Some(81));
         assert_eq!(q.sender_name, "cirno");
-        assert_eq!(q.text, "第一句 [at:200002] [图片]");
+        assert_eq!(q.text, "第一句 [at:12] [图片]");
     }
 
     #[test]
@@ -13725,42 +13725,42 @@ mod tests {
 
     #[test]
     fn formats_user_and_group_labels_without_duplicates() {
-        assert_eq!(format_user_label(Some("Alice"), 100000001), "Alice（100000001）");
-        assert_eq!(format_user_label(Some("100000001"), 100000001), "QQ 100000001");
-        assert_eq!(format_user_label(Some("  "), 100000001), "QQ 100000001");
-        assert_eq!(format_user_label(None, 100000001), "QQ 100000001");
+        assert_eq!(format_user_label(Some("Alice"), 21), "Alice（21）");
+        assert_eq!(format_user_label(Some("21"), 21), "QQ 21");
+        assert_eq!(format_user_label(Some("  "), 21), "QQ 21");
+        assert_eq!(format_user_label(None, 21), "QQ 21");
         assert_eq!(
-            format_group_label(Some("测试技术交流群"), 100005),
-            "「测试技术交流群」（100005）"
+            format_group_label(Some("测试技术交流群"), 45),
+            "「测试技术交流群」（45）"
         );
-        assert_eq!(format_group_label(None, 100005), "100005");
+        assert_eq!(format_group_label(None, 45), "45");
     }
 
     #[test]
     fn parses_group_and_friend_recall_notices() {
         let group_json = serde_json::json!({
-            "group_id": 100005i64,
-            "user_id": 200000001i64,
-            "operator_id": 200000001i64,
-            "message_id": -100000001i64
+            "group_id": 45i64,
+            "user_id": 31i64,
+            "operator_id": 31i64,
+            "message_id": -21i64
         });
         assert_eq!(
             parse_recall_notice_fields("group_recall", &group_json),
             Some(RecallKey {
-                scope: RecallScope::Group(100005),
-                message_id: -100000001,
+                scope: RecallScope::Group(45),
+                message_id: -21,
             })
         );
 
         let friend_json = serde_json::json!({
-            "user_id": "200001",
-            "message_id": "123456"
+            "user_id": "11",
+            "message_id": "56"
         });
         assert_eq!(
             parse_recall_notice_fields("friend_recall", &friend_json),
             Some(RecallKey {
-                scope: RecallScope::Private(200001),
-                message_id: 123456,
+                scope: RecallScope::Private(11),
+                message_id: 56,
             })
         );
 
@@ -13771,11 +13771,11 @@ mod tests {
     fn recall_tracker_cancels_active_and_pre_recalled_requests() {
         let tracker = Arc::new(RecallTracker::new());
         let k1 = RecallKey {
-            scope: RecallScope::Group(100005),
+            scope: RecallScope::Group(45),
             message_id: 1001,
         };
         let k2 = RecallKey {
-            scope: RecallScope::Group(100005),
+            scope: RecallScope::Group(45),
             message_id: 1002,
         };
 
@@ -13794,7 +13794,7 @@ mod tests {
 
         // Pre-recalled message before register returns cancelled immediately
         let k3 = RecallKey {
-            scope: RecallScope::Private(200001),
+            scope: RecallScope::Private(11),
             message_id: -999,
         };
         assert!(!tracker.mark_recalled(k3));
@@ -13806,17 +13806,17 @@ mod tests {
     #[test]
     fn quoted_payload_without_image_sets_has_images_false_and_reads_msg_id() {
         let payload = serde_json::json!({
-            "message_id": 987654,
-            "user_id": 200001i64,
-            "sender": { "user_id": 200001i64, "nickname": "Alice" },
+            "message_id": 54,
+            "user_id": 11i64,
+            "sender": { "user_id": 11i64, "nickname": "Alice" },
             "message": [
-                { "type": "reply", "data": { "id": "100000009" } },
+                { "type": "reply", "data": { "id": "59" } },
                 { "type": "text", "data": { "text": "纯文字" } }
             ]
         });
         let q = parse_quoted_from_data(&payload).unwrap();
-        assert_eq!(q.msg_id, Some(987654));
-        assert_eq!(q.reply_msg_id, Some(100000009));
+        assert_eq!(q.msg_id, Some(54));
+        assert_eq!(q.reply_msg_id, Some(59));
         assert!(!q.has_images);
         assert_eq!(q.text, "纯文字");
     }
@@ -13856,9 +13856,9 @@ mod tests {
     #[test]
     fn detects_quoted_video_file_and_forward_visual_media() {
         let video_payload = serde_json::json!({
-            "message_id": 100000010,
-            "user_id": 100000002i64,
-            "sender": { "user_id": 100000002i64, "nickname": "Bob" },
+            "message_id": 60,
+            "user_id": 22i64,
+            "sender": { "user_id": 22i64, "nickname": "Bob" },
             "message": [
                 { "type": "video", "data": { "file": "demo.mp4", "url": "https://example.com/a.mp4" } }
             ]
@@ -13871,9 +13871,9 @@ mod tests {
         assert_eq!(q.text, "[视频]");
 
         let file_payload = serde_json::json!({
-            "message_id": 100000011,
-            "user_id": 100000002i64,
-            "sender": { "user_id": 100000002i64, "nickname": "Bob" },
+            "message_id": 61,
+            "user_id": 22i64,
+            "sender": { "user_id": 22i64, "nickname": "Bob" },
             "message": [
                 { "type": "file", "data": { "name": "paper.pdf", "file_size": 1024 } }
             ]
@@ -13885,7 +13885,7 @@ mod tests {
         assert!(qf.has_visual_media());
         assert_eq!(qf.text, "[文件]");
 
-        assert!(expanded_forward_has_visual_media("[合并转发 (3条):\n  Bob(100000002): [视频]\n]"));
+        assert!(expanded_forward_has_visual_media("[合并转发 (3条):\n  Bob(22): [视频]\n]"));
         assert!(expanded_forward_has_visual_media("[合并转发 (1条):\n  A: [图片:动画表情]\n]"));
         assert!(expanded_forward_has_visual_media("[合并转发 (1条):\n  A: [文件:report.pdf]\n]"));
         assert!(!expanded_forward_has_visual_media("[合并转发 (1条):\n  A: 纯文字\n]"));
@@ -13897,7 +13897,7 @@ mod tests {
             let guard = TempMediaDir::new().expect("create TempMediaDir");
             let root = guard.path().to_path_buf();
             let quoted = root.join("quoted");
-            let dl_sub = root.join("dl").join("msg-n100000011");
+            let dl_sub = root.join("dl").join("msg-n61");
             std::fs::create_dir_all(&quoted).unwrap();
             std::fs::create_dir_all(&dl_sub).unwrap();
             let p1 = quoted.join("0_demo_video_frames.png");
@@ -14013,14 +14013,14 @@ mod tests {
         let typing_json = serde_json::json!({
             "notice_type": "notify",
             "sub_type": "input_status",
-            "user_id": 200001i64,
+            "user_id": 11i64,
             "event_type": 1,
             "status_text": "对方正在输入..."
         });
         assert_eq!(
             parse_input_status_notice("notify", &typing_json),
             Some(InputStatusNotice {
-                user_id: 200001,
+                user_id: 11,
                 event_type: 1,
             })
         );
@@ -14117,11 +14117,11 @@ mod tests {
     #[test]
     fn active_turn_registry_interrupt_and_sending_phase_guard() {
         let reg = Arc::new(ActiveTurnRegistry::new());
-        let key = "owner:private:200001";
+        let key = "owner:private:11";
 
         let (tid, int_rx, _bg_rx, guard) = reg.register_foreground(
             key,
-            200001,
+            11,
             "Alice".to_string(),
             true,
             Some("conv-1".to_string()),
@@ -14162,13 +14162,13 @@ mod tests {
     #[test]
     fn active_turn_registry_detach_swaps_lock_and_tracks_background_count() {
         let reg = Arc::new(ActiveTurnRegistry::new());
-        let key = "owner:group:100";
+        let key = "owner:group:40";
 
         let lock1 = reg.foreground_lock(key);
         let _fg_guard1 = lock1.try_lock().expect("initial lock should be free");
         let (tid1, _int_rx1, bg_rx1, guard1) = reg.register_foreground(
             key,
-            200001,
+            11,
             "Alice".to_string(),
             true,
             Some("conv-old".to_string()),
@@ -14197,7 +14197,7 @@ mod tests {
     #[test]
     fn active_turn_registry_side_notes_drain_and_cap() {
         let reg = Arc::new(ActiveTurnRegistry::new());
-        let key = "owner:private:200001";
+        let key = "owner:private:11";
         for i in 0..7 {
             reg.push_side_note(
                 key,
@@ -14250,18 +14250,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
 
         let ev: WakeupEvent = serde_json::from_str(
-            r#"{"id":"w1","chat_key":"owner:private:200001","target_qq":200001,"source":"cirno-bg","title":"5 tasks","prompt":"all done"}"#,
+            r#"{"id":"w1","chat_key":"owner:private:11","target_qq":11,"source":"cirno-bg","title":"5 tasks","prompt":"all done"}"#,
         )
         .unwrap();
         assert_eq!(ev.id, "w1");
-        assert_eq!(ev.target_qq, Some(200001));
+        assert_eq!(ev.target_qq, Some(11));
         assert_eq!(ev.group_id, None);
     }
 
     #[test]
     fn active_turn_registry_side_branch_cap_and_raii_release() {
         let reg = Arc::new(ActiveTurnRegistry::new());
-        let key = "owner:private:200001";
+        let key = "owner:private:11";
 
         let guard1 = reg
             .try_acquire_side_branch(key)
@@ -14281,7 +14281,7 @@ mod tests {
     #[test]
     fn active_turn_registry_queued_batch_coalescing_same_and_diff_sender() {
         let reg = Arc::new(ActiveTurnRegistry::new());
-        let key = "owner:group:100";
+        let key = "owner:group:40";
         let (_tx1, rx1) = watch::channel(false);
         let (_tx2, rx2) = watch::channel(false);
         let (_tx3, rx3) = watch::channel(false);
@@ -14289,7 +14289,7 @@ mod tests {
         let is_leader_1 = reg.enqueue_or_coalesce_queued(
             key,
             PendingQueuedBatch {
-                sender_id: 200001,
+                sender_id: 11,
                 full_access: true,
                 event: None,
                 prompt: "[图片]".to_string(),
@@ -14298,7 +14298,7 @@ mod tests {
                 incoming_media: vec![101.into()],
                 merged_count: 1,
                 recall_key: RecallKey {
-                    scope: RecallScope::Private(200001),
+                    scope: RecallScope::Private(11),
                     message_id: 101,
                 },
                 extra_context: None,
@@ -14312,7 +14312,7 @@ mod tests {
         let is_leader_2 = reg.enqueue_or_coalesce_queued(
             key,
             PendingQueuedBatch {
-                sender_id: 200001,
+                sender_id: 11,
                 full_access: true,
                 event: None,
                 prompt: "我走回去刚好6公里".to_string(),
@@ -14321,7 +14321,7 @@ mod tests {
                 incoming_media: vec![101.into(), 102.into()],
                 merged_count: 1,
                 recall_key: RecallKey {
-                    scope: RecallScope::Private(200001),
+                    scope: RecallScope::Private(11),
                     message_id: 102,
                 },
                 extra_context: None,
@@ -14335,7 +14335,7 @@ mod tests {
         let is_leader_3 = reg.enqueue_or_coalesce_queued(
             key,
             PendingQueuedBatch {
-                sender_id: 999999,
+                sender_id: 19,
                 full_access: false,
                 event: None,
                 prompt: "另一个人问问题".to_string(),
@@ -14344,7 +14344,7 @@ mod tests {
                 incoming_media: Vec::new(),
                 merged_count: 1,
                 recall_key: RecallKey {
-                    scope: RecallScope::Private(999999),
+                    scope: RecallScope::Private(19),
                     message_id: 103,
                 },
                 extra_context: None,
@@ -14355,14 +14355,14 @@ mod tests {
         assert!(is_leader_3);
 
         let first = reg.pop_next_queued(key).expect("first batch");
-        assert_eq!(first.sender_id, 200001);
+        assert_eq!(first.sender_id, 11);
         assert_eq!(first.prompt, "我走回去刚好6公里");
         assert_eq!(first.incoming_media, vec![101.into(), 102.into()]);
         assert_eq!(first.merged_count, 2);
         assert!(!first.is_media_placeholder);
 
         let second = reg.pop_next_queued(key).expect("second batch");
-        assert_eq!(second.sender_id, 999999);
+        assert_eq!(second.sender_id, 19);
         assert_eq!(second.prompt, "另一个人问问题");
         assert!(reg.pop_next_queued(key).is_none());
     }
@@ -14371,7 +14371,7 @@ mod tests {
     fn fast_supersede_same_sender_and_merge_behavior() {
         let mut snap = ActiveTurnSnapshot {
             turn_id: 1,
-            sender_id: 200001,
+            sender_id: 11,
             sender_label: "Alice".to_string(),
             uses_owner_storage: true,
             conversation_id: Some("conv-1".to_string()),
@@ -14461,17 +14461,17 @@ mod tests {
         let ttl = Duration::from_secs(86_400);
         let cache = GroupNameCache::new(ttl);
         let t0 = Instant::now();
-        assert_eq!(cache.get_fresh(100004, t0), None);
-        cache.put(100004, "测试群".to_string(), t0);
+        assert_eq!(cache.get_fresh(44, t0), None);
+        cache.put(44, "测试群".to_string(), t0);
         assert_eq!(
-            cache.get_fresh(100004, t0 + Duration::from_secs(3600)).as_deref(),
+            cache.get_fresh(44, t0 + Duration::from_secs(3600)).as_deref(),
             Some("测试群")
         );
-        assert_eq!(cache.get_fresh(100004, t0 + ttl), None);
-        assert_eq!(cache.get_stale(100004).as_deref(), Some("测试群"));
-        cache.put(100004, "测试群（改名版）".to_string(), t0 + ttl);
+        assert_eq!(cache.get_fresh(44, t0 + ttl), None);
+        assert_eq!(cache.get_stale(44).as_deref(), Some("测试群"));
+        cache.put(44, "测试群（改名版）".to_string(), t0 + ttl);
         assert_eq!(
-            cache.get_fresh(100004, t0 + ttl + Duration::from_secs(1)).as_deref(),
+            cache.get_fresh(44, t0 + ttl + Duration::from_secs(1)).as_deref(),
             Some("测试群（改名版）")
         );
     }
@@ -14479,9 +14479,9 @@ mod tests {
     #[test]
     fn resolves_group_quote_target_for_pure_summon_and_explicit_overrides() {
         let q = QuotedMessage {
-            msg_id: Some(-100000020),
+            msg_id: Some(-70),
             reply_msg_id: None,
-            sender_id: Some(100000003),
+            sender_id: Some(23),
             sender_name: "Charlie".to_string(),
             text: "有人知道这个数字长得像啥吗".to_string(),
             has_images: false,
@@ -14493,38 +14493,38 @@ mod tests {
         };
         // Pure quote-summon with @other or placeholder auto-redirects quote to original message
         assert_eq!(
-            resolve_group_quote_target(100000021, "[at:100000003] ", &[q.clone()], QuoteOverride::Auto),
-            Some(-100000020)
+            resolve_group_quote_target(71, "[at:23] ", &[q.clone()], QuoteOverride::Auto),
+            Some(-70)
         );
         assert_eq!(
-            resolve_group_quote_target(100000021, PURE_QUOTE_PLACEHOLDER, &[q.clone()], QuoteOverride::Auto),
-            Some(-100000020)
+            resolve_group_quote_target(71, PURE_QUOTE_PLACEHOLDER, &[q.clone()], QuoteOverride::Auto),
+            Some(-70)
         );
         // Normal question with text quotes the triggering message
         assert_eq!(
-            resolve_group_quote_target(100000021, "[at:100000003] 这是啥意思", &[q.clone()], QuoteOverride::Auto),
-            Some(100000021)
+            resolve_group_quote_target(71, "[at:23] 这是啥意思", &[q.clone()], QuoteOverride::Auto),
+            Some(71)
         );
         // Explicit [reply:ID] and [noquote] overrides
-        let (ov1, body1) = extract_quote_override("[reply:-100000020] [at:100000003] 你好");
-        assert_eq!(ov1, QuoteOverride::Msg(-100000020));
-        assert_eq!(body1, "[at:100000003] 你好");
+        let (ov1, body1) = extract_quote_override("[reply:-70] [at:23] 你好");
+        assert_eq!(ov1, QuoteOverride::Msg(-70));
+        assert_eq!(body1, "[at:23] 你好");
         assert_eq!(
-            resolve_group_quote_target(100000021, "帮他答一下", &[q.clone()], ov1),
-            Some(-100000020)
+            resolve_group_quote_target(71, "帮他答一下", &[q.clone()], ov1),
+            Some(-70)
         );
 
         let (ov2, body2) = extract_quote_override("[noquote] 顺口说一句");
         assert_eq!(ov2, QuoteOverride::None);
         assert_eq!(body2, "顺口说一句");
         assert_eq!(
-            resolve_group_quote_target(100000021, "帮他答一下", &[q], ov2),
+            resolve_group_quote_target(71, "帮他答一下", &[q], ov2),
             None
         );
 
         // Prepending reply places reply segment at index 0
-        let msg = build_qq_message("[at:100000003] 测试", true);
-        let quoted = prepend_reply_segment(msg, -100000020);
+        let msg = build_qq_message("[at:23] 测试", true);
+        let quoted = prepend_reply_segment(msg, -70);
         let kinds: Vec<&str> = quoted.iter().map(|s| s.kind.as_str()).collect();
         assert_eq!(kinds, vec!["reply", "at", "text"]);
     }
@@ -14532,9 +14532,9 @@ mod tests {
     #[test]
     fn group_context_buffer_tracks_incremental_cursors_recalls_and_limits() {
         let buf = GroupContextBuffer::new();
-        let gid = 100001;
-        let owner_key = "owner:group:100001";
-        let guest_key = "guest:group:100001";
+        let gid = 41;
+        let owner_key = "owner:group:41";
+        let guest_key = "guest:group:41";
 
         // Two ambient messages and one recalled message
         buf.record(
@@ -14542,7 +14542,7 @@ mod tests {
             64,
             101,
             1733764440,
-            200002,
+            12,
             "Bob".to_string(),
             Some("Alice".to_string()),
             "我没钱啊".to_string(),
@@ -14553,7 +14553,7 @@ mod tests {
             64,
             102,
             1733764450,
-            200001,
+            11,
             "Alice".to_string(),
             None,
             "撤回测试".to_string(),
@@ -14564,7 +14564,7 @@ mod tests {
             64,
             103,
             1733764460,
-            200001,
+            11,
             "Alice".to_string(),
             None,
             "买 100一杯也能买".to_string(),
@@ -14576,7 +14576,7 @@ mod tests {
             64,
             104,
             1733764470,
-            200001,
+            11,
             "Alice".to_string(),
             None,
             "@我 看看这个".to_string(),
@@ -14590,8 +14590,8 @@ mod tests {
         assert_eq!(snap1.entries[0].message_id, 101);
         assert_eq!(snap1.entries[1].message_id, 103);
         let rendered = format_group_context_block(&snap1, true).expect("non-empty block");
-        assert!(rendered.contains("Bob(200002) [回复 Alice]: 我没钱啊"));
-        assert!(rendered.contains("Alice(200001): 买 100一杯也能买"));
+        assert!(rendered.contains("Bob(12) [回复 Alice]: 我没钱啊"));
+        assert!(rendered.contains("Alice(11): 买 100一杯也能买"));
         assert!(!rendered.contains("撤回测试"));
 
         // Side branch peeking does not advance owner cursor; commit advances it
@@ -14616,7 +14616,7 @@ mod tests {
             64,
             106,
             1733764500,
-            200002,
+            12,
             "Bob".to_string(),
             None,
             "再来一杯".to_string(),
@@ -14629,42 +14629,52 @@ mod tests {
 
     #[test]
     fn parses_strips_and_scopes_poke_tags_safely() {
-        // Valid & invalid poke tags in parse_at_parts
-        let parts = parse_at_parts("戳你 [poke] 和 [poke:100000001] 非法 [poke:all] [poke:123]");
+        // The parser checks wire width. Zero-pad short fixture IDs for this test only.
+        let poke = |id: u8| format!("[poke:{id:05}]");
+        let target = 21;
+        let tag = poke(target);
+        let next = poke(24);
+        let valid = format!("{target:05}");
+        assert!(!is_valid_poke_qq(&format!("{target:04}")));
+        assert!(is_valid_poke_qq(&valid));
+        assert!(!is_valid_poke_qq(&"0".repeat(5)));
+        assert!(!is_valid_poke_qq(&format!("{target:016}")));
+        let text = format!("戳你 [poke] 和 {tag} 非法 [poke:all] [poke:7]");
+        let parts = parse_at_parts(&text);
         assert_eq!(
             parts,
             vec![
                 MsgPart::Text("戳你 "),
                 MsgPart::Poke(None),
                 MsgPart::Text(" 和 "),
-                MsgPart::Poke(Some("100000001")),
-                MsgPart::Text(" 非法 [poke:all] [poke:123]"),
+                MsgPart::Poke(Some(&valid)),
+                MsgPart::Text(" 非法 [poke:all] [poke:7]"),
             ]
         );
 
         // Standalone poke tag yields empty QQ message in both group and private chat
         assert!(is_message_empty(&build_qq_message("[poke]", true)));
-        assert!(is_message_empty(&build_qq_message("  [poke:100000001]  ", true)));
+        assert!(is_message_empty(&build_qq_message(&format!("  {tag}  "), true)));
         assert!(is_message_empty(&build_qq_message("[poke]", false)));
 
         // Inline poke tag is stripped without leaking literal tag or ugly boundary spaces
-        let group_msg = build_qq_message("[poke:100000001] 戳到你啦", true);
+        let group_msg = build_qq_message(&format!("{tag} 戳到你啦"), true);
         assert_eq!(group_msg.to_human_string(), "戳到你啦");
         let priv_msg = build_qq_message("戳回去啦 [poke]", false);
         assert_eq!(priv_msg.to_human_string(), "戳回去啦");
 
         // Standalone poke bubble is preserved as its own bubble in short_mode
-        let short_bubbles = split_reply_bubbles_with_mode("戳你一下[[split]][poke:100000001]", true);
-        assert_eq!(short_bubbles, vec!["戳你一下", "[poke:100000001]"]);
+        let short_bubbles = split_reply_bubbles_with_mode(&format!("戳你一下[[split]]{tag}"), true);
+        assert_eq!(short_bubbles, vec!["戳你一下", tag.as_str()]);
 
         // Group scope: [poke] -> sender, [poke:QQ] -> specified member, dedup + max 2 per reply
         let mut seen = HashSet::new();
         let group_scope = PokeScope::Group {
-            group_id: 100005,
-            default_user_id: Some(200001),
+            group_id: 45,
+            default_user_id: Some(11),
         };
         let actions = collect_poke_actions_for_bubble(
-            "[poke:100000001] [poke:100000001] [poke] [poke:100000004]",
+            &format!("{tag} {tag} [poke] {next}"),
             group_scope,
             &mut seen,
         );
@@ -14672,38 +14682,38 @@ mod tests {
             actions,
             vec![
                 PokeAction::Group {
-                    group_id: 100005,
-                    user_id: 100000001
+                    group_id: 45,
+                    user_id: i64::from(target)
                 },
                 PokeAction::Group {
-                    group_id: 100005,
-                    user_id: 200001
+                    group_id: 45,
+                    user_id: 11
                 },
             ]
         );
         // Subsequent bubble in the same reply hits the per-reply cap
-        let more = collect_poke_actions_for_bubble("[poke:100000004]", group_scope, &mut seen);
+        let more = collect_poke_actions_for_bubble(&next, group_scope, &mut seen);
         assert!(more.is_empty());
 
         // Private scope: allows [poke] and [poke:peer_qq], strictly rejects cross-user QQ
         let mut priv_seen = HashSet::new();
         let priv_scope = PokeScope::Private {
-            peer_user_id: 200002,
+            peer_user_id: 12,
         };
         let priv_actions = collect_poke_actions_for_bubble(
-            "[poke:200001] [poke] [poke:200002]",
+            &format!("{} [poke] {}", poke(11), poke(12)),
             priv_scope,
             &mut priv_seen,
         );
         assert_eq!(
             priv_actions,
-            vec![PokeAction::Friend { user_id: 200002 }]
+            vec![PokeAction::Friend { user_id: 12 }]
         );
 
         // Disabled scope (e.g. temp session) ignores all pokes
         let mut disabled_seen = HashSet::new();
         assert!(
-            collect_poke_actions_for_bubble("[poke] [poke:100000001]", PokeScope::Disabled, &mut disabled_seen)
+            collect_poke_actions_for_bubble(&format!("[poke] {tag}"), PokeScope::Disabled, &mut disabled_seen)
                 .is_empty()
         );
     }
@@ -14738,7 +14748,7 @@ mod tests {
         // Integrated with build_qq_message (both private and group paths)
         let priv_msg = build_qq_message("**你好呀** (*ˊᗜˋ*)\n```\ncargo test\n```", false);
         assert_eq!(priv_msg.to_human_string(), "你好呀 (*ˊᗜˋ*)\ncargo test");
-        let group_msg = build_qq_message("[at:200001] **搞定啦**", true);
+        let group_msg = build_qq_message("[at:11] **搞定啦**", true);
         assert!(group_msg.to_human_string().contains("搞定啦"));
         assert!(!group_msg.to_human_string().contains("**"));
     }
@@ -14785,7 +14795,7 @@ mod tests {
     #[test]
     fn group_forward_threshold_counts_visible_text_and_builds_onebot_nodes() {
         let mut msg1 = Message::new();
-        msg1.push_at("200001");
+        msg1.push_at("11");
         msg1.push_text("你好世界，测试第一条气泡内容"); // 14 chars
         let mut msg2 = Message::new();
         msg2.push_text("第二条气泡补充说明"); // 9 chars
@@ -14809,17 +14819,17 @@ mod tests {
 
         let empty = Message::new();
         let payload = build_group_forward_payload(
-            100001,
-            3000000001,
+            41,
+            82,
             "bot",
             &[&msg1, &empty, &msg2],
         );
-        assert_eq!(payload["group_id"], 100001);
+        assert_eq!(payload["group_id"], 41);
         let nodes = payload["messages"].as_array().unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0]["type"], "node");
-        assert_eq!(nodes[0]["data"]["user_id"], "3000000001");
-        assert_eq!(nodes[0]["data"]["uin"], "3000000001");
+        assert_eq!(nodes[0]["data"]["user_id"], "82");
+        assert_eq!(nodes[0]["data"]["uin"], "82");
         assert_eq!(nodes[0]["data"]["nickname"], "bot");
         assert_eq!(nodes[0]["data"]["name"], "bot");
         let segs0 = nodes[0]["data"]["content"].as_array().unwrap();

@@ -770,7 +770,7 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
 def offline_plugins(tree):
     with tempfile.TemporaryDirectory(dir=ROOT) as folder:
         dummy = Path(folder)
-        save(dummy / "config.json", dict(owner="123456789", platform="default",
+        save(dummy / "config.json", dict(owner="11", platform="default",
             sk=dict(auto_sign_enabled=False,show_player_name=False,auto_sign_hour=9,auto_sign_delay=0,max_users=1),
             nc=dict(base_url="http://127.0.0.1",password="",admin_qqs=[],notifications_enabled=True,poll_seconds=30),
             cq=dict(session="",allowed_groups=[],auto_capture_enabled=False,reminder_enabled=False,

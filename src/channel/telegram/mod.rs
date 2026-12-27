@@ -2357,11 +2357,11 @@ mod tests {
 
     #[test]
     fn validates_telegram_bot_token_format() {
-        assert!(validate_telegram_token("123456789:AAH_abcdefghijklmnopqrstuvwxyz123").is_ok());
+        assert!(validate_telegram_token("81:example-only").is_ok());
         assert!(validate_telegram_token("").is_err());
         assert!(validate_telegram_token("not-a-token").is_err());
         assert!(validate_telegram_token("abc:AAH_abcdefghijklmnopqrstuvwxyz").is_err());
-        assert!(validate_telegram_token("123456:short").is_err());
+        assert!(validate_telegram_token("11:short").is_err());
     }
 
     #[test]
@@ -2383,9 +2383,9 @@ mod tests {
     fn parses_tg_owner_whitelist_commands() {
         assert_eq!(parse_tg_admin_command("/pending"), Some(TgAdminCmd::Pending));
         assert_eq!(parse_tg_admin_command("/whitelist"), Some(TgAdminCmd::List));
-        assert_eq!(parse_tg_admin_command("/allow 123456"), Some(TgAdminCmd::Allow(123456)));
-        assert_eq!(parse_tg_admin_command("/deny -100987654"), Some(TgAdminCmd::Deny(-100987654)));
-        assert_eq!(parse_tg_admin_command("/revoke 123456"), Some(TgAdminCmd::Revoke(123456)));
+        assert_eq!(parse_tg_admin_command("/allow 11"), Some(TgAdminCmd::Allow(11)));
+        assert_eq!(parse_tg_admin_command("/deny -41"), Some(TgAdminCmd::Deny(-41)));
+        assert_eq!(parse_tg_admin_command("/revoke 11"), Some(TgAdminCmd::Revoke(11)));
         assert_eq!(parse_tg_admin_command("/tg allow 42"), Some(TgAdminCmd::Allow(42)));
         assert_eq!(parse_tg_admin_command("/tg pending"), Some(TgAdminCmd::Pending));
         assert!(matches!(parse_tg_admin_command("/allow"), Some(TgAdminCmd::Usage(_))));

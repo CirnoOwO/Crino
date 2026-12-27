@@ -1702,10 +1702,16 @@ def handle_escalate(
 def run_self_test() -> int:
     import tempfile
 
-    # 1. Scope parsing
-    assert parse_scope("group:100001") == ("group", 100001)
-    assert parse_scope("private:200002") == ("private", 200002)
-    for bad in ("", "group:0", "group:abc", "all:12345", "group:100001 --user 1", "private:12"):
+    # The CLI requires 5–15 digits. Exercise both length boundaries offline.
+    # Only the parser and its subprocesses use these synthetic wire values.
+    upper = 10**15 - 1
+    lower = 10**4
+    group_scope = f"group:{upper}"
+    private_scope = f"private:{lower}"
+    assert parse_scope(group_scope) == ("group", upper)
+    assert parse_scope(private_scope) == ("private", lower)
+    for bad in ("", "group:0", "group:abc", f"all:{lower}", group_scope + " --user 1",
+                "private:12", f"private:{lower-1}", f"group:{upper+1}"):
         try:
             parse_scope(bad)
             raise AssertionError(f"Expected ValueError for {bad!r}")
@@ -1729,26 +1735,26 @@ def run_self_test() -> int:
         os.rmdir(bad_dir)
 
     # 3. Message scope ownership check
-    bot_id = 900001
-    g_msg = {"message_type": "group", "group_id": 100001, "user_id": 200001}
-    other_g = {"message_type": "group", "group_id": 100002, "user_id": 200001}
-    p_peer = {"message_type": "private", "group_id": None, "user_id": 200002, "target_id": None}
-    p_bot_to_peer = {"message_type": "private", "group_id": None, "user_id": bot_id, "target_id": 200002}
-    p_other = {"message_type": "private", "group_id": None, "user_id": 200001, "target_id": None}
-    p_bot_to_other = {"message_type": "private", "group_id": None, "user_id": bot_id, "target_id": 200001}
+    bot_id = 81
+    g_msg = {"message_type": "group", "group_id": 41, "user_id": 11}
+    other_g = {"message_type": "group", "group_id": 42, "user_id": 11}
+    p_peer = {"message_type": "private", "group_id": None, "user_id": 12, "target_id": None}
+    p_bot_to_peer = {"message_type": "private", "group_id": None, "user_id": bot_id, "target_id": 12}
+    p_other = {"message_type": "private", "group_id": None, "user_id": 11, "target_id": None}
+    p_bot_to_other = {"message_type": "private", "group_id": None, "user_id": bot_id, "target_id": 11}
 
-    assert is_msg_in_scope(g_msg, "group", 100001, bot_id)
-    assert not is_msg_in_scope(other_g, "group", 100001, bot_id)
-    assert not is_msg_in_scope(p_peer, "group", 100001, bot_id)
-    assert is_msg_in_scope(p_peer, "private", 200002, bot_id)
-    assert is_msg_in_scope(p_bot_to_peer, "private", 200002, bot_id)
-    assert not is_msg_in_scope(p_other, "private", 200002, bot_id)
-    assert not is_msg_in_scope(p_bot_to_other, "private", 200002, bot_id)
-    assert not is_msg_in_scope(g_msg, "private", 200001, bot_id)
+    assert is_msg_in_scope(g_msg, "group", 41, bot_id)
+    assert not is_msg_in_scope(other_g, "group", 41, bot_id)
+    assert not is_msg_in_scope(p_peer, "group", 41, bot_id)
+    assert is_msg_in_scope(p_peer, "private", 12, bot_id)
+    assert is_msg_in_scope(p_bot_to_peer, "private", 12, bot_id)
+    assert not is_msg_in_scope(p_other, "private", 12, bot_id)
+    assert not is_msg_in_scope(p_bot_to_other, "private", 12, bot_id)
+    assert not is_msg_in_scope(g_msg, "private", 11, bot_id)
 
     # 4. Injected flags rejected by strict leading layout & parser
     proc = subprocess.run(
-        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/cirno-media/turn-nonexistent", "history", "--user", "200001"],
+        [sys.executable, __file__, "--scope", group_scope, "--media-dir", "/tmp/cirno-media/turn-nonexistent", "history", "--user", "11"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1756,7 +1762,7 @@ def run_self_test() -> int:
     assert proc.returncode != 0
 
     proc_out = subprocess.run(
-        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/cirno-media/turn-nonexistent", "download", "123", "--out", "/tmp/evil"],
+        [sys.executable, __file__, "--scope", group_scope, "--media-dir", "/tmp/cirno-media/turn-nonexistent", "download", "123", "--out", "/tmp/evil"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1764,7 +1770,7 @@ def run_self_test() -> int:
     assert proc_out.returncode != 0
 
     proc_ess_priv = subprocess.run(
-        [sys.executable, __file__, "--scope", "private:200002", "--media-dir", "/tmp/cirno-media/turn-nonexistent", "essence"],
+        [sys.executable, __file__, "--scope", private_scope, "--media-dir", "/tmp/cirno-media/turn-nonexistent", "essence"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1775,7 +1781,7 @@ def run_self_test() -> int:
     react_dir = tempfile.mkdtemp(prefix="selftest-react-", dir="/tmp/cirno-media")
     try:
         proc_react_priv = subprocess.run(
-            [sys.executable, __file__, "--scope", "private:200002", "--media-dir", react_dir, "react", "123", "76"],
+            [sys.executable, __file__, "--scope", private_scope, "--media-dir", react_dir, "react", "123", "76"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1785,7 +1791,7 @@ def run_self_test() -> int:
         _save_react_turn_count(react_dir, MAX_REACTIONS_PER_TURN)
         assert _load_react_turn_count(react_dir) == MAX_REACTIONS_PER_TURN
         proc_react_cap = subprocess.run(
-            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", react_dir, "react", "123", "76"],
+            [sys.executable, __file__, "--scope", group_scope, "--media-dir", react_dir, "react", "123", "76"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1799,14 +1805,14 @@ def run_self_test() -> int:
         os.rmdir(react_dir)
 
     # 6. Escalation sanitization, dedup, privacy-safe --list, and per-turn cap
-    assert _sanitize_escalation_field("求开 [at:200001] [[split]] 视频切片\n测试", 60) == "求开 视频切片 测试"
+    assert _sanitize_escalation_field("求开 [at:11] [[split]] 视频切片\n测试", 60) == "求开 视频切片 测试"
     sample_records = [
         {
             "id": "ESC-20261213-001",
             "created_at": "2026-12-13T00:55:00",
-            "scope": "group:999999999",
-            "scope_label": "群「机密测试群」(999999999)",
-            "requester": "秘密用户(888888888)",
+            "scope": "group:48",
+            "scope_label": "群「机密测试群」(48)",
+            "requester": "秘密用户(18)",
             "topic": "合并转发多图批量总结",
             "summary": "群友希望合并转发超过4张图时也能看更多图",
             "status": "pending",
@@ -1817,10 +1823,10 @@ def run_self_test() -> int:
     assert _find_duplicate_escalation(sample_records, "支持读取群文件PDF", "群友想让助手帮看课程PDF课件") is None
 
     sanitized_text = _format_sanitized_escalation_list(sample_records)
-    assert "999999999" not in sanitized_text
+    assert "48" not in sanitized_text
     assert "机密测试群" not in sanitized_text
     assert "秘密用户" not in sanitized_text
-    assert "888888888" not in sanitized_text
+    assert "18" not in sanitized_text
     assert "合并转发多图批量总结" in sanitized_text
 
     esc_dir = tempfile.mkdtemp(prefix="selftest-esc-", dir="/tmp/cirno-media")
@@ -1832,7 +1838,7 @@ def run_self_test() -> int:
         env_esc["CIRNO_ESCALATIONS_FILE"] = esc_log
 
         proc_list = subprocess.run(
-            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", esc_dir, "escalate", "--list"],
+            [sys.executable, __file__, "--scope", group_scope, "--media-dir", esc_dir, "escalate", "--list"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1840,14 +1846,14 @@ def run_self_test() -> int:
         )
         assert proc_list.returncode == 0
         assert "合并转发多图批量总结" in proc_list.stdout
-        assert "999999999" not in proc_list.stdout
+        assert "48" not in proc_list.stdout
 
         proc_dup = subprocess.run(
             [
                 sys.executable,
                 __file__,
                 "--scope",
-                "group:100001",
+                group_scope,
                 "--media-dir",
                 esc_dir,
                 "escalate",
@@ -1870,7 +1876,7 @@ def run_self_test() -> int:
                 sys.executable,
                 __file__,
                 "--scope",
-                "group:100001",
+                group_scope,
                 "--media-dir",
                 esc_dir,
                 "escalate",
@@ -1896,7 +1902,7 @@ def run_self_test() -> int:
     gfile_dir = tempfile.mkdtemp(prefix="selftest-gfile-", dir="/tmp/cirno-media")
     try:
         proc_files_priv = subprocess.run(
-            [sys.executable, __file__, "--scope", "private:200002", "--media-dir", gfile_dir, "files"],
+            [sys.executable, __file__, "--scope", private_scope, "--media-dir", gfile_dir, "files"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1904,7 +1910,7 @@ def run_self_test() -> int:
         assert proc_files_priv.returncode != 0
 
         proc_fget_priv = subprocess.run(
-            [sys.executable, __file__, "--scope", "private:200002", "--media-dir", gfile_dir, "file-get", "/abc"],
+            [sys.executable, __file__, "--scope", private_scope, "--media-dir", gfile_dir, "file-get", "/abc"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1912,7 +1918,7 @@ def run_self_test() -> int:
         assert proc_fget_priv.returncode != 0
 
         proc_fget_trav = subprocess.run(
-            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", gfile_dir, "file-get", "../../etc/passwd"],
+            [sys.executable, __file__, "--scope", group_scope, "--media-dir", gfile_dir, "file-get", "../../etc/passwd"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1920,7 +1926,7 @@ def run_self_test() -> int:
         assert proc_fget_trav.returncode != 0
 
         proc_fget_flag = subprocess.run(
-            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", gfile_dir, "file-get", "/abc", "--out", "/tmp/evil"],
+            [sys.executable, __file__, "--scope", group_scope, "--media-dir", gfile_dir, "file-get", "/abc", "--out", "/tmp/evil"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1934,7 +1940,7 @@ def run_self_test() -> int:
         assert _fmt_audio_duration(236.4) == "3分56秒"
         assert _fmt_audio_duration(12.3) == "12.3秒"
         proc_fget_cap = subprocess.run(
-            [sys.executable, __file__, "--scope", "group:100001", "--media-dir", gfile_dir, "file-get", "/abc"],
+            [sys.executable, __file__, "--scope", group_scope, "--media-dir", gfile_dir, "file-get", "/abc"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1948,31 +1954,31 @@ def run_self_test() -> int:
 
     # 8. History paging hint rewrite & scoped sync isolation checks
     rewritten = _rewrite_history_paging_hint(
-        "[group:100001] 共 30 条\n--- 继续向旧翻页: qqcli history --group 100001 --before 12345 --limit 30 （本次已达 max_pages 上限）\n",
-        "group:100001",
+        "[group:41] 共 30 条\n--- 继续向旧翻页: qqcli history --group 41 --before 13 --limit 30 （本次已达 max_pages 上限）\n",
+        "group:41",
         "/tmp/cirno-media/turn-test",
         qqscope_bin="/opt/cirno/scripts/channels/qq/qqscope",
     )
     assert "qqcli history" not in rewritten
-    assert "/opt/cirno/scripts/channels/qq/qqscope --scope group:100001 --media-dir /tmp/cirno-media/turn-test history --before 12345 --limit 30" in rewritten
+    assert "/opt/cirno/scripts/channels/qq/qqscope --scope group:41 --media-dir /tmp/cirno-media/turn-test history --before 13 --limit 30" in rewritten
 
     sample_cache = {
         "db_path": "/secret/path/qq_cache.db",
         "total_messages": 9999,
         "sessions": [
-            {"chat_type": "group", "chat_id": 100001, "cached_count": 420, "oldest_msg_id": 10, "newest_msg_id": 500, "oldest_time": 1700000000, "newest_time": 1700010000, "reached_oldest": 0, "last_sync_at": 1700010005},
-            {"chat_type": "group", "chat_id": 999999, "cached_count": 888, "oldest_msg_id": 1, "newest_msg_id": 900, "oldest_time": 1700000000, "newest_time": 1700010000, "reached_oldest": 1, "last_sync_at": 1700010005},
+            {"chat_type": "group", "chat_id": 41, "cached_count": 420, "oldest_msg_id": 10, "newest_msg_id": 500, "oldest_time": 1700000000, "newest_time": 1700010000, "reached_oldest": 0, "last_sync_at": 1700010005},
+            {"chat_type": "group", "chat_id": 49, "cached_count": 888, "oldest_msg_id": 1, "newest_msg_id": 900, "oldest_time": 1700000000, "newest_time": 1700010000, "reached_oldest": 1, "last_sync_at": 1700010005},
         ],
     }
-    filtered = _filter_scoped_cache_status(sample_cache, "group", 100001, "group:100001")
-    assert filtered["scope"] == "group:100001"
+    filtered = _filter_scoped_cache_status(sample_cache, "group", 41, "group:41")
+    assert filtered["scope"] == "group:41"
     assert filtered["cached_count"] == 420
     assert filtered["reached_oldest"] is False
     assert "db_path" not in filtered
-    assert "999999" not in json.dumps(filtered)
+    assert "49" not in json.dumps(filtered)
 
     proc_sync_all = subprocess.run(
-        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/cirno-media/turn-nonexistent", "sync", "--all-groups"],
+        [sys.executable, __file__, "--scope", group_scope, "--media-dir", "/tmp/cirno-media/turn-nonexistent", "sync", "--all-groups"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1980,7 +1986,7 @@ def run_self_test() -> int:
     assert proc_sync_all.returncode != 0
 
     proc_sync_cross = subprocess.run(
-        [sys.executable, __file__, "--scope", "group:100001", "--media-dir", "/tmp/cirno-media/turn-nonexistent", "sync", "--user", "200002"],
+        [sys.executable, __file__, "--scope", group_scope, "--media-dir", "/tmp/cirno-media/turn-nonexistent", "sync", "--user", "12"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

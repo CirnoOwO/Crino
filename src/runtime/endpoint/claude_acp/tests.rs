@@ -293,7 +293,7 @@ async fn claude_acp_handles_models_streaming_replay_isolation_and_guest_guard() 
                 is_owner: false,
                 prompt: "TEST_GUEST_PERM",
                 media_dir: Some(&dir),
-                guest_scope: Some(GuestScope::Group(1001)),
+                guest_scope: Some(GuestScope::Group(41)),
                 ..Default::default()
             },
             cancel_rx,

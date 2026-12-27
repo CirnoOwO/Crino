@@ -2,7 +2,8 @@ channel_backend = "qq_onebot"
 model_backend = "codex_app_server"
 owner_private_only = true
 allow_owner_group_mentions = true
-owner_qq = [123456789]
+# Provisioning sets this list from the verified administrator.
+owner_qq = []
 owner_cwd = "/app/data/workspace"
 guest_cwd = "/app/data/empty"
 cirno_home = "/app/data"

@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import struct
@@ -127,7 +128,7 @@ async def chat():
     import tomllib
     peers, replies, lookups = set(), asyncio.Queue(), []
     # These IDs belong only to the mock adapter.
-    bot, room = 201, 301
+    bot, room = 2, 6
     host, port = "localhost", 8765
     def inline(name):
         return "base64://" + base64.b64encode((ROOT/name).read_bytes()).decode()
@@ -581,7 +582,6 @@ async def chat():
                 if "第2段" not in reply: reply += str((await asyncio.wait_for(replies.get(),5))["message"])
                 assert "第2段" in reply and "老师" in reply and "格式" in reply and "private-marker" not in reply
             if n in (25,26):
-                import re
                 reply = "".join(s["data"]["text"] for s in result["message"] if s["type"]=="text")
                 duration = float(re.search("仅读取开头约([0-9]+)秒",reply)[1])
                 assert sounds[-1].endswith(".mp3") and "仅读取开头" in note
@@ -638,9 +638,9 @@ async def chat():
         for sub in ("workspace","empty","state"):
             Path(sub).mkdir()
         cfg=Path("/app/cirno.template.toml").read_text().replace("/app/data",td).replace("/app/persona/","/app/")
-        owner, = tomllib.loads(cfg)["owner_qq"]
-        member, author = 401, 402
-        assert owner not in (bot, member, author)
+        owner, member, author = 1, 11, 4
+        cfg, count = re.subn(r"(?m)^owner_qq = .*?$", f"owner_qq = [{owner}]", cfg)
+        assert count == 1 and tomllib.loads(cfg)["owner_qq"] == [owner]
         if not live:
             cfg=cfg.replace('bin = "/usr/local/bin/codex"','bin = "/usr/bin/python3"')
             cfg=cfg.replace('args = ["app-server"', 'args = ["/check.py","model"')

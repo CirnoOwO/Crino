@@ -234,7 +234,7 @@ class Repository:
         head = self.git("ls-remote","--exit-code",self.remote,REF).split()
         require(head == [commit, REF], "远端写入结果待核对")
 
-    def publish(self, files):
+    def publish(self, files, *, before_push=None):
         parent = self.fetch()
         self.git("read-tree",parent)
         changed = []
@@ -262,6 +262,8 @@ class Repository:
         require(sorted(paths)==sorted(changed))
         commit = self.git("commit-tree",tree,"-p",parent,"-m",
                           "feat: sync reviewed and deployed Cirno code").strip()
+        if before_push:
+            before_push(parent, commit)
         self.push(commit)
         return commit
 
@@ -285,17 +287,40 @@ def publish(state):
         previous = release(cursor["version"],cursor["hash"])
         current = release(state["active"],state["publication"]["hash"])
         denied = private_literals()
+        import overlay
+        previous,current = overlay.views(cursor,state["publication"],previous,current)
         files = plan(initial, previous, current, denied)
         # A slow review cannot authorize another release or a changed privacy policy.
         latest = c.read(c.STATE)
         require(not c.JOURNAL.exists() and not latest.get("pending")
                 and latest["active"]==state["active"]
                 and latest["publication"]["version"]==latest["active"]
-                and latest["publication"]["hash"]==state["publication"]["hash"]
+                and (latest["publication"]==state["publication"] or
+                     (not files and latest["publication"].get("done") is True
+                      and latest["publication"]["hash"]==state["publication"]["hash"]
+                      and cursor["version"]==latest["active"]))
+                and (not cursor.get("protected") or c.digest(c.read(ROOT/"protected.json"))==cursor["protected"])
                 and c.read(ROOT/"cursor.json")==cursor and private_literals()==denied,
                 "复核期间版本或隐私配置有变化，未推送")
         release(state["active"],state["publication"]["hash"])
-        head = Repository(Path(tmp)/"index").publish(files)
-        c.save(ROOT/"cursor.json",dict(initial=cursor["initial"],version=state["active"],
+        def record(parent, sha):
+            # Fetching and preparing the tree can take time. Recheck immediately
+            # before handing the new commit to the authenticated transport.
+            live = c.read(c.STATE)
+            require(not c.JOURNAL.exists() and not live.get("pending")
+                    and live["active"] == state["active"] and live["publication"] == state["publication"]
+                    and c.read(ROOT/"cursor.json")==cursor and private_literals()==denied
+                    and (not cursor.get("protected") or c.digest(c.read(ROOT/"protected.json"))==cursor["protected"]),
+                    "推送前版本或隐私配置有变化，未推送")
+            release(state["active"],state["publication"]["hash"])
+            if state["publication"].get("note"):
+                try:
+                    import workshop
+                    workshop.remember(state["publication"], parent, sha)
+                except Exception:
+                    # The optional note must never prevent a reviewed code push.
+                    print("Workshop receipt unavailable", flush=True)
+        head = Repository(Path(tmp)/"index").publish(files, before_push=record)
+        c.save(ROOT/"cursor.json",dict(cursor,version=state["active"],
                                        hash=state["publication"]["hash"],commit=head))
         return head[:12]

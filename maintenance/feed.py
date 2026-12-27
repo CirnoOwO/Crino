@@ -125,7 +125,8 @@ class Feed:
         pending = state.get("pending")
         with self.lock:
             publication = state.get("publication") or {}
-            marker = (status, (pending or {}).get("id"), publication.get("message"), publication.get("done"))
+            note = publication.get("note", {}).get("status")
+            marker = (status, (pending or {}).get("id"), publication.get("message"), publication.get("done"), note)
             if self.observed == marker:
                 return
             self.observed = marker
@@ -144,6 +145,9 @@ class Feed:
                 if ticket:
                     message += " · GitHub " + ("已同步" if ticket.get("done") else
                         "等待同步" if ticket.get("message") == "GitHub 等待同步" else "同步未确认")
+                    if ticket.get("done") and note:
+                        import workshop
+                        message += " · " + workshop.STATUS.get(note, "制作手记未确认")
                 return self.add("status", message, "online")
             elif status.startswith("已取消"):
                 phase = "cancel"

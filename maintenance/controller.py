@@ -509,8 +509,11 @@ class EditThread:
         return data
 
 
-def ask(prompt, *, output=None, timeout=360, web=False, privacy_review=False, thread=None):
-    if privacy_review:
+def ask(prompt, *, output=None, timeout=360, web=False, privacy_review=False, thread=None, workshop=False):
+    if workshop:
+        require(output and not web and not thread and not privacy_review, "手记需要独立只读会话")
+        model_args = ["--model","gpt-6.3-astra","--effort","low"]
+    elif privacy_review:
         require(output and not web, "隐私复核需要结构化输出且禁止联网搜索")
         model_args = ["--model","gpt-6.3-astra","--effort","medium"]
     elif output or web:
@@ -520,7 +523,9 @@ def ask(prompt, *, output=None, timeout=360, web=False, privacy_review=False, th
     path = ROOT / "schema.json"
     save(path, output or schema())
     kind="privacy" if privacy_review else "research" if web else "intent" if output else "maintenance"
-    follow = kind if ACTIVE_JOB and kind != "intent" else None
+    if workshop:
+        kind = "maintenance"
+    follow = kind if ACTIVE_JOB and kind != "intent" and not workshop else None
     mounts = [*SAFE, "--memory", "1200m",
         "--tmpfs", "/home/node/.codex:rw,nosuid,nodev,size=96m,uid=1000,gid=1000,mode=700",
         "-v", f"{APP}/private/codex/auth.json:/home/node/.codex/auth.json:ro",
@@ -861,6 +866,32 @@ def recover():
     JOURNAL.unlink()
 
 
+def workshop_ticket(previous):
+    # Optional editorial work never decides the outcome of a production switch.
+    try:
+        import workshop
+        return workshop.begin(previous)
+    except Exception:
+        print("Workshop ticket unavailable", flush=True)
+        return {}
+
+
+def complete_publication(state):
+    ticket = state["publication"]
+    if not ticket.get("done") or not ticket.get("note"):
+        return ticket["message"]
+    try:
+        import workshop
+        workshop.finish(state)
+        result = read(STATE)["publication"]
+        if (result["version"] == ticket["version"] and result.get("done") is True
+                and result["note"]["key"] == ticket["note"]["key"]):
+            return ticket["message"] + "\n" + workshop.STATUS[result["note"]["status"]]
+    except Exception:
+        pass
+    return ticket["message"] + "\n制作手记未确认，可用 /维护 同步 重试"
+
+
 def publish_active():
     """Publishing failures never roll back a healthy deployment or disclose raw errors."""
     import publisher
@@ -868,7 +899,7 @@ def publish_active():
     ticket = state.get("publication")
     require(ticket and not JOURNAL.exists() and not state.get("pending"), "当前没有可同步的已部署版本")
     if ticket.get("done"):
-        return ticket["message"]
+        return complete_publication(state)
     original = ticket.copy()
     try:
         commit = publisher.publish(state)
@@ -882,7 +913,7 @@ def publish_active():
             "同步期间版本已变化，请查看当前维护状态")
     latest["publication"] = ticket
     save(STATE, latest)
-    return ticket["message"]
+    return complete_publication(latest)
 
 
 # Only committed robot images enter this ledger. Build time is not deployment order.
@@ -1040,7 +1071,8 @@ def deploy(state):
             install_catalog(change["entries"])
         save(STATE, dict(active=pending["id"], seen=state["seen"],
                          publication=dict(version=pending["id"], hash=pending["hash"], done=False,
-                                          message="GitHub 等待同步"),
+                                          message="GitHub 等待同步", base=state["active"],
+                                          **workshop_ticket(state["active"])),
                          status="部署成功，健康检查通过，版本 "+pending["id"]))
         JOURNAL.unlink()
     except Exception as exc:
@@ -1069,7 +1101,7 @@ HELP = """琪露诺 · 管理员维护
 /维护 差异 1
 /维护 确认 一次性确认码
 /维护 取消
-/维护 同步（重试最近已部署版本的 GitHub 同步）
+/维护 同步（重试当前版本的 GitHub 同步或未确认的工房手记）
 方案有效期 1 小时，部署确认码有效期 30 分钟。不要填写口令或粘贴凭据。"""
 
 
@@ -1195,6 +1227,9 @@ def deployment_status(state):
     text = state["status"]
     if publication:
         text += "\n" + publication["message"]
+        if publication.get("done") and publication.get("note"):
+            import workshop
+            text += "\n" + workshop.STATUS.get(publication["note"].get("status"), "制作手记未确认")
         if not publication["done"] and "隐私检查拦截" not in publication["message"]:
             text += "\n可发送 /维护 同步 重试。"
     return text

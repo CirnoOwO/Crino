@@ -255,7 +255,9 @@ def main():
             state["status"] = "上次任务已中断，请重新提交"
             save(STATE, state)
         ticket = state.get("publication")
-        if ticket and not ticket["done"] and not state.get("pending") and ticket["message"] == "GitHub 等待同步":
+        if ticket and not state.get("pending") and (
+                (not ticket["done"] and ticket["message"] == "GitHub 等待同步")
+                or (ticket["done"] and ticket.get("note", {}).get("status") == "waiting")):
             publish_active()
         feed.start(ROOT.parent, read(STATE))
         decisions = dialogue.start()

@@ -43,6 +43,20 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(book["epochs"]["groups"]["4"],6)
         self.assertEqual(self.save(scope="groups", id="4", page="media"),book)
 
+    def test_workshop_global_control_is_independent(self):
+        field = controls.PAGES["admin"]["workshopNotes"]
+        self.assertEqual(field["scope"], "global")
+        self.assertIs(field["default"], True)
+        self.save(page="admin", values=dict(maintenance=False, workshopNotes=False))
+        self.assertEqual(controls.read(self.path, self.data)["defaults"],
+                         dict(maintenance=False, workshopNotes=False))
+        for scope in ("friends", "groups"):
+            with self.assertRaises(controls.Invalid):
+                self.save(page="admin", scope=scope, id="4", values=dict(workshopNotes=True))
+        book = self.save(page="admin", values=dict(maintenance=False))
+        self.assertEqual(book["defaults"], dict(maintenance=False))
+        self.assertNotIn("global", book["epochs"])
+
     def test_permissions_cannot_be_created(self):
         for change in [dict(owner="3"),dict(bot="2"),dict(revision=True),dict(extra={}),dict(page="bogus"),
                        dict(values=dict(role=True)),dict(values=dict(chat=1)),dict(values=dict(draw=True)),

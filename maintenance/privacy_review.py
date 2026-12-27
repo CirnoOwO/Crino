@@ -23,6 +23,21 @@ restart returns retry routes same samples saved scoped second segments sender se
 setup shared short should single skips source sources spoofed stale state status stops
 strict success survives sync test the timeout to turn twice until use user users uses
 valid verified version weekly when window with without wrong
+action actions address answer approval approvals args attachment attachments audio auth authentic
+auto avatar base binding cached callback card cards channel clear client command consecutive
+content conversation decisions display draw drawing drawings edit edits example
+expand expands expiry explicit fallback feature filter filters forward forwarded forwards
+frames friend friends generation gif hidden identification ignores inline isolated
+links list local manage media memory mention mentions merges multi nested non offline
+original output override own page panel path payload people permissions picture pictures
+preserves preview profile query queue queued reaction recovery recursive
+references rejection repeat repeated replies report requests require requires result
+reuse rollback safe scope search sends settings split switches synthetic target text
+thread time tokens types unanswered unambiguous updates upload video web workbench
+bot builds clears cleans count counts detects dir dirs duplicates extracts false format formats
+grouped guard ignore join lock msg normalizes onebot overrides parse parses persists prefix reads
+recall recalled registry reloads resolves responses safely scopes sessions splits stream streaming
+strip strips temp tracks triggers while
 """.split())
 TEST_FN = re.compile(r"(?:async )?fn ([a-z]+(?:_[a-z]+)+)\(\) \{")
 FIXTURE = re.compile(r'(?<!\w)(user_id|group_id|qq)"\s*:\s*(?:"[0-9]{1,2}"|[0-9]{1,2})(?=\s*[,}])')
@@ -35,6 +50,118 @@ DECLARATIONS = {
 FINGERPRINT = ("let fingerprint = encoded.bytes().fold(2166136261u32, |h, b| "
                "(h ^ u32::from(b)).wrapping_mul(16777619));")
 WEEK = str(7 * 24 * 60)
+
+# No arbitrary identifier or type may be inserted into the evidence. In particular a
+# long quoted value, a conversion of a literal and a field read are not interchangeable.
+ID_KEYS = ("user_id", "group_id", "qq")
+REFS = frozenset(("gid","uid","user_id","group_id","bot_id","self.owner",
+                  "event.user_id","event.group_id","sender.user_id","message.user_id",
+                  "message.group_id","ctx.user_id","ctx.group_id"))
+RUST_TYPES = r"(?:i64|u64|u32|usize|String|&str|Option<(?:i64|u64|String)>)"
+RUST_FIELD = re.compile(
+    r"(?:(?:pub(?:\(crate\))? )?)(?:(?:default|peer|target|sender|next|request|last)_)?"
+    r"(?:user_id|group_id|owner_qq|qq|token|account|session_id|session|email|phone):\s*"
+    +RUST_TYPES+r",")
+RUST_BIND = re.compile(
+    r"let (?:mut )?(?:user_id|group_id|qq)\s*=\s*"
+    r'(?:json_i64\(json\.get\("(?:user_id|group_id|qq)"\)\)\?|'
+    r'(?:event|message|ctx|sender)\.(?:group_id|user_id)|uid|gid|self\.owner);')
+RUST_PAIR = re.compile(
+    r"(?:(?:default|peer|target|sender)_)?(?:user_id|group_id|qq):\s*"
+    r"(?:uid|gid|user_id|group_id|peer_user_id|self\.owner|"
+    r"(?:event|message|ctx|sender)\.(?:user_id|group_id)|Some\(event\.(?:user_id|group_id)\)),")
+DAY_SECONDS = str(24*60*60)
+CONFIG_BINDING = re.compile(
+    r"(?P<rust>let )?(?P<name>token|access_token|cookie|api_key|password|secret)"
+    r"[ \t]*=[ \t]*(?:self\.)?(?:config|settings|cfg)\.(?P<field>token|access_token|cookie|api_key|password|secret)(?P<semi>;?)")
+
+
+def config_binding(row):
+    m = CONFIG_BINDING.fullmatch(row.strip())
+    return bool(m and bool(m["rust"])==bool(m["semi"]) and
+                (m["name"]==m["field"] or (m["name"],m["field"])==("token","access_token")))
+
+
+def credential_hits(text, diff=False):
+    """Only an entire, fixed configuration read can be a non-literal credential hit."""
+    for hit in c.CREDENTIAL.finditer(text):
+        start=text.rfind("\n",0,hit.start())+1
+        end=text.find("\n",hit.start())
+        row=text[start:end if end>=0 else None]
+        if diff and row.startswith(("+","-"," ")):
+            row=row[1:]
+        if "\n" in hit[0] or not config_binding(row):
+            yield hit
+
+
+def short_test(name, language):
+    words = name.split("_")
+    if 4 <= len(words) <= 20 and set(words) <= TEST_WORDS:
+        tags = sorted(set(words) - {"and","as","at","in","is","of","or","the","to"})
+        return f"{language} test declaration, {len(words)} words, no digits or values. Tags: "+", ".join(tags)
+
+
+def python_evidence(source, *, fixtures):
+    """Map scanner offsets to syntax in the complete file, never to partial snippets."""
+    facts = plugin_fixtures(source) if fixtures else {}
+    lines=source.split("\n")
+    if source.splitlines() != (lines[:-1] if source.endswith("\n") else lines):
+        return {}
+    try:
+        tree=ast.parse(source)
+    except (SyntaxError,ValueError,RecursionError):
+        return {}
+    test_nodes=set()
+    for fn in ast.walk(tree):
+        if isinstance(fn,(ast.FunctionDef,ast.AsyncFunctionDef)) and fn.name.startswith("test_"):
+            test_nodes.update(ast.walk(fn))
+            row=lines[fn.lineno-1]
+            if re.fullmatch(r"\s*(?:async )?def test_[a-z_]+\((?:self)?\):",row):
+                start=row.index(fn.name)
+                tag=short_test(fn.name,"Python")
+                if tag:
+                    facts[fn.lineno,start,start+len(fn.name)]=tag
+    for obj in ast.walk(tree):
+        if obj in test_nodes or not isinstance(obj,(ast.Dict,ast.Assign,ast.AnnAssign,ast.keyword)):
+            continue
+        if isinstance(obj,ast.Assign) and len(obj.targets)==1 and isinstance(obj.targets[0],ast.Name):
+            row=lines[obj.lineno-1]
+            if row.isascii() and config_binding(row) and isinstance(obj.value,ast.Attribute):
+                name=obj.targets[0].id
+                start=obj.col_offset+(len("access_") if name=="access_token" else 0)
+                facts[obj.lineno,start,obj.value.col_offset+1]="Python configuration field access without a literal"
+        if isinstance(obj,ast.Dict):
+            pairs=((k,v) for k,v in zip(obj.keys,obj.values)
+                   if isinstance(k,ast.Constant) and k.value in ID_KEYS)
+        elif isinstance(obj,ast.keyword) and obj.arg in ID_KEYS:
+            pairs=[(obj,obj.value)]
+        elif isinstance(obj,ast.Assign) and len(obj.targets)==1 and isinstance(obj.targets[0],ast.Name) and obj.targets[0].id in ID_KEYS:
+            pairs=[(obj.targets[0],obj.value)]
+        elif isinstance(obj,ast.AnnAssign) and isinstance(obj.target,ast.Name) and obj.target.id in ID_KEYS and obj.value is None:
+            pairs=[(obj.target,obj.annotation)]
+        else:
+            continue
+        for key,val in pairs:
+            if not key or key.lineno!=val.lineno or val.lineno!=val.end_lineno:
+                continue
+            row=lines[key.lineno-1]
+            if not row.isascii() or "#" in row or ";" in row:
+                continue
+            literal_key=isinstance(key,ast.Constant)
+            field=row[key.col_offset:val.col_offset]
+            if not re.fullmatch(r"""(['"]?)(?:user_id|group_id|qq)\1[ \t]*[:=][ \t]*""",field):
+                continue
+            ref=row[val.col_offset:val.end_col_offset]
+            if isinstance(obj,ast.AnnAssign):
+                if ref not in ("int","str"):
+                    continue
+                fact="Python identifier type annotation without a value"
+            elif ref in REFS and isinstance(val,(ast.Name,ast.Attribute)):
+                fact="Python OneBot field from an existing variable or field access, no literal"
+            else:
+                continue
+            facts[key.lineno,key.col_offset+int(literal_key),val.col_offset+1]=fact
+    return facts
 
 
 def plugin_fixtures(source):
@@ -99,6 +226,14 @@ def evidence(lines, index, start, end):
     token = line[start:end]
     if body in DECLARATIONS:
         return DECLARATIONS[body]
+    if body.startswith("let ") and config_binding(body):
+        return "Rust configuration field access without a literal"
+    if RUST_FIELD.fullmatch(body):
+        return "Rust struct field with a primitive or optional type, no value"
+    if RUST_BIND.fullmatch(body) or RUST_PAIR.fullmatch(body):
+        return "Rust OneBot identifier read from an existing field or event, no literal"
+    if token == DAY_SECONDS and re.search(r"\bDuration::from_secs\($",line[:start]) and line[end:].startswith(")"):
+        return "Standard library duration of exactly one day in seconds"
     if body == FINGERPRINT and token in ("2166136261", "16777619"):
         return "Exact FNV-1a offset basis or prime in a wrapping byte fold"
     if token == WEEK and (
@@ -110,11 +245,7 @@ def evidence(lines, index, start, end):
         return "Duration in minutes, exactly seven days, in a quota window parser or test"
     fn = TEST_FN.fullmatch(body)
     if fn and token == fn[1] and index and lines[index-1].strip() in ("#[test]", "#[tokio::test]"):
-        words = token.split("_")
-        if 4 <= len(words) <= 20 and set(words) <= TEST_WORDS:
-            # Send dictionary tags in canonical order, never the actual identifier.
-            tags = sorted(set(words) - {"and","as","at","in","is","of","or","the","to"})
-            return f"Rust #[test] declaration, {len(words)} words, no digits or values. Tags: "+", ".join(tags)
+        return short_test(token,"Rust")
     # A match on a JSON key consumes the first character of its value. Check the
     # whole expression including the delimiter, never just that first character.
     if start and line[start-1]=='"' and line.isascii() and '//' not in line:

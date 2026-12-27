@@ -258,18 +258,86 @@ class Delivery(unittest.TestCase):
         self.ask.assert_not_called()
 
     def test_draft_rejected_before_review(self):
-        self.ask.side_effect=[dict(COPY,label="隐私，账号不可写")]
+        rejected=dict(COPY,label="隐私，账号不可写")
+        self.ask.side_effect=[rejected,rejected]
         self.assertIn("未通过隐私",c.publish_active())
         self.assertIn("未通过隐私",c.publish_active())
         self.assertTrue(c.read(c.STATE)["publication"]["done"])
         self.assertFalse(self.files())
-        self.assertEqual(self.ask.call_count,1)
+        self.assertEqual(self.ask.call_count,2)
+        self.assertNotIn(rejected["label"],str(self.ask.call_args_list))
+        self.assertNotIn(rejected["label"],(self.root/"note-receipt.json").read_text())
 
     def test_uncertain_fact_or_privacy_is_terminal(self):
-        self.ask.side_effect=[COPY,dict(OK,privacy="uncertain")]
+        self.ask.side_effect=[COPY,dict(OK,privacy="uncertain"),COPY,dict(OK,privacy="private")]
+        self.assertIn("未通过隐私",c.publish_active())
+        self.assertIn("未通过隐私",c.publish_active())
+        self.assertEqual(self.ask.call_count,4)
+        self.assertFalse(self.files())
+
+    def test_author_again_from_public_evidence_only(self):
+        rejected=dict(COPY,label="有账号的草稿")
+        self.ask.side_effect=[rejected,COPY,OK]
+        self.assertIn("已写入",c.publish_active())
+        self.assertEqual(len(self.files()),1)
+        self.assertEqual(c.read(self.files()[0])["label"],COPY["label"])
+        first,second,review=self.ask.call_args_list
+        self.assertEqual(first.args[0].removeprefix(w.WRITER),
+                         second.args[0].removeprefix(w.WRITER+w.REWRITE))
+        self.assertTrue(first.kwargs["workshop"] and second.kwargs["workshop"])
+        self.assertTrue(review.kwargs["privacy_review"])
+        for obj in (str(self.ask.call_args_list),c.STATE.read_text(),(self.root/"note-receipt.json").read_text()):
+            self.assertNotIn(rejected["label"],obj)
+        self.assertIn("已写入",c.publish_active())
+        self.assertEqual(self.ask.call_count,3)
+        self.assertEqual(len(self.files()),1)
+
+    def test_independent_rewrite_after_review_and_public_check(self):
+        first=dict(label="被拒的文案",text="不要带到下一次。")
+        self.ask.side_effect=[first,dict(OK,privacy="private"),COPY,OK]
+        self.assertIn("已写入",c.publish_active())
+        self.assertEqual(self.visible.call_count,3)
+        self.assertEqual(self.ask.call_count,4)
+        self.assertNotIn(first["label"],str(self.ask.call_args_list[2:]))
+        self.assertTrue(self.ask.call_args_list[3].kwargs["privacy_review"])
+        self.assertEqual(c.read(self.files()[0])["text"],COPY["text"])
+
+    def test_author_refusal_and_factual_veto_do_not_loop(self):
+        self.ask.side_effect=[COPY,dict(OK,facts="unsupported")]
+        self.assertIn("未通过隐私",c.publish_active())
+        self.assertEqual(self.ask.call_count,2)
+        self.assertFalse(self.files())
+
+    def test_do_not_regenerate_after_losing_public_visibility(self):
+        self.ask.side_effect=[COPY,dict(OK,privacy="private")]
+        self.visible.side_effect=[True,False]
+        self.assertIn("手记未确认",c.publish_active())
+        self.assertEqual(self.ask.call_count,2)
+        self.assertFalse(self.files())
+        self.visible.side_effect=[True,True]
+        self.ask.side_effect=[COPY,OK]
+        self.assertIn("已写入",c.publish_active())
+        self.assertIn(w.REWRITE,self.ask.call_args_list[2].args[0])
+        self.assertEqual(self.ask.call_count,4)
+        self.assertEqual(len(self.files()),1)
+
+    def test_rewrite_budget_survives_interruption(self):
+        self.ask.side_effect=[COPY,dict(OK,privacy="private"),TimeoutError("private error")]
+        self.assertIn("手记未确认",c.publish_active())
+        self.assertIn("重写中断",c.publish_active())
+        self.assertEqual(self.ask.call_count,3)
+        self.assertFalse(self.files())
+
+    def test_no_second_first_draft_after_reconnecting(self):
+        unsafe=dict(COPY,label="出现私有账号")
+        self.ask.side_effect=[unsafe,unsafe,COPY,OK]
+        self.visible.side_effect=[True,False,True,True]
+        self.assertIn("手记未确认",c.publish_active())
+        self.assertEqual(c.read(self.root/"note-receipt.json")["rewrite"],"pending")
         self.assertIn("未通过隐私",c.publish_active())
         self.assertIn("未通过隐私",c.publish_active())
         self.assertEqual(self.ask.call_count,2)
+        self.assertNotIn(unsafe["label"],str(self.ask.call_args_list))
         self.assertFalse(self.files())
 
     def test_invalid_review_is_not_approval(self):

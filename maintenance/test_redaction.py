@@ -109,5 +109,8 @@ class Redaction(unittest.TestCase):
     def test_summary_guard(self):
         steps = [read(1,4),edits(edit("old","new"))|dict(summary=LINE)]
         with patch.object(c,"research",return_value=""), patch.object(c,"ask",side_effect=steps), \
-                redirect_stdout(io.StringIO()), self.assertRaises(c.Failure):
-            c.generate({PATH:TEXT},"调整提示语")
+                redirect_stdout(io.StringIO()):
+            files,diff,summary = c.generate({PATH:TEXT},"调整提示语")
+        self.assertIn("摘要已隐藏",summary)
+        self.assertNotIn(VALUE,summary+diff)
+        self.assertIn(LINE,files[PATH])

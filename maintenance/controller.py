@@ -205,11 +205,18 @@ def busy_control(text, group, *, quote=None):
         return job.reported(f"维护进度 · {stage}，第 {rounds} 轮，已读 {len(job.seen)} 行。")
 
 
-def source_view(text):
+def source_view(text, *, denied=None):
     """Return shareable text and the ordered original lines that must stay intact."""
-    spans = sorted(m.span() for rule in (CREDENTIAL, PRIVATE_BLOCK, SOURCE_SECRET)
-                   for m in rule.finditer(text))
-    if not spans:
+    hits = CREDENTIAL.finditer(text)
+    private = set()
+    if denied is not None:
+        import privacy_fix
+        import privacy_review
+        hits = privacy_review.credential_hits(text)
+        private.update(privacy_fix.protected_rows(text,denied))
+    spans = sorted(m.span() for matches in (hits,PRIVATE_BLOCK.finditer(text),SOURCE_SECRET.finditer(text))
+                   for m in matches)
+    if not spans and not private:
         return text, []
     lines = text.splitlines(True)
     protected = []
@@ -218,9 +225,7 @@ def source_view(text):
         end = offset + len(line)
         while i < len(spans) and spans[i][1] <= offset:
             i += 1
-        if i == len(spans):
-            break
-        if spans[i][0] < end:
+        if n in private or (i < len(spans) and spans[i][0] < end):
             protected.append(line)
             lines[n] = HIDDEN + line[len(line.rstrip("\r\n")):]
         offset = end
@@ -343,10 +348,12 @@ def initialize():
     save(STATE, {"active":"initial", "status":"空闲", "seen":[]})
 
 
-def check_edits(files, edits):
+def check_edits(files, edits, *, repair=None):
+    import privacy_review
     require(1 <= len(edits) <= 36, "没有可用修改，或修改范围太大")
     result = files.copy()
     views = {}
+    denied = repair.denied if repair else None
     blocked = "修改涉及已遮蔽的行，请改用不涉及凭据的位置"
     for e in edits:
         path, old, new = e["file"], e["before"], e["after"]
@@ -355,22 +362,34 @@ def check_edits(files, edits):
         require(EDITABLE.fullmatch(path) and path in files, "文件不在授权范围")
         if not old or result[path].count(old) != 1:
             raise UnmatchedEdit("替换位置不存在或不唯一")
-        require(not CREDENTIAL.search(new) and "\0" not in new, "检测到疑似敏感内容")
         if path not in views:
-            views[path] = source_view(files[path])
+            views[path] = source_view(files[path],denied=denied)
         visible, protected = views[path]
+        if visible.count(old) != 1:
+            raise ProtectedEdit(blocked)
+        if repair:
+            import publisher
+            line = result[path].count("\n",0,result[path].index(old))+1
+            new = repair.clean(path,result[path],old,new)
+            if any(privacy_review.credential_hits(new)) or "\0" in new:
+                raise publisher.blocked_at(path,line)
+        else:
+            require(not CREDENTIAL.search(new) and "\0" not in new, "检测到疑似敏感内容")
         candidate = result[path].replace(old, new, 1)
-        updated, remaining = source_view(candidate)
+        updated, remaining = source_view(candidate,denied=denied)
         # Re-scan after every edit, including joins across the replacement boundary.
-        if (remaining != protected or visible.count(old) != 1 or
-                updated != visible.replace(old, new, 1)):
+        if remaining != protected or updated != visible.replace(old, new, 1):
+            if repair:
+                raise publisher.blocked_at(path,line)
             raise ProtectedEdit(blocked)
         views[path] = updated, remaining
         result[path] = candidate
-    diff = "".join("".join(difflib.unified_diff(source_view(files[p])[0].splitlines(True),
-                                                views[p][0].splitlines(True), p, p, n=2))
-                   for p in views if files[p] != result[p])
-    require(0 < len(diff) <= 30000 and not CREDENTIAL.search(diff), "差异为空、过大或含敏感数据")
+    diff = "".join(line if line.endswith("\n") else line+"\n\\ No newline at end of file\n"
+                   for p in views if files[p] != result[p]
+                   for line in difflib.unified_diff(source_view(files[p],denied=denied)[0].splitlines(True),
+                                                    views[p][0].splitlines(True),p,p,n=2))
+    unsafe=any(privacy_review.credential_hits(diff,diff=True)) if repair else CREDENTIAL.search(diff)
+    require(0 < len(diff) <= 30000 and not unsafe, "差异为空、过大或含敏感数据")
     return result, diff
 
 
@@ -629,7 +648,10 @@ def generate(files, task, *, work=None):
 
 
 def generate_pass(files, task, work, thread):
+    import privacy_fix
+    import publisher
     require(not CREDENTIAL.search(task), "请勿在维护请求中填写密钥")
+    denied = privacy_fix.policy()
     work.check()
     if "notes" not in work.data:
         work.data["notes"] = research(task)
@@ -639,7 +661,7 @@ def generate_pass(files, task, work, thread):
     for path, content in files.items():
         if not EDITABLE.fullmatch(path):
             continue
-        sources[path] = source_view(content)[0].splitlines(True)
+        sources[path] = source_view(content,denied=denied)[0].splitlines(True)
         lines = sources[path]
         index.append(f"{path} ({len(lines)} lines)")
         if len(lines) > 350:
@@ -655,6 +677,7 @@ def generate_pass(files, task, work, thread):
 新增插件必须集成在当前 cirno 的 Rust 代码或 plugins 的 Python 运行时中。不得创建独立容器、后台服务或修改部署文件。
 """ + rules + """
 测试里的群和成员请用一到两位虚构编号，包含 push_at 调用。测试函数使用简短的描述性名称。
+注释和示例不得包含个人资料、真实链接、账号或凭据。业务代码只从已有配置、事件字段或授权变量取值，不写死、不编造，不使用占位账号或默认放行。
 先用 reads 选取需要的文件行范围(first/last 为含首尾的行号)，每轮总计不超过 50000 字符。未看到要替换的源码不要猜。
 [REDACTED: read-only] 表示已保护的整行。忽略其内容，使用相邻可见代码定位，跨越保护行的修改请拆开，不要猜测或复制保护行。
 拿到源码后给出 edits，before 要逐字复制唯一的非空原文，after 是完整替换文字，不带行号。按顺序替换。无需修改或无法安全完成时返回空数组。
@@ -690,9 +713,13 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
             thread.close()
             visible = {p for p,_,_ in work.data["ranges"]}
             require(all(e["file"] in visible for e in response["edits"]), "未核对源码")
+            work.check("隐私预检")
+            repair = privacy_fix.Repair(denied)
             try:
-                result, diff = check_edits(files, response["edits"])
+                result, diff = check_edits(files, response["edits"],repair=repair)
+                require(privacy_fix.policy()==denied, "隐私配置已变化，请重新发起维护")
                 summary_prefix = panel.review(files, result, report, task)
+                publisher.preflight(files,result)
             except panel.Invalid as exc:
                 work.progress(False, "管理台检查未通过。" + str(exc) + "。请修正并重新提交完整修改。")
                 continue
@@ -702,21 +729,25 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
             except UnmatchedEdit:
                 work.progress(False,"替换位置不存在或不唯一，未应用任何改动。请逐字复制独有上下文，重新给出完整 edits。")
                 continue
-            import publisher
-            work.check("隐私预检")
-            try:
-                publisher.preflight(files,result)
             except publisher.Blocked as exc:
                 # Only the reviewed path and line number can leave the scanner.
                 hit = re.search(r"（([\w./-]+) 第 (\d+) 行",str(exc))
                 location = f"（候选 {hit[1]} 第 {hit[2]} 行）" if hit and hit[1] in sources else ""
-                work.progress(False,"新代码未通过隐私预检"+location+"。优先复用已有发送函数，移除敏感内容，测试只使用一到两位虚构编号。不得编码或拆分敏感信息。重新提交完整修改。")
+                work.data["privacy_repair"] = True
+                work.progress(False,"新代码未通过隐私预检"+location+"。已丢弃整批修改。删除敏感注释，测试使用一到两位虚构编号。"
+                              "业务代码从原始源码复用已有配置、已校验的事件字段或变量，保留鉴权和接收人。"
+                              "不能安全取值就停止。不得写死、猜测、拆分、编码、放宽权限或以占位值运行。重新提交完整修改。")
                 continue
             if digest(result)==work.data["failed"]:
                 work.progress(False,"与上次测试失败的补丁相同，请按测试反馈修正。")
                 continue
-            summary = (summary_prefix + response["summary"])[:300]
-            require(not source_view(summary_prefix + response["summary"])[1], "摘要含敏感数据")
+            info="隐私预检后已重新生成代码，请核对最终差异。\n" if work.data.get("privacy_repair") else ""
+            if repair.count:
+                info+=f"已在测试前脱敏 {repair.count} 处，请核对最终差异。\n"
+            summary = summary_prefix + response["summary"]
+            if privacy_fix.sensitive(summary,denied) or source_view(summary,denied=denied)[1]:
+                summary = "摘要已隐藏，修改内容请查看差异。"
+            summary = (info+summary)[:300]
             return result, diff, summary
         work.collect(sources,response["reads"])
 

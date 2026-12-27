@@ -17,7 +17,8 @@ REF = "refs/heads/main"
 ROOT = c.ROOT / "publish"
 CODE = re.compile(r"(?:src/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.rs|extensions/(?:plugins|skland|bridge|server)\.py|plugins/(?:cq|sk|nc)/[A-Za-z0-9_-]+\.(?:py|html))")
 HARD_PRIVATE = re.compile(
-    r"(?i)(?:真实姓名|身份证号?|家庭地址|收货地址|联系电话|微信号|学号|手机号|QQ号|群号码?)"
+    r"(?i)(?:真实姓名|身份证号?|家庭地址|收货地址|联系电话|微信号|学号|手机号|QQ号|群号码?|"
+    r"个人邮箱|私人邮箱|真实昵称|群昵称|群名片|真实住址|登录账号|个人账号)"
     r"\s*(?:[:=]|是|为)\s*\S|"
     r"(?:确认部署|/维护\s+确认)\s*[0-9a-f]{10}\b|"
     r"""(?:\d["']\s*\+\s*["'](?=\d))"""
@@ -70,8 +71,16 @@ def blocked_at(path, line=None, reason="请在服务器核查源码"):
     return Blocked("隐私检查拦截"+location+"，"+reason)
 
 
+def denied_text(normalized, denied):
+    if not denied:
+        return False
+    folded = normalized.casefold()
+    compact = re.sub(r"[\s'\"+._-]", "", folded)
+    return any(v in folded or (len(v)>=5 and v in compact) for v in denied)
+
+
 def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
-         plugin_source=None, additions=None):
+         plugin_source=None, additions=None, python_facts=None):
     def blocked(line):
         # The maintenance editor works in source coordinates. The publication
         # report instead identifies the exact file and line proposed for Git.
@@ -80,18 +89,17 @@ def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
         return blocked_at(path, line)
 
     normalized = unicodedata.normalize("NFKC", text)
-    compact = re.sub(r"[\s'\"+._-]", "", normalized.casefold())
     # These checks always inspect the complete unmasked block and cannot be appealed.
-    hard = (c.CREDENTIAL.search(normalized) or c.SOURCE_SECRET.search(normalized)
+    credential = (next(privacy_review.credential_hits(normalized,diff=additions is not None),None)
+                  if findings is not None and lines is not None else c.CREDENTIAL.search(normalized))
+    hard = (credential or c.SOURCE_SECRET.search(normalized)
             or HARD_PRIVATE.search(normalized))
-    if hard or any(unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0" for ch in text) or any(
-            v in normalized.casefold() or (len(v)>=5 and v in compact) for v in denied):
+    if hard or any(unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0" for ch in text) or denied_text(normalized,denied):
         raise blocked(first+normalized.count("\n",0,hard.start()) if hard else None)
-    fixtures = None
     for hit in SENSITIVE.finditer(normalized):
         line = first + normalized.count("\n",0,hit.start())
         fact = None
-        if findings is not None and lines is not None and (path.endswith(".rs") or additions):
+        if findings is not None and lines is not None and (path.endswith((".rs",".py")) or additions):
             offset = normalized.rfind("\n",0,hit.start())+1
             end = normalized.find("\n",hit.start())
             raw = lines[line-1].removesuffix("\n")
@@ -100,11 +108,13 @@ def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
                 start, stop = hit.start()-offset, hit.end()-offset
                 if path.endswith(".rs"):
                     fact = privacy_review.evidence(lines,line-1,start,stop)
+                elif additions is None and python_facts is not None:
+                    fact = python_facts.get((line,start,stop))
                 elif plugin_source is not None and line in additions and path.endswith((".py", ".py.patch")):
-                    if fixtures is None:
-                        fixtures = privacy_review.plugin_fixtures(plugin_source)
+                    if python_facts is None:
+                        python_facts = privacy_review.python_evidence(plugin_source,fixtures=True)
                     # Strip only the leading '+' in the verified addition.
-                    fact = fixtures.get((additions[line], start-1, stop-1))
+                    fact = python_facts.get((additions[line], start-1, stop-1))
         if not fact:
             raise blocked(line)
         findings.append((path,line,fact))
@@ -147,11 +157,12 @@ def checked_patch(name, original, current, denied, findings, *, preview=False):
 def scan_changes(path, prev, content, denied, findings):
     # Scan every replacement line, independent of Git's diff heuristics.
     lines = content.splitlines(keepends=True)
+    facts = privacy_review.python_evidence(content,fixtures=False) if path.endswith(".py") else None
     matcher = difflib.SequenceMatcher(None, prev.splitlines(keepends=True), lines, autojunk=False)
     for op, _, _, start, end in matcher.get_opcodes():
         if op in ("replace", "insert"):
             scan("".join(lines[start:end]), denied, path=path, first=start+1,
-                 lines=lines,findings=findings)
+                 lines=lines,findings=findings,python_facts=facts)
 
 
 def preflight(old, new):

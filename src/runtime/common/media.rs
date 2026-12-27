@@ -72,7 +72,9 @@ pub fn collect_media_image_paths(media_dir: Option<&Path>) -> Vec<PathBuf> {
 pub fn qq_audio_paths(media_dir: Option<&Path>) -> Vec<PathBuf> {
     let Some(dir) = media_dir.map(|p| p.join("qq-audio")) else { return Vec::new() };
     if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) { return Vec::new(); }
-    (0..2).map(|i| {
+    // Only consecutive entries produced by this turn, stopping at a gap,
+    // invalid file or symlink. The QQ collector applies the configured count.
+    (0usize..).map(|i| {
         let wav = dir.join(format!("{i}.wav"));
         if wav.symlink_metadata().is_ok() { wav } else { dir.join(format!("{i}.mp3")) }
     }).take_while(|p| {
@@ -108,7 +110,12 @@ mod tests {
         fs::write(&file, [0; 160]).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("other.mp3"), dir.join("1.mp3")).unwrap();
-        assert_eq!(qq_audio_paths(Some(&root)), vec![file]);
+        fs::write(dir.join("2.wav"), [0; 160]).unwrap();
+        assert_eq!(qq_audio_paths(Some(&root)), vec![file.clone()]);
+        #[cfg(unix)]
+        fs::remove_file(dir.join("1.mp3")).unwrap();
+        fs::write(dir.join("1.mp3"), [0; 160]).unwrap();
+        assert_eq!(qq_audio_paths(Some(&root)), vec![file, dir.join("1.mp3"), dir.join("2.wav")]);
         fs::remove_dir_all(root).unwrap();
     }
 

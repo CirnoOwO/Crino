@@ -17,8 +17,11 @@ def flag(title, hint="", scope="both"):
     return dict(title=title, hint=hint, scope=scope, default=True)
 
 
-def number(title, unit, default, low, high, hint="", scope="both"):
-    return dict(title=title, unit=unit, default=default, min=low, max=high, hint=hint, scope=scope)
+def number(title, unit, default, low, high=None, hint="", scope="both"):
+    result = dict(title=title, unit=unit, default=default, min=low, hint=hint, scope=scope)
+    if high is not None:
+        result["max"] = high
+    return result
 
 
 # Scope limits are enforced on the server even when a client hides a field.
@@ -28,11 +31,11 @@ PAGES = {
         "typed": flag("文字 @", "群里手打机器人名字也能唤起聊天，原生 @ 不受影响。", "groups"),
         "reply": flag("直接回复免 @", "只接受直接回复机器人的消息。引用群友时仍需 @。", "groups"),
         "bubbles": flag("日常回复分条", "只拆分适合的短对话，讲题、列表和代码保持完整。"),
-        "bubbleCount": number("最多回复", "条", 3, 1, 3),
+        "bubbleCount": number("最多回复", "条", 3, 1),
     },
     "history": {
         "history": flag("读取近期群聊", "仅在普通群提问时附上同群经过过滤的近期文字。", "groups"),
-        "historyCount": number("最多附带", "条", 20, 1, 20, "修改后使用新聊天会话，旧记录不删除。", "groups"),
+        "historyCount": number("最多附带", "条", 20, 1, hint="修改后使用新聊天会话，旧记录不删除。", scope="groups"),
     },
     "search": {
         "search": flag("聊天联网检索", "允许聊天模型搜索和读取公开网页。音视频直链、维护检索另行处理。"),
@@ -42,43 +45,43 @@ PAGES = {
     },
     "repeat": {
         "repeat": flag("自动复读", "连续两位不同成员发送同一句安全纯文字后跟读一次。", "groups"),
-        "repeatGap": number("相邻消息间隔上限", "秒", 300, 1, 600, scope="groups"),
-        "repeatCooldown": number("每群冷却", "秒", 10, 1, 3600, scope="groups"),
+        "repeatGap": number("相邻消息间隔上限", "秒", 300, 1, scope="groups"),
+        "repeatCooldown": number("每群冷却", "秒", 10, 1, scope="groups"),
     },
     "portraits": {
         "profiles": flag("人物画像", "关闭后不采集、不自动总结，也不向聊天或绘图提供画像。保留已有资料，管理台仍可管理。"),
         "learn": flag("自动更新画像", "关闭后仅使用已有画像。"),
         "passive": flag("统计未 @ 的有效文字", "关闭后只从直接与机器人聊天的内容更新。", "groups"),
-        "threshold": number("七天内建档门槛", "条", 20, 1, 80, "直接聊天仍可首次建档。", "groups"),
-        "batch": number("合并总结条数", "条", 25, 1, 32, "低频发言仍会在等待一小时后合并总结。"),
+        "threshold": number("七天内建档门槛", "条", 20, 1, hint="直接聊天仍可首次建档。", scope="groups"),
+        "batch": number("合并总结条数", "条", 25, 1, hint="低频发言仍会在等待一小时后合并总结。"),
     },
     "stickersTab": {
         "emoji": flag("自动发表情", "只在琪露诺人格的日常聊天中抽取，慧音不发。"),
         "chance": number("触发概率", "%", 25, 0, 100, "抽中且匹配成功才会发送。"),
-        "window": number("滚动时间窗口", "秒", 60, 1, 3600),
-        "burst": number("窗口内最多发送", "张", 2, 1, 10, "每个群、每个私聊分别限频。"),
+        "window": number("滚动时间窗口", "秒", 60, 1),
+        "burst": number("窗口内最多发送", "张", 2, 1, hint="每个群、每个私聊分别限频。"),
         "collect": flag("QQ 添加表情", "仅管理员可提交，图片会同步至公开博客。管理台仍可管理图库。"),
     },
     "drawing": {
         "draw": flag("绘图", "关闭后停止接收本会话的新订单。已有订单仍可查进度和取消。"),
         "edit": flag("允许改图", "可使用本轮或同一会话引用的原图。"),
         "portraitDraw": flag("点名绘图与合照", "仅依据本群成员的匿名特征构图。", "groups"),
-        "queue": number("全局最多等待", "单", 10, 0, 10, "不含正在生成的一单。每人仍限一单，调低不清空旧队列。", "global"),
+        "queue": number("全局最多等待", "单", 10, 0, hint="不含正在生成的一单。每人仍限一单，调低不清空旧队列。", scope="global"),
         "priority": flag("管理员优先排队", "只影响新入队的管理员订单，正在生成的订单不会中断。", "global"),
     },
     "vision": {
         "vision": flag("聊天识图", "控制普通聊天对图片的读取。改图、收表情由各自的开关控制。"),
         "forward": flag("展开合并转发", "包含嵌套转发的文字与图片。"),
-        "gifFrames": number("动图最多抽取", "帧", 12, 1, 12, "填 1 只看首帧。"),
+        "gifFrames": number("动图最多抽取", "帧", 12, 1, hint="填 1 只看首帧。"),
     },
     "media": {
         "sound": flag("语音与音频文件", "处理直接发送或同会话引用的语音、音频文件。"),
         "video": flag("视频文件", "包含本轮视频和同会话引用的视频及原声。"),
         "directLink": flag("公开音视频直链", "访问公开媒体地址，沿用原有网络和大小限制。"),
         "bili": flag("哔哩哔哩视频", "含公开链接、短链和分享卡片。"),
-        "clips": number("单轮最多读取", "段", 2, 1, 2),
-        "minutes": number("单轮合计时长", "分钟", 20, 1, 20, "按发送顺序使用。超出时会说明实际读取范围。"),
-        "frames": number("每段视频抽帧", "帧", 24, 1, 24),
+        "clips": number("单轮最多读取", "段", 2, 1),
+        "minutes": number("单轮合计时长", "分钟", 20, 1, hint="按发送顺序使用。超出时会说明实际读取范围。"),
+        "frames": number("每段视频抽帧", "帧", 24, 1),
     },
     "skland": {"skland": flag("森空岛指令", "只控制指令，不改变绑定、定时任务和报告。")},
     "netease": {"netease": flag("网易云指令", "只控制指令，不改变绑定、定时任务和报告。")},
@@ -189,7 +192,8 @@ def check(items, schema, scope, *, stored=False):
             raise Invalid("此设置不适用于所选范围")
         if type(value) is not type(field["default"]):
             raise Invalid("请填写有效的开关或整数")
-        if type(value) is int and not field["min"] <= value <= field["max"]:
+        # The browser and JSON must round-trip the exact integer.
+        if type(value) is int and not field["min"] <= value <= field.get("max", (1 << 53) - 1):
             raise Invalid("请检查数值范围")
 
 

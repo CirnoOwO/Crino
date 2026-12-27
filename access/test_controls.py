@@ -62,11 +62,35 @@ class FeatureTests(unittest.TestCase):
                 if isinstance(item["default"],bool):
                     self.save(page=page,values={key:False})
                     continue
-                for n in (item["min"],item["default"],item["max"]):
+                for n in (item["min"],item["default"],item.get("max", (1 << 53) - 1)):
                     self.save(page=page,values={key:n})
-                for n in (item["min"]-1,item["max"]+1,True,1.0,None,"1"):
+                for n in (item["min"]-1,item.get("max", (1 << 53) - 1)+1,True,1.0,None,"1"):
                     with self.subTest(key=key,n=n),self.assertRaises(controls.Invalid):
                         self.save(page=page,values={key:n})
+
+    def test_expandable_settings(self):
+        defaults = dict(queue=10, gifFrames=12, clips=2, minutes=20, frames=24,
+                        historyCount=20, bubbleCount=3, repeatGap=300, repeatCooldown=10,
+                        threshold=20, batch=25, window=60, burst=2)
+        for page, fields in controls.PAGES.items():
+            for key, item in fields.items():
+                if key not in defaults:
+                    continue
+                with self.subTest(key=key):
+                    self.assertEqual(item["default"], defaults.pop(key))
+                    self.assertNotIn("max", item)
+                    self.assertEqual(item["min"], 0 if key == "queue" else 1)
+                    self.save(page=page, values={key:1 << 16})
+                    for scope in ("groups", "friends"):
+                        if item["scope"] not in (scope, "both"):
+                            continue
+                        self.save(page=page, scope=scope, id="4", values={key:1 << 17})
+                        read = controls.read(self.path, self.data)
+                        self.assertEqual(read[scope]["4"][key], 1 << 17)
+                        reset = self.save(page=page, scope=scope, id="4")
+                        self.assertNotIn(key, reset[scope].get("4", {}))
+                        self.assertEqual(reset["defaults"][key], 1 << 16)
+        self.assertFalse(defaults)
 
     def test_stale_or_failed_write(self):
         book=self.save(values=dict(chat=False))

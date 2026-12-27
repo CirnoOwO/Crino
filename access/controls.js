@@ -290,7 +290,8 @@ const ControlDesk = (() => {
     actions.append(status,undo,apply);
     const redraw=()=>{
       const invalid=block.querySelector("input[type=number]:invalid");
-      status.textContent=expired?"对象已经失效，仅可恢复继承":invalid?"请按标注范围填写整数":dirty()?"有未保存的修改":
+      status.textContent=expired?"对象已经失效，仅可恢复继承":invalid?(invalid.max?"请填写 "+invalid.min+" 至 "+invalid.max+" 之间的整数":
+        "请填写不小于 "+invalid.min+" 的有效整数"):dirty()?"有未保存的修改":
         global?"已使用当前默认设置":Object.keys(previous).length?"已单独设置 "+Object.keys(previous).length+" 项":"全部继承全局默认";
       status.classList.toggle("invalid",!!invalid);
       apply.disabled=expired||!dirty()||!!invalid;
@@ -329,11 +330,12 @@ const ControlDesk = (() => {
           control.step=1;
           control.required=true;
           control.min=item.min;
-          control.max=item.max;
+          if(item.max!=null) control.max=item.max;
           control.value=value;
           control.setAttribute("aria-label",item.title);
           control.oninput=()=>{
             const val=control.valueAsNumber;
+            control.setCustomValidity(Number.isSafeInteger(val)?"":"请填写可精确保存的整数");
             if(global && val===inheritedValue) delete overrides[key];
             else overrides[key]=val;
             origin();
@@ -357,7 +359,11 @@ const ControlDesk = (() => {
             b.title=own?"全局默认 "+current+"，点击恢复继承":"固定当前值，不再跟随全局";
             b.setAttribute("aria-label",item.title+"，"+b.textContent);
             meta.append(b);
-          }else if(!isBool) meta.textContent=item.min+" – "+item.max;
+          }else if(!isBool){
+            meta.textContent=item.max==null?"默认 "+item.default:item.min+" – "+item.max;
+            meta.id="meta-"+key;
+            control.setAttribute("aria-describedby",meta.id);
+          }
         }
         origin();
         right.append(meta,slot);

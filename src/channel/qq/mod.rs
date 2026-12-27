@@ -64,6 +64,9 @@ mod features {
             self.item(key).and_then(Value::as_u64).and_then(|n|n.try_into().ok())
                 .filter(|v| (lo..=hi).contains(v)).unwrap_or(fallback)
         }
+        pub(super) fn count(&self, key: &str, fallback: usize, min: usize) -> usize {
+            self.num(key, fallback, min, usize::MAX)
+        }
         pub(super) fn epoch(&self) -> u64 {
             let ids = &self.values["epochs"];
             ids["global"].as_u64().unwrap_or(0).max(ids[self.scope][&self.target].as_u64().unwrap_or(0))
@@ -84,13 +87,16 @@ mod features {
     #[test]
     fn overrides_are_scoped() {
         let mut r = Rules {
-            values: Arc::new(serde_json::json!({"defaults":{"chat":false,"window":90},
-                "groups":{"8":{"chance":0,"chat":true}},"friends":{"8":{"chance":101}},
+            values: Arc::new(serde_json::json!({"defaults":{"chat":false,"window":4000,"batch":45,"queue":0},
+                "groups":{"8":{"chance":0,"chat":true,"repeatGap":800,"repeatCooldown":5000}},"friends":{"8":{"chance":101}},
                 "epochs":{"global":2,"groups":{"8":4}}})),
             scope:"groups",target:"8".into(),blocked:false,
         };
         assert!(r.on("chat") && r.on("edit"));
-        assert_eq!((r.num("chance",25,0,100),r.num("window",60,1,3600),r.epoch()),(0,90,4));
+        assert_eq!((r.num("chance",25,0,100),r.count("window",60,1),r.epoch()),(0,4000,4));
+        assert_eq!(r.count("batch",25,1),45);
+        assert_eq!(r.count("queue",10,0),0);
+        assert_eq!((r.count("repeatGap",300,1),r.count("repeatCooldown",10,1)),(800,5000));
         r.scope="friends";
         assert!(!r.on("chat"));
         assert_eq!((r.num("chance",25,0,100),r.epoch()),(25,2));
@@ -1194,6 +1200,7 @@ mod room_history {
     }
 
     struct Window {
+        cap: usize,
         gid: i64,
         bot: i64,
         author: i64,
@@ -1208,11 +1215,10 @@ mod room_history {
             skip: impl Fn(i64, i64) -> bool,
             prev: Option<&prefix::Cursor>,
         ) -> Option<prefix::Block> {
-            let cap = features::at(self.bot,Some(self.gid),self.author).num("historyCount",LIMIT,1,LIMIT);
+            let cap = self.cap;
             let rows = data.get("messages").unwrap_or(data).as_array()?;
             let mut ordered: Vec<_> = rows
                 .iter()
-                .take(100)
                 .filter(|row| {
                     row["message_type"] == "group"
                         && row["sub_type"] == "normal"
@@ -1267,7 +1273,7 @@ mod room_history {
                 .map(|(mid, uid, text)| (*mid, *uid, prefix::fingerprint(text)))
                 .collect();
             let prior = anchor.and(prev).and_then(|c| c.room.as_ref());
-            let overlap = prior.and_then(|old| overlap(&old.stamps, &room.stamps));
+            let overlap = prior.and_then(|old| overlap(&old.stamps, &room.stamps, cap));
             if let (Some(old), Some(_)) = (prior, overlap) {
                 room.next = old.next;
                 for &(_, uid, _) in &room.stamps {
@@ -1320,15 +1326,35 @@ mod room_history {
     }
     // Reuse only a contiguous suffix of the verified previous window. Lost
     // anchors, edits, gaps, or out-of-order reloads require the complete window.
-    fn overlap(old: &[(i64, i64, u64)], new: &[(i64, i64, u64)]) -> Option<usize> {
+    fn overlap(old: &[(i64, i64, u64)], new: &[(i64, i64, u64)], cap: usize) -> Option<usize> {
         if old.is_empty() {
             return Some(0);
         }
-        (1..=old.len().min(new.len())).rev().find(|&n| {
-            old[old.len() - n..] == new[..n]
-                && (n == old.len() || new.len() == LIMIT)
-                && !new[n..].iter().any(|r| old.iter().any(|s| s.0 == r.0))
-        })
+        // Each message id is unique within its filtered window.
+        let start = old.iter().position(|r| Some(r) == new.first())?;
+        let n = old.len() - start;
+        if (start != 0 && new.len() != cap) || !new.starts_with(&old[start..]) {
+            return None;
+        }
+        let prior: HashSet<_> = old.iter().map(|r| r.0).collect();
+        (!new[n..].iter().any(|r| prior.contains(&r.0))).then_some(n)
+    }
+
+    // The gateway returns at most one page per request. Only advance with
+    // strictly older sequences from this room, even if it repeats a page.
+    fn append_page(rows: &mut Vec<Value>, mut data: Value, gid: i64, before: Option<i64>) -> Option<i64> {
+        let page = if data.is_array() { &mut data } else { data.get_mut("messages")? };
+        let mut oldest = None;
+        for row in page.as_array_mut()?.drain(..) {
+            if json_i64(row.get("group_id")) != Some(gid) { continue; }
+            let seq = json_i64(row.get("message_seq")).filter(|v| *v > 0);
+            if before.is_some_and(|end| seq.is_none_or(|s| s >= end)) { continue; }
+            if let Some(s) = seq {
+                oldest = Some(oldest.map_or(s, |t: i64| t.min(s)));
+            }
+            rows.push(row);
+        }
+        oldest
     }
     fn unavailable() -> prefix::Block {
         prefix::Block {
@@ -1354,26 +1380,38 @@ mod room_history {
         {
             return None;
         }
-        if !features::get(event).on("history") { return None; }
+        let rules = features::get(event);
+        if !rules.on("history") { return None; }
         let window = Window {
+            cap: rules.count("historyCount", LIMIT, 1),
             gid,
             bot: event.self_id,
             author: event.user_id,
             mid: i64::from(event.message_id),
             time: event.time,
         };
-        let query = json!({"group_id":gid,"count":100});
-        let reply = tokio::time::timeout(
-            Duration::from_secs(4),
-            bot.send_api_return("get_group_msg_history", query),
-        )
-        .await;
-        let Ok(Ok(response)) = reply else {
-            return Some(unavailable());
-        };
-        if response.retcode != 0 {
-            return Some(unavailable());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut rows = Vec::new();
+        let mut before = None;
+        loop {
+            let mut query = json!({"group_id":gid,"count":100});
+            if let Some(seq) = before {
+                query["message_seq"] = json!(seq);
+            }
+            let reply = tokio::time::timeout_at(deadline, bot.send_api_return("get_group_msg_history", query)).await;
+            let Ok(Ok(response)) = reply else { break };
+            if response.retcode != 0 { break; }
+            if !response.data.is_array() && !response.data["messages"].is_array() { break; }
+            let next = append_page(&mut rows, response.data, gid, before);
+            // Keep the original single request for small windows. The anchor
+            // itself is not part of the requested number of messages.
+            if window.cap <= LIMIT || rows.len() > window.cap || next.is_none_or(|v| v <= 1)
+                || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            before = next;
         }
+        if rows.is_empty() { return Some(unavailable()); }
         let mut recalls = ctx.recalls.inner.lock().unwrap_or_else(|e| e.into_inner());
         RecallTracker::prune_expired(&mut recalls, Instant::now());
         let removed: HashSet<i64> = recalls
@@ -1386,7 +1424,7 @@ mod room_history {
         Some(
             window
                 .block(
-                    &response.data,
+                    &Value::Array(rows),
                     |uid, mid| ctx.cfg.is_ignored_user(uid) || removed.contains(&mid),
                     prev,
                 )
@@ -1397,7 +1435,7 @@ mod room_history {
     #[cfg(test)]
     mod tests {
         use super::*;
-        fn window() -> Window { Window { gid: 1, bot: 2, author: 3, mid: 41, time: 100 } }
+        fn window() -> Window { Window { cap: LIMIT, gid: 1, bot: 2, author: 3, mid: 41, time: 100 } }
         fn row(seq: i64, uid: i64, text: &str) -> Value {
             json!({
                 "message_type":"group","sub_type":"normal","group_id":1,
@@ -1445,13 +1483,31 @@ mod room_history {
         fn gaps_are_full() {
             let before = [(1, 3, 4), (2, 3, 5)];
             assert_eq!(
-                overlap(&before, &[(1, 3, 4), (2, 3, 5), (3, 3, 6)]),
+                overlap(&before, &[(1, 3, 4), (2, 3, 5), (3, 3, 6)], LIMIT),
                 Some(2)
             );
-            assert!(overlap(&before, &[(2, 3, 5), (3, 3, 6)]).is_none());
-            assert!(overlap(&before, &[(1, 3, 4), (2, 3, 5), (1, 4, 5)]).is_none());
-            assert!(overlap(&before, &[]).is_none());
+            assert!(overlap(&before, &[(2, 3, 5), (3, 3, 6)], LIMIT).is_none());
+            assert!(overlap(&before, &[(1, 3, 4), (2, 3, 5), (1, 4, 5)], LIMIT).is_none());
+            assert!(overlap(&before, &[], LIMIT).is_none());
             assert!(unavailable().extra.is_none());
+        }
+
+        #[test]
+        fn larger_and_smaller_windows() {
+            let mut rows = Vec::new();
+            let mut page: Vec<_> = (22..=121).map(|n| row(n, 3, "最近")).collect();
+            page.push(row(122, 3, "问题"));
+            let before = append_page(&mut rows, json!({"messages":page}), 1, None);
+            assert_eq!(before, Some(22));
+            assert_eq!(append_page(&mut rows, json!(page), 1, before), None);
+            let mut earlier: Vec<_> = (1..=22).map(|n| row(n, 4, "更早")).collect();
+            earlier[0]["group_id"] = json!(9);
+            assert_eq!(append_page(&mut rows, json!(earlier), 1, before), Some(2));
+            let w = Window { cap: 115, mid: 122, ..window() };
+            let text = w.render(&json!(rows), |_, id| id == 80).unwrap();
+            assert_eq!(text.matches("最近").count(), 99);
+            assert_eq!(text.matches("更早").count(), 16);
+            assert_eq!(overlap(&[(1,2,3),(2,2,3)], &[(2,2,3),(3,2,3)], 2), Some(1));
         }
 
         #[test]
@@ -3573,7 +3629,12 @@ fn split_reply_bubbles(text: &str) -> Vec<String> {
 
 // Model-authored breaks and natural paragraph boundaries are hints. Keep a
 // lesson or structured block together even when it contains blank lines.
+#[cfg(test)]
 fn chat_bubbles(text: &str, question: &str) -> Vec<String> {
+    split_chat(text, question, 3)
+}
+
+fn split_chat(text: &str, question: &str, cap: usize) -> Vec<String> {
     let normalized = text.replace("\r\n", "\n");
     let raw = normalized.trim();
     if raw.is_empty() { return Vec::new(); }
@@ -3614,8 +3675,8 @@ fn chat_bubbles(text: &str, question: &str) -> Vec<String> {
         }
         if !current.is_empty() { parts.push(current); }
     }
-    if parts.len() > 3 {
-        let tail = parts.split_off(2);
+    if parts.len() > cap {
+        let tail = parts.split_off(cap - 1);
         parts.push(tail.join("\n\n"));
     }
     parts
@@ -6528,11 +6589,23 @@ mod memory {
     static WINDOWS: std::sync::LazyLock<StdMutex<HashMap<PathBuf, Pending>>> =
         std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
     impl Pending {
+        fn append(&mut self, row: Fragment, batch: usize) {
+            // Only actual fragments use memory. Shrinking a setting never
+            // invalidates the rows of a summary in flight.
+            let keep = batch.max(32);
+            if self.rows.len() >= keep {
+                if self.running { return; }
+                self.rows.drain(..=self.rows.len() - keep);
+            }
+            self.rows.push(row);
+        }
+        fn batch_size(&self) -> usize {
+            self.source.as_ref().map_or(SUMMARY_BATCH, |s|
+                features::at(s.bot, s.gid, s.uid).count("batch", SUMMARY_BATCH, 1))
+        }
         // Anchor the wait to the oldest remaining fragment, even after a recall.
         fn batch_due(&self, now: u64) -> bool {
-            let batch = self.source.as_ref().map_or(SUMMARY_BATCH, |s|
-                features::at(s.bot,s.gid,s.uid).num("batch",SUMMARY_BATCH,1,32));
-            self.rows.len() >= batch || self.rows.first().is_some_and(|first| {
+            self.rows.len() >= self.batch_size() || self.rows.first().is_some_and(|first| {
                 now.saturating_sub(first.received) >= SMALL_BATCH_WAIT
             })
         }
@@ -6645,17 +6718,7 @@ mod memory {
         b.prune(now);
         b.last = p.updated;
         b.source = source;
-        if b.rows.len() >= 32 {
-            if b.running {
-                return;
-            }
-            b.rows.remove(0);
-        }
-        b.rows.push(Fragment {
-            mid,
-            received: now,
-            body: text.to_owned(),
-        });
+        b.append(Fragment { mid, received: now, body: text.to_owned() }, b.batch_size());
     }
     fn model_value(v: &str) -> bool {
         profile_value(v)
@@ -6825,8 +6888,10 @@ mod memory {
         p.ai = fields;
         p.updated = now;
         p.sources.extend(task.mids.iter().copied());
-        if p.sources.len() > 160 {
-            p.sources.drain(..p.sources.len() - 160);
+        // A recall from the current batch must invalidate its entire summary.
+        let keep = task.mids.len().max(160);
+        if p.sources.len() > keep {
+            p.sources.drain(..p.sources.len() - keep);
         }
         write_json(&task.path, &p)?;
         b.last = now;
@@ -7574,8 +7639,9 @@ mod memory {
                 style,
             });
             self.recent.sort_by_key(|e| e.at);
-            if self.recent.len() > 80 {
-                self.recent.remove(0);
+            let keep = threshold.max(80);
+            if self.recent.len() > keep {
+                self.recent.drain(..self.recent.len() - keep);
             }
             self.active |= direct || self.recent.len() >= threshold;
             // Only parse a continuation after an explicit first-person statement.
@@ -7599,7 +7665,7 @@ mod memory {
             }
             true
         }
-        fn forget(&mut self, mid: i64) -> bool {
+        fn forget(&mut self, mid: i64, threshold: usize) -> bool {
             let size = self.recent.len() + self.facts.len();
             self.recent.retain(|e| e.mid != mid);
             self.facts.retain(|e| e.mid != mid);
@@ -7612,7 +7678,7 @@ mod memory {
             if !summarized && self.recent.len() + self.facts.len() == size {
                 return false;
             }
-            if self.recent.len() < 20 && !self.recent.iter().any(|e| e.direct) && self.edits.is_empty()
+            if self.recent.len() < threshold && !self.recent.iter().any(|e| e.direct) && self.edits.is_empty()
             {
                 self.active = false
             }
@@ -7845,7 +7911,7 @@ mod memory {
     pub(super) async fn observe(ctx: &AppCtx, event: &MsgEvent, body: &str, direct: bool) {
         let rules = features::get(event);
         if !rules.on("profiles") || !rules.on("learn") || !direct && !rules.on("passive") { return; }
-        let threshold = rules.num("threshold",20,1,80);
+        let threshold = rules.count("threshold", 20, 1);
         let scope = Scope::new(&ctx.cfg, event);
         if !scope.authentic(event) {
             return;
@@ -7937,7 +8003,8 @@ mod memory {
         );
         let Ok(_lock) = LOCK.lock() else { return };
         if let Ok(mut p) = Profile::open(&path) {
-            let changed = p.forget(key.message_id);
+            let threshold = features::at(bot, group, uid).count("threshold", 20, 1);
+            let changed = p.forget(key.message_id, threshold);
             if let Ok(mut map) = WINDOWS.lock() && let Some(b) = map.get_mut(&path) {
                 b.rows.retain(|e|e.mid!=key.message_id);
                 if b.last>0 && p.updated==0 { b.rows.clear(); }
@@ -8252,6 +8319,19 @@ mod memory {
             assert!(!b.ready(t + KEEP + 30));
         }
         #[test]
+        fn large_summary_window() {
+            let mut b = Pending::default();
+            let row = |mid| Fragment { mid, received: HOUR, body: "风景".into() };
+            for i in 1..=50 { b.append(row(i), 48); }
+            assert_eq!((b.rows.len(), b.rows[0].mid), (48, 3));
+            b.running = true;
+            b.append(row(51), 25);
+            assert_eq!(b.rows.len(), 48);
+            b.running = false;
+            b.append(row(52), 25);
+            assert_eq!(b.rows.len(), 32);
+        }
+        #[test]
         fn full_batch_respects_cooldown() {
             let t = 2 * HOUR;
             let mut b = Pending { last: HOUR, ..Default::default() };
@@ -8439,11 +8519,24 @@ mod memory {
             assert!(p.observe(20, t + WEEK, t + WEEK, false, "我喜欢摄影"));
             let v = p.render().unwrap();
             assert!(v.contains("兴趣：摄影") && v.contains("常聊话题：摄影") && v.contains("常提问"));
-            assert!(p.forget(20));
+            assert!(p.forget(20, 20));
             assert!(p.render().is_none());
             p.observe(21, t + WEEK + 1, t + WEEK + 1, false, "我喜欢音乐");
             assert!(p.render().is_none());
             assert_eq!(p.recent.len(), 1);
+        }
+        #[test]
+        fn profile_custom_threshold() {
+            let mut p = Profile::default();
+            for i in 1..=81 {
+                assert!(p.learn(i, 1, 1, false, "今天看星星", 81));
+                assert_eq!(p.active, i == 81);
+            }
+            assert!(p.forget(81, 81));
+            assert!(!p.active);
+            assert!(p.learn(82, 1, 1, false, "今天看星星", 2));
+            assert!(p.forget(82, 2));
+            assert!(p.active);
         }
         #[test]
         fn profile_facts_and_evidence() {
@@ -8458,7 +8551,7 @@ mod memory {
             assert!(
                 v.contains("小白") && v.contains("简短回答") && !v.contains("小蓝") && !v.contains("兴趣")
             );
-            p.forget(4);
+            p.forget(4, 20);
             assert!(p.render().unwrap().contains("小蓝"));
             for i in 6..100 {
                 p.observe(i, i as u64, i as u64, false, "今天也很开心");
@@ -8764,8 +8857,8 @@ mod repeater {
                 return;
             }
             let room = rooms.entry((event.self_id, gid)).or_default();
-            room.gap = Some(Duration::from_secs(prefs.num("repeatGap",300,1,600) as u64));
-            room.cooldown = Some(Duration::from_secs(prefs.num("repeatCooldown",10,1,3600) as u64));
+            room.gap = Some(Duration::from_secs(prefs.count("repeatGap", 300, 1) as u64));
+            room.cooldown = Some(Duration::from_secs(prefs.count("repeatCooldown", 10, 1) as u64));
             if let Some(body) = room.observe(event.message_id, event.user_id, text, now) {
                 event.reply(Message::from(body));
             }
@@ -8796,6 +8889,22 @@ mod repeater {
             mentioned.push_at("2");
             assert!(plain(&mentioned).is_none());
             assert!(plain(&prepend_reply_segment(Message::from("+1"), 42)).is_none());
+        }
+
+        #[test]
+        fn extended_repeat_intervals() {
+            let mut room = Room { gap: Some(Duration::from_secs(900)),
+                cooldown: Some(Duration::from_secs(5000)), ..Room::default() };
+            let t = Instant::now();
+            let mut say = |id, who, text: &str, sec| {
+                room.observe(id, who, Some(text.to_owned()), t + Duration::from_secs(sec))
+            };
+            assert!(say(1, 1, "新雪", 0).is_none());
+            assert!(say(2, 2, "新雪", 700).is_some());
+            assert!(say(3, 1, "冰湖", 4800).is_none());
+            assert!(say(4, 2, "冰湖", 4900).is_none());
+            assert!(say(5, 1, "山谷", 5600).is_none());
+            assert!(say(6, 2, "山谷", 5700).is_some());
         }
 
         #[test]
@@ -11843,9 +11952,11 @@ async fn run_ask_core(
             model_prompt.push('\n');
         }
     }
+    let bubble_rules = features::get(&event);
+    let bubble_cap = if bubble_rules.on("bubbles") { bubble_rules.count("bubbleCount", 3, 1) } else { 1 };
     if ctx.cfg.owner_private_only {
         model_prompt.push_str("[当前是文字聊天，本轮没有启动绘图或改图。不能声称画好或发出了图片。若用户要求实际出图却进入聊天，请直接说明本轮未开始绘图，不得虚构结果。]\n");
-        model_prompt.push_str("[QQ 回复排版：日常闲聊一句能说完就发一条。自然的接话、转折、补充或包袱可以用 [[split]] 分开，全轮最多三条。不要凑条数，不拆同一句话。讲题、推导、列表、公式和代码整体发一条，内部正常分段。]\n");
+        model_prompt.push_str(&format!("[QQ 回复排版：日常闲聊一句能说完就发一条。自然的接话、转折、补充或包袱可以用 [[split]] 分开，全轮最多 {bubble_cap} 条。不要凑条数，不拆同一句话。讲题、推导、列表、公式和代码整体发一条，内部正常分段。]\n"));
     } else if ctx.cfg.prefers_short_bubbles(event.user_id) {
         model_prompt.push_str(
             "[短气泡特判：当前发言人看长段容易晕字，请狠狠拆成多条很短的口语气泡，用 [[split]] 分隔，每条尽量控制在 15~32 字以内、一条只讲一个小意思，多发几条完全没关系，千万别把好几句话塞进一大段里]\n",
@@ -12068,13 +12179,7 @@ async fn run_ask_core(
                         .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
                     let short = ctx.cfg.prefers_short_bubbles(event.user_id);
                     let bubbles = if ctx.cfg.owner_private_only {
-                        let mut parts = chat_bubbles(&final_text, prompt);
-                        let cap = if prefs.on("bubbles") { prefs.num("bubbleCount",3,1,3) } else { 1 };
-                        if parts.len() > cap {
-                            let tail = parts.split_off(cap-1);
-                            parts.push(tail.join("\n\n"));
-                        }
-                        parts
+                        split_chat(&final_text, prompt, bubble_cap)
                     } else {
                         split_reply_bubbles_with_mode(&final_text, short)
                     };
@@ -13448,6 +13553,8 @@ mod tests {
         assert_eq!(chat_bubbles("今天下雪了。\n出去玩吧！", "你好"),
             ["今天下雪了。", "出去玩吧！"]);
         assert_eq!(chat_bubbles("a[[split]]b\n\nc\n\nd", "hi"), ["a", "b", "c\n\nd"]);
+        assert_eq!(split_chat("a[[split]]b\n\nc\n\nd", "hi", 4), ["a", "b", "c", "d"]);
+        assert_eq!(split_chat("a[[split]]b\n\nc\n\nd", "hi", 1), ["a\n\nb\n\nc\n\nd"]);
         assert_eq!(chat_bubbles("咱想吃\n冰淇淋", "hi"), ["咱想吃\n冰淇淋"]);
     }
 

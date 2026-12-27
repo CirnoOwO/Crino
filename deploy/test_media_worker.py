@@ -198,10 +198,38 @@ class Decode(unittest.TestCase):
                                      input=packet[4+size:],capture_output=True,check=True,timeout=20).stdout
                 self.assertTrue(seconds-0.4 < len(pcm)/(2*8000) <= seconds)
 
+    def test_half_hour_fits_audio_budget(self):
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi",
+                              "-i", "anullsrc=r=16k:cl=stereo", "-t", "1805", "-b:a", "32k",
+                              "-f", "mp3", "pipe:1"], check=True, timeout=25, capture_output=True).stdout
+        packet = worker.inspect_media(1, 30 * 60, raw)
+        size, = struct.unpack(">I", packet[:4])
+        header = json.loads(packet[4:4+size])
+        self.assertEqual(header["seconds"], 1800)
+        self.assertLessEqual(header["audio"], 8 * worker.MIB)
+        self.assertAlmostEqual(header["audio"] / (32 * 125), 1800, delta=1)
+
+    def test_larger_time_and_frames(self):
+        packet = worker.inspect_media(1, 21 * 60, (self.root/"long.mp3").read_bytes())
+        size, = struct.unpack(">I", packet[:4])
+        header = json.loads(packet[4:4+size])
+        self.assertGreater(header["seconds"], 20 * 60)
+        self.assertFalse(header["clipped"])
+        self.assertLessEqual(header["audio"], 8 * worker.MIB)
+        with patch.object(worker, "VIDEO_SAMPLES", 31):
+            packet = worker.inspect_media(1, 60, (self.root/"long.webm").read_bytes())
+        size, = struct.unpack(">I", packet[:4])
+        meta = json.loads(packet[4:4+size])
+        images = packet[4+size:]
+        self.assertEqual(len(meta["times"]), 31)
+        self.assertEqual(len(meta["sheets"]), 6)
+        self.assertGreater(meta["times"][-1], 33)
+        self.assertTrue(images)
+
     def test_invalid(self):
         for data in [b"#EXTM3U", b"<html>", b"ffconcat version 1.0", b""]:
             self.assertRaises(ValueError,worker.inspect_media,1,3,data)
-        self.assertRaises(ValueError,worker.inspect_media,1,1201,b"RIFF")
+        self.assertRaises(ValueError, worker.inspect_media, 1, 0, b"RIFF")
         self.assertRaises(ValueError,worker.inspect_media,4,1,b"unsupported")
 
 

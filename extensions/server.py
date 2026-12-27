@@ -12,6 +12,7 @@ from pathlib import Path
 # This mode exits before loading plugin settings, accounts or command handlers.
 def render_preview(raw):
     import io
+    import math
     from PIL import Image, ImageOps
     with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "GIF", "WEBP")) as image:
         pixels = image.width * image.height
@@ -35,10 +36,12 @@ def render_preview(raw):
                 if total > 400 or image.width * image.height * total > 80 * 1024**2:
                     raise ValueError
             frames = int(os.environ.get("CIRNO_GIF_FRAMES", "12"))
-            sampled = min(total, max(1,frames), 12 if image.format == "GIF" else 9)
-            cols = 4 if sampled > 9 else min(sampled, 3)
-            tile = 384
-            canvas = Image.new("RGB", (cols*tile, ((sampled+cols-1)//cols)*tile), "#dddddd")
+            sampled = min(total, max(1, frames))
+            cols = min(sampled, max(3, math.ceil(math.sqrt(sampled))))
+            rows = math.ceil(sampled / cols)
+            # Let a larger selection share a bounded canvas.
+            tile = min(384, 2048 // max(cols, rows))
+            canvas = Image.new("RGB", (cols * tile, rows * tile), "#dddddd")
             for i in range(sampled):
                 image.seek(round(i*(total-1)/max(1, sampled-1)))
                 frame = image.convert("RGBA")
@@ -68,7 +71,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--image-preview"]:
 MIB = 1024 * 1024
 MEDIA_BYTES = 32 * MIB
 MEDIA_SECONDS = 20 * 60
-VIDEO_SAMPLES = max(1, min(24, int(os.environ.get("CIRNO_VIDEO_FRAMES", "24"))))
+VIDEO_SAMPLES = max(1, int(os.environ.get("CIRNO_VIDEO_FRAMES", "24")))
 MEDIA_TIMEOUT = 92
 
 
@@ -353,6 +356,36 @@ def media_format(raw):
     raise ValueError
 
 
+def video_batches(cmd, fd, block):
+    """Stream one contact sheet at a time under the existing decoder deadline."""
+    import selectors
+    import subprocess
+    deadline = time.monotonic() + 44
+    with subprocess.Popen(cmd, pass_fds=(fd,), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc, selectors.DefaultSelector() as selector:
+        try:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            buf = bytearray()
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0 or not selector.select(left):
+                    raise TimeoutError
+                chunk = os.read(proc.stdout.fileno(), min(block - len(buf), 64 * 1024))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) == block:
+                    yield bytes(buf)
+                    buf.clear()
+            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                raise subprocess.CalledProcessError(proc.returncode, cmd)
+            if buf:
+                yield bytes(buf)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def media_tracks(raw, budget, sound_only=False):
     import io
     import math
@@ -380,10 +413,12 @@ def media_tracks(raw, budget, sound_only=False):
         f.write(raw)
         fd = f.fileno()
 
-        def run(tool, *options):
+        def run(tool, *options, block=0):
             f.seek(0)
             cmd = [tool, "-v", "error", "-threads", "1", "-protocol_whitelist", "fd",
                    "-f", kind, "-fd", str(fd), "-i", "fd:", *options]
+            if block:
+                return video_batches(cmd, fd, block)
             return subprocess.run(cmd, pass_fds=(fd,), stdin=subprocess.DEVNULL, check=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=44).stdout
 
@@ -418,14 +453,15 @@ def media_tracks(raw, budget, sound_only=False):
                        f"fps={rate:.9f}:start_time=0:round=up,"
                        f"scale={width}:{height}:force_original_aspect_ratio=1,"
                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
-            frames = run("ffmpeg", "-filter_threads", "1", "-map", "0:V:0", "-an",
-                         "-vf", filters, "-frames:v", str(n), "-threads", "1",
-                         "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1")
-            count = len(frames) // size
-            if not 0 < count <= n or len(frames) != count * size:
-                raise ValueError
-            for start in range(0, count, 6):
-                cells = min(6, count - start)
+            batches = run("ffmpeg", "-filter_threads", "1", "-map", "0:V:0", "-an",
+                          "-vf", filters, "-frames:v", str(n), "-threads", "1",
+                          "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1", block=6 * size)
+            sheet_bytes = 0
+            for frames in batches:
+                cells, extra = divmod(len(frames), size)
+                start = len(times)
+                if extra or not cells or start + cells > n:
+                    raise MediaFormat
                 cols = min(3, cells)
                 sheet = Image.new("RGB", (width * cols, (height + 20) * math.ceil(cells / cols)))
                 draw = ImageDraw.Draw(sheet)
@@ -434,12 +470,17 @@ def media_tracks(raw, budget, sound_only=False):
                     at = round(index * step, 1)
                     times.append(at)
                     x, y = k % cols * width, k // cols * (height + 20)
-                    frame = Image.frombytes("RGB", (width, height), frames[index*size:(index+1)*size])
+                    frame = Image.frombytes("RGB", (width, height), frames[k*size:(k+1)*size])
                     sheet.paste(frame, (x, y))
                     draw.text((x+6, y+height+2), f"{int(at//60):02d}:{at%60:04.1f}", fill="white")
                 out = io.BytesIO()
                 sheet.save(out, format="JPEG", quality=88)
+                sheet_bytes += out.tell()
+                if sheet_bytes > 16 * MIB:
+                    raise MediaTooLarge
                 sheets.append(out.getvalue())
+            if not times:
+                raise MediaFormat
         if track:
             channels = 1 if track.get("channels") == 1 else 2
             rate = 24 * 1000
@@ -456,9 +497,14 @@ def media_tracks(raw, budget, sound_only=False):
                     w.writeframes(pcm)
                 audio = buf.getvalue()
             else:
-                # Keep even a full twenty minutes within the existing 8 MiB
-                # localAudio envelope. Preserve stereo and the short-clip rate.
+                # Keep current quality for existing settings. For longer
+                # sources, fit a supported rate to the same audio byte budget.
                 kbps = 96 if span <= 600 else 64 if span <= 900 else 48
+                if full and (span + 1) * kbps * 125 > 8 * MIB:
+                    kbps = next((rate_k for rate_k in (40, 32, 24, 16, 8)
+                                 if (span + 1) * rate_k * 125 <= 8 * MIB), None)
+                    if kbps is None:
+                        raise MediaTooLarge
                 # MP3 encoder delay/padding can push exactly 20 minutes over
                 # the model's limit. Keep the whole source interval, including
                 # its tail. A 0.025% clock adjustment leaves room for padding
@@ -468,7 +514,7 @@ def media_tracks(raw, budget, sound_only=False):
                     opts.extend(["-filter_threads", "1", "-af",
                                  f"atrim=duration={span},aresample={rate},asetrate={clock},aresample={rate}"])
                 audio = run("ffmpeg", *opts, "-t", str(span), "-codec:a", "libmp3lame",
-                            "-b:a", f"{kbps}k", "-f", "mp3", "pipe:1")
+                            "-b:a", f"{kbps}k", "-fs", str(8 * MIB + 1), "-f", "mp3", "pipe:1")
                 if not full:
                     span = min(span, len(audio) / (kbps * 125) * clock / rate)
             if len(audio) > 8 * MIB:
@@ -479,7 +525,7 @@ def media_tracks(raw, budget, sound_only=False):
 
 
 def inspect_media(mode, budget, payload):
-    if not 0 < budget <= MEDIA_SECONDS:
+    if type(budget) is not int or budget < 1:
         raise ValueError
     extra = None
     shortened = False
@@ -509,6 +555,8 @@ def inspect_media(mode, budget, payload):
         raise MediaFormat from exc
     meta = json.dumps(dict(seconds=span, clipped=clipped or shortened, times=times, audio=len(audio),
                            sheets=[len(img) for img in sheets]), allow_nan=False).encode()
+    if 4 + len(meta) + len(audio) + sum(map(len, sheets)) > 16 * MIB:
+        raise MediaTooLarge
     return struct.pack(">I", len(meta)) + meta + audio + b"".join(sheets)
 
 
@@ -561,7 +609,7 @@ MEDIA_SLOT = asyncio.Semaphore(1)
 async def send_media(reader, writer, frames=24):
     header = await asyncio.wait_for(reader.readexactly(12), 3)
     mode, seconds, size = struct.unpack(">III", header)
-    if (mode not in (1, 2, 3) or not 0 < seconds <= MEDIA_SECONDS
+    if (mode not in (1, 2, 3) or seconds < 1
             or not 0 < size <= (MEDIA_BYTES if mode == 1 else 4096)):
         return
     async with MEDIA_SLOT:
@@ -639,7 +687,7 @@ async def serve(app,reader,writer):
         line=await asyncio.wait_for(reader.readline(),5)
         if line in (b"image-preview-v2\n", b"media-input-v2\n"):
             frames = int.from_bytes(await asyncio.wait_for(reader.readexactly(4), 3), "big")
-            if not 1 <= frames <= (12 if line.startswith(b"image") else 24):
+            if frames < 1:
                 return
         else:
             frames = None

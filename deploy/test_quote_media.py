@@ -69,6 +69,8 @@ def mock_model():
                 ("item/agentMessage/delta", dict(itemId="m1", delta="识图验证完成")),
                 ("turn/completed", dict(turn=dict(id="t1", status="completed"))),
             ]:
+                if method == "item/agentMessage/delta" and (ROOT/"split-check").exists():
+                    params["delta"] = "甲[[split]]乙[[split]]丙[[split]]丁"
                 print(json.dumps(dict(jsonrpc="2.0", method=method, params=params)), flush=True)
 
 
@@ -128,6 +130,7 @@ async def chat():
     def inline(name):
         return "base64://" + base64.b64encode((ROOT/name).read_bytes()).decode()
     forward_reads, records, rosters = [], [], []
+    history = []
     live = "--live-model" in sys.argv
     def pic(name):
         return dict(type="image", data=dict(file=name))
@@ -157,6 +160,9 @@ async def chat():
                     data["nickname"] = "Cirno"
                 elif action=="get_group_msg_history":
                     data=dict(messages=[])
+                    if (ROOT/"window-check").exists():
+                        end = int(args.get("message_seq", 180))
+                        data["messages"] = history[max(0, end-100):end]
                 elif action=="get_group_member_list":
                     assert args["group_id"]==room
                     rosters.append(room)
@@ -304,6 +310,9 @@ async def chat():
             event["user_id"]=event["sender"]["user_id"]=sender
             if not dm:
                 event["group_id"]=room
+                if (ROOT/"window-check").exists():
+                    history[:] = [dict(event, message_id=i, message_seq=i, time=event["time"]-5,
+                                       message=[words(f"早先的发言{i}。")]) for i in range(1, 181)]
             for ws in list(peers):
                 await ws.send(json.dumps(event))
             if quiet:
@@ -341,6 +350,10 @@ async def chat():
         await emit([at,words("请看图片"),pic("fixture-long.gif")])
         assert "选取2帧" in (ROOT/"prompt.txt").read_text()
         print("PASS no forward expansion, no vision and two-frame GIF",flush=True)
+        settings(dict(gifFrames=2,profiles=False),dict(gifFrames=18))
+        await emit([at,words("请看图片"),pic("fixture-long.gif")])
+        assert "选取18帧" in (ROOT/"prompt.txt").read_text()
+        print("PASS larger GIF selection in this group",flush=True)
 
         settings(dict(sound=False,video=False,bili=False,directLink=False,profiles=False))
         for item in [voice(),movie(),words(test_url),words("https"+"://b23.tv/demo")]:
@@ -357,6 +370,30 @@ async def chat():
         await emit([at,clip,words("听听这段")])
         assert "仅读取开头约60秒" in (ROOT/"prompt.txt").read_text()
         print("PASS clipped to one segment, one frame and one minute",flush=True)
+
+        settings(dict(clips=1,frames=1,minutes=1,profiles=False),dict(clips=4,frames=31,minutes=21))
+        await emit([at,voice(),voice(),voice(),movie("long.webm"),words("请看看视频")])
+        note = (ROOT/"prompt.txt").read_text()
+        assert "抽取31帧" in note and "第4段" in note
+        assert len(json.loads((ROOT/"sound.json").read_text())) == 3
+        assert len(json.loads((ROOT/"turn.json").read_text())[1]) == 6
+        await emit([at,clip,words("听听这段")])
+        note = (ROOT/"prompt.txt").read_text()
+        assert "1205." in note and "仅读取开头" not in note
+        print("PASS four clips, three tracks, six sheets and expanded time",flush=True)
+
+        settings(dict(profiles=False,historyCount=110,bubbleCount=4))
+        for marker in ("split-check","window-check"):
+            (ROOT/marker).touch()
+        first = await emit([at,words("来聊天吧")])
+        note = (ROOT/"prompt.txt").read_text()
+        assert note.count("早先的发言") == 110 and "早先的发言70。" not in note
+        assert "全轮最多 4 条" in note and "甲" in first
+        for expected in ("乙","丙","丁"):
+            assert expected in str((await asyncio.wait_for(replies.get(),6))["message"])
+        for marker in ("split-check","window-check"):
+            (ROOT/marker).unlink()
+        print("PASS paged history and four natural replies",flush=True)
 
         settings(dict(draw=False,profiles=False))
         await emit([at,words("请帮我画一张蓝色的冰山")],quiet=True)

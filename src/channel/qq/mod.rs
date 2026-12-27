@@ -1473,6 +1473,9 @@ mod prefix {
             short: Option<String>,
         ) -> usage::Turn {
             usage::Turn {
+                window: None,
+                refresh_rules: false,
+                next_input: Arc::default(),
                 source: usage::Source {
                     dir: cfg.state_dir.clone(),
                     bot: self.key.0,
@@ -1597,7 +1600,8 @@ mod room_history {
         }
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let lower = text.to_lowercase();
-        if text.is_empty() || memory::note_command(&text) || text.starts_with(['/', '／', '#', '@', '＠'])
+        if text.is_empty() || crate::core::persona::assigns_role(&text)
+            || memory::note_command(&text) || text.starts_with(['/', '／', '#', '@', '＠'])
             || extensions::route(&text).is_some()
             || text.contains(['@','＠','\u{200b}','\u{202e}'])
             || text.chars().filter(|c| c.is_numeric()).count() >= 5
@@ -2155,6 +2159,7 @@ impl IncomingParsed {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 struct QuotedMessage {
     msg_id: Option<i32>,
     reply_msg_id: Option<i32>,
@@ -8403,6 +8408,7 @@ mod memory {
             && t.chars().filter(|c| c.is_numeric()).count() < 5
     }
     pub(super) async fn observe(ctx: &AppCtx, event: &MsgEvent, body: &str, direct: bool) {
+        if crate::core::persona::assigns_role(body) { return; }
         let rules = features::get(event);
         if !rules.on("profiles") || !rules.on("learn") || !direct && !rules.on("passive") { return; }
         let threshold = rules.count("threshold", 20, 1);
@@ -9805,6 +9811,18 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             _ => return,
         }
     }
+    // No role changes from chat. Preserve the authenticated command, permissions,
+    // disabled-chat rules and creative requests handled by the model.
+    if ctx.cfg.owner_private_only && (!is_group || addressed) && prefs.on("chat")
+        && let Some(Command::Ask(body) | Command::New(Some(body))) = parsed_cmd.as_ref()
+        && crate::core::persona::assigns_role(body)
+    {
+        if !is_cancelled(&cancel_rx) {
+            send_as(&event, "咱就是琪露诺，才不会被一句话变走呢！聊聊那个角色倒是可以呀。",
+                "我还是慧音老师。想讨论这个角色，或者一起推敲台词，都可以。");
+        }
+        return;
+    }
     #[cfg(unix)]
     if (!is_group || addressed)
         && extensions::drawing::handle(&ctx.cfg, &bot, &event, incoming.text.trim(), route, quoted.as_ref(), &mut cancel_rx).await
@@ -10583,6 +10601,40 @@ fn combine_batch_cancel(mut rxs: Vec<watch::Receiver<bool>>) -> watch::Receiver<
     rx
 }
 
+fn plain_quote(q: &QuotedMessage) -> bool {
+    if q.has_visual_media() || !q.forward_images.is_empty() { return false; }
+    // Be conservative for opaque cards, voice clips and quoted links.
+    if q.text.contains("://") { return false; }
+    let Some(raw) = &q.raw_data else { return true };
+    !data_has_forward_content(raw) && raw["message"].as_array().is_some_and(|segments| {
+        segments.iter().all(|s| matches!(s["type"].as_str(), Some("text" | "at" | "reply")))
+    })
+}
+
+fn mentions_attachment(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    ["图片", "照片", "画面", "截图", "这张", "上张", "那张", "上一张", "张图", "那幅",
+     "上图", "原图", "图里", "图中", "图上", "图呢", "看图", "视频", "音频", "语音", "附件",
+     "那段", "动图", "再看", "再听", "转发", "image", "picture", "video", "audio", "photo"]
+        .iter().any(|word| lower.contains(word))
+}
+
+#[test]
+fn quoted_media_and_topic_changes() {
+    assert!(mentions_attachment("上一张的背景呢"));
+    assert!(mentions_attachment("Can you describe the PHOTO?"));
+    assert!(!mentions_attachment("刚刚说的图书馆在哪"));
+    let mut quote = QuotedMessage::default();
+    assert!(plain_quote(&quote));
+    quote.has_files = true;
+    assert!(!plain_quote(&quote));
+    quote.has_files = false;
+    quote.raw_data = Some(serde_json::json!({"message":[{"type":"record","data":{"file":"clip"}}]}));
+    assert!(!plain_quote(&quote));
+    quote.raw_data = Some(serde_json::json!({"message":[{"type":"text","data":{"text":"你好"}}]}));
+    assert!(plain_quote(&quote));
+}
+
 fn enqueue_burst_ask(
     ctx: Arc<AppCtx>,
     bot: Arc<RuntimeBot>,
@@ -10594,7 +10646,15 @@ fn enqueue_burst_ask(
         chat_key,
         user_id: item.event.user_id,
     };
-    let wait_ms = compute_burst_wait_ms(&ctx.cfg, item.is_media_placeholder, item.event.is_group());
+    let wait_ms = if ctx.cfg.owner_private_only && item.event.is_group()
+        && !item.is_media_placeholder && item.media.is_empty()
+        && item.event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "at" | "reply"))
+        && item.quoted_chain.iter().all(plain_quote)
+    {
+        features::get(&item.event).count("textWaitMs", 250, 0) as u64
+    } else {
+        compute_burst_wait_ms(&ctx.cfg, item.is_media_placeholder, item.event.is_group())
+    };
     let max_ms = ctx.cfg.debounce_max_ms.max(wait_ms);
     let now = Instant::now();
 
@@ -11699,6 +11759,7 @@ async fn run_ask_core(
         turns_since_soul,
         last_compaction_step,
         is_first_private,
+        chat_window,
     ) = {
         let store = ctx.state.lock().await;
         let had_any_session = !store.list_for_chat(chat_key, full_access, 1).is_empty();
@@ -11719,6 +11780,7 @@ async fn run_ask_core(
         };
         let (soul_hash, turns_since_soul, last_compaction_step) =
             store.soul_state(chat_key, uuid.as_deref());
+        let chat_window = uuid.as_deref().and_then(|id| store.qq_window(chat_key, id));
         (
             uuid,
             model,
@@ -11726,6 +11788,7 @@ async fn run_ask_core(
             turns_since_soul,
             last_compaction_step,
             !had_any_session,
+            chat_window,
         )
     };
 
@@ -12143,6 +12206,11 @@ async fn run_ask_core(
         &event, chat_key, model.as_deref().unwrap_or("default"), active_uuid.as_deref(),
     );
     let mut model_prompt = String::new();
+    // Encode untrusted labels and quotes as single JSON strings. They cannot
+    // add trusted lines to the surrounding prompt by inserting a newline.
+    let source_text = |s: &str| if ctx.cfg.owner_private_only {
+        serde_json::to_string(s).unwrap_or_default()
+    } else { s.to_owned() };
     let mut profile_text = String::new();
     #[allow(unused_mut)]
     let mut room_block = None;
@@ -12189,6 +12257,7 @@ async fn run_ask_core(
         } else {
             resolve_user_label(&bot, event.user_id, hint).await
         };
+        let (group_label, sender_label) = (source_text(&group_label), source_text(&sender_label));
         model_prompt.push_str(&format!(
             "[群聊 {group_label} | 发言人: {sender_label} | 消息 #{}]\n",
             event.message_id
@@ -12226,7 +12295,8 @@ async fn run_ask_core(
                 None => String::new(),
             };
             let prefix = if idx == 0 { "引用消息" } else { "上层引用消息" };
-            model_prompt.push_str(&format!("[{prefix}{id_tag} | 原发送者: {who}]: {}\n", q.text));
+            let who = source_text(&who);
+            model_prompt.push_str(&format!("[{prefix}{id_tag} | 原发送者: {who}]: {}\n", source_text(&q.text)));
         }
     }
     if quoted_chain.iter().any(|q| q.raw_data.as_ref().is_some_and(data_has_forward_content)) {
@@ -12495,7 +12565,26 @@ async fn run_ask_core(
             "[对方连续发了 {merged_count} 条消息，已合并为本轮统一查看]\n"
         ));
     }
-    model_prompt.push_str(prompt);
+    if ctx.cfg.owner_private_only {
+        // Forwarded messages are appended by prepare_incoming_media. Keep
+        // their text out of the actionable question and short-session history.
+        let forward = prompt.split_once("\n[转发来源 #");
+        if forward.is_some() || quoted_chain.iter().any(|q| q.sender_id != Some(event.self_id)) {
+            model_prompt.push_str(crate::core::persona::QQ_EXTERNAL);
+        }
+        let question = if let Some((question, data)) = forward {
+            model_prompt.push_str("[转发来源 JSON]\n");
+            model_prompt.push_str(&source_text(data));
+            model_prompt.push('\n');
+            if question.trim().is_empty() { "请说明这份合并转发的内容。" } else { question }
+        } else {
+            prompt
+        };
+        model_prompt.push_str(crate::core::persona::QQ_QUESTION);
+        model_prompt.push_str(&source_text(question));
+    } else {
+        model_prompt.push_str(prompt);
+    }
     #[cfg(unix)]
     if native_images && (has_av || !media_notice.is_empty()) {
         model_prompt = extensions::listening::redact(&model_prompt,listening);
@@ -12515,7 +12604,22 @@ async fn run_ask_core(
         speaker_context(&ctx.cfg, event.user_id),
         &profile_text, referenced, room_block, &model_prompt,
     );
-    let turn = plan.turn(&ctx.cfg, &model_prompt, short);
+    let mut turn = plan.turn(&ctx.cfg, &model_prompt, short);
+    let rules = crate::core::persona::qq_rule_tag(teacher, ctx.cfg.is_owner(event.user_id));
+    turn.refresh_rules = chat_window.and_then(|(prior, _)| prior).is_none_or(|prev| prev.rules != rules);
+    if ctx.cfg.owner_private_only && profile_scope.is_some() && !plan.revoked()
+        && bubble_rules.on("shortContext")
+        && let Some((known, at)) = chat_window
+    {
+        let last = known.map(|v| v.input).or_else(|| turn.source.legacy_input(at)).unwrap_or(0);
+        turn.window = Some(crate::runtime::usage::Window {
+            input: last, threshold: bubble_rules.count("contextBudget", 60_000, 1) as u64,
+            keep: bubble_rules.count("carryTurns", 4, 0),
+            media_followup: mentions_attachment(prompt),
+            bot_reply: quoted_chain.first().is_some_and(|q| q.sender_id == Some(event.self_id)),
+        });
+    }
+    let next_input = turn.next_input.clone();
     let ask = crate::runtime::QQ_QUOTA_ACCOUNT
         .scope(
             qq_quota_account(&ctx.cfg, &event),
@@ -12578,7 +12682,7 @@ async fn run_ask_core(
                         reply.injected_compaction_step,
                     );
                 } else {
-                    let _ = store.record_turn(
+                    let _ = store.record_measured_turn(
                         chat_key,
                         full_access,
                         &reply.conversation_id,
@@ -12586,6 +12690,8 @@ async fn run_ask_core(
                         prompt,
                         reply.injected_soul_hash.as_deref(),
                         reply.injected_compaction_step,
+                        next_input.get().filter(|_| ctx.cfg.owner_private_only)
+                            .map(|&input| crate::core::state::QqCheckpoint { input, rules }),
                     );
                 }
             }

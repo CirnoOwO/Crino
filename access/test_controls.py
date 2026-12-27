@@ -24,6 +24,28 @@ class FeatureTests(unittest.TestCase):
         self.base["revision"] = book["revision"]
         return book
 
+    def test_short_conversation_settings(self):
+        fields = controls.PAGES["chat"]
+        for name, default in dict(textWaitMs=250, contextBudget=60_000, carryTurns=4).items():
+            self.assertEqual(fields[name]["default"], default)
+            self.assertNotIn("max", fields[name])
+        self.assertIs(fields["shortContext"]["default"], True)
+        custom = dict(textWaitMs=900, contextBudget=90_000, carryTurns=7)
+        self.save(values=custom)
+        self.save(scope="friends", id="4", values=dict(shortContext=False))
+        self.save(scope="groups", id="4", values=dict(textWaitMs=0, carryTurns=0))
+        with self.assertRaises(controls.Invalid):
+            self.save(scope="friends", id="4", values=dict(textWaitMs=100))
+        for bad in [dict(contextBudget=0),dict(carryTurns=-1),dict(shortContext=1),dict(textWaitMs=False)]:
+            with self.assertRaises(controls.Invalid):
+                self.save(values=bad)
+        book = self.save(scope="groups", id="4")
+        self.assertNotIn("4",book["groups"])
+        self.assertEqual(book["defaults"], custom)
+        self.assertEqual(book["friends"]["4"], dict(shortContext=False))
+        self.assertNotIn("global",book["epochs"])
+        self.assertEqual(book,controls.read(self.path,self.data))
+
     def test_conversation_boundary(self):
         self.assertFalse(controls.read(self.path, self.data)["defaults"])
         self.assertFalse(self.path.exists())

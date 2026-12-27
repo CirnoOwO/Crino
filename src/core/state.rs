@@ -13,6 +13,12 @@ pub struct ChatBinding {
     pub model: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct QqCheckpoint {
+    pub input: u64,
+    pub rules: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEntry {
     pub short_id: u64,
@@ -28,6 +34,9 @@ pub struct SessionEntry {
     pub turns_since_soul: u64,
     #[serde(default)]
     pub last_compaction_step: Option<u64>,
+    // Last single inference only. No additional prompt or transcript in the state file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qq_checkpoint: Option<QqCheckpoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,6 +334,7 @@ impl StateStore {
         prompt_preview: &str,
         injected_soul_hash: Option<&str>,
         injected_compaction_step: Option<u64>,
+        qq_checkpoint: Option<QqCheckpoint>,
     ) -> u64 {
         let ts = now_ts();
         let lookup_key = (chat_key.to_string(), uuid.to_string());
@@ -332,6 +342,7 @@ impl StateStore {
             if let Some(entry) = self.data.sessions.get_mut(idx) {
                 if is_owner || !entry.owner_only {
                     entry.updated_at = ts;
+                    entry.qq_checkpoint = qq_checkpoint;
                     entry.model = model.to_string();
                     if let Some(hash) = injected_soul_hash {
                         entry.soul_hash = Some(hash.to_string());
@@ -357,6 +368,7 @@ impl StateStore {
             model: model.to_string(),
             preview: truncate_preview(prompt_preview, 28),
             updated_at: ts,
+            qq_checkpoint,
             soul_hash: injected_soul_hash.map(str::to_string),
             turns_since_soul: if injected_soul_hash.is_some() { 0 } else { 1 },
             last_compaction_step: if injected_soul_hash.is_some() {
@@ -370,6 +382,40 @@ impl StateStore {
         sid
     }
 
+    pub(crate) fn qq_window(&self, key: &str, uuid: &str) -> Option<(Option<QqCheckpoint>, u64)> {
+        let &idx = self.by_chat_uuid.get(&(key.to_owned(), uuid.to_owned()))?;
+        let row = self.data.sessions.get(idx)?;
+        Some((row.qq_checkpoint, row.updated_at))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_measured_turn(
+        &mut self,
+        chat_key: &str,
+        is_owner: bool,
+        uuid: &str,
+        model: &str,
+        prompt_preview: &str,
+        injected_soul_hash: Option<&str>,
+        injected_compaction_step: Option<u64>,
+        checkpoint: Option<QqCheckpoint>,
+    ) -> Result<u64, String> {
+        let short_id = self.upsert_turn_entry(
+            chat_key,
+            is_owner,
+            uuid,
+            model,
+            prompt_preview,
+            injected_soul_hash,
+            injected_compaction_step,
+            checkpoint,
+        );
+        let binding = self.data.chats.entry(chat_key.to_string()).or_default();
+        binding.active_uuid = Some(uuid.to_string());
+        self.save()?;
+        Ok(short_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_turn(
         &mut self,
@@ -381,19 +427,8 @@ impl StateStore {
         injected_soul_hash: Option<&str>,
         injected_compaction_step: Option<u64>,
     ) -> Result<u64, String> {
-        let short_id = self.upsert_turn_entry(
-            chat_key,
-            is_owner,
-            uuid,
-            model,
-            prompt_preview,
-            injected_soul_hash,
-            injected_compaction_step,
-        );
-        let binding = self.data.chats.entry(chat_key.to_string()).or_default();
-        binding.active_uuid = Some(uuid.to_string());
-        self.save()?;
-        Ok(short_id)
+        self.record_measured_turn(chat_key, is_owner, uuid, model, prompt_preview,
+            injected_soul_hash, injected_compaction_step, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -415,6 +450,7 @@ impl StateStore {
             prompt_preview,
             injected_soul_hash,
             injected_compaction_step,
+            None,
         );
         self.save()?;
         Ok(short_id)
@@ -488,6 +524,25 @@ mod tests {
         assert_eq!(truncate_preview("  hello   \n\t world  ", 20), "hello world");
         assert_eq!(truncate_preview("你好   世界\n测试更多文字", 5), "你好 世界...");
         assert_eq!(truncate_preview("   ", 10), "");
+    }
+
+    #[test]
+    fn input_meter_after_restart() {
+        let file = std::env::temp_dir().join(format!("qq-window-{}.json", std::process::id()));
+        let _ = fs::remove_file(&file);
+        let mut store = StateStore::load(file.clone());
+        store.record_turn("a", false, "old", "m", "short", None, None).unwrap();
+        let info = QqCheckpoint { input: 60_000, rules: 4 };
+        store.record_measured_turn("a", false, "new", "m", "short", None, None, Some(info)).unwrap();
+        let raw = fs::read_to_string(&file).unwrap();
+        assert_eq!(raw.matches("qq_checkpoint").count(), 1);
+        let mut store = StateStore::load(file.clone());
+        assert_eq!(store.qq_window("a", "new").unwrap().0, Some(info));
+        assert_eq!(store.qq_window("a", "old").unwrap().0, None);
+        assert_eq!(store.qq_window("b", "new"), None);
+        store.record_turn("a", false, "new", "m", "short", None, None).unwrap();
+        assert_eq!(store.qq_window("a", "new").unwrap().0, None);
+        let _ = fs::remove_file(file);
     }
 
     #[test]

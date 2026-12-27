@@ -14,7 +14,7 @@ PATH = panel.ROUTES[0]
 BASE = {PATH: 'fn handle() {\n    if !features::get(event).on("chat") { return; }\n}\n'}
 ROW = dict(key="extSnow", page="chat", title="扔雪球", scope="both")
 GAP = dict(key="extSnowGap", page="chat", title="雪球间隔", scope="groups",
-           min=1, max=80, default=10, unit="秒")
+           min=1, default=10, unit="秒")
 ACTION = 'if features::get(event).on("extSnow") { play(); }'
 REPORT = dict(mode="extend", keys=["extSnow"])
 
@@ -34,6 +34,9 @@ class MaintenancePanel(unittest.TestCase):
         self.assertIn("panel", c.schema()["required"])
         for text in (panel.instruction(BASE), panel.RULE):
             self.assertIn("修补", text)
+            self.assertIn(panel.PARAMETERS, text)
+        self.assertIn(panel.PARAMETERS, dialogue.PROMPT)
+        self.assertIn('count("extSnowGap",20,1)', panel.instruction(BASE))
         self.assertIn("chat=自然聊天", panel.instruction(BASE))
         self.assertIn("新增扔雪球", panel.review(BASE, new_files(), REPORT, "添加游戏插件"))
         self.assertIn("沿用自然聊天", panel.review(BASE, BASE, dict(mode="reuse", keys=["chat"]), "修复聊天"))
@@ -60,15 +63,56 @@ class MaintenancePanel(unittest.TestCase):
                 panel.review(BASE, files, report, "新增扔雪球插件")
 
     def test_numbers_and_existing_settings(self):
-        lines = ACTION + '\nlet gap = features::get(event).num("extSnowGap", 10, 1, 80);'
+        lines = ACTION + '\nlet gap = features::get(event).count("extSnowGap", 10, 1);'
         after = new_files(lines, [ROW, GAP])
         keys = dict(mode="extend", keys=["extSnow", "extSnowGap"])
         self.assertIn("新增雪球间隔", panel.review(BASE, after, keys, "增加间隔"))
-        with self.assertRaises(panel.Invalid):
-            panel.review(BASE, new_files(lines.replace("80", "75"), [ROW, GAP]), keys, "调整参数")
+        for wrong in [lines.replace("10", "11"), lines.replace("1);", "2);"),
+                      lines.replace("count", "num").replace("1);", "1, 80);"),
+                      lines.replace("1);", "1).min(80);"), lines.replace("1);", "1).clamp(1,80);"),
+                      lines + 'features::get(event).count("extMissing",10,1);',
+                      lines + 'features::get(event).num("extSnowGap",10,1,80);']:
+            with self.subTest(wrong=wrong), self.assertRaises(panel.Invalid):
+                panel.review(BASE, new_files(wrong, [ROW, GAP]), keys, "调整参数")
         for updated in [BASE, new_files(), new_files(lines, [ROW, dict(GAP, scope="both")])]:
             with self.assertRaises(panel.Invalid):
                 panel.review(after, updated, dict(mode="reuse", keys=["extSnow"]), "修改消息")
+
+    def test_exception_bounds_and_legacy(self):
+        keys = dict(mode="extend", keys=["extSnow", "extSnowGap"])
+        for row in [dict(GAP, unit="%", min=0, max=100),
+                    dict(GAP, title="下载超时", max=80, limit="resource", hint="减少下载占用")]:
+            call = 'features::get(event).num("extSnowGap",10,%d,%d);' % (row["min"], row["max"])
+            panel.review(BASE, new_files(ACTION + call, [ROW, row]), keys, "补充控件")
+            for wrong in [call.replace("num", "count"), call.replace(str(row["max"]), "50")]:
+                with self.assertRaises(panel.Invalid):
+                    panel.review(BASE, new_files(ACTION + wrong, [ROW, row]), keys, "补充控件")
+        old = dict(GAP, max=80)
+        legacy = new_files(ACTION + 'features::get(event).num("extSnowGap",10,1,80);', [ROW, old])
+        with self.assertRaisesRegex(panel.Invalid, "省略 max"):
+            panel.review(BASE, legacy, keys, "新增雪球游戏")
+        panel.review(legacy, legacy, dict(mode="reuse", keys=keys["keys"]), "修复雪球游戏")
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            with self.assertRaisesRegex(panel.Invalid, "省略 max"):
+                panel.transition(legacy, folder)
+            with patch.object(c, "ROOT", folder):
+                acl = folder / "route/acl"
+                acl.mkdir(parents=True)
+                c.install_catalog([ROW, old])
+                self.assertIsNone(panel.transition(legacy, acl))
+
+    def test_unbounded_install_and_recheck(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(c, "ROOT", Path(temp)):
+            folder = Path(temp) / "route/acl"
+            folder.mkdir(parents=True)
+            source = new_files(ACTION + 'features::get(event).count("extSnowGap",10,1);', [ROW, GAP])
+            change = panel.transition(source, folder)
+            self.assertEqual(change, dict(previous=[], entries=[ROW, GAP]))
+            c.install_catalog(change["entries"])
+            self.assertIsNone(panel.transition(source, folder))
+            c.install_catalog(change["previous"])
+            self.assertIsNone(panel.transition(BASE, folder))
 
     def test_editor_repair(self):
         read = dict(reads=[dict(file=PATH, first=1, last=3)], edits=[])

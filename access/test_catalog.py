@@ -17,7 +17,7 @@ class PanelCatalog(unittest.TestCase):
         self.data = dict(bot="1", owner="2", groups=[dict(id="3")], friends=[dict(id="3")])
         self.switch = dict(page="chat", key="extSnow", title="雪球游戏", scope="both")
         self.gap = dict(page="chat", key="extSnowGap", title="雪球间隔", scope="groups",
-                        unit="秒", min=1, max=90, default=15)
+                        unit="秒", min=1, default=15)
         self.install(self.switch, self.gap)
 
     def install(self, *items):
@@ -52,11 +52,55 @@ class PanelCatalog(unittest.TestCase):
         for scope, values in [
                 ("groups", dict(extSnow=1)), ("groups", dict(extSnowGap=False)),
                 ("friends", dict(extSnowGap=30)), ("global", dict(extSnowGap=0)),
-                ("global", dict(extSnowGap=91)), ("global", dict(extOther=True)),
+                ("global", dict(extSnowGap=1 << 53)), ("global", dict(extSnowGap=1.5)),
+                ("global", dict(extOther=True)),
                 ("global", dict(maintenance=False))]:
             with self.subTest(values=values), self.assertRaises(controls.Invalid):
                 self.change(scope, **values)
         self.assertFalse(self.path.exists())
+
+    def test_count_round_trip(self):
+        large = 1 << 16
+        self.assertNotIn("max", self.pages["chat"]["extSnowGap"])
+        self.assertEqual(controls.catalog([dict(self.gap, default=large)])["chat"]["extSnowGap"]["default"], large)
+        self.change(extSnowGap=large)
+        self.change("groups", extSnowGap=controls.MAX_SAFE_INTEGER)
+        self.install(self.switch, self.gap)
+        self.assertEqual(self.book["groups"]["3"]["extSnowGap"], controls.MAX_SAFE_INTEGER)
+        self.install(self.switch)
+        self.change(extSnow=False)
+        self.install(self.switch, self.gap)
+        self.assertEqual(self.book["groups"]["3"]["extSnowGap"], controls.MAX_SAFE_INTEGER)
+        self.change("groups")
+        self.assertNotIn("3", self.book["groups"])
+        self.assertEqual(self.book["defaults"]["extSnowGap"], large)
+
+    def test_bounded_exceptions(self):
+        chance = dict(self.gap, key="extChance", title="雪球概率", min=0, unit="%", max=100)
+        timeout = dict(self.gap, key="extTimeout", title="下载超时", max=60,
+                       limit="resource", hint="避免长时间占用下载线程")
+        controls.catalog([chance, timeout])
+        self.install(chance, timeout)
+        self.change(extChance=100, extTimeout=60)
+        self.change("groups", extChance=0, extTimeout=1)
+        for bad in [dict(extChance=101), dict(extChance=-1), dict(extTimeout=61), dict(extTimeout=0)]:
+            with self.subTest(bad=bad), self.assertRaises(controls.Invalid):
+                self.change(**bad)
+        for row in [dict(self.gap, max=90), dict(self.gap, max=None), dict(self.gap, max=True),
+                    dict(self.gap, default=1 << 53), dict(self.gap, limit="resource"),
+                    dict(self.gap, unit="%"), dict(chance, min=1), dict(chance, max=101),
+                    dict(chance, limit="resource", hint="占用"), dict(timeout, hint=""),
+                    dict(timeout, hint="。。。"), dict(timeout, limit="business"),
+                    dict(timeout, max=1 << 53), dict(timeout, default=61)]:
+            with self.subTest(row=row), self.assertRaises(controls.Invalid):
+                controls.catalog([row])
+
+    def test_legacy_bounds(self):
+        self.install(dict(self.gap, max=90))
+        self.change(extSnowGap=90)
+        with self.assertRaises(controls.Invalid):
+            self.change(extSnowGap=91)
+        self.assertEqual(controls.read(self.path, self.data)["defaults"]["extSnowGap"], 90)
 
     def test_bad_declarations(self):
         for override in [

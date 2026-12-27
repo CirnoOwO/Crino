@@ -14,10 +14,17 @@
 
 ```rust
 // @panel {"page":"chat","key":"extSnow","title":"雪球游戏","scope":"both"}
-// @panel {"page":"chat","key":"extSnowGap","title":"雪球间隔","scope":"both","min":1,"default":20,"max":180,"unit":"秒"}
+// @panel {"page":"chat","key":"extSnowGap","title":"雪球间隔","scope":"both","min":1,"default":20,"unit":"秒"}
 if !features::get(event).on("extSnow") { return; }
-let gap = features::get(event).num("extSnowGap", 20, 1, 180);
+let gap = features::get(event).count("extSnowGap", 20, 1);
 ```
+
+普通可调参数只标默认值和单位。用 `min` 指定非负整数下限，省略 `max`，在实际入口用 `count(键名, 默认值, 下限)` 读取。上例的 20 秒可以调高，保存、读取和执行时都不能再按固定常数截断。整数须能由浏览器和 JSON 精确往返。验证大于默认值的输入、覆盖、恢复继承和重启保留。
+
+仅以下两类新增参数可带 `max`，用 `num(键名, 默认值, 下限, 上限)` 读取，并测试上下边界和越界输入。
+
+- 概率用 `"unit":"%","min":0,"default":25,"max":100`。
+- 必要的资源保护写明 `"limit":"resource"`，在 `hint` 里说明原因，例如 `"unit":"秒","min":1,"default":20,"max":60,"limit":"resource","hint":"防止下载长期占用工作线程"`。冷却、条数等普通业务参数不能借此设限。
 
 范围可以是全局、群聊、好友或群聊和好友，依次写作 `global`、`groups`、`friends`、`both`。开关默认开启，必须在已有鉴权之后、产生副作用之前实际读取。范围只限定设置对象，不能用来授予权限。声明只能提供经过校验的纯文本和整数，不支持新菜单、脚本或变更管理权限。定时任务及报告需要独立控制，若现有接口不足，由本地开发补齐。
 

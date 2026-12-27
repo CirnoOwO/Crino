@@ -22,16 +22,20 @@ def controls():
 
 
 ROUTES = ("src/channel/qq/mod.rs", "src/channel/qq/extensions.rs")
-RULE = "插件必须接入管理台。先查重，重叠功能合并或修补，复用原入口和控件，禁止重复菜单、命令或定时任务。"
+PARAMETERS = ("新增可调参数只标默认值和单位，保留必要下限，不设固定上限。"
+              "仅概率（0～100%）和必要的资源保护例外，资源上限须说明原因。")
+RULE = "插件必须接入管理台。先查重，重叠功能合并或修补，复用原入口和控件，禁止重复菜单、命令或定时任务。" + PARAMETERS
 INSTRUCTIONS = """独立新功能需可单独关停并能调整必要参数，指令、自动任务和报告分开。沿用原有权限和额度。
 最终有 edits 时 panel.mode 必选 internal（仅内部改动）、reuse（复用原控件）或 extend（补充控件），panel.keys 列出相关键名。
 读取阶段用 internal 和空列表。需要超出授权的管理台能力时用 blocked 并留空 edits，禁止留下不能管理的新功能。
 已有开关沿用现有调用。新控件只在 src/channel/qq/mod.rs 或 extensions.rs 的正式代码旁各写一行纯 JSON 注释，例如
 // @panel {"page":"chat","key":"extSnowball","title":"扔雪球","scope":"both"}
-// @panel {"page":"chat","key":"extSnowGap","title":"雪球冷却","scope":"both","unit":"秒","min":1,"default":20,"max":180}
+// @panel {"page":"chat","key":"extSnowGap","title":"雪球冷却","scope":"both","unit":"秒","min":1,"default":20}
 键名以 ext 加大写字母开头，只用英文字母。标题 2 到 24 字，可选 hint 简述用途。范围 both、groups、friends 或 global。
-绑定真实入口，直接用 features::get(event).on("extSnowball") 控制执行（默认开），或 features::get(event).num("extSnowGap",20,1,180) 读参数。
-数字必须为 零至一万的整数。不可改管理台、现有声明的键或范围。验证开关、继承、覆盖、参数边界和无重复触发。摘要说明管理台入口。
+绑定真实入口，直接用 features::get(event).on("extSnowball") 控制执行（默认开）。整数取非负值。
+普通参数省略 max，直接用 features::get(event).count("extSnowGap",20,1) 读数。禁止在执行时另加固定截断或超出默认值就回退。
+仅例外使用 num(键名,默认值,下限,上限)。概率声明 "unit":"%","min":0,"max":100。必要的下载大小、解码内存或超时保护才可另设 max，须加 "limit":"resource" 并在 hint 说明原因。普通冷却或数量不要设上限。
+不可改管理台、现有声明的键或范围。验证开关、继承、覆盖、高于默认值仍生效、例外边界和无重复触发。摘要说明管理台入口。
 现有页面和控件如下，admin 页只可沿用原开关。
 """
 
@@ -60,16 +64,17 @@ def declared(files):
     return rows
 
 
-def catalog(rows):
+def catalog(rows, *, previous=()):
     ui = controls()
     try:
-        return ui.catalog(rows)
+        return ui.catalog(rows, previous=previous)
     except ui.Invalid as exc:
         raise Invalid(str(exc)) from exc
 
 
 def instruction(files):
-    pages = catalog(declared(files))
+    rows = declared(files)
+    pages = catalog(rows, previous=rows)
     index = [page + " " + "、".join(k + "=" + v["title"] for k, v in entries.items())
              for page, entries in pages.items()]
     return RULE + "\n" + INSTRUCTIONS + "\n".join(index) + "\n"
@@ -79,7 +84,7 @@ def compatible(old, new):
     by_key = {row["key"]: row for row in new}
     for row in old:
         updated = by_key.get(row["key"], {})
-        if any(row.get(k) != updated.get(k) for k in ("key", "page", "scope", "unit", "min", "max")):
+        if any(row.get(k) != updated.get(k) for k in ("key", "page", "scope", "unit", "min", "max", "limit")):
             raise Invalid("不得移除原控件或改变其页、范围、类型或边界，需保留已保存的设置")
 
 
@@ -90,7 +95,7 @@ def bindings(files, pages, rows):
     code = re.sub(r"(?ms)^([ \t]*)#\[(?:cfg\(test\)|(?:tokio::)?test)\]\s*"
                   r"(?:pub\s+)?(?:async\s+)?(?:mod|fn)\s+[^\n{]*\{.*?^\1\}", "", code)
     code = re.sub(r"//[^\n]*|/\*.*?\*/", "", code, flags=re.S)
-    names = set(re.findall(r'\.\s*(?:on|num)\s*\(\s*"([A-Za-z][A-Za-z0-9_]*)"', code))
+    names = set(re.findall(r'\.\s*(?:on|count|num)\s*\(\s*"([A-Za-z][A-Za-z0-9_]*)"', code))
     if names - controls().fields(pages).keys():
         raise Invalid("存在未注册的管理台读值，请复用已有键或补全对应声明")
     code = re.sub(r"\s+", "", code)
@@ -98,8 +103,15 @@ def bindings(files, pages, rows):
         name = row["key"]
         call = 'on("' + name + '")'
         if "unit" in row:
-            call = 'num("' + name + '",' + ",".join(str(row[k]) for k in ("default", "min", "max")) + ")"
-        if not re.search(r"features::(?:get|at)\([^;{}]*?\)\." + re.escape(call), code):
+            method = "num" if "max" in row else "count"
+            args = [str(row[k]) for k in ("default", "min", "max") if k in row]
+            call = method + '("' + name + '",' + ",".join(args) + ")"
+        if "unit" in row and "max" not in row and re.search(
+                re.escape(call) + r"\.(?:min\(\d[\d_]*|clamp\(\d[\d_]*,\d[\d_]*)\)", code):
+            raise Invalid("普通参数不可在读取后按固定上限截断")
+        reads = re.findall(r'\.(?:on|count|num)\("' + name + r'"[^)]*\)', code)
+        if any(read != "." + call for read in reads) or not re.search(
+                r"features::(?:get|at)\([^;{}]*?\)\." + re.escape(call), code):
             raise Invalid("新增控件必须在正式 QQ 入口直接读取，键名、默认值和边界须与声明一致")
 
 
@@ -107,7 +119,7 @@ def review(before, after, report, task):
     if not isinstance(report, dict) or set(report) != {"mode", "keys"}:
         raise Invalid("请在 panel 字段中说明管理台接入方式和控件")
     previous, rows = declared(before), declared(after)
-    pages = catalog(rows)
+    pages = catalog(rows, previous=previous)
     compatible(previous, rows)
     bindings(after, pages, rows)
     mode, keys = report.get("mode"), report.get("keys")
@@ -137,11 +149,11 @@ def transition(files, directory):
     source = directory / ui.REGISTRY
     try:
         old = json.loads(source.read_bytes()) if source.exists() else []
-        catalog(old)
+        catalog(old, previous=old)
     except (OSError, ValueError, RecursionError) as exc:
         raise Invalid("无法核对已部署的管理台目录") from exc
     rows = declared(files)
-    pages = catalog(rows)
+    pages = catalog(rows, previous=old)
     compatible(old, rows)
     bindings(files, pages, rows)
     if rows != old:

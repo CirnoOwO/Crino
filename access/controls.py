@@ -112,11 +112,12 @@ def fields(pages=PAGES):
 # executable code, URLs, paths, HTML, permissions, or a new menu entry.
 REGISTRY = "feature-catalog.json"
 REGISTRY_LIMIT = 64 * 1024
-VALUE_LIMIT = 10_000
+# Numeric settings must round-trip exactly through the console and JSON.
+MAX_SAFE_INTEGER = (1 << 53) - 1
 EXT_KEY = re.compile(r"ext[A-Z][a-zA-Z]{1,28}")
 
 
-def catalog(rows):
+def catalog(rows, *, previous=()):
     def label(value):
         return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value).casefold())
 
@@ -132,8 +133,9 @@ def catalog(rows):
     titles = {label(item["title"]) for item in fields().values()}
     for row in rows:
         required = {"page", "key", "title", "scope"}
-        numeric = {"default", "min", "max", "unit"}
-        if not isinstance(row, dict) or set(row) - {"hint"} not in (required, required | numeric):
+        numeric = required | {"default", "min", "unit"}
+        if not isinstance(row, dict) or set(row) - {"hint"} not in (
+                required, numeric, numeric | {"max"}, numeric | {"max", "limit"}):
             raise Invalid("管理台声明字段不完整或含额外字段")
         page, key, title, scope = (row[k] for k in ("page", "key", "title", "scope"))
         if not isinstance(page, str) or page not in pages or page == "admin":
@@ -149,12 +151,23 @@ def catalog(rows):
         if key.casefold() in keys or label(title) in titles:
             raise Invalid("管理台设置键或标题重复，请复用原控件")
         if "default" in row:
-            low, value, high = (row[k] for k in ("min", "default", "max"))
-            if (not all(type(n) is int for n in (low, value, high))
-                    or not 0 <= low <= value <= high <= VALUE_LIMIT or low == high
-                    or not plain(row["unit"], 6)):
+            low, value, high = row["min"], row["default"], row.get("max")
+            unit = row["unit"]
+            if (type(low) is not int or type(value) is not int or not 0 <= low <= value <= MAX_SAFE_INTEGER
+                    or not plain(unit, 6) or ("max" in row and (
+                        type(high) is not int or not low < high <= MAX_SAFE_INTEGER or high < value))):
                 raise Invalid("管理台数值需注明单位，范围和默认值须为有效整数")
-            field = number(title, row["unit"], value, low, high, hint, scope)
+            # Only unchanged entries from the original bounded catalog can keep
+            # the old format. New entries are checked again just before deploy.
+            legacy = high is not None and "limit" not in row and high <= 10_000 and row in previous
+            if not legacy:
+                if unit == "%":
+                    if (low, high) != (0, 100) or "limit" in row:
+                        raise Invalid("概率必须使用 0 到 100 的百分比范围")
+                elif high is not None:
+                    if row.get("limit") != "resource" or not label(hint):
+                        raise Invalid("普通参数请省略 max 并用 count 读取。必要资源上限须声明 limit 为 resource 并用 hint 说明原因")
+            field = number(title, unit, value, low, high, hint, scope)
         else:
             field = flag(title, hint, scope)
         pages[page][key] = field
@@ -171,7 +184,7 @@ def registry(path):
         if len(raw) > REGISTRY_LIMIT:
             raise ValueError
         rows = json.loads(raw)
-        return catalog(rows), hashlib.sha256(raw).hexdigest() if rows else ""
+        return catalog(rows, previous=rows), hashlib.sha256(raw).hexdigest() if rows else ""
     except FileNotFoundError:
         return PAGES, ""
     except (Invalid, ValueError, RecursionError, OSError) as exc:
@@ -186,14 +199,14 @@ def check(items, schema, scope, *, stored=False):
         # A rollback can retire a field just after a successful save. Keep its
         # value dormant. Requests can never create or change an unknown field.
         if (stored and not field and EXT_KEY.fullmatch(key)
-                and (type(value) is bool or type(value) is int and 0 <= value <= VALUE_LIMIT)):
+                and (type(value) is bool or type(value) is int and 0 <= value <= MAX_SAFE_INTEGER)):
             continue
         if not field or scope != "global" and field["scope"] not in ("both", scope):
             raise Invalid("此设置不适用于所选范围")
         if type(value) is not type(field["default"]):
             raise Invalid("请填写有效的开关或整数")
         # The browser and JSON must round-trip the exact integer.
-        if type(value) is int and not field["min"] <= value <= field.get("max", (1 << 53) - 1):
+        if type(value) is int and not field["min"] <= value <= field.get("max", MAX_SAFE_INTEGER):
             raise Invalid("请检查数值范围")
 
 

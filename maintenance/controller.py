@@ -999,7 +999,7 @@ def install_catalog(rows):
     checked("管理台控件写入", save, path, rows)
     try:
         installed, _ = ui.registry(path)
-        require(installed == ui.catalog(rows), "管理台控件未生效")
+        require(installed == ui.catalog(rows, previous=rows), "管理台控件未生效")
     except ui.Invalid as exc:
         raise DeployStep("管理台控件核对未通过") from exc
 

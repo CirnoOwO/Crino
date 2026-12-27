@@ -2488,16 +2488,19 @@ pub(super) mod vision {
         Some(url)
     }
 
-    async fn download(url: reqwest::Url) -> Option<Vec<u8>> {
+    // Keep the original bytes (including GIF animation) for callers that publish an image.
+    pub(super) async fn qq_image(data: &Value, limit: usize) -> Option<Vec<u8>> {
+        if data["type"] == "flash" { return None; }
+        let url = ["url", "file"].iter().find_map(|key| cdn(data[*key].as_str()?))?;
         let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5)).build().ok()?;
         let mut res = client.get(url).send().await.ok()?;
-        if !res.status().is_success() || res.content_length().is_some_and(|n| n > LIMIT as u64) {
+        if !res.status().is_success() || res.content_length().is_some_and(|n| n > limit as u64) {
             return None;
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = res.chunk().await.ok()? {
-            if bytes.len() + chunk.len() > LIMIT { return None; }
+            if bytes.len() + chunk.len() > limit { return None; }
             bytes.extend_from_slice(&chunk);
         }
         has_valid_image_magic(&bytes).then_some(bytes)
@@ -2510,8 +2513,7 @@ pub(super) mod vision {
             let b = STANDARD.decode(raw).ok()?;
             return (b.len() <= LIMIT && has_valid_image_magic(&b)).then_some(b);
         }
-        let url = ["url", "file"].iter().find_map(|key| cdn(data[*key].as_str()?))?;
-        download(url).await
+        qq_image(data, LIMIT).await
     }
 
     async fn resolve(bot: &RuntimeBot, data: &Value) -> Option<Vec<u8>> {
@@ -3012,7 +3014,7 @@ pub(super) mod emoji {
             let incoming = self.message.iter().filter(|s| s.kind == "text")
                 .filter_map(|s| s.data.get("text").and_then(Value::as_str)).collect::<String>();
             if incoming.chars().count() > 180 || incoming.trim_start().starts_with('/')
-                || ["不要发表情", "别发表情", "严肃", "去世", "自杀", "急救", "报警", "密码", "验证码", "添加表情", "发布表情"]
+                || ["不要发表情", "别发表情", "严肃", "去世", "自杀", "急救", "报警", "密码", "验证码", "添加表情", "存表情包", "发布表情"]
                     .iter().any(|w| incoming.contains(*w) || reply.contains(*w)) { return None; }
             let list = lookup(json!({"op":"list"}), 1).await;
             let Some(items) = list.as_ref().and_then(|v| v.get("items")).and_then(Value::as_array) else {
@@ -3120,7 +3122,12 @@ pub(super) mod emoji {
         Quote(i64, i32),
     }
 
-    fn publish_source(raw: &Value, owners: &HashSet<i64>, bot_id: i64, setup: Option<i64>) -> Option<Source> {
+    fn group_command(text: &str) -> bool {
+        matches!(text, "存表情包" | "添加表情")
+    }
+
+    fn publish_source(raw: &Value, owners: &HashSet<i64>, bot_id: i64, setup: Option<i64>,
+                      mut verified: Option<&QuotedMessage>) -> Option<Source> {
         let uid = json_i64(raw.get("user_id"))?;
         if uid <= 0 || bot_id <= 0 || uid == bot_id || owners.len() != 1 || !owners.contains(&uid)
             || raw.get("post_type")?.as_str()? != "message"
@@ -3145,6 +3152,15 @@ pub(super) mod emoji {
             match seg.get("type")?.as_str()? {
                 "text" => body.push_str(data.get("text")?.as_str()?),
                 "at" if !at && json_i64(data.get("qq")) == Some(bot_id) => at = true,
+                // QQ can prepend the quoted author's mention. Only consume it once, after
+                // the normal reply router has checked get_msg. It never counts as @bot.
+                "at" if !at && quote.is_some() && body.trim().is_empty() => {
+                    let original = verified.take()?.raw_data.as_ref()?;
+                    let author = json_i64(data.get("qq")).filter(|n| *n > 0)?;
+                    if quoted_author(original) != Some(author)
+                        || json_i64(original.get("group_id")) != group
+                        || json_i64(original.get("message_id")) != quote.map(i64::from) { return None; }
+                }
                 "reply" if group.is_some() && quote.is_none() => {
                     quote = Some(i32::try_from(json_i64(data.get("id"))?).ok()?);
                 }
@@ -3155,7 +3171,7 @@ pub(super) mod emoji {
         let typed = public_body(&body);
         let body = typed.unwrap_or(&body).trim();
         if let Some(gid) = group {
-            if !(at || typed.is_some()) || body != "添加表情" { return None; }
+            if !(at || typed.is_some()) || !group_command(body) { return None; }
             return Some(Source::Quote(gid, quote?));
         }
         let tail = body.strip_prefix("公开添加表情").or_else(|| body.strip_prefix("发布表情"))?;
@@ -3174,7 +3190,7 @@ pub(super) mod emoji {
         let mut images = data.get("message")?.as_array()?.iter()
             .filter(|s| s.get("type").and_then(Value::as_str) == Some("image"));
         let image = images.next()?.get("data")?;
-        if images.next().is_some() { return None; }
+        if images.next().is_some() || image["type"] == "flash" { return None; }
         Some(image.clone())
     }
 
@@ -3186,9 +3202,17 @@ pub(super) mod emoji {
         Some(encoded.to_owned())
     }
 
-    async fn get_image(bot: &RuntimeBot, image: &Value) -> Option<String> {
+    async fn original_image(image: &Value) -> Option<String> {
+        if image["type"] == "flash" { return None; }
         if let Some(encoded) = inline_image(image) { return Some(encoded); }
-        // Only resolve opaque OneBot identifiers. Never open returned paths or URLs.
+        // SnowLuma also returns QQ CDN links, including market stickers without a file handle.
+        vision::qq_image(image, IMAGE_LIMIT).await.map(|bytes| STANDARD.encode(bytes))
+    }
+
+    async fn get_image(bot: &RuntimeBot, image: &Value) -> Option<String> {
+        if image["type"] == "flash" { return None; }
+        if let Some(encoded) = original_image(image).await { return Some(encoded); }
+        // Only opaque OneBot identifiers can request a fresh link. Never open local paths.
         let file = image.get("file_id").and_then(Value::as_str)
             .or_else(|| image.get("file")?.as_str())?;
         if file.is_empty() || file.len() > 512 || file.contains("..")
@@ -3196,7 +3220,7 @@ pub(super) mod emoji {
         for (api, args) in [("get_image", json!({"file":file,"file_id":file,"base64":true})),
                             ("get_file", json!({"file_id":file,"base64":true}))] {
             if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(6), bot.send_api_return(api, args)).await {
-                if resp.retcode == 0 && let Some(encoded) = inline_image(&resp.data) { return Some(encoded); }
+                if resp.retcode == 0 && let Some(encoded) = original_image(&resp.data).await { return Some(encoded); }
             }
         }
         None
@@ -3204,7 +3228,9 @@ pub(super) mod emoji {
 
     fn descriptive_title(text: &str) -> Option<String> {
         let title = text.trim().trim_matches(['[', ']', '【', '】']).trim();
-        if !valid_title(title) || matches!(title, "图片" | "动画表情" | "表情" | "大表情" | "照片" | "表情包")
+        // Automatic titles are public. Discard unsafe summaries or OCR text before tagging.
+        if !valid_title(title) || !memory::safe(title)
+            || matches!(title, "图片" | "动画表情" | "表情" | "大表情" | "照片" | "表情包")
             || title.contains("://") || title.chars().any(|c| matches!(c, '[' | ']' | '<' | '>')) { return None; }
         Some(title.to_owned())
     }
@@ -3239,22 +3265,26 @@ pub(super) mod emoji {
         response.get("added")?.as_bool()
     }
 
-    async fn publish(bot: &RuntimeBot, source: Source, cancel: &watch::Receiver<bool>) -> &'static str {
+    async fn publish(bot: &RuntimeBot, source: Source, verified: Option<&QuotedMessage>,
+                     cancel: &watch::Receiver<bool>) -> &'static str {
         let (image, title) = match source {
             Source::Direct(image, title) => (image, title),
             Source::Quote(gid, id) => {
-                let Some(q) = fetch_quoted_message(bot, id, Some(gid), None).await else {
+                let original = if verified.is_none() {
+                    fetch_quoted_message(bot, id, Some(gid), None).await
+                } else { None };
+                let Some(q) = verified.or(original.as_ref()) else {
                     return "无法核实本群引用消息，未发布。";
                 };
                 let Some(image) = q.raw_data.as_ref().and_then(|v| quoted_image(v, gid, id)) else {
-                    return "请引用本群仅含一张图片的消息，未发布。";
+                    return "请引用本群的一张普通图片或动图，不能是闪照或多图。未发布。";
                 };
                 (image, None)
             }
         };
         if is_cancelled(cancel) { return "已取消。"; }
         let Some(encoded) = get_image(bot, &image).await else {
-            return "无法读取原图，请确认 OneBot 支持返回图片的 base64，且图片不超过 10 MiB。未发布。";
+            return "无法读取原图，请确认图片仍可查看且不超过 10 MiB。未发布。";
         };
         if is_cancelled(cancel) { return "已取消。"; }
         let title = match title {
@@ -3271,25 +3301,30 @@ pub(super) mod emoji {
         }
     }
 
-    pub(in super::super) async fn handle(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent, cancel: &watch::Receiver<bool>) -> bool {
-        if cfg.owner_qq.len() != 1 || !cfg.is_owner(event.user_id) || is_cancelled(cancel) { return false; }
-        let text = event.message.iter().filter(|s| s.kind == "text")
-            .filter_map(|s| s.data.get("text").and_then(Value::as_str)).collect::<String>();
-        let text = public_body(&text).unwrap_or(&text).trim();
+    pub(in super::super) async fn handle(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent,
+        incoming: &IncomingParsed, verified: Option<&QuotedMessage>, cancel: &watch::Receiver<bool>) -> bool {
+        let text = public_body(&incoming.text).unwrap_or(&incoming.text).trim();
         if event.is_group() {
-            if text != "添加表情" { return false; }
-        } else if !(text == "添加表情" || text.starts_with("公开添加表情") || text.starts_with("发布表情")) {
+            if !group_command(text) { return false; }
+            // A direct reply to the bot allows chat, never an implicit public upload.
+            if !incoming.is_at_bot { return true; }
+        } else if !(group_command(text) || text.starts_with("公开添加表情") || text.starts_with("发布表情")) {
             return false;
         }
+        if cfg.owner_qq.len() != 1 || !cfg.is_owner(event.user_id) || is_cancelled(cancel) { return true; }
         if !features::get(event).on("collect") { return true; }
         let setup = if event.is_group() { mention_policy().and_then(|p| p["group"].as_i64()) } else { None };
         let raw = &event.original_json;
         if json_i64(raw.get("user_id")) != Some(event.user_id)
             || json_i64(raw.get("message_id")) != Some(i64::from(event.message_id))
             || json_i64(raw.get("group_id")) != event.group_id { return true; }
-        let Some(source) = publish_source(raw, &cfg.owner_qq, event.self_id, setup) else {
+        let Some(source) = publish_source(raw, &cfg.owner_qq, event.self_id, setup, verified) else {
             if !event.is_group() && event.sub_type == "friend" && event.group_id.is_none() {
                 send_reply(event, "要将图片公开发布到博客，请在同一条好友私聊消息中附一张图片并写「公开添加表情」，也可写「公开添加表情：标题」（1–80 字）。");
+            } else if event.is_group() && setup.is_some() && setup != event.group_id && incoming.reply_msg_id.is_none() {
+                send_as(event,
+                    "咱还没存哦！请引用本群的一张表情，再 @ 咱发「存表情包」。收录后会公开到博客。",
+                    "老师还没有收录。请引用本群的一张表情，再 @ 老师发「存表情包」。收录后会公开到博客。");
             }
             return true;
         };
@@ -3298,7 +3333,7 @@ pub(super) mod emoji {
             Source::Quote(gid, _) if !event.is_group() || event.group_id != Some(*gid) || event.sub_type != "normal" => return true,
             _ => {}
         }
-        let result = publish(bot, source, cancel).await;
+        let result = publish(bot, source, verified, cancel).await;
         if !is_cancelled(cancel) { send_reply(event, result); }
         true
     }
@@ -3437,6 +3472,77 @@ pub(super) mod emoji {
             assert_eq!([a, b, c].into_iter().filter(|v| *v).count(), 2);
         }
 
+        #[tokio::test]
+        async fn save_sticker_from_quote() {
+            let owners = HashSet::from([1]);
+            let reply = json!({"type":"reply","data":{"id":"4"}});
+            let at = |uid: i64| json!({"type":"at","data":{"qq":uid}});
+            let text = |body: &str| json!({"type":"text","data":{"text":body}});
+            let raw = |parts: Vec<Value>| json!({
+                "user_id":1,"sender":{"user_id":1},"self_id":2,"post_type":"message",
+                "message_type":"group","sub_type":"normal","group_id":3,"message":parts
+            });
+            let gif = STANDARD.encode(b"GIF89a-test");
+            let original = json!({"message_type":"group","group_id":3,"message_id":4,
+                "sender":{"user_id":6},"message":[{"type":"image","data":{"base64":gif}}]});
+            let verified = parse_quoted_from_data(&original).unwrap();
+            let parse = |v: &Value| publish_source(v, &owners, 2, Some(5), Some(&verified));
+            let cmd = text(" 存表情包 ");
+            let ok = raw(vec![reply.clone(), at(2), cmd.clone()]);
+            assert_eq!(parse(&ok), Some(Source::Quote(3,4)));
+            assert!(publish_source(&ok, &owners, 2, Some(3), None).is_none());
+            assert!(publish_source(&ok, &HashSet::from([7]), 2, Some(5), None).is_none());
+            for name in ["琪露诺","Cirno","cirno","9","⑨","慧音"] {
+                let typed = text(&format!("@{name} 存表情包"));
+                let msg = raw(vec![reply.clone(), typed.clone()]);
+                assert_eq!(publish_source(&msg, &owners, 2, Some(5), None), Some(Source::Quote(3,4)));
+                assert_eq!(parse(&raw(vec![reply.clone(), at(6), typed])), Some(Source::Quote(3,4)));
+            }
+            let auto = raw(vec![reply.clone(), at(6), at(2), cmd.clone()]);
+            let Some(Source::Quote(gid, id)) = parse(&auto) else { panic!("missing sticker source") };
+            let selected = quoted_image(&original, gid, id).unwrap();
+            assert_eq!(original_image(&selected).await, Some(gif));
+            assert!(publish_source(&auto, &owners, 2, Some(5), None).is_none());
+            for parts in [
+                vec![reply.clone(), cmd.clone()],
+                vec![at(2), cmd.clone()],
+                vec![reply.clone(), at(6), cmd.clone()],
+                vec![reply.clone(), at(7), at(2), cmd.clone()],
+                vec![reply.clone(), at(6), at(6), at(2), cmd.clone()],
+                vec![reply.clone(), at(2), at(6), cmd.clone()],
+                vec![reply.clone(), reply.clone(), at(2), cmd.clone()],
+                vec![reply.clone(), at(2), text("请存表情包")],
+                vec![reply.clone(), text("@cirno 存表情包吗")],
+                vec![reply.clone(), text("@other 存表情包")],
+            ] {
+                assert!(parse(&raw(parts)).is_none());
+            }
+            let mut other = original;
+            other["group_id"] = json!(7);
+            let wrong = parse_quoted_from_data(&other).unwrap();
+            assert!(publish_source(&auto, &owners, 2, Some(5), Some(&wrong)).is_none());
+            let mut private = raw(vec![json!({"type":"image","data":{"file":"test.gif"}}), cmd]);
+            private.as_object_mut().unwrap().remove("group_id");
+            private["message_type"] = json!("private");
+            private["sub_type"] = json!("friend");
+            assert!(publish_source(&private, &owners, 2, None, None).is_none());
+        }
+
+        #[tokio::test]
+        async fn sticker_original_and_flash() {
+            let gif = STANDARD.encode(b"GIF89a-test");
+            let mut data = json!({"file":format!("base64://{gif}")});
+            assert_eq!(original_image(&data).await, Some(gif));
+            data["type"] = json!("flash");
+            assert!(original_image(&data).await.is_none());
+            let message = json!({"message_type":"group","group_id":3,"message_id":4,
+                "message":[{"type":"image","data":data}]});
+            assert!(quoted_image(&message, 3, 4).is_none());
+            for url in ["file:///invalid", "invalid.gif", "data:image/gif,invalid"] {
+                assert!(original_image(&json!({"file":url, "url":url})).await.is_none());
+            }
+        }
+
         #[test]
         fn strict_publish_authority_and_sources() {
             let owners = HashSet::from([1]);
@@ -3444,31 +3550,31 @@ pub(super) mod emoji {
                 "message_type":"group","sub_type":"normal","group_id":3,"message":[
                 {"type":"reply","data":{"id":"4"}},{"type":"at","data":{"qq":"2"}},
                 {"type":"text","data":{"text":" 添加表情 "}}]});
-            assert_eq!(publish_source(&raw, &owners, 2, Some(5)), Some(Source::Quote(3, 4)));
-            assert!(publish_source(&raw, &owners, 2, Some(3)).is_none());
-            assert!(publish_source(&raw, &owners, 2, None).is_none());
-            assert!(publish_source(&raw, &HashSet::from([8]), 2, Some(5)).is_none());
-            assert!(publish_source(&raw, &HashSet::from([1,8]), 2, Some(5)).is_none());
+            assert_eq!(publish_source(&raw, &owners, 2, Some(5), None), Some(Source::Quote(3, 4)));
+            assert!(publish_source(&raw, &owners, 2, Some(3), None).is_none());
+            assert!(publish_source(&raw, &owners, 2, None, None).is_none());
+            assert!(publish_source(&raw, &HashSet::from([8]), 2, Some(5), None).is_none());
+            assert!(publish_source(&raw, &HashSet::from([1,8]), 2, Some(5), None).is_none());
             for index in 0..3 {
                 let mut missing = raw.clone();
                 missing["message"].as_array_mut().unwrap().remove(index);
-                assert!(publish_source(&missing, &owners, 2, Some(5)).is_none());
+                assert!(publish_source(&missing, &owners, 2, Some(5), None).is_none());
             }
             for name in ["琪露诺", "Cirno", "cirno", "9", "⑨"] {
                 let mut typed = raw.clone();
                 typed["message"].as_array_mut().unwrap().remove(1);
                 typed["message"][1]["data"]["text"] = json!(format!("@{name} 添加表情"));
-                assert_eq!(publish_source(&typed, &owners, 2, Some(5)), Some(Source::Quote(3,4)));
-                assert!(publish_source(&typed, &owners, 2, Some(3)).is_none());
-                assert!(publish_source(&typed, &HashSet::from([8]), 2, Some(5)).is_none());
+                assert_eq!(publish_source(&typed, &owners, 2, Some(5), None), Some(Source::Quote(3,4)));
+                assert!(publish_source(&typed, &owners, 2, Some(3), None).is_none());
+                assert!(publish_source(&typed, &HashSet::from([8]), 2, Some(5), None).is_none());
                 typed["message"].as_array_mut().unwrap().remove(0);
-                assert!(publish_source(&typed, &owners, 2, Some(5)).is_none());
+                assert!(publish_source(&typed, &owners, 2, Some(5), None).is_none());
             }
             raw["message"][2]["data"]["text"] = json!("请添加表情");
-            assert!(publish_source(&raw, &owners, 2, Some(5)).is_none());
+            assert!(publish_source(&raw, &owners, 2, Some(5), None).is_none());
             raw["message"][2]["data"]["text"] = json!("添加表情");
             raw["message"][1]["data"]["qq"] = json!("all");
-            assert!(publish_source(&raw, &owners, 2, Some(5)).is_none());
+            assert!(publish_source(&raw, &owners, 2, Some(5), None).is_none());
             let quote = json!({"message_type":"group","group_id":3,"message_id":4,"message":[
                 {"type":"text","data":{"text":"此内容不得上传"}},{"type":"image","data":{"file":"test.png"}}]});
             assert_eq!(quoted_image(&quote, 3, 4), Some(json!({"file":"test.png"})));
@@ -3479,12 +3585,12 @@ pub(super) mod emoji {
             raw["sub_type"] = json!("friend");
             raw["message"] = json!([{"type":"image","data":{"file":"test.png"}},
                 {"type":"text","data":{"text":"添加表情"}}]);
-            assert!(publish_source(&raw, &owners, 2, None).is_none());
+            assert!(publish_source(&raw, &owners, 2, None, None).is_none());
             raw["message"][1]["data"]["text"] = json!("公开添加表情：测试标签");
-            assert_eq!(publish_source(&raw, &owners, 2, None),
+            assert_eq!(publish_source(&raw, &owners, 2, None, None),
                 Some(Source::Direct(json!({"file":"test.png"}), Some("测试标签".into()))));
             raw["sub_type"] = json!("group");
-            assert!(publish_source(&raw, &owners, 2, None).is_none());
+            assert!(publish_source(&raw, &owners, 2, None, None).is_none());
         }
 
         #[tokio::test]
@@ -3654,19 +3760,21 @@ pub(super) mod emoji {
                 {"type":"text","data":{"text":"添加表情"}}]});
             let mut forged = raw.clone();
             forged["sender"]["user_id"] = json!(9);
-            assert!(publish_source(&forged, &owners, 2, Some(5)).is_none());
+            assert!(publish_source(&forged, &owners, 2, Some(5), None).is_none());
             forged["user_id"] = json!(9);
             forged["sender"]["role"] = json!("owner");
-            assert!(publish_source(&forged, &owners, 2, Some(5)).is_none());
+            assert!(publish_source(&forged, &owners, 2, Some(5), None).is_none());
             let mut extra = raw.clone();
             extra["message"].as_array_mut().unwrap().push(json!({"type":"image","data":{}}));
-            assert!(publish_source(&extra, &owners, 2, Some(5)).is_none());
+            assert!(publish_source(&extra, &owners, 2, Some(5), None).is_none());
             let multiple = json!({"message_type":"group","group_id":3,"message_id":4,"message":[
                 {"type":"image","data":{}},{"type":"image","data":{}}]});
             assert!(quoted_image(&multiple, 3, 4).is_none());
             assert!(entry(&json!({"title":"测试","path":"/absolute"})).is_none());
             assert!(entry(&json!({"title":"测试","path":"a/../b"})).is_none());
             assert!(descriptive_title("[动画表情]").is_none());
+            assert!(descriptive_title("请联系 @某人").is_none());
+            assert!(descriptive_title("请发送验证码").is_none());
             assert!(image_bytes(&"A".repeat(IMAGE_LIMIT.div_ceil(3) * 4 + 1)).is_none());
         }
     }

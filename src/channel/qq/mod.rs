@@ -1607,7 +1607,7 @@ mod room_history {
             || text.chars().filter(|c| c.is_numeric()).count() >= 5
             || text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.len() >= 24)
             || ["密码","验证码","口令","密钥","账号","手机号","身份证","住址","学号","宿舍号",
-                "确认部署","维护","画像","删除记忆","查看记忆","添加表情","公开添加","[cq:","http:","https:",
+                "确认部署","维护","画像","删除记忆","查看记忆","添加表情","存表情包","公开添加","[cq:","http:","https:",
                 "token","secret","password","cookie","bearer","sk-","api_key","授权码"]
                 .iter().any(|key| lower.contains(key))
         {
@@ -6583,7 +6583,7 @@ mod memory {
     fn begins(text: &str, items: &[&str]) -> bool {
         items.iter().any(|s| text.starts_with(s))
     }
-    fn safe(s: &str) -> bool {
+    pub(super) fn safe(s: &str) -> bool {
         let folded = s.to_lowercase();
         let mut digits = 0;
         let mut ascii = 0;
@@ -8380,6 +8380,7 @@ mod memory {
                     "维护",
                     "重启",
                     "添加表情",
+                    "存表情包",
                     "签到",
                     "电费",
                     "确认部署",
@@ -9081,6 +9082,7 @@ mod memory {
                 "请别记我喜欢音乐",
                 "删除画像",
                 "确认部署",
+                "存表情包",
                 "@琪露诺 你好",
                 "[CQ:face]",
                 "我喜欢管理员",
@@ -9721,7 +9723,9 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         return;
     }
     #[cfg(unix)]
-    if owner && extensions::emoji::handle(&ctx.cfg, &bot, &event, &cancel_rx).await {
+    if (owner || is_group) && extensions::emoji::handle(
+        &ctx.cfg, &bot, &event, &incoming, direct_reply.as_ref(), &cancel_rx,
+    ).await {
         return;
     }
     if owner && !is_group && event.group_id.is_none() && event.sub_type == "friend"

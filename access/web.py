@@ -22,6 +22,7 @@ LOCK=threading.RLock()
 SESSIONS={}
 ATTEMPTS={}
 ASSETS={"/controls.js":("controls.js","text/javascript"),"/controls.css":("controls.css","text/css"),"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/ui.css":("ui.css","text/css")}
+ASSETS.update({"/theme.js":("theme.js","text/javascript"),"/theme.css":("theme.css","text/css")})
 
 
 class Problem(Exception):
@@ -582,11 +583,11 @@ class Handler(BaseHTTPRequestHandler):
             result=usage(data,body)
         else:
             try:
-                settings=controls.read(POLICY.with_name("features.json"),data)
+                settings,catalog=controls.preferences(POLICY.with_name("features.json"),data)
             except controls.Invalid:
                 # Keep the workbench reachable if a preference file needs repair.
-                settings=None
-            result=dict(directory=data,policy=rules,remember=remember,settings=settings,catalog=controls.PAGES,
+                settings,catalog=None,controls.PAGES
+            result=dict(directory=data,policy=rules,remember=remember,settings=settings,catalog=catalog,
                         remaining=None if remember else max(1,int(until-time.monotonic())))
         self.reply(200,result,session_key=key if remember else None,remember=remember)
 

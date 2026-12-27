@@ -21,7 +21,8 @@ def read(first,last):
 
 
 def edits(*changes):
-    return dict(edits=list(changes),summary="done")
+    return dict(panel=dict(mode="internal",keys=[]),
+                edits=list(changes),summary="done")
 
 
 class Redaction(unittest.TestCase):

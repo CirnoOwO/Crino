@@ -1,0 +1,149 @@
+"""Data-only integration between maintenance candidates and the trusted console."""
+import importlib.util
+import json
+import re
+from functools import lru_cache
+from pathlib import Path
+
+
+class Invalid(Exception):
+    """Only fixed diagnostics from this module may go back to the editor."""
+
+
+@lru_cache(maxsize=1)
+def controls():
+    # Load the operator-installed validator, never Python from a release tree.
+    here = Path(__file__).resolve().parent
+    root = here.parents[1] / "access/code" if here.name == "trusted" else here.parent / "access"
+    spec = importlib.util.spec_from_file_location("_trusted_controls", root / "controls.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ROUTES = ("src/channel/qq/mod.rs", "src/channel/qq/extensions.rs")
+RULE = "插件必须接入管理台。先查重，重叠功能合并或修补，复用原入口和控件，禁止重复菜单、命令或定时任务。"
+INSTRUCTIONS = """独立新功能需可单独关停并能调整必要参数，指令、自动任务和报告分开。沿用原有权限和额度。
+最终有 edits 时 panel.mode 必选 internal（仅内部改动）、reuse（复用原控件）或 extend（补充控件），panel.keys 列出相关键名。
+读取阶段用 internal 和空列表。需要超出授权的管理台能力时用 blocked 并留空 edits，禁止留下不能管理的新功能。
+已有开关沿用现有调用。新控件只在 src/channel/qq/mod.rs 或 extensions.rs 的正式代码旁各写一行纯 JSON 注释，例如
+// @panel {"page":"chat","key":"extSnowball","title":"扔雪球","scope":"both"}
+// @panel {"page":"chat","key":"extSnowGap","title":"雪球冷却","scope":"both","unit":"秒","min":1,"default":20,"max":180}
+键名以 ext 加大写字母开头，只用英文字母。标题 2 到 24 字，可选 hint 简述用途。范围 both、groups、friends 或 global。
+绑定真实入口，直接用 features::get(event).on("extSnowball") 控制执行（默认开），或 features::get(event).num("extSnowGap",20,1,180) 读参数。
+数字必须为 零至一万的整数。不可改管理台、现有声明的键或范围。验证开关、继承、覆盖、参数边界和无重复触发。摘要说明管理台入口。
+现有页面和控件如下，admin 页只可沿用原开关。
+"""
+
+
+def unique(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise Invalid("管理台声明中有重复字段")
+    return row
+
+
+def declared(files):
+    rows = []
+    for path, text in files.items():
+        if "@panel" not in text:
+            continue
+        for line in text.splitlines():
+            if not re.match(r"^\s*//\s*@panel\b", line):
+                continue
+            if path not in ROUTES or len(line) > 512:
+                raise Invalid("请在 QQ 路由的正式源码中逐行声明简短控件")
+            try:
+                rows.append(json.loads(line.split("@panel", 1)[1], object_pairs_hook=unique))
+            except (ValueError, RecursionError) as exc:
+                raise Invalid("管理台声明需要单行 JSON 对象") from exc
+    return rows
+
+
+def catalog(rows):
+    ui = controls()
+    try:
+        return ui.catalog(rows)
+    except ui.Invalid as exc:
+        raise Invalid(str(exc)) from exc
+
+
+def instruction(files):
+    pages = catalog(declared(files))
+    index = [page + " " + "、".join(k + "=" + v["title"] for k, v in entries.items())
+             for page, entries in pages.items()]
+    return RULE + "\n" + INSTRUCTIONS + "\n".join(index) + "\n"
+
+
+def compatible(old, new):
+    by_key = {row["key"]: row for row in new}
+    for row in old:
+        updated = by_key.get(row["key"], {})
+        if any(row.get(k) != updated.get(k) for k in ("key", "page", "scope", "unit", "min", "max")):
+            raise Invalid("不得移除原控件或改变其页、范围、类型或边界，需保留已保存的设置")
+
+
+def bindings(files, pages, rows):
+    # The declaration is UI data only. Require a matching literal feature read
+    # outside comments and tests, with the same integer defaults and bounds.
+    code = "\n".join(files.get(path, "") for path in ROUTES)
+    code = re.sub(r"(?ms)^([ \t]*)#\[(?:cfg\(test\)|(?:tokio::)?test)\]\s*"
+                  r"(?:pub\s+)?(?:async\s+)?(?:mod|fn)\s+[^\n{]*\{.*?^\1\}", "", code)
+    code = re.sub(r"//[^\n]*|/\*.*?\*/", "", code, flags=re.S)
+    names = set(re.findall(r'\.\s*(?:on|num)\s*\(\s*"([A-Za-z][A-Za-z0-9_]*)"', code))
+    if names - controls().fields(pages).keys():
+        raise Invalid("存在未注册的管理台读值，请复用已有键或补全对应声明")
+    code = re.sub(r"\s+", "", code)
+    for row in rows:
+        name = row["key"]
+        call = 'on("' + name + '")'
+        if "unit" in row:
+            call = 'num("' + name + '",' + ",".join(str(row[k]) for k in ("default", "min", "max")) + ")"
+        if not re.search(r"features::(?:get|at)\([^;{}]*?\)\." + re.escape(call), code):
+            raise Invalid("新增控件必须在正式 QQ 入口直接读取，键名、默认值和边界须与声明一致")
+
+
+def review(before, after, report, task):
+    if not isinstance(report, dict) or set(report) != {"mode", "keys"}:
+        raise Invalid("请在 panel 字段中说明管理台接入方式和控件")
+    previous, rows = declared(before), declared(after)
+    pages = catalog(rows)
+    compatible(previous, rows)
+    bindings(after, pages, rows)
+    mode, keys = report.get("mode"), report.get("keys")
+    if (mode not in ("internal", "reuse", "extend") or not isinstance(keys, list)
+            or not all(isinstance(k, str) for k in keys) or len(keys) != len(set(keys))):
+        raise Invalid("请说明管理台接入方式和实际使用的控件")
+    controls_by_key = controls().fields(pages)
+    added = {r["key"] for r in rows} - {r["key"] for r in previous}
+    if (set(keys) - controls_by_key.keys() or not added.issubset(keys)
+            or bool(added) != (mode == "extend")):
+        raise Invalid("管理台接入说明与控件声明不符，请核对后重新提交")
+    if mode == "internal":
+        if keys or re.search(r"(?:新增|添加|增设|加一个|接入|开发|做一个)[^。！？\n]{0,40}(?:插件|功能|指令)", task):
+            raise Invalid("新增插件必须提供管理台开关，已有同类功能请复用")
+        return ""
+    if not any(type(controls_by_key[k]["default"]) is bool for k in keys):
+        raise Invalid("请明确列出实际控制该功能的开关")
+    labels = [("新增" if key in added else "沿用") + controls_by_key[key]["title"] for key in keys]
+    return "管理台 · " + "、".join(labels)[:160] + "\n"
+
+
+def transition(files, directory):
+    """Prepare a reversible manifest, without modifying any live setting."""
+    if not any(path in files for path in ROUTES):
+        return None
+    ui = controls()
+    source = directory / ui.REGISTRY
+    try:
+        old = json.loads(source.read_bytes()) if source.exists() else []
+        catalog(old)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise Invalid("无法核对已部署的管理台目录") from exc
+    rows = declared(files)
+    pages = catalog(rows)
+    compatible(old, rows)
+    bindings(files, pages, rows)
+    if rows != old:
+        return dict(previous=old, entries=rows)
+    return None

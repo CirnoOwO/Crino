@@ -19,7 +19,8 @@ def read(n):
 
 
 def change(before="original"):
-    return dict(edits=[dict(file=FILE, before=before, after="updated")], reads=[], summary="ok")
+    return dict(panel=dict(mode="internal",keys=[]),
+                edits=[dict(file=FILE, before=before, after="updated")], reads=[], summary="ok")
 
 
 def events(tid, reply, n):

@@ -90,7 +90,10 @@ const ControlDesk = (() => {
   function selectPage(key,advanced=false){
     guard(()=>{
       active=key;
-      detail=advanced || (!!pages[active][3] && !tasks[active]);
+      const term=$("findFeature").value.trim().toLowerCase();
+      const byField=term && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term))
+        && Object.values(catalog?.[key] || {}).some(field=>field.title.toLowerCase().includes(term));
+      detail=advanced || (!byField && !!pages[active][3] && !tasks[active]);
       scope="global"; target=search="";
       $("findFeature").value="";
       toggleMenu(false);
@@ -301,7 +304,7 @@ const ControlDesk = (() => {
       const inheritedValue=inherited[key]??item.default;
       const title=node("div","settingName");
       title.append(node("strong","",item.title));
-      if(global && item.scope!=="both") title.append(node("span","settingScope",item.scope==="groups"?"仅群聊":"仅全局"));
+      if(global && item.scope!=="both") title.append(node("span","settingScope",item.scope==="groups"?"仅群聊":item.scope==="friends"?"仅好友":"仅全局"));
       const info=node("div","settingInfo");
       info.append(title);
       if(item.hint) info.append(node("p","",item.hint));
@@ -383,7 +386,7 @@ const ControlDesk = (() => {
     async function persist(values){
       if(seq!==ticket || !policy) return;
       const response=await request("features",{owner:settings.owner,bot:settings.bot,revision:settings.revision,
-        scope,id:target,page:active,values});
+        catalogVersion:settings.catalogVersion,scope,id:target,page:active,values});
       if(seq!==ticket || !policy) return;
       settings=response;
       menu();counts();panel();

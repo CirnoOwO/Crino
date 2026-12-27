@@ -1,7 +1,10 @@
 """Per-conversation feature preferences. These never grant chat or admin access."""
+import hashlib
 import json
 import os
+import re
 import tempfile
+import unicodedata
 
 
 class Invalid(Exception):
@@ -98,15 +101,90 @@ ISOLATE = {"history", "historyCount", "profiles", "search", "forward", "vision",
            "sound", "video", "bili", "directLink"}
 
 
-def fields():
-    return {k: v for page in PAGES.values() for k, v in page.items()}
+def fields(pages=PAGES):
+    return {k: v for page in pages.values() for k, v in page.items()}
 
 
-def check(items, schema, scope):
+# The host can append data to existing pages. This format never designates
+# executable code, URLs, paths, HTML, permissions, or a new menu entry.
+REGISTRY = "feature-catalog.json"
+REGISTRY_LIMIT = 64 * 1024
+VALUE_LIMIT = 10_000
+EXT_KEY = re.compile(r"ext[A-Z][a-zA-Z]{1,28}")
+
+
+def catalog(rows):
+    def label(value):
+        return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", value).casefold())
+
+    def plain(value, length):
+        return (isinstance(value, str) and 0 < len(value) <= length and value == value.strip()
+                and re.fullmatch(r"[一-鿿A-Za-z0-9 ，。；、（）·%]+", value)
+                and not re.search(r"[0-9]{5}|[a-zA-Z0-9]{20}", value))
+
+    if not isinstance(rows, list) or len(rows) > 64:
+        raise Invalid("管理台声明应为列表，最多 64 项")
+    pages = {page: dict(items) for page, items in PAGES.items()}
+    keys = {key.casefold() for key in fields()}
+    titles = {label(item["title"]) for item in fields().values()}
+    for row in rows:
+        required = {"page", "key", "title", "scope"}
+        numeric = {"default", "min", "max", "unit"}
+        if not isinstance(row, dict) or set(row) - {"hint"} not in (required, required | numeric):
+            raise Invalid("管理台声明字段不完整或含额外字段")
+        page, key, title, scope = (row[k] for k in ("page", "key", "title", "scope"))
+        if not isinstance(page, str) or page not in pages or page == "admin":
+            raise Invalid("请选择已有的普通功能页")
+        if not isinstance(key, str) or not EXT_KEY.fullmatch(key):
+            raise Invalid("新设置键须用 ext 加大写字母开头的英文名称")
+        if scope not in ("both", "groups", "friends", "global"):
+            raise Invalid("管理台声明的范围无效")
+        hint = row.get("hint", "")
+        if (not plain(title, 24) or len(label(title)) < 2
+                or hint != "" and not plain(hint, 80)):
+            raise Invalid("请使用简短的纯文字标题和说明")
+        if key.casefold() in keys or label(title) in titles:
+            raise Invalid("管理台设置键或标题重复，请复用原控件")
+        if "default" in row:
+            low, value, high = (row[k] for k in ("min", "default", "max"))
+            if (not all(type(n) is int for n in (low, value, high))
+                    or not 0 <= low <= value <= high <= VALUE_LIMIT or low == high
+                    or not plain(row["unit"], 6)):
+                raise Invalid("管理台数值需注明单位，范围和默认值须为有效整数")
+            field = number(title, row["unit"], value, low, high, hint, scope)
+        else:
+            field = flag(title, hint, scope)
+        pages[page][key] = field
+        keys.add(key.casefold())
+        titles.add(label(title))
+    return pages
+
+
+def registry(path):
+    source = path.with_name(REGISTRY)
+    try:
+        with source.open("rb") as handle:
+            raw = handle.read(REGISTRY_LIMIT + 1)
+        if len(raw) > REGISTRY_LIMIT:
+            raise ValueError
+        rows = json.loads(raw)
+        return catalog(rows), hashlib.sha256(raw).hexdigest() if rows else ""
+    except FileNotFoundError:
+        return PAGES, ""
+    except (Invalid, ValueError, RecursionError, OSError) as exc:
+        raise Invalid("功能目录异常，请核对后再保存", 503) from exc
+
+
+def check(items, schema, scope, *, stored=False):
     if not isinstance(items, dict):
         raise Invalid("无效的设置格式")
     for key, value in items.items():
         field = schema.get(key)
+        # A rollback can retire a field just after a successful save. Keep its
+        # value dormant. Requests can never create or change an unknown field.
+        if (stored and not field and EXT_KEY.fullmatch(key)
+                and (type(value) is bool or type(value) is int and 0 <= value <= VALUE_LIMIT)):
+            continue
         if not field or scope != "global" and field["scope"] not in ("both", scope):
             raise Invalid("此设置不适用于所选范围")
         if type(value) is not type(field["default"]):
@@ -115,7 +193,9 @@ def check(items, schema, scope):
             raise Invalid("请检查数值范围")
 
 
-def read(path, data):
+def read(path, data, pages=None):
+    if pages is None:
+        pages, _ = registry(path)
     if not path.exists():
         return dict(version=1, revision=0, bot=data["bot"], owner=data["owner"], defaults={},
                     groups={}, friends={}, epochs=dict(groups={}, friends={}))
@@ -124,11 +204,11 @@ def read(path, data):
         if (book["version"] != 1 or type(book["revision"]) is not int
                 or book["bot"] != data["bot"] or book["owner"] != data["owner"]):
             raise Invalid("机器人身份或配置版本已变化，请先核对", 409)
-        schema = fields()
-        check(book["defaults"], schema, "global")
+        schema = fields(pages)
+        check(book["defaults"], schema, "global", stored=True)
         for scope in ("groups", "friends"):
             for row in book[scope].values():
-                check(row, schema, scope)
+                check(row, schema, scope, stored=True)
             if not isinstance(book["epochs"][scope], dict):
                 raise ValueError
         return book
@@ -152,15 +232,27 @@ def write(path, book):
             tmp.unlink(missing_ok=True)
 
 
+def preferences(path, data):
+    pages, version = registry(path)
+    book = read(path, data, pages)
+    if version:
+        book["catalogVersion"] = version
+    return book, pages
+
+
 def update(path, data, body):
-    book = read(path, data)
+    book, pages = preferences(path, data)
+    body = dict(body)
+    version = book.pop("catalogVersion", "")
+    if body.pop("catalogVersion", "") != version:
+        raise Invalid("插件目录已更新，请刷新名单后重试", 409)
     if (body.get("bot") != book["bot"] or body.get("owner") != book["owner"]
             or type(body.get("revision")) is not int or body["revision"] != book["revision"]):
         raise Invalid("设置已更新，请重新加载后再修改", 409)
     if set(body) != {"bot", "owner", "revision", "scope", "id", "page", "values"}:
         raise Invalid("请求字段不完整")
     page, scope, target = (body[k] for k in ("page", "scope", "id"))
-    if not isinstance(page, str) or page not in PAGES or scope not in ("global", "groups", "friends"):
+    if not isinstance(page, str) or page not in pages or scope not in ("global", "groups", "friends"):
         raise Invalid("请选择有效功能和范围")
     if not isinstance(target, str):
         raise Invalid("请选择有效对象")
@@ -173,12 +265,12 @@ def update(path, data, body):
                 body["values"] == {} and target in book[scope]):
             raise Invalid("只能为当前好友或群聊设置，请刷新名单", 403)
         old = book[scope].get(target, {})
-    schema, values = PAGES[page], body["values"]
+    schema, values = pages[page], body["values"]
     check(values, schema, scope)
     after = {k: v for k, v in old.items() if k not in schema}
     after.update(values)
     if old == after:
-        return book
+        return dict(book, catalogVersion=version) if version else book
     book["revision"] += 1
     if scope == "global":
         book["defaults"] = after
@@ -191,5 +283,7 @@ def update(path, data, body):
             book["epochs"]["global"] = book["revision"]
         else:
             book["epochs"][scope][target] = book["revision"]
+    if registry(path)[1] != version:
+        raise Invalid("插件目录已更新，请刷新名单后重试", 409)
     write(path, book)
-    return book
+    return dict(book, catalogVersion=version) if version else book

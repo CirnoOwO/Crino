@@ -21,7 +21,8 @@ def read_line(i):
 
 
 def change(new="updated"):
-    return dict(edits=[dict(file=PATH,before="original",after=new)],summary="ok")
+    return dict(panel=dict(mode="internal",keys=[]),
+                edits=[dict(file=PATH,before="original",after=new)],summary="ok")
 
 
 class Progress(unittest.TestCase):

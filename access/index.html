@@ -4,8 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Cirno 管理台</title>
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/ui.css">
   <link rel="stylesheet" href="/controls.css">
+  <link rel="stylesheet" href="/theme.css">
   <script src="/controls.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -39,8 +41,20 @@
   <symbol id="grid" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></symbol>
   <symbol id="terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
   <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v14m-6-6 6 6 6-6M5 21h14"/></symbol>
+  <symbol id="theme-system" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+  <symbol id="theme-light" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.3"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+  <symbol id="theme-dark" viewBox="0 0 24 24"><path d="M21,14.5 A9.5,9.5 0,0,1 9.5,3 A9.5,9.5 0,1,0 21,14.5Z"/></symbol>
 </defs></svg>
+<template id="themeControl">
+  <svg aria-hidden="true"><use href="#theme-system"/></svg>
+  <select aria-label="外观主题">
+    <option value="system">跟随系统</option>
+    <option value="light">浅色</option>
+    <option value="dark">深色</option>
+  </select>
+</template>
 <section id="login" hidden>
+  <label class="themePicker"></label>
   <form id="signin" method="post" action="/api/login">
     <span class="mark"><svg><use href="#snow"/></svg></span>
     <h1>Cirno 管理台</h1><p>登录后管理插件、查看模型用量和维护进度</p>
@@ -58,7 +72,7 @@
       <button id="pluginsTab" aria-controls="pluginArea" aria-pressed="true"><svg><use href="#grid"/></svg>插件管理</button>
       <button id="maintTab" aria-controls="maintenance" aria-pressed="false"><svg><use href="#terminal"/></svg>维护工作台</button>
     </div>
-    <div class="topright"><span id="sync"></span><button id="logout"><svg><use href="#exit"/></svg>退出</button></div>
+    <div class="topright"><span id="sync"></span><label class="themePicker"></label><button id="logout"><svg><use href="#exit"/></svg>退出</button></div>
   </div></header>
   <main class="wrap">
     <div id="pluginArea">

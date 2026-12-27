@@ -126,7 +126,8 @@ class Source(unittest.TestCase):
                 return dict(notes="public info",blocked=False)
             if len(calls)==2:
                 return dict(edits=[],reads=[dict(file="src/main.rs",first=1,last=1)])
-            return dict(edits=[dict(file="src/main.rs",before="local only",after="edited")],summary="ok")
+            return dict(panel=dict(mode="internal",keys=[]),
+                edits=[dict(file="src/main.rs",before="local only",after="edited")],summary="ok")
         with patch.object(c,"ask",side_effect=answer):
             c.generate({"src/main.rs":"local only"},"查最新公开接口并调整插件")
         self.assertEqual([web for _,web in calls],[True,False,False])

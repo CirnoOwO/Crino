@@ -1,0 +1,125 @@
+"""Exercise declarations without starting real bots, deployments or publication."""
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import controller as c
+import dialogue
+import panel
+
+PATH = panel.ROUTES[0]
+BASE = {PATH: 'fn handle() {\n    if !features::get(event).on("chat") { return; }\n}\n'}
+ROW = dict(key="extSnow", page="chat", title="扔雪球", scope="both")
+GAP = dict(key="extSnowGap", page="chat", title="雪球间隔", scope="groups",
+           min=1, max=80, default=10, unit="秒")
+ACTION = 'if features::get(event).on("extSnow") { play(); }'
+REPORT = dict(mode="extend", keys=["extSnow"])
+
+
+def marker(row):
+    return "// @panel " + json.dumps(row, ensure_ascii=False) + "\n"
+
+
+def new_files(code=ACTION, rows=(ROW,)):
+    return {PATH: BASE[PATH] + "".join(marker(row) for row in rows) + code + "\n"}
+
+
+class MaintenancePanel(unittest.TestCase):
+    def test_shared_rules_and_summary(self):
+        self.assertIn("管理台", dialogue.PROMPT)
+        self.assertIn("复用", dialogue.PROMPT)
+        self.assertIn("panel", c.schema()["required"])
+        for text in (panel.instruction(BASE), panel.RULE):
+            self.assertIn("修补", text)
+        self.assertIn("chat=自然聊天", panel.instruction(BASE))
+        self.assertIn("新增扔雪球", panel.review(BASE, new_files(), REPORT, "添加游戏插件"))
+        self.assertIn("沿用自然聊天", panel.review(BASE, BASE, dict(mode="reuse", keys=["chat"]), "修复聊天"))
+        self.assertEqual("", panel.review(BASE, BASE, dict(mode="internal", keys=[]), "修复编译"))
+        self.assertFalse(c.EDITABLE.fullmatch("access/controls.py"))
+        self.assertFalse(c.EDITABLE.fullmatch("maintenance/panel.py"))
+
+    def test_invalid_controls(self):
+        cases = [
+            (BASE, None), (BASE, dict(mode="internal", keys=[])), (BASE, dict(mode="reuse", keys=[])),
+            (BASE, dict(mode="reuse", keys=["unknown"])), (BASE, dict(mode="reuse", keys=["bubbleCount"])),
+            (new_files(rows=[]), REPORT), (new_files(code=""), REPORT),
+            (new_files(code="// " + ACTION), REPORT),
+            (new_files(code="#[test]\nfn unused() {\n    " + ACTION + "\n}"), REPORT),
+            (new_files(rows=[ROW, ROW]), REPORT), (new_files(), dict(mode="reuse", keys=["chat"])),
+            (new_files(rows=[dict(ROW, title="自然聊天")]), REPORT),
+            (new_files(code="features::get(event).on(\"badName\");", rows=[]), REPORT),
+            (new_files(code='// @panel {"title":"x","title":"y"}'), REPORT),
+            (new_files(code="// @panel {"), REPORT),
+            ({"extensions/server.py": marker(ROW)}, REPORT),
+        ]
+        for i, (files, report) in enumerate(cases):
+            with self.subTest(case=i), self.assertRaises(panel.Invalid):
+                panel.review(BASE, files, report, "新增扔雪球插件")
+
+    def test_numbers_and_existing_settings(self):
+        lines = ACTION + '\nlet gap = features::get(event).num("extSnowGap", 10, 1, 80);'
+        after = new_files(lines, [ROW, GAP])
+        keys = dict(mode="extend", keys=["extSnow", "extSnowGap"])
+        self.assertIn("新增雪球间隔", panel.review(BASE, after, keys, "增加间隔"))
+        with self.assertRaises(panel.Invalid):
+            panel.review(BASE, new_files(lines.replace("80", "75"), [ROW, GAP]), keys, "调整参数")
+        for updated in [BASE, new_files(), new_files(lines, [ROW, dict(GAP, scope="both")])]:
+            with self.assertRaises(panel.Invalid):
+                panel.review(after, updated, dict(mode="reuse", keys=["extSnow"]), "修改消息")
+
+    def test_editor_repair(self):
+        read = dict(reads=[dict(file=PATH, first=1, last=3)], edits=[])
+        def edit(text):
+            return dict(panel=REPORT, edits=[dict(file=PATH, before=BASE[PATH], after=text)], summary="游戏")
+        seq = [read, edit(new_files(code="")[PATH]), edit(new_files()[PATH])]
+        with patch.object(c, "research", return_value=""), patch.object(c, "ask", side_effect=seq) as ask, \
+                patch("publisher.preflight") as privacy:
+            result, _, summary = c.generate(BASE, "新增扔雪球插件")
+        self.assertIn("管理台检查未通过", ask.call_args.args[0])
+        self.assertIn("新增扔雪球", summary)
+        privacy.assert_called_once_with(BASE, result)
+
+    def test_blocked_request(self):
+        blocked = dict(edits=[], reads=[], panel=dict(mode="blocked", keys=[]))
+        with patch.object(c, "research", return_value=""), patch.object(c, "ask", return_value=blocked), \
+                self.assertRaisesRegex(c.Failure, "无法完整接入管理台"):
+            c.generate(BASE, "新增需要独立接口的插件")
+
+    def test_install_and_rollback(self):
+        ui = panel.controls()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory = root / "route/acl"
+            directory.mkdir(parents=True)
+            registry = directory / ui.REGISTRY
+            (root / "compose").write_text("old")
+            state = dict(active="old", seen=[], pending=dict(id="next", production="prod", image="fake",
+                         image_id="id", expires=time.time()+600, hash=c.digest(new_files()), rust=True, plugin=False))
+            transitions = []
+            def switch(compose, services):
+                transitions.append(compose)
+                if compose == "new":
+                    self.assertFalse(registry.exists())
+            with patch.multiple(c, ROOT=root, STATE=root/"state", JOURNAL=root/"journal",
+                                COMPOSE=root/"compose", RELEASES=root), \
+                    patch.object(c, "production", return_value="prod"), patch.object(c, "run", return_value="id"), \
+                    patch.object(c, "snapshot", return_value=new_files()), patch.object(c, "health"), \
+                    patch.object(c, "render", return_value="new"), patch.object(c, "switch", side_effect=switch), \
+                    patch.object(c, "retain_images"), patch.object(c, "publish_active") as publish:
+                c.deploy(state)
+                self.assertEqual(c.read(registry), [ROW])
+                self.assertEqual(c.read(c.STATE)["active"], "next")
+                self.assertFalse(c.JOURNAL.exists())
+                publish.assert_called_once()
+                self.assertIsNone(panel.transition(new_files(), directory))
+                with self.assertRaises(panel.Invalid):
+                    panel.transition(BASE, directory)
+                c.save(c.JOURNAL, dict(compose="old", services=["cirno"], active="old", seen=[],
+                                       panel=dict(previous=[], entries=[ROW])))
+                c.recover()
+                self.assertEqual(c.read(registry), [])
+                self.assertEqual(c.read(c.STATE)["active"], "old")
+                self.assertEqual(transitions, ["new", "old"])

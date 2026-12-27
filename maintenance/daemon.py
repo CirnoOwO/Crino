@@ -16,7 +16,7 @@ from pathlib import Path
 from listener import maintenance_notice
 
 from controller import (JOB_LOCK, JOURNAL, ROOT, STATE, Failure,
-                        busy_control, command, production, publish_active, read, recover, run, save)
+                        busy_control, command, complete_publication, production, publish_active, read, recover, run, save)
 
 
 def execute(event, reply, decide=None):
@@ -250,20 +250,35 @@ def main():
             except Failure:
                 pass
         restore(lambda _: None)
+        import direct_release
+        direct_release.startup()
         state = read(STATE)
         if state["status"] in ("正在生成修改", "确认已消费，等待部署结果"):
             state["status"] = "上次任务已中断，请重新提交"
             save(STATE, state)
         ticket = state.get("publication")
-        if ticket and not state.get("pending") and (
-                (not ticket["done"] and ticket["message"] == "GitHub 等待同步")
-                or (ticket["done"] and ticket.get("note", {}).get("status") == "waiting")):
+        resume = bool(ticket and not state.get("pending") and ticket.get("done") is True
+                      and ticket.get("note",{}).get("status")=="waiting")
+        if ticket and not state.get("pending") and not ticket["done"] and ticket["message"]=="GitHub 等待同步":
             publish_active()
-        feed.start(ROOT.parent, read(STATE))
+            state = read(STATE)
+        feed.start(ROOT.parent, state)
         decisions = dialogue.start()
-        running = [pool.submit(lambda: None)]
+        # Keep both control sockets available while the same single worker
+        # finishes a confirmed publication. No QQ message is sent on startup.
+        running = [pool.submit(complete_publication,state) if resume else pool.submit(lambda: None)]
         hub = workbench.Hub(pool, running, execute, restore, decisions.group if decisions else None)
         workbench.start(hub)
+
+        def watch_publication():
+            while True:
+                time.sleep(10)
+                try:
+                    direct_release.poll(pool,running)
+                except Exception as exc:
+                    print("Workshop receipt check unavailable",type(exc).__name__,flush=True)
+
+        threading.Thread(target=watch_publication,daemon=True).start()
         while True:
             try:
                 if running[0].done():

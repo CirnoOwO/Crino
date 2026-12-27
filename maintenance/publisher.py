@@ -219,6 +219,7 @@ def destination():
 
 class Repository:
     def __init__(self, index):
+        self.managed = False
         self.remote = REMOTE or destination()
         self.env = dict(PATH="/usr/bin:/bin", HOME=str(ROOT), LANG="C.UTF-8", TZ="UTC",
                         GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
@@ -241,6 +242,14 @@ class Repository:
         return self.git("rev-parse","FETCH_HEAD").strip()
 
     def push(self, commit):
+        # Host-initiated pushes must use this same transport. The controller
+        # already owns a ticket and independently records its verified parent.
+        if not self.managed and (ROOT/"direct-base.json").is_file():
+            try:
+                import direct_release
+                direct_release.before_push(self,commit)
+            except Exception as exc:
+                print("Direct workshop receipt unavailable",type(exc).__name__,flush=True)
         self.git("push",self.remote,commit+":"+REF)
         head = self.git("ls-remote","--exit-code",self.remote,REF).split()
         require(head == [commit, REF], "远端写入结果待核对")
@@ -331,7 +340,18 @@ def publish(state):
                 except Exception:
                     # The optional note must never prevent a reviewed code push.
                     print("Workshop receipt unavailable", flush=True)
-        head = Repository(Path(tmp)/"index").publish(files, before_push=record)
+        repo = Repository(Path(tmp)/"index")
+        repo.managed = True
+        try:
+            head = repo.publish(files, before_push=record)
+        finally:
+            repo.managed = False
         c.save(ROOT/"cursor.json",dict(cursor,version=state["active"],
                                        hash=state["publication"]["hash"],commit=head))
+        if (ROOT/"direct-base.json").is_file():
+            try:
+                import direct_release
+                direct_release.checkpoint(confirmed=head)
+            except Exception as exc:
+                print("Direct workshop baseline unavailable",type(exc).__name__,flush=True)
         return head[:12]

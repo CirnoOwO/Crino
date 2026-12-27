@@ -161,6 +161,15 @@ let gap = features::get(event).count("extSnowGap", 20, 1);
 
 发布时把本次改动放回公开版本，保持原来不公开的内容不变。对受保护的文件，修改范围及相邻定位行必须在两份代码中完全一致，并且定位唯一。还会比较发布前后的实际增删行，检查其中没有混入保留内容。基准丢失、来源不一致、私有区域重叠或定位有歧义时停止同步和写手记，不会尝试推送线上原文件。解决冲突前保留已通过健康检查的运行版本。
 
+### 本地直接部署
+
+直接部署和聊天维护共用 Git 传输、工房开关、独立写稿与复核、按提交去重和同步重试。无需再建服务或给机器人开通管理台源码的写权限。首次接入要同时安装受信的 `direct_release.py`、`publisher.py`、`workshop.py` 和 `daemon.py`。维护服务启动时会在私有发布目录记录当前基准及已安装模块的摘要。首次安装只建立基准，不自动补发历史。
+
+1. 部署前确认已登记的父提交、维护状态、线上和公开代码快照与本次起点一致。管理台或受信服务的直接更新也要保留部署前文件，完成独立测试、隐私复核、部署授权、健康检查和回退准备。只对新版本使用本次核实的公开增量。
+2. 通过宿主机受信模块的 `Repository.publish` 发送逐文件复核的变更，或用同一实例的 `Repository.push` 发送已复核的单父提交。该入口只负责记录手记所需证明，不替代原有权限、隐私检查、Git 确认和发布基准更新。直接调用外部 Git 客户端不会登记手记。部署过程中保持单写入者，切勿从群聊或网页传入推送参数。
+3. 逐文件核对远端和运行版本，持久化已完成的部署记录、当前提交及受保护的双版本基准。仅更新管理台或受信模块时，机器人版本可不变，仍需记录新提交。管理台文件及受信模块要能分别与装机前后的公开文件核对。无法核实的文件以及测试和说明均不作素材。没有可证实的代码变化时跳过。回复、错误和页面只显示审核状态。
+4. 维护服务恢复时接手本次记录。若先恢复服务再收到发布确认，维护服务每十秒检查一次本地回执，空闲时由现有任务队列处理。用维护状态核对结果，并到项目访客页验证新增手记。未确认时按下文重试。隐私或事实审核终止时不手动重置。关闭开关或仅推送仓库均不会生成手记。
+
 ### 自动写工房手记
 
 管理台的 **管理与安全 → 管理入口 → 自动写工房手记** 是全局开关。必须先由站点维护者配置专用目录，且控制器能读取有效的功能设置。配置后默认开启，关闭不影响 GitHub 同步和已有手记。重新开启只处理之后的新部署。人设同步、未上线的候选和启用前的记录不会产生手记。
@@ -207,7 +216,7 @@ Linux 环境需要 Python 3.11、systemd、Docker Compose、既有 Codex 登录�
 
 ```sh
 cd ~/cirno/maintenance/trusted
-python3 -B -m unittest -v test_dialogue test_maintenance test_publisher test_privacy_fix test_overlay test_workshop test_persona test_redaction test_progress test_deployment test_stack test_image_retention
+python3 -B -m unittest -v test_dialogue test_maintenance test_publisher test_privacy_fix test_overlay test_workshop test_direct_release test_persona test_redaction test_progress test_deployment test_stack test_image_retention
 systemctl status cirno-maint.service
 sudo docker exec cirno python3 /app/probe.py
 sudo docker exec cirno-plugins python3 /runtime/health.py

@@ -1,0 +1,439 @@
+"""Host releases and controller releases use the same isolated Git fixture."""
+import concurrent.futures
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import controller as c
+import direct_release as direct
+import daemon
+import publisher as p
+import test_workshop as support
+import workshop as w
+
+
+class Local(unittest.TestCase):
+    page = "access/app.js"
+    host = "maintenance/daemon.py"
+    src = "src/main.rs"
+    older = "const quiet = true;\n"
+    newer = "const snow = true;\n"
+    code = "fn main() { let _ = flakes(); }\n"
+
+    def setUp(self):
+        f = self.fx = support.Delivery()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        self.enterContext(patch.multiple(c,APP=f.root/"app",HERE=f.root/"trusted"))
+        self.health = self.enterContext(patch.object(c,"health"))
+        self.web = direct.paths()[self.page]
+        self.web.parent.mkdir(parents=True)
+        self.web.write_text(self.older)
+        self.files = {self.page:(self.older,self.newer)}
+        head = f.repo.publish({self.page:(None,self.older)})
+        self.parent = head
+        cursor = c.read(f.root/"cursor.json")
+        c.save(f.root/"cursor.json",dict(cursor,commit=head))
+        f.state["publication"]["base"]="initial"
+        first = dict(version="initial",hash=c.digest(f.old),done=True,
+                     message="GitHub main 已同步 "+head[:12])
+        c.save(c.STATE,dict(f.state,active="initial",publication=first))
+        direct.startup()
+
+    def confirm(self, head, live=None, public=None, cursor=None):
+        f = self.fx
+        live = f.old if live is None else live
+        version = "initial" if live==f.old else f.version
+        for name,content in live.items():
+            (c.RELEASES/version/name).write_text(content)
+        current = dict(version=version,hash=c.digest(live))
+        baseline = c.read(f.root/"cursor.json") if cursor is None else cursor
+        if public:
+            pin = "c"*12
+            for name,content in public.items():
+                path=c.RELEASES/pin/name
+                path.parent.mkdir(exist_ok=True,parents=True)
+                path.write_text(content)
+            pair = dict(live=current,public=dict(version=pin,hash=c.digest(public)))
+            c.save(f.root/"protected.json",pair)
+            baseline["protected"]=c.digest(pair)
+            current_public = pair["public"]
+        else:
+            current_public = current
+        c.save(f.root/"cursor.json",dict(baseline,commit=head,**current_public))
+        ticket = dict(current,done=True,base=version,message="GitHub main 已同步 "+head[:12])
+        c.save(c.STATE,dict(f.state,active=version,publication=ticket))
+
+    def pushed(self):
+        self.web.write_text(self.newer)
+        return self.fx.repo.publish(self.files)
+
+    def publish(self):
+        head = self.pushed()
+        self.confirm(head)
+        direct.startup()
+        return head
+
+    def silent(self):
+        f = self.fx
+        self.assertFalse(f.files())
+        f.ask.assert_not_called()
+
+    def test_mixed_files_and_projection(self):
+        f = self.fx
+        self.files.update({self.src:(f.old[self.src],self.code),
+                           "access/test_controls.py":(None,"test_only = True\n"),
+                           "AGENTS.md":(None,"do not use operator instructions\n")})
+        head = self.pushed()
+        visible = f.old | {self.src:self.code}
+        live = f.old | {self.src:"fn local_only() {}\n"+self.code}
+        self.confirm(head,live,visible)
+        direct.startup()
+        self.assertIn("已写入工房",c.publish_active())
+        self.assertEqual(f.files(),[f.folder/(head+".json")])
+        self.assertEqual(c.read(c.STATE)["draft"],f.state["draft"])
+        for text in f.prompts:
+            self.assertIn("flakes",text)
+            self.assertIn("const snow",text)
+            for hidden in ("local_only","test_only","operator instructions",self.src,
+                           self.page,"private chat",head,str(f.root)):
+                self.assertNotIn(hidden,text)
+        for item in ("direct-base.json","direct-push.json","note-receipt.json"):
+            saved=(f.root/item).read_text()
+            for hidden in ("const snow","local_only","private chat",support.COPY["label"]):
+                self.assertNotIn(hidden,saved)
+        self.assertEqual(self.health.call_count,2)
+        direct.startup()
+        self.assertIn("已写入",c.publish_active())
+        self.assertEqual(f.ask.call_count,2)
+        self.assertEqual(len(f.files()),1)
+
+    def test_web_only_and_no_second_git(self):
+        f = self.fx
+        self.publish()
+        with patch.object(f.repo,"push",side_effect=AssertionError("republished")):
+            self.assertIn("已写入",c.command(c.read(c.STATE),"/维护 同步",print))
+        self.assertTrue(f.prompts)
+        self.assertIn("const snow",f.prompts[0])
+
+    def test_trusted_module_added(self):
+        f = self.fx
+        module = direct.paths()[self.host]
+        module.parent.mkdir(parents=True)
+        module.write_text("def show_snow(): return True\n")
+        head = f.repo.publish({self.host:(None,module.read_text())})
+        self.confirm(head)
+        direct.startup()
+        self.assertIn("已写入",c.publish_active())
+        self.assertIn("show_snow",f.prompts[0])
+        self.assertNotIn(self.host,f.prompts[0])
+
+    def test_no_backfill(self):
+        f = self.fx
+        (f.root/"direct-base.json").unlink()
+        self.publish()
+        direct.startup()
+        self.assertNotIn("手记",c.publish_active())
+        self.silent()
+
+    def test_disabled_at_push_or_restart(self):
+        f = self.fx
+        f.set_switch(False)
+        head=self.pushed()
+        f.set_switch(True)
+        self.confirm(head)
+        direct.startup()
+        self.assertNotIn("手记",c.publish_active())
+        self.silent()
+
+    def test_turn_off_before_recovery(self):
+        f=self.fx
+        self.confirm(self.pushed())
+        f.set_switch(False)
+        direct.startup()
+        f.set_switch(True)
+        direct.startup()
+        self.assertIn("已关闭",c.publish_active())
+        self.silent()
+
+    def test_confirmation_missing(self):
+        self.pushed()
+        direct.startup()
+        self.assertNotIn("手记",c.publish_active())
+        self.silent()
+
+    def test_no_git_on_startup(self):
+        f=self.fx
+        with patch.object(f.repo,"git",side_effect=p.Blocked("offline")):
+            direct.startup()
+        self.silent()
+
+    def test_no_health_no_draft(self):
+        f=self.fx
+        self.publish()
+        self.health.side_effect=c.Failure("unhealthy")
+        self.assertIn("手记未确认",c.publish_active())
+        self.silent()
+        self.health.side_effect=None
+        self.assertIn("已写入",c.publish_active())
+        self.assertEqual(len(f.files()),1)
+
+    def test_unavailable_then_retry(self):
+        f=self.fx
+        self.publish()
+        f.visible.return_value=False
+        self.assertIn("未确认",c.publish_active())
+        self.silent()
+        direct.startup()
+        f.visible.return_value=True
+        self.assertIn("已写入",c.publish_active())
+
+    def test_journal_and_pending(self):
+        f=self.fx
+        self.confirm(self.pushed())
+        c.save(c.JOURNAL,dict(reason="offline"))
+        direct.startup()
+        self.assertNotIn("note",c.read(c.STATE)["publication"])
+        c.JOURNAL.unlink()
+        c.save(c.STATE,dict(c.read(c.STATE),pending=dict(id="busy")))
+        direct.startup()
+        self.assertNotIn("note",c.read(c.STATE)["publication"])
+        self.silent()
+
+    def test_changed_runtime_not_evidence(self):
+        f=self.fx
+        head=self.pushed()
+        self.web.write_text("unpublished change\n")
+        self.confirm(head)
+        direct.startup()
+        self.assertIn("没有可单独公开",c.publish_active())
+        self.silent()
+
+    def test_unrelated_files_never_evidence(self):
+        f=self.fx
+        head=f.repo.publish({"access/test_controls.py":(None,"test_only = True\n"),
+                             "maintenance/README.md":(None,"sample details\n")})
+        self.confirm(head)
+        direct.startup()
+        self.assertIn("没有可单独公开",c.publish_active())
+        self.silent()
+
+    def test_receipt_or_code_drift(self):
+        f=self.fx
+        self.publish()
+        path=f.root/"note-receipt.json"
+        receipt=c.read(path)
+        receipt["direct"]["before"][self.page]="wrong"
+        c.save(path,receipt)
+        self.assertNotIn("已写入",c.publish_active())
+        self.silent()
+
+    def test_mid_review_change(self):
+        f=self.fx
+        self.publish()
+        def update(prompt,**kwargs):
+            if kwargs.get("workshop"):
+                return support.COPY
+            self.web.write_text("changed while reviewing\n")
+            return support.OK
+        f.ask.side_effect=update
+        self.assertNotIn("已写入",c.publish_active())
+        self.assertFalse(f.files())
+        self.assertTrue(c.read(c.STATE)["publication"]["done"])
+
+    def test_rewrite_limit_across_boot(self):
+        f=self.fx
+        self.publish()
+        rejected=dict(label="秘密",text="姓名不可公开")
+        f.ask.side_effect=[rejected,rejected]
+        self.assertIn("未通过",c.publish_active())
+        direct.startup()
+        self.assertIn("未通过",c.publish_active())
+        self.assertEqual(f.ask.call_count,2)
+        self.assertFalse(f.files())
+
+    def test_normal_maintenance_then_direct(self):
+        f=self.fx
+        c.save(c.STATE,f.state)
+        self.assertIn("已写入",c.publish_active())
+        self.assertFalse((f.root/"direct-push.json").exists())
+        self.assertEqual(c.read(f.root/"direct-base.json")["parent"],f.repo.fetch())
+        head=self.pushed()
+        self.confirm(head,f.new)
+        direct.startup()
+        self.assertIn("已写入",c.publish_active())
+        self.assertEqual(len(f.files()),2)
+        self.assertEqual(f.ask.call_count,4)
+
+    def test_no_new_edit_permissions(self):
+        for name in direct.paths():
+            self.assertFalse(p.CODE.fullmatch(name))
+            self.assertFalse(c.EDITABLE.fullmatch(name))
+
+    def test_late_confirmation_once(self):
+        f=self.fx
+        head=self.pushed()
+        direct.startup()  # Restart while the cursor still points to the parent.
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            idle=pool.submit(lambda: None)
+            idle.result()
+            running=[idle]
+            direct.poll(pool,running)
+            self.assertIs(running[0],idle)
+            self.silent()
+            self.confirm(head)
+            busy=concurrent.futures.Future()
+            running[0]=busy
+            direct.poll(pool,running)
+            self.assertIs(running[0],busy)
+            busy.set_result(None)
+            direct.poll(pool,running)
+            started=running[0]
+            self.assertIsNot(started,busy)
+            started.result(timeout=12)
+            direct.poll(pool,running)
+            self.assertIs(running[0],started)
+        self.assertEqual(len(f.files()),1)
+        self.assertEqual(f.ask.call_count,2)
+
+    def test_restart_before_push(self):
+        f=self.fx
+        self.web.write_text(self.newer)
+        direct.startup()
+        self.publish()
+        self.assertIn("已写入",c.publish_active())
+        self.assertIn("const quiet",f.prompts[0])
+
+    def test_non_deployed_only(self):
+        f=self.fx
+        head=f.repo.publish({"deploy/smoke.py":(None,"not_for_workshop = True\n")})
+        self.confirm(head)
+        direct.startup()
+        self.assertIn("没有可单独公开",c.publish_active())
+        self.silent()
+
+    def test_too_large_file_omitted(self):
+        f=self.fx
+        code="def large(): return True\n"*1200
+        path=direct.paths()["access/controls.py"]
+        path.write_text(code)
+        self.files["access/controls.py"]=(None,code)
+        self.publish()
+        self.assertIn("已写入",c.publish_active())
+        self.assertIn("const snow",f.prompts[0])
+        self.assertNotIn("def large",f.prompts[0])
+
+    def test_changed_unrelated_private_text(self):
+        f=self.fx
+        self.files[self.src]=(f.old[self.src],self.code)
+        head=self.pushed()
+        self.web.write_text("private site, only live here\n"+self.newer)
+        self.confirm(head,f.old|{self.src:self.code})
+        direct.startup()
+        self.assertIn("已写入",c.publish_active())
+        for prompt in f.prompts:
+            self.assertIn("flakes",prompt)
+            self.assertNotIn("private site",prompt)
+            self.assertNotIn("const snow",prompt)
+
+    def test_drift_during_final_probe(self):
+        f=self.fx
+        self.publish()
+        def disable():
+            if self.health.call_count==2:
+                f.set_switch(False)
+        self.health.side_effect=disable
+        self.assertIn("已关闭",c.publish_active())
+        self.assertEqual(f.ask.call_count,2)
+        self.assertFalse(f.files())
+
+    def test_wrong_parent(self):
+        f=self.fx
+        path=f.root/"direct-base.json"
+        c.save(path,dict(c.read(path),parent="e"*40))
+        self.publish()
+        self.assertNotIn("手记",c.publish_active())
+        self.silent()
+
+    def test_no_receipt_after_failed_push(self):
+        f=self.fx
+        git=f.repo.git
+        def fail(*args,**kwargs):
+            if args[0]=="push":
+                raise p.Blocked("simulated")
+            return git(*args,**kwargs)
+        with patch.object(f.repo,"git",side_effect=fail):
+            self.assertRaises(p.Blocked,self.pushed)
+        direct.startup()
+        self.assertNotIn("手记",c.publish_active())
+        self.silent()
+
+    def test_site_file_link_never_used(self):
+        f=self.fx
+        head=self.pushed()
+        other=self.web.with_name("unrelated.js")
+        self.web.rename(other)
+        self.web.symlink_to(other)
+        self.confirm(head)
+        direct.startup()
+        self.assertIn("没有可单独公开",c.publish_active())
+        self.silent()
+
+    def test_boot_finishes_automatically(self):
+        f=self.fx
+        self.confirm(self.pushed())
+        class Finish(BaseException):
+            pass
+        def listen(pool, running, decisions, hub):
+            running[0].result(timeout=15)
+            raise Finish()
+        fake=SimpleNamespace(Thread=lambda **k:SimpleNamespace(start=lambda:None))
+        with patch.multiple(daemon,ROOT=f.root, STATE=c.STATE, JOURNAL=c.JOURNAL,
+                            run=lambda *a,**kw:"",production=lambda:None,listen=listen,
+                            threading=fake),patch.object(daemon.feed,"start"), \
+                patch.object(daemon.dialogue,"start",return_value=None), \
+                patch.object(daemon.workbench,"start") as desk, \
+                patch.object(daemon,"publish_active",side_effect=AssertionError("extra push")):
+            self.assertRaises(Finish,daemon.main)
+            self.assertRaises(Finish,daemon.main)
+        self.assertEqual(desk.call_count,2)
+        self.assertEqual(f.ask.call_count,2)
+        self.assertEqual(len(f.files()),1)
+
+    def test_direct_then_managed(self):
+        f=self.fx
+        self.publish()
+        self.assertIn("已写入",c.publish_active())
+        first=c.read(f.root/"direct-push.json")
+        c.save(c.STATE,f.state)
+        self.assertIn("已写入",c.publish_active())
+        direct.startup()
+        self.assertNotIn("direct",c.read(c.STATE)["publication"]["note"])
+        self.assertEqual(first,c.read(f.root/"direct-push.json"))
+        self.assertEqual(len(f.files()),2)
+        self.assertEqual(f.ask.call_count,4)
+
+    def test_stale_pin_not_used(self):
+        f=self.fx
+        self.files[self.src]=(f.old[self.src],self.code)
+        head=self.pushed()
+        visible=f.old|{self.src:self.code}
+        live=f.old|{self.src:"fn private_only() {}\n"+self.code}
+        self.confirm(head,live,visible)
+        pin=f.root/"protected.json"
+        saved=c.read(pin)
+        c.save(pin,dict(saved,unexpected="change"))
+        direct.startup()
+        self.assertNotIn("note",c.read(c.STATE)["publication"])
+        self.silent()
+
+    def test_rollback_after_review(self):
+        f=self.fx
+        self.publish()
+        def rollback():
+            if self.health.call_count==2:
+                c.save(c.JOURNAL,dict(recovery=True))
+        self.health.side_effect=rollback
+        c.publish_active()
+        self.assertFalse(f.files())
+        self.assertEqual(f.ask.call_count,2)

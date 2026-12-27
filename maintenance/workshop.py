@@ -186,16 +186,30 @@ def changes(repo, receipt, note, ticket, denied):
     size = 0
     for path in paths:
         patch = bool(PATCH.fullmatch(path))
-        if not patch and (not p.CODE.fullmatch(path) or path.startswith("plugins/")):
-            return []
         name = "plugins/"+path.removeprefix("extensions/patches/").removesuffix(".patch") if patch else path
-        if name not in before or name not in after or before[name] == after[name]:
-            continue
-        budget = delta(before[name],after[name])
+        if not patch and (not p.CODE.fullmatch(path) or path.startswith("plugins/")):
+            if not note.get("direct"):
+                return []
+            import direct_release
+            pair = direct_release.extra(repo,receipt,path)
+            if not pair:
+                continue
+        else:
+            if name not in before or name not in after or before[name] == after[name]:
+                continue
+            pair = (before[name],after[name])
+        budget = delta(*pair)
         diff = repo.git("diff","--no-ext-diff","--no-textconv","--no-renames","--no-color",
                         "--unified=0",parent,sha,"--",path)
         lines = {"+":[], "-":[]}
+        used = 0
+        in_tests = False
         for raw in diff.splitlines():
+            if raw.startswith("@@ "):
+                in_tests = path.endswith(".rs") and "mod tests {" in raw.partition("@@ ")[2]
+                continue
+            if in_tests:
+                continue
             if not raw or raw[0] not in lines or raw.startswith(("+++ ","--- ")):
                 continue
             # Third-party source exists only as a public cumulative patch.
@@ -215,10 +229,14 @@ def changes(repo, receipt, note, ticket, denied):
                 p.scan(s, denied)
             except p.Blocked:
                 continue
-            size += len(s)
-            if size > 24_000:
-                return []
+            used += len(s)
+            if size + used > 24_000:
+                break
             lines[sign].append(s)
+        if size + used > 24_000:
+            # Never truncate a file into a misleading partial change.
+            continue
+        size += used
         if lines["+"] or lines["-"]:
             blocks.append(dict(language=name.rsplit(".",1)[-1], additions=lines["+"], removals=lines["-"]))
     return blocks
@@ -226,6 +244,12 @@ def changes(repo, receipt, note, ticket, denied):
 
 def current(ticket, cursor, receipt):
     state = c.read(c.STATE)
+    if "direct" in ticket["note"] or "direct" in receipt:
+        import direct_release
+        if not direct_release.current(ticket,cursor,receipt):
+            return False
+    elif cursor["version"]!=ticket["version"] or cursor["hash"]!=ticket["hash"]:
+        return False
     return (not c.JOURNAL.exists() and not state.get("pending") and ticket.get("done") is True
             and state.get("publication") == ticket and state["active"] == ticket["version"]
             and c.read(p.ROOT/"cursor.json") == cursor and c.read(p.ROOT/"note-receipt.json") == receipt)
@@ -246,8 +270,7 @@ def produce(ticket):
     sha = receipt["commit"]
     if (not OID.fullmatch(sha) or not OID.fullmatch(receipt["parent"])
             or receipt["key"] != note["key"] or receipt["version"] != ticket["version"]
-            or cursor.get("commit") != sha or cursor["version"] != ticket["version"]
-            or cursor["hash"] != ticket["hash"] or ticket["message"] != "GitHub main 已同步 " + sha[:12]
+            or cursor.get("commit") != sha or ticket["message"] != "GitHub main 已同步 " + sha[:12]
             or not current(ticket, cursor, receipt)):
         return "skipped"
     denied = p.private_literals()
@@ -271,6 +294,8 @@ def produce(ticket):
         return "interrupted"
     if phase not in (None,"pending"):
         return "private"
+    if note.get("direct"):
+        c.health()
     if not public_commit(sha):
         return "retry"
     with tempfile.TemporaryDirectory(dir=p.ROOT) as temp:
@@ -322,6 +347,8 @@ def produce(ticket):
             return "private"
     else:
         return "private"
+    if note.get("direct"):
+        c.health()
     if not public_commit(sha):
         return "retry"
     if not checked_copy(draft, denied) or denied != p.private_literals():

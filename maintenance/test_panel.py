@@ -44,6 +44,17 @@ class MaintenancePanel(unittest.TestCase):
         self.assertFalse(c.EDITABLE.fullmatch("access/controls.py"))
         self.assertFalse(c.EDITABLE.fullmatch("maintenance/panel.py"))
 
+    def test_plugin_notice_guidance(self):
+        for term in ("⚙ ", "当前人格", "琪露诺", "慧音", "最终接收群或私聊",
+                     "操作提示", "错误", "主动通知", "查询结果", "定时报告",
+                     "自然聊天", "复读原文", "图片本身", "只加一次"):
+            self.assertIn(term, panel.NOTICES)
+        full = panel.instruction(BASE)
+        for prompt in (dialogue.PROMPT, full, panel.RULE):
+            self.assertEqual(prompt.count(panel.NOTICES), 1)
+        for helper in ("send_as", "Tone::target", "plugin_payload"):
+            self.assertIn(helper, full)
+
     def test_invalid_controls(self):
         cases = [
             (BASE, None), (BASE, dict(mode="internal", keys=[])), (BASE, dict(mode="reuse", keys=[])),

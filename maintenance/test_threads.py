@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import controller as c
 import feed
+import panel
 
 FILE = "src/main.rs"
 PROJECT = {FILE: "original\nother\nlast\n"}
@@ -121,6 +122,16 @@ class Threads(unittest.TestCase):
             self.assertIn("restart", self.calls[-1])
             self.assertEqual(self.started, self.closed)
             self.assertFalse(self.answers)
+
+    def test_notices_on_resume_and_retry(self):
+        self.answers = [read(1), read(2), c.Failure("failure"), change()]
+        c.generate(PROJECT, "修复签到插件的成功和失败提示")
+        self.assertEqual(len(self.started), 2)
+        self.assertEqual(len(self.calls), 4)
+        for prompt in self.calls:
+            self.assertEqual(prompt.count(panel.NOTICES), 1)
+        self.assertNotIn(panel.INSTRUCTIONS, self.calls[1])
+        self.assertIn(panel.INSTRUCTIONS, self.calls[-1])
 
     def test_restart_at_budget(self):
         with patch.object(c, "WINDOW_SIZE", 60):

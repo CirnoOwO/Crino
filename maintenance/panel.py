@@ -24,8 +24,14 @@ def controls():
 ROUTES = ("src/channel/qq/mod.rs", "src/channel/qq/extensions.rs")
 PARAMETERS = ("新增可调参数只标默认值和单位，保留必要下限，不设固定上限。"
               "仅概率（0～100%）和必要的资源保护例外，资源上限须说明原因。")
-RULE = "插件必须接入管理台。先查重，重叠功能合并或修补，复用原入口和控件，禁止重复菜单、命令或定时任务。" + PARAMETERS
+NOTICES = ("新增或调整插件时，QQ 系统提示（操作提示、错误、主动通知、查询结果、定时报告）"
+           "必须以「⚙ 」开头且只加一次，按发送时最终接收群或私聊的当前人格（琪露诺或慧音）措辞。"
+           "自然聊天、复读原文和图片本身不加，混合消息只标提示部分。")
+RULE = ("插件必须接入管理台。先查重，重叠功能合并或修补，复用原入口和控件，禁止重复菜单、命令或定时任务。"
+        + PARAMETERS + NOTICES)
 INSTRUCTIONS = """独立新功能需可单独关停并能调整必要参数，指令、自动任务和报告分开。沿用原有权限和额度。
+复用现有提示入口。同会话短句用 send_as(event, 琪露诺文案, 慧音文案)，带数据用 Tone::event(event).details 配合 send_notice。主动或延迟发送用 Tone::target 按目标取人格，群转私按收件人私聊。Python 插件返回原始结果，由 Rust 的 plugin_payload 统一处理。
+不要手拼标记、写死人格或调用模型润色。保留命令、确认码、差异、金额和可公开的错误原因，继续脱敏。测试两个人格的成功与失败提示、标记不重复，涉及转发或延迟时验证接收方和切换人格后的结果。
 最终有 edits 时 panel.mode 必选 internal（仅内部改动）、reuse（复用原控件）或 extend（补充控件），panel.keys 列出相关键名。
 读取阶段用 internal 和空列表。需要超出授权的管理台能力时用 blocked 并留空 edits，禁止留下不能管理的新功能。
 已有开关沿用现有调用。新控件只在 src/channel/qq/mod.rs 或 extensions.rs 的正式代码旁各写一行纯 JSON 注释，例如

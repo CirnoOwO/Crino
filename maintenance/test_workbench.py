@@ -11,6 +11,7 @@ import controller as c
 import daemon
 import dialogue
 import feed
+import panel
 import test_progress
 import workbench
 
@@ -74,6 +75,23 @@ class Desk(unittest.TestCase):
         self.assertNotIn(c.read(c.STATE)["pending"]["code"],json.dumps(rows))
         self.send("cancel")
         self.assertEqual(self.view()["mode"],"idle")
+
+    def test_notices_across_qq_and_web(self):
+        plan = "复用签到开关，验证两个人格的 ⚙ 报告。"
+        revised = plan + "同时验证失败通知。"
+        with patch.object(c, "ask", side_effect=[
+                dict(intent="propose", plan=plan), dict(intent="revise", plan=revised),
+                test_progress.read_line(1), test_progress.change()]) as ask:
+            self.listener.send("调整签到插件的报告", 55)
+            self.assertEqual(self.view()["plan"], plan)
+            self.send("say", text="补充：失败时也通知")
+            self.assertEqual(self.view()["plan"], revised)
+            self.send("start")
+        self.assertEqual(self.view()["mode"], "pending")
+        self.assertEqual(ask.call_count, 4)
+        for call in ask.call_args_list:
+            self.assertIn(panel.NOTICES, call.args[0])
+        c.deploy.assert_not_called()
 
     def test_consumed_once(self):
         self.pending()

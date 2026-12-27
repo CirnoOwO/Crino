@@ -6,7 +6,7 @@ const plugins = {
   power: ["重庆大学电费","bolt","/9 电费","电费余额、用电详情与历史"],
 };
 const scopes = {friends:"好友", groups:"群聊"};
-let directory, policy, draft, active="skland", busy=false, toastTimer, expiry;
+let directory, policy, draft, active="chat", busy=false, toastTimer, expiry;
 const node = (tag, cls="", text="") => {
   const n=document.createElement(tag);
   n.className=cls;
@@ -266,7 +266,7 @@ for(const el of document.querySelectorAll("[data-dim]")) el.onclick=()=>{
 };
 document.addEventListener("visibilitychange",()=>{
   if(!$("maintenance").hidden) return pollStream();
-  if(active!=="usage") return;
+  if(active!=="usage"||$("meter").hidden) return;
   if(document.hidden) stopMeter();
   else loadMeter(true);
 });
@@ -696,7 +696,7 @@ function roster(){
     if(missing) grant.textContent=v.lastGroup?"最近群不可用":"未找到通知群";
     grant.onclick=()=>{
       const target=friend?"private":recent?.id;
-      const dest=friend?"将私聊通知好友。":recent?"将仅在最近使用额度的群「"+recent.room+"」@ "+recent.name+"。":"旧记录缺少来源，请指定一个共同群。";
+      const dest=!ControlDesk.sendsCardNotice()?"已关闭发卡通知，仍需核对成员和来源。":friend?"将私聊通知好友。":recent?"将仅在最近使用额度的群「"+recent.room+"」@ "+recent.name+"。":"旧记录缺少来源，请指定一个共同群。";
       const body={...quotaPayload(q),op:"grant",member:id,target};
       const output=$("grantResult");
       ask("发放一张重置卡",name+"（"+id+"）当前持有 "+v.cards+" 张。\n卡片绑定本人，跨群可用。用卡只恢复个人五小时额度。\n\n"+dest+
@@ -707,10 +707,10 @@ function roster(){
         try{
           const result=await request("quota",body);
           const where=friend?"好友私聊":"「"+groups.find(g=>g.id===body.target).room+"」";
-          output.className=result.notified?"":"warn";
-          output.textContent="已向 "+name+" 发放 1 张重置卡。"+where+(result.notified?"通知已发送。":"通知未确认，请勿重复发卡。");
+          output.className=(result.silent||result.notified)?"":"warn";
+          output.textContent="已向 "+name+" 发放 1 张重置卡。"+(result.silent?"已关闭发卡通知。":where+(result.notified?"通知已发送。":"通知未确认，请勿重复发卡。"));
           output.hidden=false;
-          notify(result.notified?"已发卡，通知已发送":"已发卡，通知未确认，请勿重复发卡");
+          notify(result.silent?"已发卡，通知已关闭":result.notified?"已发卡，通知已发送":"已发卡，通知未确认，请勿重复发卡");
         }finally{await loadMeter(true);}
       });
       if(!target){
@@ -1425,7 +1425,7 @@ $("voiceGroups").onclick=()=>voiceTab("groups");
 $("voiceFriends").onclick=()=>voiceTab("friends");
 $("voiceQuery").oninput=showVoices;
 $("voiceRefresh").onclick=()=>loadVoices(true);
-document.addEventListener("visibilitychange",()=>{if(active==="voiceTab") loadVoices();});
+document.addEventListener("visibilitychange",()=>{if(active==="voiceTab"&&!$("voicePanel").hidden) loadVoices();});
 function openArea(maint){
   if(policy && (maint || location.hash==="#maintenance"))
     history.replaceState(null,"",maint?"#maintenance":location.pathname);
@@ -1440,8 +1440,8 @@ function openArea(maint){
   }else{
     stopStream();
     clearReview();
-    if(policy && active==="usage") loadMeter(true);
-    if(policy && active==="voiceTab") loadVoices(true);
+    if(policy && active==="usage" && !$("meter").hidden) loadMeter(true);
+    if(policy && active==="voiceTab" && !$("voicePanel").hidden) loadVoices(true);
   }
 }
 $("maintTab").onclick=()=>openArea(true);
@@ -1458,12 +1458,13 @@ function clearStream(){
   openArea(false);
 }
 function reset() {
+  ControlDesk.clear();
   clearVoices();
   clearStickers();
   clearMeter();
   clearQuota();
   clearProfiles();
-  active="skland";
+  active="chat";
   clearTimeout(expiry);
   $("confirm").close();
   for(const id of ["dialogText","lists","plugins","sync","notice","error","loginError"]) $(id).replaceChildren();
@@ -1519,10 +1520,11 @@ function changes() {
 }
 function counts() {
   const diff=changes();
+  $("save").hidden=!diff.length && $("lists").hidden;
   $("save").disabled=!diff.length;
   $("save").querySelector("span").textContent=diff.length?"保存更改 ("+diff.length+")":"保存更改";
   $("undo").hidden=!diff.length;
-  $("notice").textContent="勾选好友即允许其私聊使用该插件。管理员私聊始终可用，不计入勾选数。";
+  $("notice").textContent="启用指令后，已勾选好友可在私聊使用。管理员私聊无需勾选。";
   for(const key in plugins) {
     const tab=$(key);
     tab.setAttribute("aria-pressed",key===active);
@@ -1588,27 +1590,10 @@ function panel(scope) {
   return box;
 }
 function render() {
-  $("plugins").replaceChildren();
-  for(const [key,[name,symbol]] of Object.entries(plugins)) {
-    const tab=node("button"), glyph=node("span","icon "+key), info=node("span");
-    tab.id=key;
-    glyph.append(icon(symbol));
-    info.append(node("strong","",name),node("small"));
-    tab.append(glyph,info,node("i"));
-    tab.onclick=()=>{active=key; render(); $(key).focus({preventScroll:true});};
-    $("plugins").append(tab);
-  }
-  const voices=active==="voiceTab", profiles=active==="portraits", metering=active==="usage", gallery=active==="stickersTab", readOnly=profiles||metering||gallery||voices;
-  for(const [key,name,symbol,sub] of [["stickersTab","表情包","smile","图库与标签"],["voiceTab","聊天人格","voices","群聊与好友"],["portraits","人物画像","person","按群管理"],["usage","模型用量","chart","缓存与额度"]]){
-    const tab=node("button"), glyph=node("span","icon "+key), info=node("span");
-    glyph.append(icon(symbol));
-    info.append(node("strong","",name),node("small","",sub));
-    tab.id=key;
-    tab.append(glyph,info);
-    tab.setAttribute("aria-pressed",key===active);
-    tab.onclick=()=>{active=key; render(); $(key).focus({preventScroll:true});};
-    $("plugins").append(tab);
-  }
+  const detail=ControlDesk.render();
+  const voices=detail && active==="voiceTab", profiles=detail && active==="portraits";
+  const metering=detail && active==="usage", gallery=detail && active==="stickersTab";
+  const readOnly=!detail || !plugins[active];
   $("voicePanel").hidden=!voices;
   if(!voices) clearVoices();
   $("portrait").hidden=!profiles;
@@ -1617,8 +1602,6 @@ function render() {
   if(!gallery) stickerEpoch++;
   $("meter").hidden=!metering;
   $("lists").hidden=$("save").hidden=$("notice").parentElement.hidden=readOnly;
-  document.querySelector(".heading h1").textContent=voices?"聊天人格":gallery?"表情包":metering?"模型用量":"插件管理";
-  document.querySelector(".heading p").textContent=voices?"分别设置群聊和好友的人格，管理好友私聊问答权限":gallery?"新增图片同步博客。点击图片修改聊天标签或停用，只影响琪露诺。":metering?"查看 Token 消耗、输入缓存命中率和普通成员剩余额度":"管理插件白名单、表情包与人物画像，查看模型用量";
   if(!readOnly) $("example").textContent="群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
   $("example").parentElement.parentElement.hidden=readOnly;
   stopMeter();
@@ -1627,7 +1610,7 @@ function render() {
     if(voices) loadVoices(true);
     else if(profiles) profilePanel();
     else if(gallery) loadStickers();
-    else startMeter();
+    else if(metering) startMeter();
   } else $("lists").replaceChildren(...Object.keys(scopes).map(panel));
   $("sync").textContent="通讯录更新于 "+new Date(directory.timestamp*1000).toLocaleTimeString("zh-CN",{hour12:false});
   counts();
@@ -1636,6 +1619,7 @@ function load(data) {
   clearProfiles();
   directory=data.directory;
   policy=data.policy;
+  ControlDesk.init(data);
   draft=structuredClone(policy.plugins);
   $("login").hidden=true;
   $("console").hidden=false;
@@ -1653,7 +1637,7 @@ function ask(title,details,action,fn) {
   $("confirm").showModal();
 }
 function discard(fn) {
-  if(changes().length) ask("放弃未保存的更改？","所有插件将恢复为上次保存的名单。","放弃更改",fn);
+  if(changes().length || ControlDesk.dirty()) ask("放弃未保存的更改？","未保存的设置和名单将恢复到上次保存的状态。","放弃更改",fn);
   else run(fn);
 }
 $("cancel").onclick=()=>$("confirm").close();
@@ -1665,11 +1649,12 @@ $("signin").onsubmit=event=>{
     load(await request("data"));
   });
 };
-$("refresh").onclick=()=>active==="stickersTab"?loadStickers():discard(async()=>{load(await request("data",{refresh:true})); notify("通讯录已刷新");});
+$("refresh").onclick=()=>active==="stickersTab" && !$("stickers").hidden?loadStickers():discard(async()=>{load(await request("data",{refresh:true})); notify("通讯录已刷新");});
 $("logout").onclick=()=>discard(async()=>{await request("logout"); reset();});
 $("undo").onclick=()=>discard(()=>{draft=structuredClone(policy.plugins); render();});
 $("save").onclick=()=>{
   const diff=changes();
+  if(ControlDesk.dirty()) return notify("请先保存或撤销当前功能设置。");
   if(!diff.length) return;
   const rows=diff.map(x=>(x.add?"新增":"移除")+" · "+plugins[x.key][0]+" · "+scopes[x.scope]+" · "+x.who);
   const grants=[...new Set(diff.filter(x=>x.add).map(x=>plugins[x.key][3]))];
@@ -1680,7 +1665,7 @@ $("save").onclick=()=>{
   });
 };
 window.addEventListener("beforeunload",event=>{
-  if(changes().length) {event.preventDefault();event.returnValue="";}
+  if(changes().length || ControlDesk.dirty()) {event.preventDefault();event.returnValue="";}
 });
 window.addEventListener("pageshow",event=>{if(event.persisted) location.reload();});
 run(async()=>load(await request("data")));

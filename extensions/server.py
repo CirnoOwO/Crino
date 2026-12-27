@@ -34,7 +34,8 @@ def render_preview(raw):
                 total += 1
                 if total > 400 or image.width * image.height * total > 80 * 1024**2:
                     raise ValueError
-            sampled = min(total, 12 if image.format == "GIF" else 9)
+            frames = int(os.environ.get("CIRNO_GIF_FRAMES", "12"))
+            sampled = min(total, max(1,frames), 12 if image.format == "GIF" else 9)
             cols = 4 if sampled > 9 else min(sampled, 3)
             tile = 384
             canvas = Image.new("RGB", (cols*tile, ((sampled+cols-1)//cols)*tile), "#dddddd")
@@ -67,7 +68,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--image-preview"]:
 MIB = 1024 * 1024
 MEDIA_BYTES = 32 * MIB
 MEDIA_SECONDS = 20 * 60
-VIDEO_SAMPLES = 24
+VIDEO_SAMPLES = max(1, min(24, int(os.environ.get("CIRNO_VIDEO_FRAMES", "24"))))
 MEDIA_TIMEOUT = 92
 
 
@@ -557,7 +558,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--media-input"]:
 MEDIA_SLOT = asyncio.Semaphore(1)
 
 
-async def send_media(reader, writer):
+async def send_media(reader, writer, frames=24):
     header = await asyncio.wait_for(reader.readexactly(12), 3)
     mode, seconds, size = struct.unpack(">III", header)
     if (mode not in (1, 2, 3) or not 0 < seconds <= MEDIA_SECONDS
@@ -568,7 +569,7 @@ async def send_media(reader, writer):
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-I", "-B", __file__, "--media-input",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env={"OPENBLAS_NUM_THREADS":"1"},
+            stderr=asyncio.subprocess.DEVNULL, env={"OPENBLAS_NUM_THREADS":"1", "CIRNO_VIDEO_FRAMES":str(frames)},
             cwd="/tmp", process_group=0)
         try:
             data, _ = await asyncio.wait_for(proc.communicate(header + body), MEDIA_TIMEOUT)
@@ -590,7 +591,7 @@ async def send_media(reader, writer):
 PREVIEW_SLOT = asyncio.Semaphore(1)
 
 
-async def send_preview(reader, writer):
+async def send_preview(reader, writer, frames=12):
     size, = struct.unpack(">I", await asyncio.wait_for(reader.readexactly(4), 2))
     if not 0 < size <= 8*1024**2 or PREVIEW_SLOT.locked():
         return
@@ -599,7 +600,7 @@ async def send_preview(reader, writer):
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-I", "-B", __file__, "--image-preview",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env={}, cwd="/tmp")
+            stderr=asyncio.subprocess.DEVNULL, env={"CIRNO_GIF_FRAMES":str(frames)}, cwd="/tmp")
         try:
             payload, _ = await asyncio.wait_for(proc.communicate(raw), 5)
             if proc.returncode == 0 and 12 < len(payload) <= 8*1024**2+12:
@@ -636,12 +637,18 @@ async def serve(app,reader,writer):
     pending=None
     try:
         line=await asyncio.wait_for(reader.readline(),5)
-        if line == b"image-preview-v1\n":
-            await send_preview(reader,writer)
+        if line in (b"image-preview-v2\n", b"media-input-v2\n"):
+            frames = int.from_bytes(await asyncio.wait_for(reader.readexactly(4), 3), "big")
+            if not 1 <= frames <= (12 if line.startswith(b"image") else 24):
+                return
+        else:
+            frames = None
+        if line in (b"image-preview-v1\n", b"image-preview-v2\n"):
+            await send_preview(reader,writer,frames or 12)
             return
-        if line == b"media-input-v1\n":
+        if line in (b"media-input-v1\n", b"media-input-v2\n"):
             try:
-                await asyncio.wait_for(send_media(reader,writer), MEDIA_TIMEOUT + 12)
+                await asyncio.wait_for(send_media(reader,writer,frames or 24), MEDIA_TIMEOUT + 12)
             except asyncio.TimeoutError:
                 if not writer.is_closing():
                     writer.write(media_error("timeout"))
@@ -649,6 +656,15 @@ async def serve(app,reader,writer):
             return
         req=json.loads(line)
         if req.get("owner")!=OWNER:
+            return
+        if req.get("op") in ("getPeriodic","setPeriodic"):
+            try:
+                result = await asyncio.wait_for(app.periodic(req), 5)
+            except Exception:
+                result = {"error":"读取或修改计划失败，请刷新后确认状态"}
+            data = json.dumps(result,ensure_ascii=False).encode()
+            writer.write(struct.pack(">I",len(data))+data)
+            await writer.drain()
             return
         if req.get("poll") is True:
             try:

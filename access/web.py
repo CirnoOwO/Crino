@@ -11,6 +11,7 @@ import secrets
 import socket
 import ssl
 import threading
+import controls
 import time
 
 ROOT=Path(__file__).resolve().parent
@@ -20,7 +21,7 @@ SCOPES=("friends","groups")
 LOCK=threading.RLock()
 SESSIONS={}
 ATTEMPTS={}
-ASSETS={"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/ui.css":("ui.css","text/css")}
+ASSETS={"/controls.js":("controls.js","text/javascript"),"/controls.css":("controls.css","text/css"),"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/ui.css":("ui.css","text/css")}
 
 
 class Problem(Exception):
@@ -196,6 +197,28 @@ def exchange(packet):
     return response
 
 
+def periodic(data,body):
+    if body.get("bot")!=data["bot"] or body.get("owner")!=data["owner"]:
+        raise Problem(409,"身份已经变化，请刷新")
+    keys={"op","bot","owner","plugin"}
+    if body.get("plugin") not in PLUGINS:
+        raise Problem(400,"请选择有效插件")
+    if body.get("op")=="setPeriodic":
+        keys.update(("field","enabled","revision"))
+        rev=body.get("revision")
+        if (type(body.get("enabled")) is not bool or body.get("field") not in ("auto","report")
+                or not isinstance(rev,str) or len(rev)!=24 or any(not ("0" <= c <= "9" or "a" <= c <= "f") for c in rev)):
+            raise Problem(400,"请检查任务设置")
+    elif body.get("op")!="getPeriodic":
+        raise Problem(400,"不支持的操作")
+    if set(body)!=keys:
+        raise Problem(400,"任务字段不正确")
+    result=exchange(json.dumps(body).encode()+b"\n")
+    if not result.get("ok"):
+        raise Problem(503,"未确认任务状态，请刷新核对")
+    return result
+
+
 def voices(data,body):
     if body.get("bot")!=data["bot"] or body.get("owner")!=data["owner"]:
         raise Problem(409,"登录身份已变化，请刷新名单")
@@ -286,6 +309,8 @@ def quota(data,body):
     if response.get("ok") is not True or response.get("revision")!=body["revision"]+1:
         raise Problem(409,"额度操作结果未确认，请先刷新")
     if op=="grant":
+        if response.get("silent") is True:
+            return dict(ok=True,notified=False,silent=True)
         return dict(ok=True,notified=response.get("notified") is True)
     return dict(ok=True)
 
@@ -480,7 +505,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=="GET" and self.path in ASSETS:
             file,mime=ASSETS[self.path]
             return self.reply(200,(ROOT/file).read_bytes(),mime)
-        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/voices","/api/usage","/api/quota","/api/maintenance","/api/workbench","/api/emoji","/api/emoji-upload"):
+        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/voices","/api/usage","/api/quota","/api/maintenance","/api/workbench","/api/emoji","/api/emoji-upload","/api/features","/api/periodic"):
             raise Problem(404,"页面不存在")
         if (self.headers.get("Origin")!="https://"+self.server.authority or
             self.headers.get("X-Cirno")!="1" or self.headers.get_content_type()!="application/json"):
@@ -534,12 +559,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,data)
         if self.path=="/api/workbench":
             return self.reply(200,workbench(body,ip,key,config))
-        data=contacts(self.path=="/api/save" or body.get("refresh") is True)
+        data=contacts(self.path in ("/api/save","/api/features") or body.get("op")=="setPeriodic" or body.get("refresh") is True)
         with LOCK:
             if valid_session(key,ip,config)!=(remember,until):
                 raise Problem(401,"请重新登录")
             rules=apply(data,body) if self.path=="/api/save" else current(data)
-        if self.path=="/api/profiles":
+            if self.path=="/api/features":
+                try:
+                    result=controls.update(POLICY.with_name("features.json"),data,body)
+                except controls.Invalid as exc:
+                    raise Problem(exc.status,str(exc))
+                return self.reply(200,result)
+        if self.path=="/api/periodic":
+            result=periodic(data,body)
+        elif self.path=="/api/profiles":
             result=profiles(data,body)
         elif self.path=="/api/voices":
             result=voices(data,body)
@@ -548,7 +581,12 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path=="/api/usage":
             result=usage(data,body)
         else:
-            result=dict(directory=data,policy=rules,remember=remember,
+            try:
+                settings=controls.read(POLICY.with_name("features.json"),data)
+            except controls.Invalid:
+                # Keep the workbench reachable if a preference file needs repair.
+                settings=None
+            result=dict(directory=data,policy=rules,remember=remember,settings=settings,catalog=controls.PAGES,
                         remaining=None if remember else max(1,int(until-time.monotonic())))
         self.reply(200,result,session_key=key if remember else None,remember=remember)
 

@@ -22,6 +22,9 @@ pub(crate) use endpoint::codex_app_server::{qq_quota, usage};
 tokio::task_local! {
     pub(crate) static QQ_QUOTA_ACCOUNT: Option<i64>;
 }
+tokio::task_local! {
+    pub(crate) static QQ_OFFLINE: bool;
+}
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;

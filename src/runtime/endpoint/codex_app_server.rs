@@ -103,6 +103,18 @@ impl CodexAppServerRunner {
         let mut args = endpoint.args.clone();
         if cfg.owner_private_only {
             args.extend(["-c".into(), "features.image_generation=false".into()]);
+            if crate::runtime::QQ_OFFLINE.try_with(|v| *v).unwrap_or(false) {
+                let mut specified = false;
+                for arg in &mut args {
+                    if arg.starts_with("web_search=") {
+                        *arg = "web_search='disabled'".into();
+                        specified = true;
+                    }
+                }
+                if !specified {
+                    args.extend(["-c".into(), "web_search='disabled'".into()]);
+                }
+            }
         }
         let mut rpc = StdioRpcProcess::spawn(
             cfg,

@@ -33,11 +33,18 @@ async def run():
         finally:
             peers.discard(ws)
 
+    observed=[]
     async def plugin(reader,writer):
         try:
             req=json.loads(await reader.readline())
             if req.get("poll"):
                 await asyncio.sleep(30)
+                return
+            if req.get("op")=="getPeriodic":
+                observed.append(req)
+                result=json.dumps(dict(ok=True,auto=True,report=True)).encode()
+                writer.write(len(result).to_bytes(4,"big")+result)
+                await writer.drain()
                 return
             calls.append(req)
             result=json.dumps([dict(text="fixture")]).encode()
@@ -94,6 +101,7 @@ all_in_one=true
 secure=false
 access_token="dummy"
 """)
+        os.environ["CIRNO_QQ_MEMORY"]="1"
         os.environ["CIRNO_DECISION_SOCKET"]=td+"/decision.sock"
         os.environ["CIRNO_PLUGIN_SOCKET"]=td+"/plugin.sock"
         Path("mentions.json").write_text(json.dumps(dict(group=SETUP,public_mentions=True,aliases=["琪露诺"])))
@@ -140,7 +148,50 @@ access_token="dummy"
                 await check("/9 skdstatus",True,gid=None,actor=OWNER)
                 await asyncio.sleep(.3)
                 assert len(sends)==len(calls)==7
+
+                def configure(defaults, local=None):
+                    cfg=dict(ids,version=1,revision=1,epochs={},groups={},friends={},defaults=defaults)
+                    if local:
+                        cfg["groups"][str(GROUP)]=local
+                    path=Path("acl/new")
+                    path.write_text(json.dumps(cfg))
+                    path.replace("acl/features.json")
+                configure(dict(power=False,netease=False,skland=False))
+                await check("/9 电费",False)
+                await check("/9 skd",False,gid=None,actor=OWNER)
+                await check("/9 网易云签到",False,gid=None)
+                configure(dict(power=False),dict(power=True,netease=True))
+                await check("/9 电费",True)
+                await check("/9 电费",False,gid=None)
+                await check("/9 电费",False,actor=66)
+                await check("/9 网易云签到",False)
+                configure({},dict(power=False))
+                await check("/9 电费",False,at=True)
+                await check("/9 电费",True,gid=None)
+                configure({})
+                await check("/9 电费",True)
+                Path("acl/features.json").write_text("{")
+                await check("/9 电费",False)
+                configure({})
                 print("PASS",mid,"routing cases")
+
+                async def query(**changes):
+                    packet=dict(ids,op="getPeriodic",plugin="netease")
+                    packet.update(changes)
+                    reader,writer=await asyncio.open_unix_connection("state/profile-ipc/admin.sock")
+                    try:
+                        writer.write(json.dumps(packet).encode()+b"\n")
+                        await writer.drain()
+                        return json.loads(await asyncio.wait_for(reader.read(),3))
+                    finally:
+                        writer.close()
+
+                assert (await query())["ok"]
+                assert "error" in await query(owner=str(FRIEND))
+                assert "error" in await query(bot="9")
+                assert "error" in await query(plugin="other")
+                assert len(observed)==1
+                print("PASS periodic socket identity and plugin scope")
             finally:
                 if proc.returncode is None:
                     proc.terminate()

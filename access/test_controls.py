@@ -1,0 +1,114 @@
+"""Offline checks for per-feature inheritance, identity and scheduler controls."""
+import copy
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import controls
+import web
+
+
+class FeatureTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)/"features.json"
+        self.data = dict(bot="1", owner="2", groups=[dict(id="4")], friends=[dict(id="3"),dict(id="4")])
+        self.base = dict(bot="1", owner="2", revision=0, page="chat", scope="global", id="", values={})
+
+    def save(self, **fields):
+        book = controls.update(self.path, self.data, dict(self.base, **fields))
+        self.base["revision"] = book["revision"]
+        return book
+
+    def test_conversation_boundary(self):
+        self.assertFalse(controls.read(self.path, self.data)["defaults"])
+        self.assertFalse(self.path.exists())
+        self.save(values=dict(chat=False, bubbleCount=2))
+        self.save(scope="groups", id="4", values=dict(chat=True))
+        self.save(scope="friends", id="4", values=dict(bubbleCount=1))
+        self.save(scope="groups", id="4", page="media", values=dict(video=False))
+        book = self.save(scope="groups", id="4", values={})
+        self.assertEqual(book["groups"]["4"], dict(video=False))
+        self.assertEqual(book["defaults"], dict(chat=False,bubbleCount=2))
+        self.assertEqual(book["friends"]["4"], dict(bubbleCount=1))
+        self.assertEqual(book,controls.read(self.path,self.data))
+        self.assertEqual(book["epochs"]["groups"],{"4":4})
+        self.assertFalse(book["epochs"]["friends"])
+        book = self.save(scope="groups", id="4", page="media")
+        self.assertNotIn("4",book["groups"])
+        self.assertEqual(book["epochs"]["groups"]["4"],6)
+        self.assertEqual(self.save(scope="groups", id="4", page="media"),book)
+
+    def test_permissions_cannot_be_created(self):
+        for change in [dict(owner="3"),dict(bot="2"),dict(revision=True),dict(extra={}),dict(page="bogus"),
+                       dict(values=dict(role=True)),dict(values=dict(chat=1)),dict(values=dict(draw=True)),
+                       dict(scope="groups",id="3"),dict(scope="friends",id="4",values=dict(typed=True)),
+                       dict(page="drawing",scope="groups",id="4",values=dict(queue=1)),
+                       dict(page="admin",scope="groups",id="4",values=dict(maintenance=False))]:
+            with self.subTest(change=change),self.assertRaises(controls.Invalid):
+                self.save(**change)
+        self.assertFalse(self.path.exists())
+
+    def test_catalog_ranges(self):
+        seen = set()
+        for page, entries in controls.PAGES.items():
+            for key,item in entries.items():
+                self.assertNotIn(key, seen)
+                seen.add(key)
+                if isinstance(item["default"],bool):
+                    self.save(page=page,values={key:False})
+                    continue
+                for n in (item["min"],item["default"],item["max"]):
+                    self.save(page=page,values={key:n})
+                for n in (item["min"]-1,item["max"]+1,True,1.0,None,"1"):
+                    with self.subTest(key=key,n=n),self.assertRaises(controls.Invalid):
+                        self.save(page=page,values={key:n})
+
+    def test_stale_or_failed_write(self):
+        book=self.save(values=dict(chat=False))
+        with self.assertRaises(controls.Invalid):
+            self.save(revision=0,values=dict(chat=True))
+        with patch.object(os,"replace",side_effect=OSError),self.assertRaises(OSError):
+            self.save(values=dict(chat=True))
+        self.assertEqual(controls.read(self.path,self.data),book)
+        self.assertEqual(list(self.path.parent.iterdir()),[self.path])
+
+    def test_stale_target_removal_only(self):
+        self.save(scope="groups",id="4",values=dict(chat=False))
+        self.data["groups"].clear()
+        with self.assertRaises(controls.Invalid):
+            self.save(scope="groups",id="4",values=dict(chat=True))
+        self.assertFalse(self.save(scope="groups",id="4")["groups"])
+
+    def test_foreign_file_preserved(self):
+        original=self.save(values=dict(chat=False))
+        foreign=copy.deepcopy(original)
+        foreign["owner"]="3"
+        for data in (foreign,{"version":2},[],dict(original,defaults={"chat":"yes"})):
+            body=json.dumps(data)
+            self.path.write_text(body)
+            with self.assertRaises(controls.Invalid):
+                self.save()
+            self.assertEqual(self.path.read_text(),body)
+
+    def test_periodic_fields(self):
+        get=dict(bot="1",owner="2",plugin="netease",op="getPeriodic")
+        post=dict(get,op="setPeriodic",field="auto",enabled=False,revision="a"*24)
+        with patch.object(web, "exchange", return_value=dict(ok=True)) as dispatch:
+            for body in (get,post,dict(post,field="report")):
+                self.assertTrue(web.periodic(self.data,body)["ok"])
+                self.assertEqual(json.loads(dispatch.call_args.args[0]),body)
+            dispatch.reset_mock()
+            for change in (dict(field="args"),dict(enabled=1),dict(revision="x"),dict(owner="3"),
+                           dict(plugin="other"),dict(path="untrusted"),dict(op="run")):
+                with self.assertRaises(web.Problem):
+                    web.periodic(self.data,dict(post,**change))
+            dispatch.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

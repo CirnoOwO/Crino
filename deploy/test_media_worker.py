@@ -145,6 +145,17 @@ class Decode(unittest.TestCase):
         self.assertGreater(first.getpixel((240,150))[0],200)
         self.assertGreater(last.getpixel((240,150))[2],200)
 
+    def test_frame_setting(self):
+        for count in (1, 3):
+            with patch.object(worker, "VIDEO_SAMPLES", count):
+                meta, _ = self.check_media("sample.mp4")
+            self.assertEqual(len(meta["times"]), count)
+            self.assertEqual(meta["times"][0], 0)
+            self.assertGreater(meta["audio"], 128)
+            self.assertEqual(meta["seconds"], 10)
+        meta, _ = self.check_media("sample.mp4")
+        self.assertEqual(len(meta["times"]), 10)
+
     def test_clip_and_cap(self):
         meta,_=self.check_media("long.webm",30)
         self.assertEqual(len(meta["times"]),24)

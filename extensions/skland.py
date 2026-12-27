@@ -24,6 +24,7 @@ class Skland:
     def __init__(self, context):
         self.ctx = context
         self.config = CONFIG["sk"]
+        self.send_report = True
         self.api = SklandAPI()
         self.lock = asyncio.Lock()
         self.user = json.loads(FILE.read_text())
@@ -114,9 +115,11 @@ class Skland:
             if target <= now:
                 target += timedelta(days=1)
             await asyncio.sleep((target-now).total_seconds()+random.uniform(0,self.config["auto_sign_delay"]))
-            if not self.user.get("token"):
+            if not self.config["auto_sign_enabled"] or not self.user.get("token"):
                 continue
             result = await self.command("skd")
+            if not self.send_report:
+                continue
             try:
                 await self.ctx.send_message(ORIGIN,[Plain(result)])
             except Exception:

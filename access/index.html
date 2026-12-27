@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Cirno 管理台</title>
   <link rel="stylesheet" href="/ui.css">
+  <link rel="stylesheet" href="/controls.css">
+  <script src="/controls.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -26,6 +28,14 @@
   <symbol id="smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 14q4,5 8,0M9 9v1m6-1v1"/></symbol>
   <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
   <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5zM9 12l2 2 4-5"/></symbol>
+  <symbol id="bubble" viewBox="0 0 24 24"><path d="M7,18H5a3,3,0,0,1,-3,-3V6a3,3,0,0,1,3,-3h14a3,3,0,0,1,3,3v9a3,3,0,0,1,-3,3h-7l-5,4Z"/><path d="M7 9h10m-10 4h6"/></symbol>
+  <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4.5" ry="9.5"/><path d="M3 12h18"/></symbol>
+  <symbol id="again" viewBox="0 0 24 24"><path d="m15,2 4,4 -4,4m4,-4H7a4,4,0,0,0,-4,4v2m6,10 -4,-4 4,-4m-4,4h12a4,4,0,0,0,4,-4v-2"/></symbol>
+  <symbol id="artwork" viewBox="0 0 24 24"><path d="M15 5 19 9M4 16 17 3q1-1 2 0l2 2q1 1 0 2L8 20l-6 2Z"/></symbol>
+  <symbol id="photo" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m3,18 5,-5 3,3 5,-6 5,6"/></symbol>
+  <symbol id="film" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path d="m10,9 5,3 -5,3Z"/></symbol>
+  <symbol id="bars" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+  <symbol id="backArrow" viewBox="0 0 24 24"><path d="M4,4v6h6M4,10a9,9,0,1,1,1,7"/></symbol>
   <symbol id="grid" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></symbol>
   <symbol id="terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
   <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v14m-6-6 6 6 6-6M5 21h14"/></symbol>
@@ -52,11 +62,20 @@
   </div></header>
   <main class="wrap">
     <div id="pluginArea">
+      <button id="showCatalog" aria-controls="catalog" aria-expanded="false"><svg><use href="#bars"/></svg><span>选择功能</span></button>
+      <aside id="catalog">
+        <label class="search"><svg><use href="#search"/></svg><input type="search" id="findFeature" aria-label="搜索功能或设置" placeholder="搜索功能或设置"></label>
+        <nav id="plugins" aria-label="插件分类"></nav>
+        <p id="noFeatures" hidden>没有匹配的功能</p>
+      </aside>
+      <div id="featureMain">
     <div class="heading"><div><h1>插件管理</h1><p>管理插件白名单与人物画像，查看模型用量</p></div>
       <div class="actions"><button id="refresh"><svg><use href="#refreshIcon"/></svg>刷新名单</button><button id="save" class="primary" disabled><svg><use href="#check"/></svg><span>保存更改</span></button></div>
     </div>
     <div id="error" role="alert" hidden></div>
-    <nav id="plugins" aria-label="选择功能"></nav>
+    <div id="featureTabs" role="group" aria-label="功能与设置"></div>
+    <section id="featurePanel" aria-label="功能设置"></section>
+    <section id="periodicPanel" aria-label="自动任务与报告" hidden></section>
     <div class="explain"><svg><use href="#shield"/></svg><div><strong>群聊需同时满足两项条件</strong><span>所在群已勾选，且发言人是已勾选好友或管理员。结果仅私发给发言人。</span>
     <div id="example"></div></div></div>
     <div id="lists"></div>
@@ -186,6 +205,7 @@
       </div>
     </section>
     <footer><span id="notice"></span><button id="undo" hidden>撤销未保存的更改</button></footer>
+      </div>
     </div>
     <section id="maintenance" hidden>
       <div class="heading">

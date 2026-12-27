@@ -54,8 +54,17 @@ def mock_model():
             hashes = [digest(Path(p).read_bytes()) for p in paths]
             text = next(item["text"] for item in inputs if item["type"] == "text")
             (ROOT / "prompt.txt").write_text(text)
+            mode="off" if "web_search='disabled'" in sys.argv else (
+                "on" if "web_search='live'" in sys.argv else "none")
+            (ROOT / "search.txt").write_text(mode)
             kind = "motion" if "动图共" in text else "still" if "附件 1" in text else "missing"
             (ROOT / "turn.json").write_text(json.dumps([kind, hashes, paths]))
+            if (ROOT/"with-usage").exists():
+                tokens=dict(inputTokens=24,outputTokens=6,cachedInputTokens=0,
+                            reasoningOutputTokens=0,totalTokens=30)
+                params=dict(threadId="fixture",turnId="t1",tokenUsage=dict(total=tokens,last=tokens))
+                print(json.dumps(dict(jsonrpc="2.0",method="thread/tokenUsage/updated",
+                                      params=params)), flush=True)
             for method, params in [
                 ("item/agentMessage/delta", dict(itemId="m1", delta="识图验证完成")),
                 ("turn/completed", dict(turn=dict(id="t1", status="completed"))),
@@ -264,6 +273,115 @@ async def chat():
         assert rosters==[room] and replies.empty()
         print("PASS ordered group portrait, one roster, PNG, one charge",len(image),flush=True)
 
+    async def control_cases():
+        """Exercise reload in a running bot with no real accounts, URLs or models."""
+        assert not live
+        (ROOT/"av-test").touch()
+        (ROOT/"with-usage").touch()
+        Path("acl").mkdir(exist_ok=True)
+        app=Path("acl/features.json")
+        rev=0
+        def settings(shared, local=None, dm=None):
+            nonlocal rev
+            rev+=1
+            doc=dict(version=1,bot=str(bot),owner=str(owner),revision=rev,defaults=shared,
+                     groups={str(room):local or {}},friends={str(member):dm or {}},
+                     epochs=dict(groups={},friends={},**{"global":rev}))
+            tmp=app.with_suffix(".new")
+            tmp.write_text(json.dumps(doc))
+            tmp.replace(app)
+        seq=600
+        at=mention(bot)
+        async def emit(parts, sender=member, dm=False, quiet=False):
+            nonlocal seq
+            seq+=1
+            records.clear();forward_reads.clear();lookups.clear()
+            for item in ("turn.json","sound.json","prompt.txt","search.txt"):
+                (ROOT/item).unlink(missing_ok=True)
+            event=dict(time=int(time.time()),self_id=bot,post_type="message",message_id=seq,
+                       message_type="private" if dm else "group",sub_type="friend" if dm else "normal",
+                       font=0,raw_message="",message=parts,sender=dict(nickname="Tester"))
+            event["user_id"]=event["sender"]["user_id"]=sender
+            if not dm:
+                event["group_id"]=room
+            for ws in list(peers):
+                await ws.send(json.dumps(event))
+            if quiet:
+                await asyncio.sleep(.95)
+                assert replies.empty() and not (ROOT/"turn.json").exists(),seq
+                return
+            answer=await asyncio.wait_for(replies.get(),12)
+            assert "message" in answer,seq
+            await asyncio.sleep(.15)
+            return str(answer["message"])
+
+        settings(dict(chat=False,profiles=False))
+        await emit([at,words("你好")],quiet=True)
+        await emit([words("你好")],dm=True,quiet=True)
+        settings(dict(chat=False,profiles=False),dict(chat=True,typed=False,reply=False))
+        await emit([words("@琪露诺 你好")],quiet=True)
+        await emit([ref(47),words("你好")],quiet=True)
+        assert "识图验证完成" in await emit([at,words("你好")])
+        await emit([words("你好")],dm=True,quiet=True)
+        print("PASS scope, typed address, explicit mention and direct reply",flush=True)
+
+        settings(dict(chat=False,profiles=False),dm=dict(chat=True,search=False))
+        assert "识图验证完成" in await emit([words("你好")],dm=True)
+        assert (ROOT/"search.txt").read_text()=="off"
+        await emit([at,words("你好")],quiet=True)
+        settings(dict(profiles=False))
+        await emit([words("@琪露诺 你好")])
+        assert (ROOT/"search.txt").read_text()=="on"
+        print("PASS friend-only override, disabled lookup and restore",flush=True)
+
+        settings(dict(vision=False,forward=False,profiles=False))
+        await emit([at,words("请看图片"),pic("fixture.gif"),merged(id="outer")])
+        assert not forward_reads and not json.loads((ROOT/"turn.json").read_text())[1]
+        settings(dict(gifFrames=2,profiles=False))
+        await emit([at,words("请看图片"),pic("fixture-long.gif")])
+        assert "选取2帧" in (ROOT/"prompt.txt").read_text()
+        print("PASS no forward expansion, no vision and two-frame GIF",flush=True)
+
+        settings(dict(sound=False,video=False,bili=False,directLink=False,profiles=False))
+        for item in [voice(),movie(),words(test_url),words("https"+"://b23.tv/demo")]:
+            answer=await emit([at,item,words(" 听听这段")])
+            assert "未开启" in answer and not (ROOT/"turn.json").exists() and not records,seq
+        print("PASS all media inputs blocked before reading or calling a model",flush=True)
+
+        settings(dict(clips=1,frames=1,profiles=False))
+        await emit([at,movie(),voice(),words("请看看视频")])
+        note=(ROOT/"prompt.txt").read_text()
+        assert "抽取1帧" in note and "仅处理第一段" in note and not records
+        settings(dict(minutes=1,profiles=False))
+        clip=dict(type="file",data=dict(name="long.mp3",file=inline("long.mp3")))
+        await emit([at,clip,words("听听这段")])
+        assert "仅读取开头约60秒" in (ROOT/"prompt.txt").read_text()
+        print("PASS clipped to one segment, one frame and one minute",flush=True)
+
+        settings(dict(draw=False,profiles=False))
+        await emit([at,words("请帮我画一张蓝色的冰山")],quiet=True)
+        settings(dict(edit=False,profiles=False))
+        await emit([at,pic("fixture.gif"),words("请把这张图改成蓝色")],quiet=True)
+        settings(dict(portraitDraw=False,profiles=False))
+        await emit([at,words("给"),mention(author),words("画张头像")],quiet=True)
+        assert not rosters
+        print("PASS disabled generation, editing and portrait requests",flush=True)
+
+        settings(dict(balance=False,artBalance=False,redeem=False,profiles=False))
+        await emit([at,words("查询额度")],quiet=True)
+        await emit([at,words("使用重置卡")],quiet=True)
+        await emit([at,words("查询绘图额度")],quiet=True)
+        settings(dict(profiles=False,chat=False))
+        assert "额度" in await emit([at,words("查询额度")])
+        assert "张" in await emit([at,words("查询绘图额度")])
+        settings(dict(repeat=False,profiles=False))
+        await emit([words("小冰花")],quiet=True)
+        await emit([words("小冰花")],sender=author,quiet=True)
+        settings(dict(repeat=True,profiles=False))
+        await emit([words("小冰花")],quiet=True)
+        assert "小冰花" in await emit([words("小冰花")],sender=author)
+        print("PASS standalone commands, quota, redeem and repeat",flush=True)
+
     async def av_cases():
         (ROOT / "av-test").touch()
         at, other, ask = mention(bot), mention(author), words("听听这段说了什么")
@@ -451,6 +569,10 @@ async def chat():
             cfg=cfg.replace('bin = "/usr/local/bin/codex"','bin = "/usr/bin/python3"')
             cfg=cfg.replace('args = ["app-server"', 'args = ["/check.py","model"')
             assert '"/check.py"' in cfg
+            if "--controls" in sys.argv:
+                # Only the offline fake process sees this option.
+                cfg=cfg.replace("web_search='disabled'", "web_search='live'")
+                assert "web_search='live'" in cfg
         directory=Path("presence")
         directory.mkdir()
         (directory/"ids.json").write_text(json.dumps(dict(bot=str(bot),owner=str(owner),
@@ -481,6 +603,9 @@ async def chat():
                     await asyncio.sleep(.1)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--controls" in sys.argv:
+                    await control_cases()
+                    return
                 if "--av" in sys.argv:
                     await av_cases()
                     return

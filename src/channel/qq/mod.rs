@@ -4,6 +4,101 @@ mod extensions;
 pub(crate) use extensions::restart;
 mod forward;
 
+// Preferences narrow existing permissions. A group never consults the friend's
+// DM preferences. Replacing the file atomically invalidates the cached snapshot.
+mod features {
+    use super::{MsgEvent, Value};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use std::{fs, path::PathBuf, time::SystemTime};
+
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct Rules {
+        values: Arc<Value>,
+        scope: &'static str,
+        target: String,
+        blocked: bool,
+    }
+    type Snapshot = (PathBuf, SystemTime, u64, u64, Arc<Value>);
+    static CACHE: LazyLock<Mutex<Option<Snapshot>>> = LazyLock::new(Default::default);
+
+    fn snapshot() -> Result<Arc<Value>, ()> {
+        let Some(socket) = std::env::var_os("CIRNO_DECISION_SOCKET") else { return Ok(Arc::default()) };
+        let path = PathBuf::from(socket).with_file_name("acl").join("features.json");
+        let mut cache = CACHE.lock().map_err(|_| ())?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= 1024*1024 => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *cache = None;
+                return Ok(Arc::default());
+            }
+            _ => return Err(()),
+        };
+        #[cfg(unix)]
+        let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let ino = 0;
+        let stamp = meta.modified().map_err(|_| ())?;
+        if let Some((p, m, size, i, doc)) = &*cache
+            && p == &path && m == &stamp && *size == meta.len() && *i == ino {
+            return Ok(doc.clone());
+        }
+        let data: Value = serde_json::from_slice(&fs::read(&path).map_err(|_| ())?).map_err(|_| ())?;
+        if data["version"] != 1 || !data["revision"].is_u64()
+            || !["defaults", "groups", "friends", "epochs"].iter().all(|k|data[*k].is_object()) {
+            return Err(());
+        }
+        let result = Arc::new(data);
+        *cache = Some((path, stamp, meta.len(), ino, result.clone()));
+        Ok(result)
+    }
+
+    impl Rules {
+        fn item(&self, key: &str) -> Option<&Value> {
+            self.values[self.scope][&self.target].get(key)
+                .or_else(||self.values["defaults"].get(key))
+        }
+        pub(super) fn on(&self, key: &str) -> bool {
+            !self.blocked && self.item(key).is_none_or(|v|v.as_bool()==Some(true))
+        }
+        pub(super) fn num(&self, key: &str, fallback: usize, lo: usize, hi: usize) -> usize {
+            self.item(key).and_then(Value::as_u64).and_then(|n|n.try_into().ok())
+                .filter(|v| (lo..=hi).contains(v)).unwrap_or(fallback)
+        }
+        pub(super) fn epoch(&self) -> u64 {
+            let ids = &self.values["epochs"];
+            ids["global"].as_u64().unwrap_or(0).max(ids[self.scope][&self.target].as_u64().unwrap_or(0))
+        }
+    }
+
+    pub(super) fn at(me: i64, group: Option<i64>, user: i64) -> Rules {
+        let Ok(values) = snapshot() else { return Rules {blocked:true,..Default::default()} };
+        let blocked = !values.is_null() && values["bot"] != me.to_string();
+        Rules {values, blocked, scope: if group.is_some() {"groups"} else {"friends"},
+               target: group.unwrap_or(user).to_string()}
+    }
+
+    pub(super) fn get(event: &MsgEvent) -> Rules {
+        at(event.self_id, event.group_id, event.user_id)
+    }
+
+    #[test]
+    fn overrides_are_scoped() {
+        let mut r = Rules {
+            values: Arc::new(serde_json::json!({"defaults":{"chat":false,"window":90},
+                "groups":{"8":{"chance":0,"chat":true}},"friends":{"8":{"chance":101}},
+                "epochs":{"global":2,"groups":{"8":4}}})),
+            scope:"groups",target:"8".into(),blocked:false,
+        };
+        assert!(r.on("chat") && r.on("edit"));
+        assert_eq!((r.num("chance",25,0,100),r.num("window",60,1,3600),r.epoch()),(0,90,4));
+        r.scope="friends";
+        assert!(!r.on("chat"));
+        assert_eq!((r.num("chance",25,0,100),r.epoch()),(25,2));
+        r.blocked=true;
+        assert!(!r.on("restart"));
+    }
+}
+
 use crate::channel::{ChannelAdapter, ChannelKind};
 use crate::core::commands::{Command, parse_incoming};
 use crate::core::config::{
@@ -1113,6 +1208,7 @@ mod room_history {
             skip: impl Fn(i64, i64) -> bool,
             prev: Option<&prefix::Cursor>,
         ) -> Option<prefix::Block> {
+            let cap = features::at(self.bot,Some(self.gid),self.author).num("historyCount",LIMIT,1,LIMIT);
             let rows = data.get("messages").unwrap_or(data).as_array()?;
             let mut ordered: Vec<_> = rows
                 .iter()
@@ -1158,7 +1254,7 @@ mod room_history {
                 }
                 if let Some(text) = clean(row) {
                     recent.push((mid, uid, text));
-                    if recent.len() == LIMIT {
+                    if recent.len() == cap {
                         break;
                     }
                 }
@@ -1258,6 +1354,7 @@ mod room_history {
         {
             return None;
         }
+        if !features::get(event).on("history") { return None; }
         let window = Window {
             gid,
             bot: event.self_id,
@@ -1961,7 +2058,7 @@ struct MediaReport {
 impl MediaReport {
     fn render(&self, teacher: bool, none_read: bool) -> String {
         let mut result = self.notes.clone();
-        if none_read && self.faults.is_empty() {
+        if none_read && self.faults.is_empty() && result.is_empty() {
             result.push_str(MediaFault::Service.line(teacher));
         }
         for &(n, reason) in &self.faults {
@@ -2013,7 +2110,7 @@ async fn prepare_incoming_media(
             extensions::listening::listening_request(prompt));
         visual |= media.has_playback;
     }
-    if !incoming.forward_refs.is_empty() {
+    if !incoming.forward_refs.is_empty() && features::get(event).on("forward") {
         let fetcher = BotForwardFetcher(bot);
         let expanded = tokio::select! {
             biased;
@@ -4765,7 +4862,9 @@ mod friend_requests {
         {
             return;
         }
+        let notify = features::at(bot_id,None,0).on("friendNotice");
         if flag.is_empty() || received == 0 {
+            if !notify { return; }
             notify_owners(ctx, bot, &format!("收到 QQ {user_id} 的好友申请，但申请凭据或时间无效，未处理，请在 QQ 中查看。"));
             return;
         }
@@ -4774,6 +4873,7 @@ mod friend_requests {
             Ok(Some(id)) => id,
             Ok(None) => return,
             Err(_) => {
+                if !notify { return; }
                 notify_owners(ctx, bot, &format!("收到 QQ {user_id} 的好友申请，但保存失败，未处理，请在 QQ 中查看。"));
                 return;
             }
@@ -4784,6 +4884,7 @@ mod friend_requests {
             map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(86400));
             map.insert(user_id, (comment.to_owned(), now));
         }
+        if !notify { return; }
         let nick = fetch_stranger_nickname(bot, user_id, false).await;
         let nick = display_field(nick.as_deref().unwrap_or("未知"), 80);
         let comment = display_field(comment, 500);
@@ -6183,7 +6284,10 @@ mod memory {
     pub(super) fn dialogue(cfg: &AppConfig, event: &MsgEvent, base: &str) -> Result<(String, bool)> {
         let voice = selected(cfg, event)?;
         let key = Scope::new(cfg, event).key(base)?;
-        Ok((format!("{key}:voice-v1:{}", voice.epoch), voice.role == Voice::Keine))
+        let mut key = format!("{key}:voice-v1:{}", voice.epoch);
+        let generation = features::get(event).epoch();
+        if generation > 0 { key.push_str(&format!(":prefs-{generation}")); }
+        Ok((key, voice.role == Voice::Keine))
     }
     fn desired(text: &str, current: Voice) -> Option<Voice> {
         let target = text.trim().trim_end_matches(['。','!','！']).trim();
@@ -6426,7 +6530,9 @@ mod memory {
     impl Pending {
         // Anchor the wait to the oldest remaining fragment, even after a recall.
         fn batch_due(&self, now: u64) -> bool {
-            self.rows.len() >= SUMMARY_BATCH || self.rows.first().is_some_and(|first| {
+            let batch = self.source.as_ref().map_or(SUMMARY_BATCH, |s|
+                features::at(s.bot,s.gid,s.uid).num("batch",SUMMARY_BATCH,1,32));
+            self.rows.len() >= batch || self.rows.first().is_some_and(|first| {
                 now.saturating_sub(first.received) >= SMALL_BATCH_WAIT
             })
         }
@@ -6656,7 +6762,10 @@ mod memory {
         let mut map = WINDOWS.lock().ok()?;
         map.retain(|_, b| {
             b.prune(now);
-            !b.rows.is_empty()
+            !b.rows.is_empty() && b.source.as_ref().is_none_or(|s| {
+                let rules = features::at(s.bot,s.gid,s.uid);
+                rules.on("profiles") && (rules.on("learn") || b.force)
+            })
         });
         let (path, b) = map
             .iter_mut()
@@ -7060,7 +7169,7 @@ mod memory {
                 root: cfg.state_dir.join("qq-memory").join(me.to_string()),
                 bot: me, sender: uid, group: Some(group), owner: cfg.is_owner(uid), friend_qa: false,
             };
-            if enabled(cfg) && let Ok(p) = Profile::open(&scope.profile(uid)) && p.active {
+            if enabled(cfg) && features::at(me,Some(group),uid).on("profiles") && let Ok(p) = Profile::open(&scope.profile(uid)) && p.active {
                 fields = p.fields();
             }
             portrait_cues(&card, &fields)
@@ -7245,6 +7354,14 @@ mod memory {
                 }
                 let req = serde_json::from_str::<Value>(&line).ok()?;
                 let ids: Value = serde_json::from_slice(&fs::read(&live).ok()?).ok()?;
+                if matches!(req["op"].as_str(), Some("getPeriodic" | "setPeriodic")) {
+                    let answer = match console_identity(admin, &ids, &req) {
+                        Ok(_) => extensions::periodic(&req).await
+                            .unwrap_or_else(|| serde_json::json!({"error":"任务服务暂不可用"})),
+                        Err(e) => serde_json::json!({"error":e}),
+                    };
+                    return conn.write_all(answer.to_string().as_bytes()).await.ok();
+                }
                 if matches!(req["op"].as_str(), Some("quotaMembers" | "weekOnly")) {
                     let answer = quota_directory(bot, root.parent()?, admin, &ids, &req).await
                         .unwrap_or_else(|e| serde_json::json!({"error":e}));
@@ -7268,7 +7385,9 @@ mod memory {
                 .ok()?
                 .unwrap_or_else(|e| serde_json::json!({"error":e}));
                 if let Some((uid, group)) = recipient && answer["ok"] == true {
-                    answer["notified"] = Value::Bool(card_notice(bot, uid, group).await);
+                    let notify = web_id(&contact["bot"]).is_ok_and(|me| features::at(me,None,uid).on("cardNotice"));
+                    answer["notified"] = Value::Bool(notify && card_notice(bot, uid, group).await);
+                    answer["silent"] = Value::Bool(!notify);
                 }
                 if let Some(group) = listing {
                     profile_names(bot, group, &mut answer).await;
@@ -7409,7 +7528,11 @@ mod memory {
             }
             serde_json::from_slice(&fs::read(path).map_err(|_| UNAVAILABLE)?).map_err(|_| UNAVAILABLE)
         }
-        fn observe(&mut self, mid: i64, at: u64, now: u64, direct: bool, text: &str) -> bool {
+        #[cfg(test)]
+        fn observe(&mut self, mid:i64, at:u64, now:u64, direct:bool, text:&str) -> bool {
+            self.learn(mid,at,now,direct,text,20)
+        }
+        fn learn(&mut self, mid: i64, at: u64, now: u64, direct: bool, text: &str, threshold: usize) -> bool {
             if mid == 0
                 || at <= self.cleared
                 || at > now + 10
@@ -7454,7 +7577,7 @@ mod memory {
             if self.recent.len() > 80 {
                 self.recent.remove(0);
             }
-            self.active |= direct || self.recent.len() >= 20;
+            self.active |= direct || self.recent.len() >= threshold;
             // Only parse a continuation after an explicit first-person statement.
             for (field, value) in text
                 .split(['，', '。', '！', ','])
@@ -7720,6 +7843,9 @@ mod memory {
             && t.chars().filter(|c| c.is_numeric()).count() < 5
     }
     pub(super) async fn observe(ctx: &AppCtx, event: &MsgEvent, body: &str, direct: bool) {
+        let rules = features::get(event);
+        if !rules.on("profiles") || !rules.on("learn") || !direct && !rules.on("passive") { return; }
+        let threshold = rules.num("threshold",20,1,80);
         let scope = Scope::new(&ctx.cfg, event);
         if !scope.authentic(event) {
             return;
@@ -7778,7 +7904,7 @@ mod memory {
                 }
             }
             let mut profile = Profile::open(&path)?;
-            if profile.observe(key.message_id, at, now_unix_secs(), direct, &text) {
+            if profile.learn(key.message_id, at, now_unix_secs(), direct, &text, threshold) {
                 write_json(&path, &profile)?;
                 queue(&path, &profile, key.message_id, &text, now_unix_secs(), Some(source));
             }
@@ -7987,6 +8113,7 @@ mod memory {
             {
                 return None;
             }
+            if !features::get(event).on("profiles") { return Some("这里暂未开启人物画像。".into()); }
             let invalid = "无法确认目标，请直接发送或只指定一位本群成员。";
             if !event
                 .message
@@ -8520,6 +8647,8 @@ mod repeater {
         last: Option<(String, i64, i32)>,
         answered: bool,
         sent: Option<Instant>,
+        gap: Option<Duration>,
+        cooldown: Option<Duration>,
         seen: VecDeque<(i32, Instant)>,
     }
 
@@ -8534,7 +8663,7 @@ mod repeater {
             while self
                 .seen
                 .front()
-                .is_some_and(|(_, t)| now.saturating_duration_since(*t) >= GAP)
+                .is_some_and(|(_, t)| now.saturating_duration_since(*t) >= self.gap.unwrap_or(GAP))
             {
                 self.seen.pop_front();
             }
@@ -8565,7 +8694,7 @@ mod repeater {
             self.answered = true;
             if self
                 .sent
-                .is_some_and(|t| now.saturating_duration_since(t) < COOLDOWN)
+                .is_some_and(|t| now.saturating_duration_since(t) < self.cooldown.unwrap_or(COOLDOWN))
             {
                 return None;
             }
@@ -8617,10 +8746,16 @@ mod repeater {
             };
             let now = Instant::now();
             let mut rooms = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let prefs = features::get(event);
+            if !prefs.on("repeat") {
+                rooms.remove(&(event.self_id, gid));
+                return;
+            }
             rooms.retain(|_, room| {
                 room.seen
                     .back()
-                    .is_some_and(|(_, t)| now.saturating_duration_since(*t) < GAP)
+                    .is_some_and(|(_, t)| now.saturating_duration_since(*t) < room.gap.unwrap_or(GAP))
+                    || room.sent.is_some_and(|t| now.saturating_duration_since(t) < room.cooldown.unwrap_or(COOLDOWN))
             });
             let key = recall_key_from_msg(event);
             let mut recalls = ctx.recalls.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -8629,6 +8764,8 @@ mod repeater {
                 return;
             }
             let room = rooms.entry((event.self_id, gid)).or_default();
+            room.gap = Some(Duration::from_secs(prefs.num("repeatGap",300,1,600) as u64));
+            room.cooldown = Some(Duration::from_secs(prefs.num("repeatCooldown",10,1,3600) as u64));
             if let Some(body) = room.observe(event.message_id, event.user_id, text, now) {
                 event.reply(Message::from(body));
             }
@@ -8712,6 +8849,7 @@ fn quota_command(text: &str) -> bool {
 }
 
 fn quota_reply(ctx: &AppCtx, event: &MsgEvent, text: &str) {
+    if !features::get(event).on(if text.trim() == "使用重置卡" { "redeem" } else { "balance" }) { return; }
     if ctx.cfg.is_owner(event.user_id) {
         send_reply(event, "你是咱的好伙伴，管理员免限额，重置卡 0 张，不用担心啦！⑨");
         return;
@@ -8732,6 +8870,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     let is_group = event.is_group();
     let owner = ctx.cfg.is_owner(event.user_id);
     let guest_chat = ctx.cfg.owner_private_only && !owner;
+    let prefs = features::get(&event);
     // A non-owner friend may query or redeem only their own quota. No general DM access.
     if guest_chat && !is_group && !ctx.cfg.is_ignored_user(event.user_id)
         && event.sub_type == "friend" && event.group_id.is_none() && event.user_id > 0
@@ -8823,7 +8962,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 if direct_reply.as_ref().and_then(|q| q.sender_id) != Some(other) { return; }
                 incoming.text = rest.trim_start().to_owned();
             }
-            if let Some(rest) = extensions::text_mention(&policy, setup, &incoming.text) {
+            if prefs.on("typed") && let Some(rest) = extensions::text_mention(&policy, setup, &incoming.text) {
                 incoming.text = rest.to_owned();
                 incoming.is_at_bot = true;
             }
@@ -8859,6 +8998,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     // Keep the real mention bit separate for anti-loop protection. Reuse the
     // verified message for profile targeting, drawing and multi-turn context.
     if ctx.cfg.owner_private_only && is_group && !incoming.is_at_bot {
+        if !prefs.on("reply") { return; }
         let (Some(id), Some(gid)) = (incoming.reply_msg_id, event.group_id) else { return };
         let found = tokio::select! {
             biased;
@@ -8877,7 +9017,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     // Keep them out of normal chat even if quote lookup fails or the listener is offline.
     let command_text = incoming.text.trim_start();
     if ctx.cfg.owner_private_only && let Some(target) = command_text.strip_prefix("切换人格") {
-        if is_group && addressed && owner {
+        if is_group && addressed && owner && prefs.on("switchRole") {
             let reply = memory::switch(&ctx.cfg, &event, target).unwrap_or_else(|e| e);
             if !reply.is_empty() { send_reply(&event, reply); }
         }
@@ -8952,7 +9092,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     if (incoming.is_at_bot && incoming.text.trim() == "重启")
         || (!is_group && restart::private_mention(&incoming.text))
     {
-        restart::handle(&ctx.cfg, &bot, &event, &cancel_rx).await;
+        if prefs.on("restart") { restart::handle(&ctx.cfg, &bot, &event, &cancel_rx).await; }
         return;
     }
 
@@ -9063,6 +9203,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     {
         return;
     }
+    if !prefs.on("chat") && matches!(&parsed_cmd, Some(Command::Ask(_) | Command::New(Some(_)))) { return; }
     if is_group {
         if let Some(gid) = event.group_id {
             if let Some(limit) = ctx.cfg.group_context_limit(gid) {
@@ -9194,6 +9335,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             }
 
             for q in &mut quoted_chain {
+                if !prefs.on("forward") { break; }
                 tokio::select! {
                     biased;
                     _ = wait_cancelled(&mut cancel_rx) => {
@@ -11196,7 +11338,7 @@ async fn run_ask_core(
                     &bot, &event, quoted_chain, incoming_media, guard.path(), &mut cancel_rx, listening,
                 ).await;
             }
-            for qid in quoted_img_msg_ids.into_iter().filter(|_| !native_images) {
+            for qid in quoted_img_msg_ids.into_iter().filter(|_| !native_images && features::get(&event).on("vision")) {
                 if attached_images.len() >= MAX_TURN_ATTACHMENTS {
                     break;
                 }
@@ -11283,7 +11425,7 @@ async fn run_ask_core(
             if is_cancelled(&cancel_rx) {
                 return;
             }
-            for source in incoming_media.iter().filter(|_| !native_images) {
+            for source in incoming_media.iter().filter(|_| !native_images && features::get(&event).on("vision")) {
                 let img_msg_id = source.id;
                 if attached_images.len() >= MAX_TURN_ATTACHMENTS {
                     break;
@@ -11409,7 +11551,7 @@ async fn run_ask_core(
         return;
     }
     if let Some(scope) = &profile_scope {
-        profile_text = scope.profiles(&ctx.cfg, &event, &quoted_chain);
+        if features::get(&event).on("profiles") { profile_text = scope.profiles(&ctx.cfg, &event, &quoted_chain); }
     }
     let mut matched_repos = Vec::new();
     let mut public_guest_repos = Vec::new();
@@ -11787,7 +11929,8 @@ async fn run_ask_core(
         .filter(|c| !c.is_control()).take(64).collect::<String>();
     let ask_res = crate::runtime::qq_quota::GUEST_NAME.scope(
         (alias, event.group_id), crate::runtime::usage::ACTIVE.scope(turn,
-            crate::core::persona::QQ_TEACHER.scope(teacher, ask)),
+            crate::core::persona::QQ_TEACHER.scope(teacher,
+                crate::runtime::QQ_OFFLINE.scope(!features::get(&event).on("search"), ask))),
     ).await;
 
     if let Some(handle) = hb_handle {
@@ -11917,14 +12060,21 @@ async fn run_ask_core(
                         LocalImagePolicy::disabled()
                     };
                     // Apply the same role to inline stickers and the catalog, in both DMs and groups.
-                    reply_image_policy.allow_stickers = !teacher;
+                    let prefs = features::get(&event);
+                    reply_image_policy.allow_stickers = !teacher && prefs.on("emoji");
                     let group_forward_threshold = event
                         .group_id
                         .filter(|_| event.is_group())
                         .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
                     let short = ctx.cfg.prefers_short_bubbles(event.user_id);
                     let bubbles = if ctx.cfg.owner_private_only {
-                        chat_bubbles(&final_text, prompt)
+                        let mut parts = chat_bubbles(&final_text, prompt);
+                        let cap = if prefs.on("bubbles") { prefs.num("bubbleCount",3,1,3) } else { 1 };
+                        if parts.len() > cap {
+                            let tail = parts.split_off(cap-1);
+                            parts.push(tail.join("\n\n"));
+                        }
+                        parts
                     } else {
                         split_reply_bubbles_with_mode(&final_text, short)
                     };

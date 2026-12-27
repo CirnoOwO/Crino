@@ -7,6 +7,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from pathlib import Path
+import plugins
 from plugins import Plugins, normalize, today_signs
 from bridge import Context, OWNER, ORIGIN, OUTBOX, Plain
 from skland import Skland
@@ -18,6 +19,150 @@ class Electricity(unittest.TestCase):
         from cq.scheduler import test_low_balance
         self.assertTrue(__debug__, "Low balance checks require Python assertions")
         test_low_balance()
+
+
+class Schedules(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path=Path(tmp.name)
+        fixture=patch.multiple(plugins,JOBS_PATH=path/"periodic.json",PLAN_PIN=path/"daily")
+        fixture.start()
+        self.addCleanup(fixture.stop)
+        self.app=Plugins()
+        self.addAsyncCleanup(self.app.sk.api.close)
+        self.plan=dict(id="job-"+"d"*16,cron="41 7 * * *",command="sign",enabled=True,
+                       source="file",readOnly=False,queued=0,running=False,name="demo",
+                       args=None,overlapPolicy="skip")
+        plugins.PLAN_PIN.write_text(plugins.plan_identity(self.plan))
+        self.jobs=[self.plan,dict(id="other",command="stats",enabled=False)]
+        self.writes=[]
+        async def request(method,path,body=None):
+            if method=="GET":
+                self.assertEqual(path,plugins.SCHEDULES)
+                return [dict(row) for row in self.jobs]
+            self.assertEqual((method,path),("PUT",plugins.SCHEDULES+"/"+self.plan["id"]))
+            self.assertEqual(body,dict(plugins.plan_payload(self.plan),enabled=body["enabled"]))
+            self.writes.append(body)
+            self.plan.update(body)
+        self.client=SimpleNamespace(request=request,runs=AsyncMock(return_value=[]))
+        self.app.nc.get_client=AsyncMock(return_value=self.client)
+        self.app.nc.save=lambda:None
+
+    async def status(self,plugin):
+        return await self.app.periodic(dict(bot="1",owner=OWNER,plugin=plugin,op="getPeriodic"))
+
+    async def change(self,name,field,enabled,revision=None,**extra):
+        if not revision:
+            revision=(await self.status(name))["revision"]
+        return await self.app.periodic(dict(bot="1",owner=OWNER,plugin=name,op="setPeriodic",
+                                        field=field,enabled=enabled,revision=revision,**extra))
+
+    async def test_ncmm_only_bound_daily(self):
+        rev=(await self.status("netease"))["revision"]
+        result=await self.change("netease","auto",False,rev)
+        self.assertFalse(result["auto"])
+        self.assertEqual(len(self.writes),1)
+        self.assertIn("error",await self.change("netease","auto",True,rev))
+        self.assertIn("error",await self.change("netease","auto",True,command="other"))
+        self.assertFalse(self.jobs[1]["enabled"])
+        self.assertEqual(len(self.writes),1)
+        self.assertTrue((await self.change("netease","auto",True))["auto"])
+        self.assertEqual(len(self.writes),2)
+        self.client.runs.assert_not_awaited()
+
+    async def test_ncmm_mismatch_no_write(self):
+        baseline=dict(self.plan)
+        for patching in (dict(source="environment",readOnly=True),dict(queued=1),dict(running=True),
+                         dict(command="other"),dict(id="other"),dict(args=["unexpected"]),
+                         dict(cron="0 4 * * *"),dict(overlapPolicy="queue")):
+            self.plan.update(baseline)
+            self.plan.update(patching)
+            self.assertTrue((await self.status("netease"))["readOnly"])
+            self.assertIn("error",await self.change("netease","auto",False))
+        self.plan.update(baseline)
+        self.jobs.append(dict(self.plan))
+        self.assertTrue((await self.status("netease"))["readOnly"])
+        self.assertEqual(self.writes,[])
+
+    async def test_local_switches_restart(self):
+        for name in ["skland","power","netease"]:
+            for field in (["report"] if name=="netease" else ["auto","report"]):
+                old=await self.status(name)
+                next_value=not old[field]
+                updated=await self.change(name,field,next_value)
+                self.assertIs(updated[field],next_value)
+                self.assertIs(updated["report" if field=="auto" else "auto"],
+                              old["report" if field=="auto" else "auto"])
+                self.assertIs(plugins.Periodic().flags[name][field],next_value)
+        self.assertFalse(self.app.nc.config["notifications_enabled"])
+        await self.change("netease","report",True)
+        self.client.runs.assert_awaited_once()
+        self.assertFalse(self.writes)
+        self.assertIn("error",await self.change("power","auto",1))
+
+    async def test_electricity_independent(self):
+        scheduler=SimpleNamespace(tick=AsyncMock(),next_delay=5,allowed=False,
+            deliver=AsyncMock(),repo=SimpleNamespace(monitored_rooms=list),
+            reminder_enabled=False,panel_alert=None,capture_window_minutes=15)
+        self.app.power_alert=SimpleNamespace(check=AsyncMock())
+        self.app.power_task=object()
+        self.app.cq.scheduler=scheduler
+        self.app.cq.config={}
+        await self.change("power","auto",False)
+        await self.change("power","report",True)
+        self.assertIsNone(self.app.cq.task)
+        self.assertIs(scheduler.panel_alert, self.app.power_alert)
+        self.assertTrue(self.app.power_wake.is_set())
+        self.app.power_wake.clear()
+        await self.app._power_step()
+        scheduler.tick.assert_not_awaited()
+        scheduler.panel_alert.check.assert_awaited_once()
+        scheduler.deliver.assert_awaited_once()
+        await self.change("power","report",False)
+        await self.app._power_step()
+        scheduler.tick.assert_not_awaited()
+        scheduler.deliver.assert_awaited_once()
+        await self.change("power","auto",True)
+        self.assertTrue(self.app.power_wake.is_set())
+        self.assertIs(self.app.cq.task,self.app.power_task)
+        self.assertIsNone(scheduler.panel_alert)
+        await self.app._power_step()
+        scheduler.tick.assert_awaited_once()
+        self.assertFalse(scheduler.reminder_enabled)
+
+    async def test_disabled_reports_explained(self):
+        self.app.nc.on_private=AsyncMock()
+        self.app.cq.electricity=AsyncMock()
+        await self.change("netease","report",False)
+        await self.change("power","report",False)
+        for command in ("网易状态","网易通知 开","电费 提醒"):
+            reply=await self.app.command(command, 1)
+            self.assertIn("暂不推送",reply[-1]["text"])
+        await self.change("power","report",True)
+        self.assertFalse(await self.app.command("电费 提醒",1))
+        self.assertFalse(self.writes)
+
+    async def test_skland_switches(self):
+        sk=self.app.sk
+        sk.user=SimpleNamespace(get=lambda key: True)
+        sk.command=AsyncMock(return_value="test")
+        sk.ctx.send_message=AsyncMock()
+        async def once():
+            with patch("skland.asyncio.sleep",side_effect=[None,asyncio.CancelledError()]):
+                with self.assertRaises(asyncio.CancelledError):
+                    await sk.daily()
+        await self.change("skland","auto",False)
+        await once()
+        sk.command.assert_not_awaited()
+        await self.change("skland","auto",True)
+        await self.change("skland","report",False)
+        await once()
+        sk.command.assert_awaited_once()
+        sk.ctx.send_message.assert_not_awaited()
+        await self.change("skland","report",True)
+        await once()
+        sk.ctx.send_message.assert_awaited_once()
 
 
 class Commands(unittest.IsolatedAsyncioTestCase):

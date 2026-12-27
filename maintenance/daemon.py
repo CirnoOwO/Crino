@@ -124,6 +124,29 @@ def listen(pool, running, decisions, hub):
             path.unlink(missing_ok=True)
 
 
+def qq_maintenance():
+    """Only the OneBot ingress is optional. The console still verifies each request."""
+    path = ROOT / "route" / "acl" / "features.json"
+    try:
+        doc = json.loads(path.read_bytes())
+        return (doc["version"] == 1 and isinstance(doc["revision"], int)
+                and doc["defaults"].get("maintenance", True) is True)
+    except FileNotFoundError:
+        return True
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, RecursionError):
+        return False
+
+
+def disabled_request(event):
+    # Keep ordinary chat and drawing available. Never release a confirmation
+    # code, a quoted operation or an explicit control to the chat model.
+    text = event["text"].strip().rstrip("。！!？? ")
+    return (not event.get("natural") or text.startswith(("/维护", "确认部署", "查看差异", "补充：", "补充:"))
+            or text in dialogue.PROGRESS + dialogue.STOP + dialogue.RESUME
+            or "维护" in text or (event.get("quote") and dialogue.approved(text))
+            or dialogue.quoted_cancel(event) or dialogue.quoted_resume(event))
+
+
 def dispatch(conn, pool, running, decisions, hub=None):
     lock = threading.Lock()
     with conn.makefile("r", encoding="utf8") as events:
@@ -156,6 +179,11 @@ def dispatch(conn, pool, running, decisions, hub=None):
                 decide = decisions.begin(event) if decisions else None
                 if not decide:
                     continue
+            if not qq_maintenance():
+                claimed = disabled_request(event)
+                if (not decide or decide(claimed)) and claimed:
+                    send("QQ 维护入口已关闭，请在管理台的维护工作台操作。")
+                continue
             with JOB_LOCK:
                 if not running[0].done() or JOURNAL.exists() and decide:
                     message = busy_reply(event,decide)

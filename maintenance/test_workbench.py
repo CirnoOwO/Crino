@@ -91,6 +91,25 @@ class Desk(unittest.TestCase):
         self.assertEqual(ask.call_count, 4)
         for call in ask.call_args_list:
             self.assertIn(panel.NOTICES, call.args[0])
+            self.assertEqual(call.args[0].count(c.PRIVACY_RULE), 1)
+        c.deploy.assert_not_called()
+
+    def test_private_plan_and_supplement(self):
+        plan = "按已有设置通知原接收人，验证成功和失败两种结果。"
+        with patch.object(c, "ask", side_effect=[
+                dict(intent="propose", plan=plan), dict(kind="note"),
+                test_progress.read_line(1), test_progress.change()]) as ask:
+            self.send("say", room="group", text="调整签到通知提示")
+            self.assertEqual(self.view()["plan"], plan)
+            self.listener.send("同意，记得写测试", 55)
+        self.assertEqual(self.view()["mode"], "pending")
+        proposal, note, read, edit = [call.args[0] for call in ask.call_args_list]
+        self.assertEqual(proposal.count(c.PRIVACY_RULE), 1)
+        self.assertIn("不问具体隐私值", proposal)
+        self.assertIn("规避隐私检查", note)
+        for prompt in (read, edit):
+            self.assertEqual(prompt.count(c.EDIT_PRIVACY), 1)
+            self.assertLess(prompt.index(c.EDIT_PRIVACY), prompt.index("记得写测试"))
         c.deploy.assert_not_called()
 
     def test_consumed_once(self):

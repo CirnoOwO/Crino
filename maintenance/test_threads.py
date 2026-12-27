@@ -133,6 +133,41 @@ class Threads(unittest.TestCase):
         self.assertNotIn(panel.INSTRUCTIONS, self.calls[1])
         self.assertIn(panel.INSTRUCTIONS, self.calls[-1])
 
+    def test_privacy_before_first_edit(self):
+        task = "回复触发这次操作的成员"
+        self.answers = [read(1), read(2), change()]
+        c.generate(PROJECT, task)
+        self.assertEqual(len(self.started), 1)
+        for prompt in self.calls:
+            self.assertEqual(prompt.count(c.EDIT_PRIVACY), 1)
+            for term in ("已校验的事件字段", "接收范围", "一到两位虚构编号", "push_at",
+                         "占位值", "完整差异", "日志和摘要", "保护行", "不提交 edits"):
+                self.assertIn(term, prompt)
+        first, second, third = self.calls
+        self.assertLess(first.index(c.EDIT_PRIVACY), first.index(task))
+        self.assertIn("移植插件的累计补丁", first)
+        self.assertLess(second.index(c.EDIT_PRIVACY), second.index("original"))
+        self.assertLess(third.index(c.EDIT_PRIVACY), third.index("other"))
+        self.assertNotIn(task, second)
+
+    def test_privacy_on_fresh_retry(self):
+        marker = "fictional-recipient"
+        rejected, fixed = change(), change()
+        rejected["edits"][0]["after"] = 'reply("' + marker + '");'
+        fixed["edits"][0]["after"] = "reply(event.user_id);"
+        self.answers = [read(1), rejected, fixed]
+        with patch("privacy_fix.policy", return_value=[marker]):
+            result, diff, summary = c.generate(PROJECT, "修正回复目标")
+        self.assertEqual(len(self.started), 2)
+        self.assertEqual(self.closed, self.started)
+        self.assertIn("event.user_id", result[FILE])
+        self.assertIn("隐私预检", self.calls[-1])
+        self.assertIn("不要还原", self.calls[-1])
+        self.assertIn("已重新生成", summary)
+        for prompt in self.calls:
+            self.assertEqual(prompt.count(c.EDIT_PRIVACY), 1)
+        self.assertNotIn(marker, "".join(self.calls) + diff + summary)
+
     def test_restart_at_budget(self):
         with patch.object(c, "WINDOW_SIZE", 60):
             self.answers = [read(1), change()]

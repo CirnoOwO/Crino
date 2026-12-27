@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -120,6 +121,30 @@ def check(ok):
         raise ValueError("invalid request or object")
 
 
+def naming_preview(im, total, frames):
+    """Only pixels leave the decoder. Keep the original file for the later add."""
+    count = min(total, frames)
+    cols = math.ceil(math.sqrt(count))
+    rows = math.ceil(count / cols)
+    tile = min(384, 1536 // cols) if count > 1 else 1024
+    canvas = Image.new("RGB", (tile * cols, tile * rows), "#eeeeee")
+    for i in range(count):
+        im.seek(round(i * (total - 1) / max(1, count - 1)))
+        frame = im.convert("RGBA")
+        frame.thumbnail((tile, tile))
+        if count == 1:
+            canvas = Image.new("RGB", frame.size, "#eeeeee")
+            pos = (0, 0)
+        else:
+            pos = (i % cols * tile + (tile - frame.width) // 2,
+                   i // cols * tile + (tile - frame.height) // 2)
+        canvas.paste(frame, pos, frame.getchannel("A"))
+    out = io.BytesIO()
+    canvas.save(out, format="JPEG", quality=90)
+    return dict(state="preview", sampled=count, total=total,
+                image=base64.b64encode(out.getvalue()).decode())
+
+
 class Store:
     def __init__(self):
         self.url = Path("/config/endpoint").read_text().strip()
@@ -160,14 +185,15 @@ class Store:
         return [{"path":item["path"],"title":item["title"]} for item in doc["items"]
                 if item.get("category")=="cirno" and NAME.fullmatch(item["path"])]
 
-    def add(self, title, data):
-        validate_meta(title,None)
+    @staticmethod
+    def inspect_picture(data, frames=None):
+        """Apply identical upload and decode limits before naming and writing."""
         check(0<len(data)<=LIMIT)
         with Image.open(io.BytesIO(data),formats=["JPEG","PNG","GIF","WEBP"]) as im:
             ext,mime = {"JPEG":("jpg","image/jpeg"),"PNG":("png","image/png"),
                         "GIF":("gif","image/gif"),"WEBP":("webp","image/webp")}[im.format]
             check(not im.info.get("exif") and not im.info.get("xmp"))
-            pixels = 0
+            pixels = total = 0
             for i in range(301):
                 try:
                     im.seek(i)
@@ -176,13 +202,22 @@ class Store:
                 pixels += im.width*im.height
                 check(i<300 and pixels<=64_000_000 and max(im.size)<=4096)
                 im.load()
+                total += 1
+            check(total > 0)
+            preview = naming_preview(im, total, frames) if frames is not None else None
         digest = hashlib.sha256(data).hexdigest()
-        path = "Cirno/cirno-bot-"+digest+"."+ext
+        keys = ("Cirno/cirno-bot-" + digest + "." + ext, "Cirno/cirno-" + digest + "." + ext)
+        return keys, mime, preview
+
+    def add(self, title, data):
+        validate_meta(title,None)
+        keys, mime, _ = self.inspect_picture(data)
+        path = keys[0]
         item = dict(category="cirno",path=path,title=title)
         for attempt in range(3):
             doc,tag = self.catalog()
             for old in self.items(doc):
-                if old["path"] in (path,"Cirno/cirno-"+digest+"."+ext):
+                if old["path"] in keys:
                     return dict(added=False,item=old)
             if attempt==0:
                 status,_,_ = self.call(path,data,"If-None-Match: *",mime)
@@ -246,6 +281,17 @@ class Store:
         return data
 
     def handle(self, req):
+        if req.get("op") == "prepare" and set(req) == {"op", "image", "frames"}:
+            frames = req["frames"]
+            check(type(frames) is int and frames > 0)
+            try:
+                keys, _, preview = self.inspect_picture(base64.b64decode(req["image"], validate=True), frames)
+            except (ValueError, OSError, TypeError, Image.DecompressionBombWarning, Image.DecompressionBombError):
+                return dict(state="invalid")
+            # A disabled or previously published image must not be renamed or re-enabled.
+            if any(it["path"] in keys for it in self.items(self.catalog()[0])):
+                return dict(state="known")
+            return preview
         if req=={"op":"list"}:
             local=labels()
             items=[]

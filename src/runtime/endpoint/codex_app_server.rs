@@ -1537,6 +1537,7 @@ pub(crate) mod usage {
                         || clean_label(&r.model) != r.model || clean_label(&r.effort) != r.effort
                         || !matches!(r.kind.as_str(), "chat" | "draw" | "intent" | "profile"
                             | "privacy" | "research" | "maintenance")
+                            && !(r.kind == "sticker" && r.uid == Some(admin))
                         || r.value
                             .as_ref()
                             .is_some_and(|v| v.cached > v.input || v.input == 0)
@@ -1793,13 +1794,25 @@ pub(crate) mod usage {
             assert!(get("all", "3m").is_none() && get("6", "7d").is_none());
             assert!(data["quota"]["members"]["3"].is_null());
             assert_eq!(data["quota"]["members"]["4"], data["quota"]["personal"]);
+            // Naming is a distinct owner action, never a member chat or a weekly debit.
+            r.at = at;
+            r.kind = "sticker".into();
+            r.uid = Some(3);
+            r.gid = Some(5);
+            append(&base, &r).unwrap();
+            let named = get("5", "1h").unwrap();
+            assert_eq!(named["report"]["kinds"]["sticker"]["calls"], 1);
+            assert_eq!(named["quota"], data["quota"]);
+            r.uid = Some(4);
+            append(&base, &r).unwrap();
+            assert_eq!(get("5", "1h").unwrap()["report"]["kinds"]["sticker"]["calls"], 1);
             fs::OpenOptions::new()
                 .append(true)
                 .open(dayfile(&base, at / DAY))
                 .unwrap()
                 .write_all(b"invalid\n")
                 .unwrap();
-            assert_eq!(get("all", "1h").unwrap()["report"]["invalid"], 1);
+            assert_eq!(get("all", "1h").unwrap()["report"]["invalid"], 2);
             fs::remove_dir_all(dir).unwrap();
         }
     }

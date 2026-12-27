@@ -138,3 +138,63 @@ class Catalog(unittest.TestCase):
         with Image.open(io.BytesIO(base64.b64decode(image))) as im:
             self.assertLessEqual(max(im.size), 240)
             self.assertEqual(im.format, "PNG")
+
+    def test_read_only_preview(self):
+        from PIL.PngImagePlugin import PngInfo
+        out, meta = io.BytesIO(), PngInfo()
+        meta.add_text("Comment", "untrusted filename")
+        Image.new("RGBA", (32, 48), "purple").save(out, "PNG", pnginfo=meta)
+        raw = base64.b64encode(out.getvalue()).decode()
+        request = dict(op="prepare", image=raw, frames=12)
+        plan = self.store.handle(request)
+        self.assertEqual((plan["state"], plan["total"], plan["sampled"]), ("preview", 1, 1))
+        self.assertEqual(set(plan), {"state","total","sampled","image"})
+        self.assertEqual((self.store.generation, len(self.store.images)), (2, 1))
+        pixels = base64.b64decode(plan["image"])
+        self.assertNotIn(b"untrusted filename", pixels)
+        with Image.open(io.BytesIO(pixels)) as im:
+            self.assertEqual((im.format, im.size), ("JPEG", (32, 48)))
+        result = self.store.handle(dict(op="add", image=raw, title="小兔挥手"))
+        self.assertTrue(result["added"])
+        self.assertEqual(self.store.images[result["item"]["path"]], out.getvalue())
+        self.assertEqual(self.store.doc["items"][-1]["title"], "小兔挥手")
+        self.assertIn("打招呼", self.store.handle(dict(op="list"))["items"][-1]["tags"])
+        self.assertEqual(self.store.handle(request), dict(state="known"))
+        self.assertEqual(self.store.generation, 3)
+
+    def test_known_and_disabled(self):
+        self.toggle("disable")
+        plan = dict(op="prepare", image=picture(), frames=12)
+        self.assertEqual(self.store.handle(plan), dict(state="known"))
+        self.assertTrue(self.row()["disabled"])
+        self.store.doc["items"][1]["path"] = self.row()["path"].replace("cirno-bot-", "cirno-")
+        self.assertEqual(self.store.handle(plan), dict(state="known"))
+        self.assertEqual(self.store.generation, 2)
+
+    def test_animation_sampling(self):
+        out = io.BytesIO()
+        frames = [Image.new("RGB", (80, 80), (i*15, 0, 225-i*15)) for i in range(16)]
+        frames[0].save(out, "GIF", save_all=True, append_images=frames[1:], duration=80)
+        raw = base64.b64encode(out.getvalue()).decode()
+        for setting, count in ((1, 1), (2, 2), (12, 12), (24, 16)):
+            plan = self.store.handle(dict(op="prepare", image=raw, frames=setting))
+            self.assertEqual((plan["sampled"], plan["total"]), (count, 16))
+            with Image.open(io.BytesIO(base64.b64decode(plan["image"]))) as im:
+                self.assertLessEqual(max(im.size), 1536)
+                if setting == 1:
+                    self.assertGreater(im.getpixel((40,40))[2], 200)
+                if setting == 2:
+                    self.assertGreater(im.getpixel((192,192))[2], 200)
+                    self.assertGreater(im.getpixel((576,192))[0], 200)
+        self.assertEqual(self.store.generation, 2)
+
+    def test_bad_preview(self):
+        plan = dict(op="prepare", image="YmFk", frames=1)
+        self.assertEqual(self.store.handle(plan), dict(state="invalid"))
+        for item in [dict(plan, frames=0),dict(plan, frames=True),dict(plan, frames="2"),
+                     dict(plan, path="folder"),dict(plan, title="不用这行")]:
+            with self.assertRaises(ValueError):
+                self.store.handle(item)
+        with self.assertRaises(ValueError):
+            self.store.manage(plan)
+        self.assertEqual(self.store.generation, 2)

@@ -194,6 +194,7 @@ const times={ "1h":"最近 1 小时","24h":"最近 24 小时","7d":"最近 7 天
 const tasks={chat:"自然聊天",profile:"画像总结",draw:"绘图",intent:"意图判断",maintenance:"维护修改",research:"资料检索",privacy:"隐私复核"};
 const scopesLegend={all:"全部来源",system:"系统任务",private:"私聊",other:"已退出群聊"};
 const dims={kinds:"功能",models:"模型与推理档位",groups:"群聊或来源",members:"成员"};
+tasks.sticker="表情取名";
 const shortDate=(time,mode="both")=>{
   const d=new Date(time*1000);
   const n=x=>String(x).padStart(2,"0");

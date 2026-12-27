@@ -11,6 +11,9 @@ import dialogue
 import feed
 import workbench
 import time
+import tomllib
+from pathlib import Path
+from listener import maintenance_notice
 
 from controller import (JOB_LOCK, JOURNAL, ROOT, STATE, Failure,
                         busy_control, command, production, publish_active, read, recover, run, save)
@@ -147,13 +150,43 @@ def disabled_request(event):
             or dialogue.quoted_cancel(event) or dialogue.quoted_resume(event))
 
 
+def teacher_for(group):
+    """Read just the destination's style. Never use it to grant access."""
+    try:
+        live = read(ROOT / "route/presence/ids.json")
+        bot, admin = int(live["bot"]), int(live["owner"])
+        app = ROOT.parent
+        cfg = tomllib.loads((app / "private/cirno.toml").read_text())
+        if min(bot, admin) <= 0 or cfg.get("owner_qq") != [admin]:
+            return False
+        state = Path(cfg["state_dir"]).relative_to("/app/data")
+        folder = app / "data" / state / "qq-memory" / str(bot)
+        path = folder / "voices.json"
+        if ".." in state.parts or path.resolve() != path:
+            return False
+        book = read(path)
+        if book.get("admin") != admin:
+            return False
+        recipients = book["groups" if group else "friends"]
+        return recipients.get(str(group or admin), {}).get("role") == "keine"
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, RuntimeError, OverflowError):
+        return False
+
+
 def dispatch(conn, pool, running, decisions, hub=None):
     lock = threading.Lock()
     with conn.makefile("r", encoding="utf8") as events:
         def respond(text, *, group):
             try:
                 with lock:
-                    payload = {"group_id": group, "text": text[:1800]} if group else text[:1800]
+                    # Keep canonical status, diffs and the web feed intact. Reserve
+                    # the listener's remaining space for the presentation layer.
+                    message = maintenance_notice(text[:1800], teacher_for(group))
+                    if group:
+                        payload = {"text": message}
+                        payload["group_id"] = group
+                    else:
+                        payload = message
                     conn.sendall((json.dumps(payload) + "\n").encode())
             except (ValueError, OSError):
                 feed.emit("add","error","QQ 连接已断开，回复未送达")

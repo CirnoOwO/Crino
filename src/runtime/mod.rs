@@ -134,6 +134,8 @@ pub struct RuntimeToolPaths {
 pub struct AgentReply {
     pub conversation_id: String,
     pub response: String,
+    /// Trusted quota footer, never inferred from generated chat text.
+    pub quota_notice: Option<String>,
     pub injected_soul_hash: Option<String>,
     pub injected_compaction_step: Option<u64>,
 }

@@ -335,6 +335,7 @@ impl AgyRunner {
                     .as_deref()
                     .or(retry_parsed.response.as_deref());
                 return Ok(AgentReply {
+                    quota_notice: None,
                     conversation_id: retry_conv_id,
                     response: resolve_success_response(retry_raw, retry_has_denied || has_denied),
                     injected_soul_hash,
@@ -360,6 +361,7 @@ impl AgyRunner {
         }
         let chosen_raw = refined.as_deref().or(parsed.response.as_deref());
         Ok(AgentReply {
+            quota_notice: None,
             conversation_id: conv_id,
             response: resolve_success_response(chosen_raw, has_denied),
             injected_soul_hash,

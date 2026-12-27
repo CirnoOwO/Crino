@@ -35,6 +35,65 @@ class Dialogue(unittest.TestCase):
         self.generate=self.mock(c,"generate",({"src/main.rs":"new"},"diff-text","完成"))
         self.deploy=self.mock(c,"deploy",None)
 
+    def test_notice_scope(self):
+        app=c.ROOT
+        root=app/"maintenance"
+        folder=app/"data/state/qq-memory/9"
+        (root/"route/presence").mkdir(parents=True)
+        (app/"private").mkdir()
+        folder.mkdir(parents=True)
+        c.save(root/"route/presence/ids.json",dict(bot="9",owner="1"))
+        cfg=app/"private/cirno.toml"
+        owner = 1
+        cfg.write_text(f'owner_qq={[owner]}\nstate_dir="/app/data/state"\n')
+        book=folder/"voices.json"
+        with patch.object(daemon,"ROOT",root):
+            self.assertFalse(daemon.teacher_for(3))
+            c.save(book,dict(admin=1,groups={"3":dict(role="keine")},friends={"3":dict(role="cirno")}))
+            self.assertTrue(daemon.teacher_for(3))
+            self.assertFalse(daemon.teacher_for(None))
+            self.assertFalse(daemon.teacher_for(4))
+            c.save(book,dict(admin=1,groups={},friends={"1":dict(role="keine")}))
+            self.assertFalse(daemon.teacher_for(3))
+            self.assertTrue(daemon.teacher_for(None))
+            c.save(book,dict(admin=2,groups={"3":dict(role="keine")}))
+            self.assertFalse(daemon.teacher_for(3))
+            book.write_text("{")
+            self.assertFalse(daemon.teacher_for(3))
+
+    def test_system_refs(self):
+        plan="调整时长。\n保留已有覆盖。"
+        def quoted(body, text="同意", actor=4):
+            info=group_message()
+            info["sender"]["user_id"]=info["user_id"]=actor
+            info["message"]=[dict(type="text",data=dict(text=body))]
+            req=dict(reply_id=info["message_id"],text=text)
+            req["group_id"]=info["group_id"]
+            return listener.checked_quote(info,req,4)
+        for teacher in (False,True):
+            for original in [listener.PLAN_PREFIX+plan,listener.ADVICE_PREFIX+plan,
+                             plan+listener.QUESTION_END,"等待确认方案\n"+plan]:
+                body=listener.maintenance_notice(original,teacher)
+                self.assertTrue(body.startswith("⚙ "))
+                self.assertNotIn("补充后我会先向你确认方案",body)
+                self.assertIn("老师" if teacher else "咱",body)
+                self.assertEqual(listener.maintenance_notice(body,teacher),body)
+                self.assertEqual(quoted(original),quoted(body))
+                self.assertEqual(quoted(body)["plan"],plan)
+                self.assertIsNone(quoted(body,actor=5))
+                self.assertEqual(quoted(listener.maintenance_notice(listener.REVISED+original,teacher))["plan"],plan)
+            for status in ["已收到，Codex 正在隔离副本中准备修改。","已继续维护。","正在离线测试 test",
+                           "维护进度 · 正在测试。","未取得新进展，已暂停（已运行 3 轮）。"]:
+                body=listener.maintenance_notice(status,teacher)
+                self.assertEqual(quoted(body,"取消维护")["status"],status)
+                if "已暂停" in status:
+                    self.assertEqual(quoted(body,"继续维护")["status"],status)
+            diff="差异 1/2\n+  保留空格\n- 已继续维护。"
+            shown=listener.maintenance_notice(diff,teacher)
+            self.assertTrue(shown.endswith(diff))
+            self.assertIsNone(quoted(shown))
+            self.assertIn("未部署",listener.maintenance_notice("确认码无效或已失效，未部署",teacher))
+
     def test_event_fields(self):
         last=dict(type="item.completed",item=dict(type="agent_message",text="ok"))
         def events(v):
@@ -577,6 +636,12 @@ class Dialogue(unittest.TestCase):
                   sender=dict(user_id=22),message=[dict(type="text",data=dict(text=result))])
         quote=listener.checked_quote(data,req,22)
         self.assertEqual(quote["code"],pending["code"])
+        for teacher in (False,True):
+            shown=listener.maintenance_notice(result,teacher)
+            self.assertTrue(shown.endswith(result))
+            formatted=dict(data,message=[dict(type="text",data=dict(text=shown))])
+            self.assertEqual(listener.checked_quote(formatted,req,22),quote)
+            self.assertEqual(listener.resolve_reply(implicit,formatted,22)["quote"],quote)
         for change in [dict(group_id=44),dict(sender=dict(user_id=33)),dict(message_id=124),
                        dict(message=[dict(type="text",data=dict(text=text))])]:
             self.assertIsNone(listener.checked_quote(data|change,req,22))

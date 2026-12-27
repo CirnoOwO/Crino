@@ -401,6 +401,7 @@ impl AgentRuntime for HttpRunner {
             });
             save_history(&dir, &conv_id, &history, limit);
             Ok(AgentReply {
+                quota_notice: None,
                 conversation_id: conv_id,
                 response,
                 injected_soul_hash,

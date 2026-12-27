@@ -59,6 +59,8 @@ def mock_model():
             (ROOT / "search.txt").write_text(mode)
             kind = "motion" if "动图共" in text else "still" if "附件 1" in text else "missing"
             (ROOT / "turn.json").write_text(json.dumps([kind, hashes, paths]))
+            if (ROOT/"silent-turn").exists():
+                continue  # Accept the turn but deliberately send no more events.
             if (ROOT/"with-usage").exists():
                 tokens=dict(inputTokens=24,outputTokens=6,cachedInputTokens=0,
                             reasoningOutputTokens=0,totalTokens=30)
@@ -324,6 +326,42 @@ async def chat():
             await asyncio.sleep(.15)
             return str(answer["message"])
 
+        if "--notices" in sys.argv:
+            settings(dict(draw=True,profiles=True))
+            def notice(line, role, word):
+                voice=role in line or (role=="咱" and "⑨" in line)
+                assert line.count("⚙ ")==1 and voice and word in line,(seq,line[:180])
+                assert ("老师" if role=="咱" else "咱") not in line,(seq,line[:180])
+            for role in ["咱","老师"]:
+                if role=="老师":
+                    switched=await emit([at,words("切换人格 慧音")],sender=owner)
+                    assert "⚙ 顶号" in switched and "上白泽慧音" in switched
+                for cmd, part in [("查看画像","画像"),("查询额度","重置卡"),("使用重置卡","重置卡"),
+                                  ("查询绘图额度","张"),("绘图进度","没有"),("取消绘图","没有")]:
+                    notice(await emit([at,words(cmd)]),role,part)
+                    assert not (ROOT/"turn.json").exists()
+                mine=await emit([words("查询额度")],dm=True)
+                notice(mine,"咱","重置卡")
+                admin=await emit([at,words("查看画像"),mention(member)],sender=owner)
+                notice(admin,role,"画像")
+                denied=await emit([at,words("查看画像"),mention(author)])
+                notice(denied,role,"只能")
+                answer=await emit([at,words("你好")])
+                assert "⚙" not in answer and "识图验证完成" in answer
+                (ROOT/"silent-turn").touch()
+                error=await emit([at,words("聊聊下雪的日子")])
+                (ROOT/"silent-turn").unlink()
+                notice(error,role,"2 秒")
+                assert "超时" in error and "Codex" not in error
+            switched=await emit([at,words("切换人格 琪露诺")],sender=owner)
+            assert "⚙ 顶号" in switched and "最强的⑨" in switched, switched[:120]
+            await emit([words("冰湖")],quiet=True)
+            repeated=await emit([words("冰湖")],sender=author)
+            assert "冰湖" in repeated and "⚙" not in repeated
+            assert replies.empty()
+            print("PASS role-aware notices, room/DM, access, timeout, plain chat and echo",flush=True)
+            return
+
         settings(dict(chat=False,profiles=False))
         await emit([at,words("你好")],quiet=True)
         await emit([words("你好")],dm=True,quiet=True)
@@ -514,6 +552,7 @@ async def chat():
             if 27 <= n <= 33:
                 text = "".join(s["data"]["text"] for s in result["message"] if s["type"]=="text")
                 assert not (ROOT/"turn.json").exists() and "private-marker" not in text,n
+                assert text.startswith("⚙ ") and text.count("⚙ ") == 1
                 assert ("老师" if n>=31 else "咱") in text,(n,text)
                 for word,expected in (("太大",(27,30,31)),("格式",(28,30,32)),("超时",(29,33))):
                     assert (word in text)==(n in expected),(n,text)
@@ -606,6 +645,8 @@ async def chat():
             cfg=cfg.replace('bin = "/usr/local/bin/codex"','bin = "/usr/bin/python3"')
             cfg=cfg.replace('args = ["app-server"', 'args = ["/check.py","model"')
             assert '"/check.py"' in cfg
+            if "--notices" in sys.argv:
+                os.environ["CIRNO_STREAM_IDLE_TIMEOUT_SECS"]="2"
             if "--controls" in sys.argv:
                 # Only the offline fake process sees this option.
                 cfg=cfg.replace("web_search='disabled'", "web_search='live'")
@@ -640,7 +681,7 @@ async def chat():
                     await asyncio.sleep(.1)
                 assert peers
                 await asyncio.sleep(.6)
-                if "--controls" in sys.argv:
+                if "--controls" in sys.argv or "--notices" in sys.argv:
                     await control_cases()
                     return
                 if "--av" in sys.argv:

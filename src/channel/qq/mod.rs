@@ -4,6 +4,419 @@ mod extensions;
 pub(crate) use extensions::restart;
 mod forward;
 
+mod notices {
+    //! QQ operational notices only. Never send chat content, quotes, files or a
+    //! model response through this formatter. Roles affect wording, not access.
+    use super::{CTX, MsgEvent, memory};
+    use serde_json::Value;
+    use std::path::PathBuf;
+
+    pub(super) const MARK: &str = "⚙ ";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Tone {
+        Cirno,
+        Keine,
+    }
+
+    impl Tone {
+        pub(super) fn from_teacher(teacher: bool) -> Self {
+            if teacher { Self::Keine } else { Self::Cirno }
+        }
+
+        pub(super) fn event(event: &MsgEvent) -> Self {
+            Self::target(
+                event.self_id,
+                event.user_id,
+                if event.is_group() { event.group_id } else { None },
+            )
+        }
+
+        // Proactive messages have no MsgEvent. Only consult the destination's
+        // saved role, even when a group command delivered its result in private.
+        pub(super) fn target(me: i64, uid: i64, room: Option<i64>) -> Self {
+            let Some(ctx) = CTX.get() else { return Self::Cirno };
+            let cfg = &ctx.cfg;
+            let Some(&admin) = cfg.owner_qq.iter().next() else {
+                return Self::Cirno;
+            };
+            let bot = if me > 0 {
+                me
+            } else {
+                let Some(id) = presence_bot(admin) else {
+                    return Self::Cirno;
+                };
+                id
+            };
+            Self::from_teacher(memory::notice_teacher(cfg, bot, admin, uid, room))
+        }
+
+        pub(super) fn pick<'a>(self, cirno: &'a str, keine: &'a str) -> &'a str {
+            match self {
+                Self::Cirno => cirno,
+                Self::Keine => keine,
+            }
+        }
+
+        pub(super) fn line(self, cirno: &str, keine: &str) -> String {
+            marked(self.pick(cirno, keine))
+        }
+
+        // Copy details verbatim: names, amounts, quoted text, commands and
+        // diagnostics must never be edited by a persona rewrite.
+        pub(super) fn details(self, cirno: &str, keine: &str, data: &str) -> String {
+            format!("{MARK}{}\n{data}", self.pick(cirno, keine))
+        }
+
+        pub(super) fn alert(self, reason: &str) -> String {
+            self.details(
+                "哎呀，咱碰到个问题。",
+                "老师在这一步遇到了问题，请看具体原因。",
+                reason,
+            )
+        }
+
+        // Only translate the two timeout variants emitted by RpcTurn. A raw
+        // backend error can contain private details and never belongs in a group.
+        pub(super) fn chat_error(self, err: &str, hide_details: bool) -> String {
+            let public = if let Some(rest) = err.strip_prefix("Codex 流式响应空闲超时（>") {
+                rest.strip_suffix("s）")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|secs| {
+                        self.line(
+                            &format!("咱等了 {secs} 秒都没等到新回复，这次超时啦。稍后再问咱一次吧！"),
+                            &format!("老师这边连续 {secs} 秒没收到新的回复，已超时。请稍后再试。"),
+                        )
+                    })
+            } else if let Some(rest) = err.strip_prefix("Codex 响应超时（>") {
+                rest.strip_suffix("s）")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|secs| {
+                        self.line(
+                            &format!("哎呀，{secs} 秒到了，咱还没答完。可以拆成小问题再问咱哦！"),
+                            &format!("这次回答超过了 {secs} 秒的时限。请把问题分成几部分，再来问老师。"),
+                        )
+                    })
+            } else {
+                None
+            };
+            if let Some(mut notice) = public {
+                if !hide_details {
+                    notice.push('\n');
+                    notice.push_str(err);
+                }
+                notice
+            } else if hide_details {
+                self.line(
+                    "呜哇，咱这次没能答完，等一下再问咱吧！",
+                    "抱歉，老师这次没能完成回答，请稍后再试。",
+                )
+            } else {
+                self.alert(err)
+            }
+        }
+
+        pub(super) fn media(self, text: &str) -> String {
+            if text.is_empty() {
+                return String::new();
+            }
+            if text.contains(self.pick("咱", "老师")) {
+                marked(text)
+            } else {
+                self.details(
+                    "咱这次看到、听到的范围是这样的。",
+                    "老师说明一下这次实际读取的范围。",
+                    text,
+                )
+            }
+        }
+
+        pub(super) fn report(self, text: &str) -> String {
+            if text.trim().is_empty() {
+                return String::new();
+            }
+            if let Some(body) = text.strip_prefix("琪露诺的私聊指令\n") {
+                return self.details("咱的私聊指令都在这儿啦！", "老师把私聊指令列在下面。", body);
+            }
+            let (cirno, keine) = if text.contains("帮助") || text.contains("指令") {
+                ("咱把用法列好啦！", "老师把用法整理在下面，按需选择就好。")
+            } else if text.contains("签到") || text.contains("森空岛") || text.contains("网易") {
+                ("咱把签到情况带来啦！", "老师把签到情况整理好了，请核对。")
+            } else if text.contains("电费") || text.contains("电量") {
+                ("电费这边，咱收到消息啦！", "关于用电情况，老师收到了以下消息。")
+            } else {
+                ("咱收到这条消息啦！", "请看老师收到的这条消息。")
+            };
+            self.details(cirno, keine, text)
+        }
+    }
+
+    pub(super) fn marked(text: &str) -> String {
+        if text.trim().is_empty() {
+            String::new()
+        } else if text.starts_with(MARK) {
+            text.to_owned()
+        } else {
+            format!("{MARK}{text}")
+        }
+    }
+
+    fn presence_bot(admin: i64) -> Option<i64> {
+        let path = PathBuf::from(std::env::var_os("CIRNO_DECISION_SOCKET")?)
+            .with_file_name("presence")
+            .join("ids.json");
+        let data: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        if data["owner"] != admin.to_string() {
+            return None;
+        }
+        data["bot"].as_str()?.parse::<i64>().ok().filter(|v| *v > 0)
+    }
+
+    impl Tone {
+        /// Generic command replies. Keep data-bearing lines verbatim and select
+        /// phrasing for known short responses before adding the visible mark.
+        pub(super) fn system(self, text: &str) -> String {
+            if text.is_empty() || text.starts_with(MARK) {
+                return text.to_owned();
+            }
+            if let Some(help) = text.strip_prefix("琪露诺 Cirno · ") {
+                return self.details(
+                    "咱是琪露诺！这些指令都能用哦。",
+                    "我是上白泽慧音。老师把可用指令整理好了。",
+                    help,
+                );
+            }
+            if text.starts_with("顶号") || matches!(text, "慧音老师已经在这里了。" | "咱就是琪露诺呀！")
+            {
+                return marked(text);
+            }
+            let (a, b) = match text {
+                "当前没有正在进行中的任务哦～" | "现在空闲着呢，没有正在进行中的任务～" => {
+                    (
+                        "咱现在空着呢，没有正在进行中的任务哦！",
+                        "老师核对过了，当前没有正在进行中的任务。",
+                    )
+                }
+                "目前还没有独立后台任务组记录哦～" => (
+                    "咱还没找到独立后台任务组的记录哦。",
+                    "老师查过了，目前还没有独立后台任务组记录。",
+                ),
+                "后台任务组列表仅限管理员查看哦～" => (
+                    "这个列表咱只能给管理员看哦。",
+                    "这份后台任务组列表，老师只能提供给管理员。",
+                ),
+                "刚才那轮是别的小伙伴发起的，只有本人或者管理员可以用 /a stop 直接叫停哦～" => {
+                    (
+                        "这是别人的任务，只有本人或管理员能用 /a stop 叫咱停下哦！",
+                        "这是其他人的任务，老师只能接受发起人或管理员的 /a stop 指令。",
+                    )
+                }
+                "好啦，已经把刚才进行中的那轮停掉了～" => {
+                    ("好啦，咱已经把刚才那轮停掉了！", "好的，老师已停止刚才那一轮。")
+                }
+                "刚才那轮刚好已经在发最后的消息了，就没强行掐断啦" => (
+                    "刚才那轮已经在发最后一条了，咱就没打断啦。",
+                    "刚才那一轮正在发送最后一条消息，老师没有强行中断。",
+                ),
+                "刚才那轮已经正在停掉啦" => ("咱已经在停啦，稍等一下！", "老师正在停止上一轮，请稍候。"),
+                "刚才那轮正好自己结束了哦～" => {
+                    ("刚好！咱上一轮已经结束啦。", "老师确认过了，上一轮已经结束。")
+                }
+                "这里尚未建立画像。" => ("咱查过啦，这里尚未建立画像。", "老师查过了，这里尚未建立画像。"),
+                "已更正此处的画像。" => ("改好啦，咱已更正这里的画像！", "老师已更正此处的画像。"),
+                "已清空此处的画像，后续新发言可重新建档。" => (
+                    "咱已清空这里的画像，以后有新发言还能重新建档哦。",
+                    "老师已清空此处的画像，后续新发言可重新建档。",
+                ),
+                "只能查看自己的画像，更正和删除需要机器人管理员。" => (
+                    "咱只能给你看自己的画像哦，更正和删除得找机器人管理员。",
+                    "老师只能提供你自己的画像，更正和删除需要机器人管理员。",
+                ),
+                "这里暂未开启人物画像。" => (
+                    "这里还没开启人物画像呢，咱暂时查不了。",
+                    "这里暂未开启人物画像，老师暂时无法查询。",
+                ),
+                memory::RETIRED => (
+                    "咱的笔记功能已经移除啦。发「查看画像」，就能看你在这里的画像哦！",
+                    "笔记功能已移除。你可以发「查看画像」，老师会展示你在这里的画像。",
+                ),
+                "无法确认目标，请直接发送或只指定一位本群成员。" => (
+                    "咱无法确认要查谁。查自己就直接发指令，查别人只选一位本群成员哦！",
+                    "老师无法确认目标。请直接发送指令，或只指定一位本群成员。",
+                ),
+                "暂时无法核对人物画像，请稍后再试。" => (
+                    "咱暂时核对不了画像，等会儿再来找咱吧！",
+                    "老师暂时无法核对人物画像，请稍后再试。",
+                ),
+                "请发送「切换人格」「切换人格 琪露诺」或「切换人格 慧音」。" => (
+                    "想找谁来顶号呀？告诉咱「切换人格」「切换人格 琪露诺」或「切换人格 慧音」就行！",
+                    "请告诉老师要切换到谁。可以发送「切换人格」「切换人格 琪露诺」或「切换人格 慧音」。",
+                ),
+                "当前暂无会话记录，直接发 /a <问题> 即可开始。" => (
+                    "咱还没找到会话记录，发 /a <问题> 就能开始啦！",
+                    "老师还没有查到会话记录。请发 /a <问题> 开始新对话。",
+                ),
+                "这条好友申请已经同意过了。" => (
+                    "咱已经同意过这条好友申请啦！", "老师查过了，这条好友申请已经同意过了。",
+                ),
+                "这条好友申请已经拒绝过了。" => (
+                    "这条好友申请咱已经拒绝过啦！", "老师查过了，这条好友申请已经拒绝过了。",
+                ),
+                "这条申请正在提交或结果待核实，请在 QQ 中确认，未重复提交。" => (
+                    "这条申请还在提交或等结果，咱没重复提交哦。去 QQ 核实一下吧！",
+                    "这条申请正在提交或等待核实。老师没有重复提交，请在 QQ 中确认。",
+                ),
+                "这条好友申请已过期，未执行操作。" => (
+                    "这条好友申请过期啦，咱没动它。",
+                    "老师核对过了，这条好友申请已过期，未执行操作。",
+                ),
+                "已公开发布到博客表情库，聊天时会使用更新后的清单。" => (
+                    "好啦，咱已公开发布到博客表情库，聊天时会使用更新后的清单！",
+                    "老师已将这张表情公开发布到博客表情库，清单已更新。",
+                ),
+                "博客表情库已有这张表情，没有重复添加。" => (
+                    "咱找到了，博客表情库里已经有这张啦，没有重复添加。",
+                    "老师核对过了，博客表情库已有这张表情，没有重复添加。",
+                ),
+                "插件暂时无法确认处理结果，请先查状态，避免重复提交。" => (
+                    "咱暂时没法确认插件处理结果，先查状态吧，别重复提交哦！",
+                    "老师还无法确认插件处理结果，请先查询状态，避免重复提交。",
+                ),
+                _ => {
+                    if text.starts_with("人物画像（") {
+                        return self.details(
+                            "咱把这份画像翻出来啦！",
+                            "老师整理的画像如下，只适用于这里。",
+                            text,
+                        );
+                    }
+                    if text.starts_with("发「查看画像」") {
+                        return self.details("咱教你怎么查画像！", "老师说明一下画像的用法和权限。", text);
+                    }
+                    if let Some(scope) = text.strip_prefix("已开启新会话上下文（")
+                        .and_then(|s| s.strip_suffix("），下一条消息将创建新对话。"))
+                    {
+                        return self.line(
+                            &format!("好啦，咱们下一条消息就从新会话开始！（{scope}）"),
+                            &format!("下一条消息起，老师会和你开始新会话。（{scope}）"));
+                    }
+                    if text.starts_with("已切换至会话") || text.starts_with("已将当前聊天模型切换为") {
+                        return self.details("换好啦！咱们接着聊吧。", "老师已完成切换，我们可以继续了。", text);
+                    }
+                    if text.starts_with("最近会话") || text.starts_with("当前模型") {
+                        return self.details("咱查到这些，给你看！", "老师查到的结果如下。", text);
+                    }
+                    if text.starts_with("当前有任务在跑") || text.starts_with("前台现在空闲") {
+                        return self.details("咱查了一下进度！", "老师把当前进度列在下面。", text);
+                    }
+                    if text.starts_with("要将图片公开发布到博客") {
+                        return self.details("想让咱收藏表情吗？先看一下公开发布的要求哦。", "老师先说明一下公开发布的步骤。", text);
+                    }
+                    if text.starts_with("好友申请")
+                        || text.starts_with("QQ 未确认")
+                        || text.starts_with("已同意 QQ")
+                        || text.starts_with("已拒绝 QQ")
+                    {
+                        return self.details(
+                            "好友申请这边，咱有消息啦！",
+                            "请核对老师收到的好友申请处理结果。",
+                            text,
+                        );
+                    }
+                    if ["无法", "未发布", "失败", "错误", "超时", "无效"]
+                        .iter()
+                        .any(|key| text.contains(key))
+                    {
+                        return self.alert(text);
+                    }
+                    return self.details("咱提醒你一下哦！", "老师提醒你留意这一点。", text);
+                }
+            };
+            self.line(a, b)
+        }
+    }
+
+    impl Tone {
+        pub(super) fn attach(self, bubbles: &mut [String], background: bool, media: &str, limit: Option<&str>) {
+            let Some(last) = bubbles.last_mut() else { return };
+            let mut lines = Vec::new();
+            if background {
+                lines.push(self.pick(
+                    "刚才转到后台的事，咱也处理好啦！",
+                    "老师已完成刚才转到后台的任务。",
+                ));
+            }
+            if !media.is_empty() {
+                lines.push(media.strip_prefix(MARK).unwrap_or(media));
+            }
+            if let Some(note) = limit {
+                lines.push(note);
+            }
+            if !lines.is_empty() {
+                last.push_str("\n\n");
+                last.push_str(&marked(&lines.join("\n")));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn errors_are_safe_and_specific() {
+            for tone in [Tone::Cirno, Tone::Keine] {
+                let voice = tone.pick("咱", "老师");
+                let idle = "Codex 流式响应空闲超时（>90s）";
+                let overall = "Codex 响应超时（>150s）";
+                for (raw, number) in [(idle, "90 秒"), (overall, "150 秒")] {
+                    let msg = tone.chat_error(raw, true);
+                    assert!(msg.starts_with(MARK) && msg.contains(voice));
+                    assert!(msg.contains(number));
+                    assert!(!msg.contains("Codex"));
+                    assert!(tone.chat_error(raw, false).ends_with(raw));
+                }
+                for invalid in [
+                    "内部诊断",
+                    "Codex 响应超时（>内部诊断s）",
+                    "Codex 响应超时（>90s）\n内部诊断",
+                ] {
+                    let msg = tone.chat_error(invalid, true);
+                    assert!(msg.contains(voice) && !msg.contains("内部诊断"));
+                    assert!(tone.chat_error(invalid, false).ends_with(invalid));
+                }
+            }
+        }
+
+        #[test]
+        fn operational_text_only() {
+            for tone in [Tone::Cirno, Tone::Keine] {
+                let voice = tone.pick("咱", "老师");
+                let raw = "人物画像（仅此会话范围）\n称呼：小雪\n兴趣：冰雕";
+                let msg = tone.system(raw);
+                assert!(msg.starts_with(MARK) && msg.contains(voice) && msg.ends_with(raw));
+                assert_eq!(tone.system(&msg), msg);
+                assert_eq!(tone.system(""), "");
+                let help = tone.report("琪露诺的私聊指令\n森空岛状态 · 网易记录 · 电费");
+                assert!(help.contains(voice) && help.ends_with("森空岛状态 · 网易记录 · 电费"));
+                assert!(!help.contains("琪露诺的私聊指令"));
+                let mut bubbles = vec!["哼哼！".to_string(), "今天吃冰！".to_string()];
+                let raw_bubbles = bubbles.clone();
+                tone.attach(&mut bubbles, false, "", None);
+                assert_eq!(bubbles, raw_bubbles);
+                let media = tone.media("仅取前 3 分钟");
+                tone.attach(&mut bubbles, true, &media, Some("共享周额度：明天刷新"));
+                assert_eq!(bubbles[0], raw_bubbles[0]);
+                assert!(bubbles[1].starts_with("今天吃冰！\n\n⚙ "));
+                assert_eq!(bubbles[1].matches(MARK).count(), 1);
+                assert!(bubbles[1].contains(voice) && bubbles[1].contains("仅取前 3 分钟"));
+                assert!(bubbles[1].ends_with("共享周额度：明天刷新"));
+            }
+        }
+    }
+}
+use notices::Tone;
+
 // Preferences narrow existing permissions. A group never consults the friend's
 // DM preferences. Replacing the file atomically invalidates the cached snapshot.
 mod features {
@@ -3836,10 +4249,24 @@ fn dispatch_event_reply(event: &MsgEvent, msg: Message) {
     }
 }
 
+// Operational replies are plain text. Never parse a nickname, report or error
+// as an at, poke, file or sticker directive. Model chat has a separate sender.
 fn send_reply(event: &MsgEvent, text: &str) {
+    if text.trim().is_empty() { return; }
+    send_notice(event, &Tone::event(event).system(text));
+}
+
+fn send_as(event: &MsgEvent, cirno: &str, keine: &str) {
+    send_notice(event, Tone::event(event).pick(cirno, keine));
+}
+
+fn send_notice(event: &MsgEvent, text: &str) {
     let is_group = event.is_group();
-    for chunk in split_utf8_chunks(text, 3500) {
-        let msg = build_qq_message(&chunk, is_group);
+    let body = text.strip_prefix(notices::MARK).unwrap_or(text);
+    for chunk in split_utf8_chunks(body, 3500 - notices::MARK.len()) {
+        if chunk.trim().is_empty() { continue; }
+        let mut msg = Message::new();
+        msg.push_text(notices::marked(&chunk));
         if is_message_empty(&msg) {
             continue;
         }
@@ -4519,7 +4946,9 @@ fn notify_owners(ctx: &AppCtx, bot: &RuntimeBot, text: &str) {
     let mut owners: Vec<i64> = ctx.cfg.owner_qq.iter().copied().collect();
     owners.sort_unstable();
     for owner_id in owners {
-        bot.send_private_msg(owner_id, text);
+        let note = Tone::target(0, owner_id, None).details(
+            "咱这边有条新消息，快看看！", "老师收到一条通知，请你核对。", text);
+        bot.send_private_msg(owner_id, note.as_str());
     }
 }
 
@@ -4953,6 +5382,8 @@ mod friend_requests {
             "好友申请 #{id}\n申请人：QQ {user_id}\n昵称：{nick}\n验证消息：{comment}\n\n要加为好友吗？请引用这条通知回复“同意”或“拒绝”。\n也可单独发送“同意好友 {id}”或“拒绝好友 {id}”。\n从收到申请起七天内有效，未回复不会自动通过。"
         );
         for owner in ctx.cfg.owner_qq.iter().copied().filter(|id| *id > 0 && *id != bot_id) {
+            let tone = Tone::target(bot_id, owner, None);
+            let text = tone.details("有人想加咱为好友，帮咱看一下吧！", "老师收到一份好友申请，请你核实。", &text);
             let payload = json!({
                 "user_id": owner,
                 "message": [{"type": "text", "data": {"text": text}}],
@@ -4966,7 +5397,8 @@ mod friend_requests {
                     if let Some(mid) = mid {
                         if update(&file, |book, _| book.bind(owner, mid, id)).is_ok() { continue; }
                     }
-                    bot.send_private_msg(owner, format!("好友申请 #{id} 无法绑定引用，请单独发送“同意好友 {id}”或“拒绝好友 {id}”。").as_str());
+                    let note = tone.alert(&format!("好友申请 #{id} 无法绑定引用，请单独发送“同意好友 {id}”或“拒绝好友 {id}”。"));
+                    bot.send_private_msg(owner, note.as_str());
                 }
                 _ => {
                     eprintln!("[friend] private notification failed for request #{id}");
@@ -5819,7 +6251,7 @@ mod art_limit {
     const DAY: u64 = 24 * 60 * 60;
     const ZONE: u64 = 8 * 60 * 60;
     const MAX: u64 = 9999;
-    const ERROR: &str = "咦，咱没核对上今天的画纸，等会儿再试试吧！";
+    pub(super) const ERROR: &str = "咦，咱没核对上今天的画纸，等会儿再试试吧！";
     const INVALID: &str = "请检查每人和全体的每日张数。";
     static LOCK: StdMutex<()> = StdMutex::new(());
     type Result<T> = std::result::Result<T, &'static str>;
@@ -5852,9 +6284,21 @@ mod art_limit {
         fn count(&self, uid: i64) -> u64 {
             self.sent.iter().filter(|m| m.uid == uid).count() as u64
         }
-        fn notice(&self, uid: i64) -> Option<String> {
+        fn notice(&self, uid: i64, tone: Tone) -> Option<String> {
             let personal = self.count(uid) >= self.personal;
             let shared = self.sent.len() as u64 >= self.total;
+            if tone == Tone::Keine {
+                if self.total == 0 {
+                    return Some("老师这里暂时关闭了绘图，请等管理员重新开放。".into());
+                }
+                let reason = match (personal, shared) {
+                    (true, true) => format!("你今天的 {} 张和全体的 {} 张绘图额度均已用完。", self.personal, self.total),
+                    (true, false) => format!("你今天的 {} 张绘图额度已用完。", self.personal),
+                    (false, true) => format!("大家今天共用的 {} 张绘图额度已用完。", self.total),
+                    _ => return None,
+                };
+                return Some(format!("老师查过了，{reason}明天北京时间零点刷新，我们到时再画。"));
+            }
             let reason = match (personal, shared) {
                 _ if self.total == 0 => return Some("咱的画室暂时关门啦，等管理员重新开放再来找咱吧！⑨".into()),
                 (true, true) => format!("你今天的 {} 张都画完啦，大家的 {} 张画纸也正好用光了！", self.personal, self.total),
@@ -5932,14 +6376,20 @@ mod art_limit {
             Ok((json!({"ok":true, "revision":b.revision}), true))
         })
     }
-    pub(super) fn balance(dir: &Path, uid: i64, now: u64) -> String {
+    #[cfg(test)]
+    fn balance(dir: &Path, uid: i64, now: u64) -> String {
+        balance_for(dir, uid, now, Tone::Cirno)
+    }
+    pub(super) fn balance_for(dir: &Path, uid: i64, now: u64, tone: Tone) -> String {
         access(dir, now, |b| {
             let mine = b.personal.saturating_sub(b.count(uid));
             let shared = b.total.saturating_sub(b.sent.len() as u64);
-            let note = b.notice(uid).unwrap_or_else(|| "北京时间明天零点，咱就有新画纸啦！⑨".into());
-            Ok((format!("你的画纸还剩 {mine}/{} 张，大家共用的还剩 {shared}/{} 张。{note}",
+            let note = b.notice(uid, tone).unwrap_or_else(|| tone.pick(
+                "北京时间明天零点，咱就有新画纸啦！⑨", "老师提醒你，明天北京时间零点刷新。").into());
+            let item = tone.pick("画纸", "绘图额度");
+            Ok((format!("你的{item}还剩 {mine}/{} 张，大家共用的还剩 {shared}/{} 张。{note}",
                         b.personal, b.total), false))
-        }).unwrap_or_else(str::to_owned)
+        }).unwrap_or_else(|_| tone.pick(ERROR, "老师暂时无法核对今天的绘图额度，请稍后再试。").into())
     }
 
     // A single worker charges only after the image was acknowledged by OneBot.
@@ -5949,11 +6399,15 @@ mod art_limit {
         mark: Mark,
     }
     pub(super) enum Admission { Ready(Permit), Limit(String), Duplicate }
-    pub(super) fn admit(dir: &Path, mark: Mark, now: u64) -> Result<Admission> {
+    #[cfg(test)]
+    fn admit(dir: &Path, mark: Mark, now: u64) -> Result<Admission> {
+        admit_for(dir, mark, now, Tone::Cirno)
+    }
+    pub(super) fn admit_for(dir: &Path, mark: Mark, now: u64, tone: Tone) -> Result<Admission> {
         access(dir, now, |b| {
             let next = if b.sent.contains(&mark) {
                 Admission::Duplicate
-            } else if let Some(reason) = b.notice(mark.uid) {
+            } else if let Some(reason) = b.notice(mark.uid, tone) {
                 Admission::Limit(reason)
             } else {
                 Admission::Ready(Permit {dir:dir.to_owned(), day:b.day, mark})
@@ -5962,13 +6416,17 @@ mod art_limit {
         })
     }
     impl Permit {
-        pub(super) fn charge(&self, now: u64) -> Result<Option<String>> {
+        #[cfg(test)]
+        fn charge(&self, now: u64) -> Result<Option<String>> {
+            self.charge_for(now, Tone::Cirno)
+        }
+        pub(super) fn charge_for(&self, now: u64, tone: Tone) -> Result<Option<String>> {
             access(&self.dir, now, |b| {
                 // The day and eligibility were fixed when the drawing started.
                 if b.day != self.day { return Ok((None, false)); }
                 if b.sent.contains(&self.mark) { return Err(ERROR); }
                 b.sent.push(self.mark);
-                Ok((b.notice(self.mark.uid), true))
+                Ok((b.notice(self.mark.uid, tone), true))
             })
         }
         #[cfg(test)]
@@ -6325,6 +6783,13 @@ mod memory {
             && (event.sub_type != "friend" || event.group_id.is_some()) { return Err(VOICE_ERROR); }
         choice_for(cfg, event.self_id, event.user_id, event.group_id)
     }
+    pub(super) fn notice_teacher(cfg: &AppConfig, me: i64, admin: i64, uid: i64, room: Option<i64>) -> bool {
+        if me <= 0 || admin <= 0 || room.unwrap_or(uid) <= 0 { return false; }
+        let dir = cfg.state_dir.join("qq-memory").join(me.to_string());
+        Voices::load(&dir, admin).is_ok_and(|book|
+            book.choice(room.is_some(), room.unwrap_or(uid)).role == Voice::Keine)
+    }
+
     fn choice_for(cfg: &AppConfig, me: i64, uid: i64, room: Option<i64>) -> Result<Choice> {
         let admin = *cfg.owner_qq.iter().next().ok_or(VOICE_ERROR)?;
         let root = cfg.state_dir.join("qq-memory").join(me.to_string());
@@ -6387,6 +6852,27 @@ mod memory {
         assert!(desired("：琪露诺！", first) == Some(Voice::Cirno));
         assert!(desired("会怎样", first).is_none());
         assert!(desired("为", first).is_none());
+    }
+
+    #[test]
+    fn notice_role_by_recipient() {
+        let mut cfg = crate::core::config::test_app_config();
+        let dir = std::env::temp_dir().join(format!("notice-{}", std::process::id()));
+        cfg.state_dir = dir.clone();
+        let folder = dir.join("qq-memory").join("2");
+        let mut book = Voices::load(&folder, 1).unwrap();
+        assert!(!notice_teacher(&cfg, 2, 1, 3, Some(3)));
+        book.set(&folder, true, 3, Voice::Keine, false, None).unwrap();
+        assert!(notice_teacher(&cfg, 2, 1, 3, Some(3)));
+        assert!(!notice_teacher(&cfg, 2, 1, 3, None));
+        book.set(&folder, false, 3, Voice::Keine, false, None).unwrap();
+        book.set(&folder, true, 3, Voice::Cirno, false, None).unwrap();
+        assert!(notice_teacher(&cfg, 2, 1, 3, None));
+        assert!(!book.choice(false, 3).dm);
+        assert!(!notice_teacher(&cfg, 2, 1, 3, Some(3)));
+        assert!(!notice_teacher(&cfg, 2, 1, 4, None));
+        assert!(!notice_teacher(&cfg, 2, 4, 3, None));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -7372,7 +7858,15 @@ mod memory {
     #[cfg(unix)]
     async fn card_notice(bot: &RuntimeBot, uid: i64, group: Option<i64>) -> bool {
         use serde_json::json;
-        let note = json!({"type":"text","data":{"text":" 锵锵！咱给你送来了一张重置卡！发「查询额度」查看，发「使用重置卡」恢复个人五小时额度。群里记得先 @ 咱哦！⑨"}});
+        let tone = Tone::target(0, uid, group);
+        let mut text = tone.line(
+            "锵锵！咱给你送来了一张重置卡！发「查询额度」查看，发「使用重置卡」恢复个人五小时额度。",
+            "老师给你送来了一张重置卡。发「查询额度」可以查看，发「使用重置卡」可以恢复个人五小时额度。");
+        if group.is_some() {
+            text.insert(0, ' ');
+            text.push_str(tone.pick("群里记得先 @ 咱哦！⑨", "在群里使用时，请先 @ 老师。"));
+        }
+        let note = json!({"type":"text","data":{"text":text}});
         let (action, params) = match group {
             None => ("send_private_msg", json!({"user_id":uid,"message":[note]})),
             Some(gid) => {
@@ -8165,7 +8659,7 @@ mod memory {
                 .trim()
                 .trim_end_matches(['。', '！', '!']);
             if simple == "画像帮助" {
-                return Some("发「查看画像」查看自己在这里的画像，群内结果公开。仅机器人管理员可引用成员消息或同时 @ 该成员，发送「更正画像 称呼 小雪」或「删除画像」。".into());
+                return Some("发「查看画像」查看自己在这里的画像，群内结果公开。仅机器人管理员可引用成员消息或同时 @ 该成员，发送「查看画像」「更正画像 称呼 小雪」或「删除画像」。".into());
             }
             if !matches!(
                 simple,
@@ -8960,16 +9454,21 @@ fn quota_command(text: &str) -> bool {
 fn quota_reply(ctx: &AppCtx, event: &MsgEvent, text: &str) {
     if !features::get(event).on(if text.trim() == "使用重置卡" { "redeem" } else { "balance" }) { return; }
     if ctx.cfg.is_owner(event.user_id) {
-        send_reply(event, "你是咱的好伙伴，管理员免限额，重置卡 0 张，不用担心啦！⑨");
+        send_as(event, "你是咱的好伙伴，管理员免限额，重置卡 0 张，不用担心啦！⑨",
+            "老师查过了，管理员免限额，重置卡 0 张，无需使用。");
         return;
     }
     let op = if text.trim() == "使用重置卡" {
-        crate::runtime::qq_quota::redeem
+        crate::runtime::qq_quota::redeem_for
     } else {
-        crate::runtime::qq_quota::balance
+        crate::runtime::qq_quota::balance_for
     };
-    let result = op(&ctx.cfg.state_dir, event.user_id, crate::runtime::usage::now());
-    send_reply(event, &result.unwrap_or_else(str::to_owned));
+    let tone = Tone::event(event);
+    let result = op(&ctx.cfg.state_dir, event.user_id, crate::runtime::usage::now(), tone == Tone::Keine);
+    match result {
+        Err(e) if e.starts_with("无法保存") => send_notice(event, &tone.alert(e)),
+        msg => send_notice(event, &msg.unwrap_or_else(str::to_owned)),
+    }
 }
 
 async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEvent>) {
@@ -10845,7 +11344,7 @@ async fn dispatch_coalesced_batch(
         RaceOutcome::RouterFinished(Err(AgentError::Failed(err))) => {
             if let Some(message) = crate::runtime::qq_quota_notice(&err) {
                 if !is_cancelled(&cancel_rx) {
-                    send_reply(&event, message);
+                    send_notice(&event, &crate::runtime::qq_quota::limit_text(message, Tone::event(&event) == Tone::Keine));
                 }
                 return;
             }
@@ -11311,7 +11810,9 @@ async fn run_ask_core(
     if has_av && let Some(uid) = qq_quota_account(&ctx.cfg, &event)
         && let Some(reason) = crate::runtime::qq_quota::media_limit(&ctx.cfg.state_dir,uid,now_unix_secs())
     {
-        if !is_cancelled(&cancel_rx) { send_reply(&event,&reason); }
+        if !is_cancelled(&cancel_rx) {
+            send_notice(&event, &crate::runtime::qq_quota::limit_text(&reason, Tone::event(&event) == Tone::Keine));
+        }
         return;
     }
 
@@ -11402,13 +11903,13 @@ async fn run_ask_core(
                                 if tokio::time::Instant::now() >= deadline && !is_cancelled(&hb_cancel) {
                                     tick_count += 1;
                                     let mins = (started_at.elapsed().as_secs() + 30) / 60;
-                                    let msg = match tick_count {
-                                        1 => format!("我还在看刚才那件事呢，已经过去大概 {mins} 分钟了，再稍微等我一下呀"),
-                                        2 => format!("还没弄完，这边已经花掉快 {mins} 分钟了……不过还在好好推进中，别担心"),
-                                        3 => format!("稍微有点久呢，已经 {mins} 分钟了，我还在接着处理，一有结果就喊你"),
-                                        _ => format!("已经过去 {mins} 分钟了，我还在盯着这边呢，没丢下不管哦"),
+                                    let line = match tick_count {
+                                        1 => format!("咱还在看刚才那件事，已经过去大概 {mins} 分钟啦，再等一下哦！"),
+                                        2 => format!("已经快 {mins} 分钟啦，咱还在处理呢。"),
+                                        _ => format!("已经过去 {mins} 分钟啦，咱还在盯着呢，有结果就告诉你！"),
                                     };
-                                    send_reply(&hb_event, &msg);
+                                    send_as(&hb_event, &line,
+                                        &format!("这项任务已用时约 {mins} 分钟。老师还在处理，有结果会告诉你。"));
                                     next_hb = Some(
                                         tokio::time::Instant::now()
                                             + Duration::from_secs(heartbeat_secs),
@@ -11653,10 +12154,11 @@ async fn run_ask_core(
         if key != chat_key { return; }
         teacher = chosen;
     }
-    let playback_notice = playback.render(teacher, none_read);
+    let tone = Tone::from_teacher(teacher);
+    let playback_notice = tone.media(&playback.render(teacher, none_read));
     if none_read {
         if is_cancelled(&cancel_rx) { return; }
-        send_reply(&event, &playback_notice);
+        send_notice(&event, &playback_notice);
         return;
     }
     if let Some(scope) = &profile_scope {
@@ -12131,17 +12633,7 @@ async fn run_ask_core(
                     } else {
                         None
                     };
-                    let mut final_text = if is_backgrounded {
-                        format!(
-                            "对了，刚才转去后台跑着的那件事也处理完啦～\n{}",
-                            stripped_resp
-                        )
-                    } else {
-                        stripped_resp.clone()
-                    };
-                    if !playback_notice.is_empty() {
-                        final_text.push_str(&format!("\n（{playback_notice}）"));
-                    }
+                    let mut final_text = stripped_resp.clone();
                     if loop_guidance.strip_quote_and_at_sender {
                         quote_target = None;
                         final_text = strip_at_for_user(&final_text, event.user_id);
@@ -12178,11 +12670,16 @@ async fn run_ask_core(
                         .filter(|_| event.is_group())
                         .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
                     let short = ctx.cfg.prefers_short_bubbles(event.user_id);
-                    let bubbles = if ctx.cfg.owner_private_only {
+                    let mut bubbles = if ctx.cfg.owner_private_only {
                         split_chat(&final_text, prompt, bubble_cap)
                     } else {
                         split_reply_bubbles_with_mode(&final_text, short)
                     };
+                    // Append trusted status after splitting. It must never be
+                    // mistaken for natural dialogue or matched as a sticker.
+                    let limit = reply.quota_notice.as_deref().map(|m|
+                        crate::runtime::qq_quota::limit_text(m, teacher));
+                    tone.attach(&mut bubbles, is_backgrounded, &playback_notice, limit.as_deref());
                     send_reply_bubbles(
                         &bot,
                         &event,
@@ -12244,11 +12741,10 @@ async fn run_ask_core(
                 return;
             }
             if let Some(message) = crate::runtime::qq_quota_notice(&err) {
-                send_reply(&event, message);
-            } else if ctx.cfg.owner_private_only && !full_access {
-                send_reply(&event, "这次没能完成回复，请稍后再试。");
+                send_notice(&event, &crate::runtime::qq_quota::limit_text(message, Tone::event(&event) == Tone::Keine));
             } else {
-                send_reply(&event, &err);
+                let hide = ctx.cfg.owner_private_only && !full_access;
+                send_notice(&event, &Tone::event(&event).chat_error(&err, hide));
             }
         }
     }
@@ -12575,11 +13071,17 @@ async fn handle_wakeup_event(
                     let group_forward_threshold = ev
                         .group_id
                         .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
+                    let proactive = if is_autonomous {
+                        cleaned.to_string()
+                    } else {
+                        Tone::target(0, ev.target_qq.unwrap_or_default(), ev.group_id).details(
+                            "后台有新消息，咱给你带来啦！", "老师收到了后台任务的新消息，请查阅。", &cleaned)
+                    };
                     send_proactive_bubbles(
                         &bot,
                         ev.group_id,
                         ev.target_qq,
-                        &cleaned,
+                        &proactive,
                         short_mode,
                         group_forward_threshold,
                     )
@@ -12594,10 +13096,11 @@ async fn handle_wakeup_event(
                 eprintln!("[wakeup] autonomous event {} skipped/failed: {:?}", ev.id, err);
             } else {
                 eprintln!("[wakeup] event {} failed: {:?}", ev.id, err);
-                let fallback = format!(
-                    "后台任务「{}」全部跑完啦，不过刚刚唤起主会话汇总时出了点小状况，你可以发 /a jobs 或者让我直接查一下结果文件哦",
-                    if ev.title.is_empty() { &ev.id } else { &ev.title }
-                );
+                let tone = Tone::target(0, ev.target_qq.unwrap_or_default(), ev.group_id);
+                let title = if ev.title.is_empty() { &ev.id } else { &ev.title };
+                let fallback = tone.line(
+                    &format!("后台任务「{title}」跑完啦，咱没能汇总成功。发 /a jobs 或让咱查结果文件吧！"),
+                    &format!("后台任务「{title}」已结束，老师暂时无法汇总。请发 /a jobs 或请老师查阅结果文件。"));
                 let short_mode = ev
                     .target_qq
                     .is_some_and(|uid| ctx.cfg.prefers_short_bubbles(uid));

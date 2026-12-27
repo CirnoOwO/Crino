@@ -148,8 +148,7 @@ impl CodexAppServerRunner {
             && !crate::core::reply::is_noreply_response(&reply.response)
             && let Some(message) = meter.exhausted()
         {
-            reply.response.push_str("\n\n");
-            reply.response.push_str(&message);
+            reply.quota_notice = Some(message);
         }
         rpc.shutdown().await;
         result
@@ -430,6 +429,7 @@ async fn run_turn_session(
     }
     let response = state.resolve_final_response();
     Ok(AgentReply {
+        quota_notice: None,
         conversation_id: state.thread_id,
         response,
         injected_soul_hash,
@@ -1753,15 +1753,59 @@ pub(crate) mod qq_quota {
         }
     }
 
-    pub(crate) fn balance(dir: &Path, uid: i64, at: u64) -> Result<String, &'static str> {
+    // Only present the already authenticated, local reason and refresh times.
+    // Never transform a model response into a quota notification.
+    pub(crate) fn limit_text(message: &str, teacher: bool) -> String {
+        if !teacher { return message.to_owned(); }
+        let Some(valid) = notice(message) else {
+            return "老师暂时无法核对额度，请稍后再试。".to_owned();
+        };
+        let mut lines = valid.lines();
+        let reason = match lines.next() {
+            Some(WEEK) => "本周共享额度已用完。",
+            Some(SHORT) => "大家的五小时共享额度已用完。",
+            Some(PERSONAL) => "你的五小时个人额度已用完。",
+            Some(BOTH) => "五小时额度和共享周额度均已用完。",
+            _ => return "老师暂时无法核对周额度，请稍后再试。".to_owned(),
+        };
+        let windows = lines.take(2).collect::<Vec<_>>().join("\n");
+        format!("老师查过了，{reason}\n{windows}\n以上均为北京时间，等额度恢复后我们再继续。")
+    }
+
+    #[cfg(test)]
+    fn balance(dir: &Path, uid: i64, at: u64) -> Result<String, &'static str> {
+        balance_for(dir, uid, at, false)
+    }
+
+    pub(crate) fn balance_for(dir: &Path, uid: i64, at: u64, teacher: bool) -> Result<String, &'static str> {
         let _lock = RULE_LOCK.lock().map_err(|_| BUSY)?;
-        let book = Ledger::load(&dir.join(BOOK_FILE)).map_err(|_| "咦，暂时查不到额度，稍后再试吧！")?;
+        let book = Ledger::load(&dir.join(BOOK_FILE)).map_err(|_| if teacher {
+            "老师暂时无法查询额度，请稍后再试。"
+        } else { "咦，暂时查不到额度，稍后再试吧！" })?;
         let rule = &book.rules;
         let live = book.tokens.until > at;
         let left = rule.personal.saturating_sub(if live { book.personal_used(uid) } else { 0 });
         let pool = rule.pool.saturating_sub(if live { book.tokens.used } else { 0 });
         let cards = rule.wallets.get(&uid).map_or(0, |w| w.cards);
         let week = rule.weekly.saturating_sub(if book.week.until > at { book.week.tokens } else { 0 });
+        if teacher {
+            let mut lines = vec!["老师核对过你的用量了。".to_owned()];
+            if rule.week_only.contains(&uid) {
+                lines.push(format!("你的五小时额度不限，不占用共享五小时额度。重置卡 {cards} 张。"));
+            } else if !rule.five_hour {
+                lines.push(format!("个人和共享五小时限制均已关闭，仍记录用量。重置卡 {cards} 张。"));
+            } else {
+                let next = if live { reset_time(book.tokens.until, at) } else { "下次使用时开始计时".into() };
+                lines.push(format!("个人五小时剩余 {left} / {} Token，重置卡 {cards} 张。", rule.personal));
+                lines.push(format!("五小时共享剩余 {pool} Token，{next}。"));
+                if cards > 0 && left < rule.personal && pool > 0 && week > 0 {
+                    lines.push("如需恢复个人额度，请发「使用重置卡」。".into());
+                }
+            }
+            lines.push(format!("本周共享剩余 {week} / {} Token，{}。", rule.weekly, reset_time(book.week.until, at)));
+            if book.pending.is_some() { lines.push("还有用量待结算。".into()); }
+            return Ok(lines.join("\n"));
+        }
         if rule.week_only.contains(&uid) {
             let reset = reset_time(book.week.until, at);
             let pending = if book.pending.is_some() { "还有用量待结算哦。" } else { "" };
@@ -1782,34 +1826,47 @@ pub(crate) mod qq_quota {
         Ok(text)
     }
 
-    pub(crate) fn redeem(dir: &Path, uid: i64, at: u64) -> Result<String, &'static str> {
+    #[cfg(test)]
+    fn redeem(dir: &Path, uid: i64, at: u64) -> Result<String, &'static str> {
+        redeem_for(dir, uid, at, false)
+    }
+
+    pub(crate) fn redeem_for(dir: &Path, uid: i64, at: u64, teacher: bool) -> Result<String, &'static str> {
+        let say = |a: &'static str, b: &'static str| if teacher { b } else { a };
         let _lock = RULE_LOCK.lock().map_err(|_| BUSY)?;
         let mut book = Ledger::load(&dir.join(BOOK_FILE)).map_err(|_| BUSY)?;
         if book.rules.week_only.contains(&uid) {
-            return Err("你现在只受共享周额度限制，五小时额度不限，没扣卡哦！⑨");
+            return Err(say("你现在只受共享周额度限制，五小时额度不限，没扣卡哦！⑨",
+                "老师核对过了，你只受共享周额度限制，五小时不限，未扣卡。"));
         }
         if !book.rules.five_hour {
-            return Err("五小时限制已经关啦，咱没扣你的卡哦！⑨");
+            return Err(say("五小时限制已经关啦，咱没扣你的卡哦！⑨",
+                "五小时限制已关闭，老师没有扣卡。"));
         }
         if uid <= 0 || !book.rules.wallets.get(&uid).is_some_and(|w| w.cards > 0) {
-            return Err("你还没有重置卡哦，等管理员发给你吧！⑨");
+            return Err(say("你还没有重置卡哦，等管理员发给你吧！⑨",
+                "老师查过了，你暂时没有重置卡，请等管理员发放。"));
         }
         if book.tokens.until <= at || book.personal_used(uid) == 0 {
-            return Err("个人额度还是满的，重置卡给你留着啦！");
+            return Err(say("个人额度还是满的，重置卡给你留着啦！",
+                "个人额度仍是满的，老师为你保留了重置卡。"));
         }
         if book.tokens.used >= book.rules.pool
             || (book.week.until > at && book.week.tokens >= book.rules.weekly) {
-            return Err("大家的共享额度已用完，等刷新再用吧，没扣卡哦！");
+            return Err(say("大家的共享额度已用完，等刷新再用吧，没扣卡哦！",
+                "共享额度已用完。老师没有扣卡，请等刷新后再用。"));
         }
         if book.pending.is_some_and(|(id, _)| id == uid) && GUEST_TURNS.try_lock().is_err() {
-            return Err("这次用量还在结算，等一下再用吧，没扣卡哦！");
+            return Err(say("这次用量还在结算，等一下再用吧，没扣卡哦！",
+                "这次用量仍在结算，老师没有扣卡，请稍后再用。"));
         }
         let wallet = book.rules.wallets.get_mut(&uid).ok_or(BUSY)?;
         wallet.cards -= 1;
         wallet.until = book.tokens.until;
         wallet.baseline = book.tokens.members[&uid];
         book.rules.commit(dir, at)?;
-        Ok("锵锵！已用一张重置卡，个人五小时额度恢复啦！共享额度和刷新时间不变哦。⑨".into())
+        Ok(say("锵锵！已用一张重置卡，个人五小时额度恢复啦！共享额度和刷新时间不变哦。⑨",
+                "老师已为你使用一张重置卡，个人五小时额度已恢复。共享额度和刷新时间不变。").into())
     }
 
     tokio::task_local! {
@@ -2447,6 +2504,10 @@ pub(crate) mod qq_quota {
             grant(1,"2").unwrap();
             let answer = balance(&dir, 2, 20).unwrap();
             assert!(answer.contains("还剩 0 /") && answer.contains("重置卡 2 张"));
+            let other = balance_for(&dir, 2, 20, true).unwrap();
+            assert!(other.contains("老师") && other.contains("重置卡 2 张"));
+            assert!(other.contains(&format!("共享剩余 {} / {WEEK_LIMIT}", WEEK_LIMIT - 4)));
+            assert!(redeem_for(&dir, 3, 20, true).unwrap_err().contains("老师"));
             assert!(answer.contains(&format!("共享剩余 {} / {WEEK_LIMIT}", WEEK_LIMIT - 4)));
             assert!(balance(&dir, 3, 20).unwrap().contains("重置卡 0 张"));
             assert!(balance(&dir, 2, PERIOD + 1).unwrap().contains(&format!("{MEMBER} / {MEMBER}")));
@@ -2486,6 +2547,10 @@ pub(crate) mod qq_quota {
             };
             assert!(msg.starts_with(reason));
             assert_eq!(notice(&msg), Some(msg.as_str()));
+            let other = limit_text(&msg, true);
+            assert!(other.contains("老师") && !other.contains("冰力"));
+            for stamp in msg.lines().skip(1).take(2) { assert!(other.contains(stamp)); }
+            assert_eq!(limit_text(&msg, false), msg);
             assert!(
                 msg.contains("五小时额度：")
                     && msg.contains("共享周额度：")

@@ -367,6 +367,7 @@ async fn run_acp_turn(
     }
 
     Ok(AgentReply {
+        quota_notice: None,
         conversation_id: session.session_id,
         response: state.text.finish(),
         injected_soul_hash,

@@ -34,11 +34,16 @@ async def run():
             peers.discard(ws)
 
     observed=[]
+    scheduled,acks=asyncio.Queue(),asyncio.Queue()
     async def plugin(reader,writer):
         try:
             req=json.loads(await reader.readline())
             if req.get("poll"):
-                await asyncio.sleep(30)
+                report=await scheduled.get()
+                result=json.dumps(report).encode()
+                writer.write(len(result).to_bytes(4,"big")+result)
+                await writer.drain()
+                acks.put_nowait(await reader.readexactly(1))
                 return
             if req.get("op")=="getPeriodic":
                 observed.append(req)
@@ -80,7 +85,9 @@ async def run():
             assert calls[-1]["owner"]==str(OWNER) and calls[-1]["id"]==mid
             action,args=sends[-1]
             assert action=="send_private_msg" and args["user_id"]==actor and "group_id" not in args
-            assert args["message"][0]["data"]["text"]=="fixture"
+            report=args["message"][0]["data"]["text"]
+            assert report.count("⚙ ") == 1 and report.startswith("⚙ ") and report.endswith("\nfixture")
+            assert ("老师" if actor == FRIEND else "咱") in report
 
     with tempfile.TemporaryDirectory() as td:
         os.chdir(td)
@@ -112,6 +119,13 @@ access_token="dummy"
         policy=Path("acl/policy.json")
         roster=Path("presence/ids.json")
         roster.write_text(json.dumps(live))
+        # A group command delivers in private. Its confirmation must follow
+        # the recipient's role even if ordinary DM chat is disabled.
+        directory=Path("state/qq-memory")/str(BOT)
+        directory.mkdir(parents=True)
+        teacher=dict(role="keine",dm=False,epoch=1)
+        roles=dict(admin=OWNER,revision=1,friends={str(FRIEND):teacher},groups={str(SETUP):teacher})
+        (directory/"voices.json").write_text(json.dumps(roles))
         async with await asyncio.start_unix_server(plugin,td+"/plugin.sock"), websockets.serve(onebot,"127.0.0.1",31337):
             proc=await asyncio.create_subprocess_exec("cirno")
             try:
@@ -192,6 +206,37 @@ access_token="dummy"
                 assert "error" in await query(plugin="other")
                 assert len(observed)==1
                 print("PASS periodic socket identity and plugin scope")
+
+                async def deliver(parts):
+                    start=len(sends)
+                    scheduled.put_nowait(parts)
+                    assert await asyncio.wait_for(acks.get(),6)==b"1"
+                    actual=sends[start:]
+                    assert all(action=="send_private_msg" for action,_ in actual)
+                    return [(data["user_id"],data["message"]) for _,data in actual]
+
+                for role,report in [("咱","森空岛签到完成，奖励 2 份。"),("老师","网易签到失败，登录已失效。")]:
+                    if role=="老师":
+                        roles["revision"]+=1
+                        roles["friends"]={str(OWNER):teacher}
+                        (directory/"voices.json").write_text(json.dumps(roles))
+                    [(who,parts)]=await deliver([dict(text=report)])
+                    assert who==OWNER and len(parts)==1
+                    text=parts[0]["data"]["text"]
+                    assert text.startswith("⚙ ") and role in text and text.endswith(report)
+
+                picture=dict(image="YWJj")
+                [(who,parts)]=await deliver([picture])
+                assert who==OWNER and len(parts)==1 and parts[0]["type"]=="image"
+                untouched=parts[0]
+                notices=await deliver([dict(power_low_v1=True),picture])
+                assert len(notices)==2 and {who for who,_ in notices}=={OWNER,FRIEND}
+                for who,(image,message) in notices:
+                    assert image==untouched and message["type"]=="text"
+                    text=message["data"]["text"]
+                    assert text.startswith("⚙ ") and "不足10元" in text
+                    assert ("老师" if who==OWNER else "咱们") in text
+                print("PASS scheduled results, live role change, power warnings and image-only delivery")
             finally:
                 if proc.returncode is None:
                     proc.terminate()

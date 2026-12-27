@@ -74,7 +74,8 @@ class Stack(unittest.TestCase):
         def handle(event, reply, decide):
             reply("ok")
         with concurrent.futures.ThreadPoolExecutor(1) as pool, \
-                patch.object(daemon, "execute", handle), patch.object(daemon, "JOURNAL") as journal:
+                patch.object(daemon, "execute", handle), patch.object(daemon, "teacher_for", return_value=False), \
+                patch.object(daemon, "JOURNAL") as journal:
             journal.exists.return_value = False
             running = [pool.submit(lambda: None)]
             running[0].result()
@@ -86,8 +87,14 @@ class Stack(unittest.TestCase):
                     thread.start()
                     try:
                         client.sendall((json.dumps({"group_id": group, "text": "test"}) + "\n").encode())
-                        expected = {"group_id": group, "text": "ok"} if group else "ok"
-                        self.assertEqual(json.loads(client.recv(1024)), expected)
+                        answer = daemon.maintenance_notice("ok", False)
+                        self.assertTrue(answer.startswith("⚙ "))
+                        received = json.loads(client.recv(1024))
+                        if group:
+                            self.assertEqual(received.pop("group_id"), group)
+                            self.assertEqual(received, {"text": answer})
+                        else:
+                            self.assertEqual(received, answer)
                         running[0].result(timeout=2)
                     finally:
                         client.shutdown(socket.SHUT_WR)

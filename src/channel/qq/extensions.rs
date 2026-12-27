@@ -226,7 +226,13 @@ pub(crate) mod restart {
         }
 
         fn notice(self, text: &'static str) -> Notice {
-            let message = json!([{"type":"text","data":{"text":text}}]);
+            let tone = Tone::target(self.bot, self.owner, self.group);
+            let line = tone.line(text, if text == BEFORE {
+                "老师要暂时离开一下，重启后就回来。"
+            } else {
+                "老师回来了。重启已完成，可以继续了。"
+            });
+            let message = json!([{"type":"text","data":{"text":line}}]);
             match self.group {
                 Some(gid) => ("send_group_msg", json!({"group_id":gid,"message":message})),
                 None => ("send_private_msg", json!({"user_id":self.owner,"message":message})),
@@ -465,7 +471,7 @@ pub(crate) mod restart {
                     assert_eq!(data.get("group_id").and_then(Value::as_i64), group);
                     assert_eq!(data.get("user_id").and_then(Value::as_i64), group.is_none().then_some(11));
                     assert_eq!(data["message"][0]["data"]["text"],
-                        "哼哼，最强的⑨要去冻一冻脑袋啦！等本小姐回来哦！");
+                        "⚙ 哼哼，最强的⑨要去冻一冻脑袋啦！等本小姐回来哦！");
                     flag.set(true);
                     true
                 }, |req| {
@@ -478,7 +484,7 @@ pub(crate) mod restart {
                 assert_eq!(data.get("group_id").and_then(Value::as_i64), group);
                 assert_eq!(data.get("user_id").and_then(Value::as_i64), group.is_none().then_some(11));
                 assert_eq!(data["message"][0]["data"]["text"],
-                    "锵锵！本小姐满血复活啦！果然琪露诺是最强的！");
+                    "⚙ 锵锵！本小姐满血复活啦！果然琪露诺是最强的！");
                 assert!(next.finish(&cfg, Some(99)).is_none());
                 next.begin(request, &rx, |_| async { panic!("duplicate notice") },
                     |_| panic!("replayed restart")).await;
@@ -641,11 +647,11 @@ pub(super) mod drawing {
 
     fn check_limit(cfg: &AppConfig, event: &MsgEvent) -> Option<art_limit::Permit> {
         use art_limit::{Admission, Mark};
-        match art_limit::admit(&cfg.state_dir, Mark::from_event(event), now_unix_secs()) {
+        match art_limit::admit_for(&cfg.state_dir, Mark::from_event(event), now_unix_secs(), Tone::event(event)) {
             Ok(Admission::Ready(permit)) => return Some(permit),
-            Ok(Admission::Limit(reason)) => send_reply(event, &reason),
+            Ok(Admission::Limit(reason)) => send_notice(event, &reason),
             Ok(Admission::Duplicate) => {}
-            Err(reason) => send_reply(event, reason),
+            Err(reason) => drawing_reply(event, reason),
         }
         None
     }
@@ -1084,6 +1090,36 @@ pub(super) mod drawing {
     const QUEUE_BYTES: usize = 256 * 1024;
     const OFFLINE: &str = "画本暂时打不开，咱先不接新单啦，等会儿再试试吧！";
     const EMPTY: &str = "咱手上还没有你的画哦！";
+
+    fn wording(tone: Tone, text: &str) -> &str {
+        if tone == Tone::Cirno { return text; }
+        match text {
+            START => "老师收到绘图要求了，现在开始画，请稍等。",
+            DONE => "画好了。老师把图发给你，看看是否符合你的设想。",
+            FAILED => "抱歉，老师这次没能画完。请稍后再试。",
+            OFFLINE => "老师暂时无法读取绘图队列，请稍后再试。",
+            EMPTY => "老师查过了，你目前没有排队或正在绘制的任务。",
+            art_limit::ERROR => "老师暂时无法核对今天的绘图额度，请稍后再试。",
+            "画画队列的存档空间不够啦，等咱画完几张再来吧！" => "老师这里的队列存储空间不足，等几张画完成后再试吧。",
+            "一个人一次只能约一张哦！发「绘图进度」看看，或者发「取消绘图」。" =>
+                "每人一次只能申请一张。请发「绘图进度」让老师查询，或发「取消绘图」。",
+            "已经有 10 单在排队啦，等咱画完一张再来吧！" => "已有 10 单在排队，等老师画完一张再来吧。",
+            "画画队列满啦，等咱画完一张再来吧！" => "绘图队列已满，等老师画完一张再来吧。",
+            "图已经在发送啦，来不及取消啦！" => "老师已经开始发送图片，这时无法取消。",
+            "好啦，已经帮你取消绘图，这次不扣画纸！" => "老师已取消这次绘图，不扣绘图额度。",
+            "咱没核对齐这次入画的群友，还没动笔。请在本群重新 @ 要画的人吧！" =>
+                "老师还没核对齐入画的群友，尚未动笔。请在本群重新 @ 要画的人。",
+            "这张图没能读取，咱还没动笔。请把原图重新发一次吧！" =>
+                "老师没能读取这张图，尚未动笔。请重新发送原图。",
+            "图画好了，可是没能确认发出去……稍后再试试吧！" =>
+                "图已画好，但老师无法确认是否成功送达，请先核对收图情况。",
+            _ => text, // The quota ledger already rendered its dynamic counts.
+        }
+    }
+
+    fn drawing_reply(event: &MsgEvent, text: &str) {
+        send_notice(event, wording(Tone::event(event), text));
+    }
     static QUEUE: OnceLock<Queue> = OnceLock::new();
 
     // Only confirmed, filtered drawing instructions reach disk. Re-fetch media
@@ -1182,8 +1218,13 @@ pub(super) mod drawing {
                      Ok(Ok(resp)) if resp.retcode == 0)
         }
 
+        fn tone(&self) -> Tone {
+            Tone::target(self.me, self.uid, self.room)
+        }
+
         async fn line(&self, bot: &RuntimeBot, text: &str) -> bool {
-            self.send(bot, json!({"type":"text","data":{"text":text}})).await
+            let line = notices::marked(wording(self.tone(), text));
+            self.send(bot, json!({"type":"text","data":{"text":line}})).await
         }
 
         async fn original(&self, bot: &RuntimeBot) -> Option<Value> {
@@ -1324,10 +1365,16 @@ pub(super) mod drawing {
             Ok(pos)
         }
 
-        fn status(&self, uid: i64) -> String {
-            let Ok(items) = self.items.lock() else { return OFFLINE.into() };
+        #[cfg(test)]
+        fn status(&self, uid: i64) -> String { self.progress(uid, Tone::Cirno) }
+
+        fn progress(&self, uid: i64, tone: Tone) -> String {
+            let Ok(items) = self.items.lock() else { return wording(tone, OFFLINE).into() };
             match items.iter().enumerate().find(|(_, e)| e.order.uid == uid) {
-                None => EMPTY.into(),
+                None => wording(tone, EMPTY).into(),
+                Some((_, e)) if tone == Tone::Keine && e.order.sending => "已经画好了，老师正在发送图片。".into(),
+                Some((0, _)) if tone == Tone::Keine => "轮到你了，老师正在画你的这张。".into(),
+                Some((n, _)) if tone == Tone::Keine => format!("老师查过了，前面还有 {n} 人，请稍等。"),
                 Some((_, e)) if e.order.sending => "画好啦，咱正把图发给你呢！".into(),
                 Some((0, _)) => "轮到你啦，咱正在画你的这张！".into(),
                 Some((n, _)) => format!("前面还有 {n} 人，咱画完就轮到你啦！"),
@@ -1399,15 +1446,15 @@ pub(super) mod drawing {
     }
 
     pub(in super::super) fn control(event: &MsgEvent, cmd: &str) {
-        let Some(q) = QUEUE.get() else { send_reply(event, OFFLINE); return };
+        let Some(q) = QUEUE.get() else { drawing_reply(event, OFFLINE); return };
         if cmd == "取消绘图" {
             let msg = match q.cancel(|o| o.uid == event.user_id && o.me == event.self_id) {
                 Ok(_) => "好啦，已经帮你取消绘图，这次不扣画纸！",
                 Err(e) => e,
             };
-            send_reply(event, msg);
+            drawing_reply(event, msg);
         } else {
-            send_reply(event, &q.status(event.user_id));
+            send_notice(event, &q.progress(event.user_id, Tone::event(event)));
         }
     }
 
@@ -1534,7 +1581,7 @@ pub(super) mod drawing {
             let permit = if cfg.is_owner(o.uid) { None } else {
                 use art_limit::{Admission, Mark};
                 let mark = Mark::queued(o.uid, o.room, o.mid);
-                match art_limit::admit(&cfg.state_dir, mark, now_unix_secs()) {
+                match art_limit::admit_for(&cfg.state_dir, mark, now_unix_secs(), o.tone()) {
                     Ok(Admission::Ready(p)) => Some(p),
                     Ok(Admission::Duplicate) => return,
                     Ok(Admission::Limit(s)) => { o.line(bot, &s).await; return; }
@@ -1587,7 +1634,7 @@ pub(super) mod drawing {
                 return;
             }
             if let Some(p) = permit {
-                match p.charge(now_unix_secs()) {
+                match p.charge_for(now_unix_secs(), o.tone()) {
                     Ok(Some(text)) => { o.line(bot, &text).await; }
                     Ok(None) => (),
                     Err(_) => eprintln!("[drawing] could not record delivered image"),
@@ -1635,9 +1682,10 @@ pub(super) mod drawing {
         if matches!(text, "查询绘图额度" | "绘图额度" | "查询画图额度" | "画图额度") {
             if !features::get(event).on("artBalance") { return true; }
             if owner {
-                send_reply(event, "你是咱的好伙伴，想画多少都行，不用大家的画纸哦！⑨");
+                send_as(event, "你是咱的好伙伴，想画多少都行，不用大家的画纸哦！⑨",
+                    "你是老师的好伙伴，绘图不限次数，也不占用大家的额度。");
             } else {
-                send_reply(event, &art_limit::balance(&cfg.state_dir, event.user_id, now_unix_secs()));
+                send_notice(event, &art_limit::balance_for(&cfg.state_dir, event.user_id, now_unix_secs(), Tone::event(event)));
             }
             return true;
         }
@@ -1666,14 +1714,16 @@ pub(super) mod drawing {
         if folded.contains("[at:") || folded.contains("[cq:at")
             || (photo && text.contains(['@','＠'])) {
             if requested || art {
-                send_reply(event, "点名画画要在群里用 QQ 的 @ 逐个选人哦，别直接贴名字或账号！");
+                send_as(event, "点名画画要在群里用 QQ 的 @ 逐个选人哦，别直接给咱贴名字或账号！",
+                    "请在群里用 QQ 的 @ 逐个选人，老师无法凭名字或账号确认要画谁。");
                 return true;
             }
             return false;
         }
         if text.chars().count() > 1800 {
             if requested || pointed {
-                send_reply(event, "画面描述太长啦，帮咱说短一点吧！");
+                send_as(event, "画面描述太长啦，帮咱说短一点吧！",
+                    "画面描述有点长，请把重点简短地告诉老师。");
                 return true;
             }
             return false;
@@ -1683,7 +1733,8 @@ pub(super) mod drawing {
             || text.split(|c: char| !c.is_numeric()).any(|part| part.chars().count() >= 6)
         {
             if requested || pointed {
-                send_reply(event, "先把可能涉及隐私的内容去掉，再告诉咱想画什么吧！");
+                send_as(event, "先把可能涉及隐私的内容去掉，再告诉咱想画什么吧！",
+                    "请先去掉可能涉及隐私的内容，再告诉老师想画什么。");
                 return true;
             }
             return false;
@@ -1723,7 +1774,8 @@ pub(super) mod drawing {
                 Some((intent, join)) => (intent, join),
                 None if requested || pointed => {
                     if !is_cancelled(cancel) {
-                        send_reply(event, "没判断清楚这次要画什么，等会儿再问咱一次吧！");
+                        send_as(event, "没判断清楚这次要画什么，等会儿再问咱一次吧！",
+                    "老师暂时没能判断这次要画什么，请稍后再试。");
                     }
                     return true;
                 }
@@ -1736,19 +1788,22 @@ pub(super) mod drawing {
         if !edit && photo && named.is_none() && join != Join::Both
             && ["群友","群里","大家","咱们","我们几个"].iter().any(|s| text.contains(s))
         {
-            send_reply(event, "没看到实际点名的群友哦。用 QQ 的 @ 逐个选人，咱就能把大家画在一起啦！");
+            send_as(event, "没看到实际点名的群友哦。用 QQ 的 @ 逐个选人，咱就能把大家画在一起啦！",
+                    "老师还没收到具体的成员名单。请用 QQ 的 @ 逐个选人，老师再画合照。");
             return true;
         }
         if failed_quote || (edit && images != 1) {
-            send_reply(event, if images > 1 {
-                "一次只改一张哦。把要改的那张单独发给咱，再说说怎么改吧！"
+            if images > 1 {
+                send_as(event, "一次只改一张哦。把要改的那张单独发给咱，再说说怎么改吧！",
+                    "老师一次只能修改一张图片，请单独发送要改的图和修改要求。");
             } else {
-                "咱没读到这次要改的图。请带一张图和改法一起发，或者直接引用本会话里的原图哦！"
-            });
+                send_as(event, "咱没读到这次要改的图。请带一张图和改法一起发，或者直接引用本会话里的原图哦！",
+                    "老师没读到原图。请把原图和修改要求一起发来，或者引用本会话里的原图。");
+            }
             return true;
         }
         if !owner && !requested && check_limit(cfg, event).is_none() { return true; }
-        let Some(queue) = QUEUE.get() else { send_reply(event, OFFLINE); return true; };
+        let Some(queue) = QUEUE.get() else { drawing_reply(event, OFFLINE); return true; };
         let (picture, image_data) = if !edit {
             (None, None)
         } else if direct == 1 {
@@ -1769,10 +1824,12 @@ pub(super) mod drawing {
             Ok(_) if is_cancelled(cancel) => recall(key),
             Ok(0) | Err("") => (),
             Ok(n) => {
-                let msg = format!("已经给你排好啦，前面还有 {n} 人。发「绘图进度」或「取消绘图」就能找咱哦！");
+                let msg = Tone::event(event).line(
+                    &format!("已经给你排好啦，前面还有 {n} 人。发「绘图进度」或「取消绘图」就能找咱哦！"),
+                    &format!("老师已为你排好队，前面还有 {n} 人。可以发「绘图进度」或「取消绘图」。"));
                 event.reply(prepend_reply_segment(build_qq_message(&msg, event.is_group()), event.message_id));
             }
-            Err(e) => send_reply(event, e),
+            Err(e) => drawing_reply(event, e),
         }
         true
     }
@@ -3776,8 +3833,50 @@ fn plugin_segment(item: &Value) -> Result<Value, ()> {
         Ok(segment)
 }
 
+fn plugin_payload(uid: i64, segments: &[Value], tone: Tone) -> Value {
+    let mut data = serde_json::json!({"user_id": uid, "message":segments});
+    if let Some(parts) = data["message"].as_array_mut() {
+        for part in parts {
+            if part["type"] != "text" { continue; }
+            let Some(text) = part["data"]["text"].as_str() else { continue };
+            let notice = if text == POWER_WARNING {
+                tone.line(POWER_WARNING, "寝室电费不足10元了，老师提醒你及时缴费，别耽误用电。")
+            } else {
+                tone.report(text)
+            };
+            part["data"]["text"] = Value::String(notice);
+        }
+    }
+    data
+}
+
+#[test]
+fn report_preserves_payload() {
+    let image = plugin_segment(&serde_json::json!({"image":"YWJj"})).unwrap();
+    let mut parts = vec![image.clone()];
+    let texts = ["电费剩余 7.00 元", "森空岛签到成功 1 次，失败 0 次", "网易签到失败，登录已失效"];
+    for s in texts {
+        parts.push(plugin_segment(&serde_json::json!({"text":s})).unwrap());
+    }
+    parts.push(plugin_segment(&serde_json::json!({"text":POWER_WARNING})).unwrap());
+    for tone in [Tone::Cirno, Tone::Keine] {
+        let data = plugin_payload(3, &parts, tone);
+        assert_eq!(data["user_id"], 3);
+        assert_eq!(data["message"][0], image);
+        for (i, original) in texts.iter().enumerate() {
+            let text = data["message"][i+1]["data"]["text"].as_str().unwrap();
+            assert!(text.starts_with(notices::MARK) && text.ends_with(original));
+            assert!(text.contains(tone.pick("咱","老师")));
+        }
+        let warning = data["message"][4]["data"]["text"].as_str().unwrap();
+        assert!(warning.starts_with(notices::MARK) && warning.contains("不足10元"));
+        assert_eq!(warning.contains("老师"), tone == Tone::Keine);
+        assert_eq!(warning.contains("咱们"), tone == Tone::Cirno);
+    }
+}
+
 async fn send_plugin_parts(bot: &RuntimeBot, uid: i64, segments: &[Value]) -> bool {
-    let data = serde_json::json!({"user_id": uid, "message":segments});
+    let data = plugin_payload(uid, segments, Tone::target(0, uid, None));
     let result = tokio::time::timeout(Duration::from_secs(15),
         bot.send_api_return("send_private_msg",data)).await;
     matches!(result, Ok(Ok(resp)) if resp.retcode == 0)

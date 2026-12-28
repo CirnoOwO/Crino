@@ -353,6 +353,33 @@ class Delivery(unittest.TestCase):
             self.assertEqual(c.workshop_ticket("initial"),{})
         self.ask.assert_not_called()
 
+    def test_append_and_retry_keep_notes(self):
+        old = self.folder/(self.start+".json")
+        day = self.state["publication"]["note"]["date"]
+        old.write_text(json.dumps(dict(date=day,label="冰船起航",text="湖面又结冰了。")))
+
+        def fingerprint(path):
+            info = path.stat()
+            return info.st_ino, info.st_mtime_ns, path.read_bytes()
+
+        original = fingerprint(old)
+        self.assertIn("已写入工房", c.publish_active())
+        sha = self.repo.fetch()
+        latest = self.folder/(sha+".json")
+        receipt = self.root/"note-receipt.json"
+        self.assertEqual(fingerprint(old), original)
+        self.assertEqual(set(self.files()), {old, latest})
+        before = {p:fingerprint(p) for p in (old, latest, receipt)}
+        self.ask.reset_mock()
+        for path in (old, latest):
+            with self.assertRaises(FileExistsError):
+                w.write_once(self.folder, path.stem, dict(date=day, **COPY))
+        self.assertEqual(w.produce(c.read(c.STATE)["publication"]), "posted")
+        self.assertIn("已写入", c.command(c.read(c.STATE), "/维护 同步", print))
+        self.ask.assert_not_called()
+        self.assertEqual({p:fingerprint(p) for p in before}, before)
+        self.assertEqual(set(self.folder.iterdir()), {old, latest})
+
     def test_validating_existing_file_never_overwrites(self):
         self.visible.return_value=False
         self.assertIn("手记未确认",c.publish_active())

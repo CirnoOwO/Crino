@@ -654,6 +654,13 @@ EDIT_PRIVACY = PRIVACY_RULE + (
     "测试中的用户和群只用一到两位虚构编号，push_at 也一样。"
     "提交前自查完整差异、注释、示例、日志和摘要，避开保护行，不依赖事后脱敏。无法安全完成时不提交 edits。"
 )
+WORKSHOP_RULE = (
+    "涉及工房手记时，受信发布只按新公开提交追加，重试不覆盖。按原提交的稳定标识保留原稿、发布回执和站长编辑的标题、正文、日期及隐藏状态。"
+    "禁止清空编辑记录或按标题、日期、顺序重新匹配。隐藏优先，仅站长在工房管理可明确恢复。恢复原稿不解除隐藏，恢复显示不丢改稿。"
+    "升级、迁移和回退须用虚构数据验证追加、重试、重启后改稿仍在且隐藏内容不可见。无法保证时停止并说明风险。"
+    "QQ 和网页维护无权修改工房插件、原稿或站点配置。"
+)
+EDIT_GUARDS = EDIT_PRIVACY + "\n" + WORKSHOP_RULE
 
 
 def generate(files, task, *, work=None):
@@ -690,7 +697,7 @@ def generate_pass(files, task, work, thread):
 只允许修改列出的现有源码，保留管理员、私聊、群聊、维护路由和安全隔离。不得索取凭据、变更权限、运行外部命令、操作部署或迁移数据。
 当前绘图后端是 cirno 容器中已验证的 codex exec 原生绘图工具，优先复用 drawing 模块。不要假设安装了其他命令或配置了新的 API 凭据。
 新增插件必须集成在当前 cirno 的 Rust 代码或 plugins 的 Python 运行时中。不得创建独立容器、后台服务或修改部署文件。
-""" + EDIT_PRIVACY + """
+""" + EDIT_GUARDS + """
 先沿调用链查清权限检查和数据来源。例如回复发起人时，可复用已校验的 event.user_id，不能用它代替管理员或其他指定收件人。
 测试数据从零虚构，同一对象编号一致，不同对象分开，保留数字或字符串类型。测试函数用简短的描述性名称。
 优先复用测试构造器。要模拟含 user_id、group_id 或 qq 的消息时，Rust 放在 #[cfg(test)] 测试模块，移植的 Python 插件用 test_ 函数中的断言，勿把样例放进业务逻辑。
@@ -708,7 +715,7 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
         try:
             if thread.incremental():
                 msg = "继续本次需求。下方仅附上轮请求的源码片段和反馈，保留先前要求，返回完整 edits 或新的 reads。"
-                msg += "\n" + EDIT_PRIVACY + "\n" + panel.RULE + work.window(sources, incremental=True)
+                msg += "\n" + EDIT_GUARDS + "\n" + panel.RULE + work.window(sources, incremental=True)
             else:
                 msg = prompt + work.data["feedback"] + work.window(sources)
             response = ask(msg + "\n" + work.retry, thread=thread)

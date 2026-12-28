@@ -133,6 +133,20 @@ class Threads(unittest.TestCase):
         self.assertNotIn(panel.INSTRUCTIONS, self.calls[1])
         self.assertIn(panel.INSTRUCTIONS, self.calls[-1])
 
+    def test_workshop_on_resume_and_retry(self):
+        task = "调整工房手记的同步结果提示"
+        self.answers = [read(1), read(2), c.Failure("failure"), change()]
+        c.generate(PROJECT, task)
+        self.assertEqual(len(self.started), 2)
+        self.assertEqual(len(self.calls), 4)
+        for prompt, data in zip(self.calls, (task, "original", "other", task)):
+            self.assertEqual(prompt.count(c.WORKSHOP_RULE), 1)
+            self.assertLess(prompt.index(c.WORKSHOP_RULE), prompt.index(data))
+        for term in ("重试不覆盖", "稳定标识", "发布回执", "标题、正文、日期及隐藏状态",
+                     "恢复原稿不解除隐藏", "恢复显示不丢改稿", "升级、迁移和回退",
+                     "无法保证时停止", "无权修改工房插件"):
+            self.assertIn(term, c.WORKSHOP_RULE)
+
     def test_privacy_before_first_edit(self):
         task = "回复触发这次操作的成员"
         self.answers = [read(1), read(2), change()]

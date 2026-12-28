@@ -56,6 +56,17 @@ class Desk(unittest.TestCase):
             self.send("start")
         self.assertEqual(self.view()["mode"],"pending")
 
+    def test_read_only_review_history(self):
+        import workshop_audit
+        records=[dict(status="未通过",steps=[])]
+        first=self.view()
+        with patch.object(workshop_audit,"recent",return_value=records):
+            view=self.view()
+            self.assertEqual(view["noteReviews"],records)
+            self.assertEqual(view["revision"],first["revision"])
+            self.assertIn("error",self.hub.handle(dict(op="publishNote",room="private",
+                                                      revision=view["revision"])))
+
     def test_two_sides(self):
         with patch.object(dialogue,"classify",return_value=dict(intent="propose",plan="修复帮助")):
             self.listener.send("机器人增加帮助功能",55)

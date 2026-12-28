@@ -19,7 +19,7 @@ WEB = frozenset("app.js controls.css controls.js controls.py directory.py index.
                 "theme.css theme.js ui.css web.py portal.py".split())
 HOST = frozenset(x+".py" for x in (
     "controller daemon dialogue direct_release feed listener overlay panel persona "
-    "privacy_fix privacy_review publisher workbench workshop").split())
+    "privacy_fix privacy_review publisher workbench workshop workshop_audit").split())
 GATEWAY = "maintenance/emoji_gateway.py"
 
 

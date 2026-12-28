@@ -917,8 +917,59 @@ function clearReview(){
   $("patchView").replaceChildren();
   if($("release").open) $("release").close();
 }
+const reviewHistory=node("details","noteAudit");
+const reviewHeading=node("summary");
+const reviewStatus=node("span");
+const reviewHint=node("span","reviewHint");
+const reviewList=node("div","reviewList");
+reviewHistory.hidden=true;
+reviewHeading.append(icon("book"),node("strong","","手记审核"),reviewStatus,reviewHint);
+reviewHistory.append(reviewHeading,reviewList);
+$("timeline").before(reviewHistory);
+let lastHistory="";
+function showNoteReviews(view){
+  const rows=view?.noteReviews||[];
+  const missing=!!view?.noteReviewUnavailable;
+  const signature=JSON.stringify([rows,missing]);
+  if(lastHistory===signature) return;
+  lastHistory=signature;
+  const seen=new Set([...reviewList.querySelectorAll("details[open]")].map(item=>item.dataset.commit));
+  const previous=reviewList.querySelector("details")?.dataset.commit;
+  const scroll=reviewList.scrollTop;
+  const focused=document.activeElement?.parentElement?.dataset.commit;
+  reviewList.replaceChildren();
+  reviewHistory.hidden=!rows.length&&!missing;
+  if(reviewHistory.hidden){reviewHistory.open=false;return;}
+  function badge(el,status){
+    el.textContent=status;
+    el.className="reviewBadge "+(status==="已发布"?"ok":["未通过","重写中断"].includes(status)?"issue":"");
+  }
+  badge(reviewStatus,missing?"记录不完整":rows[0].status);
+  reviewHint.textContent=rows.length?"最近 "+rows.length+" 次":"查看详情";
+  if(missing) reviewList.append(node("p","reviewWarning","本次审核明细未能完整保存，请检查维护服务的私有存储。"));
+  rows.forEach((row,index)=>{
+    const item=node("details","reviewItem");
+    item.dataset.commit=row.commit;
+    item.open=seen.has(row.commit)||(!index&&previous!==row.commit);
+    const head=node("summary");
+    const status=node("span");
+    badge(status,row.status);
+    head.append(node("time","",row.date),node("code","",row.commit),status);
+    item.append(head);
+    for(const step of row.steps){
+      const group=node("section","reviewStep");
+      group.append(node("strong","",step.phase+" · "+step.stage));
+      for(const reason of step.reasons) group.append(node("p","",reason));
+      item.append(group);
+    }
+    reviewList.append(item);
+    if(focused===row.commit) head.focus({preventScroll:true});
+  });
+  reviewList.scrollTop=scroll;
+}
 function showDesk(data){
   const next=data?.desk;
+  showNoteReviews(next);
   if(review && review.revision!==next?.revision){
     clearReview();
     deskError("候选或任务状态已变化，请重新核对。");

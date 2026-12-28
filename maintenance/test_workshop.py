@@ -436,7 +436,7 @@ class Delivery(unittest.TestCase):
 
     def test_author_refusal_and_factual_veto_do_not_loop(self):
         self.ask.side_effect=[COPY,dict(OK,facts="unsupported")]
-        self.assertIn("未通过隐私",c.publish_active())
+        self.assertIn("未通过事实核对",c.publish_active())
         self.assertEqual(self.ask.call_count,2)
         self.assertFalse(self.files())
 
@@ -474,7 +474,7 @@ class Delivery(unittest.TestCase):
 
     def test_invalid_review_is_not_approval(self):
         self.ask.side_effect=[COPY,dict(OK,facts="unsupported",extra=True)]
-        self.assertIn("未通过隐私",c.publish_active())
+        self.assertIn("未通过审核格式检查",c.publish_active())
         self.assertFalse(self.files())
 
     def test_incomplete_review_rejected(self):

@@ -147,7 +147,7 @@ class Feed:
                         "等待同步" if ticket.get("message") == "GitHub 等待同步" else "同步未确认")
                     if ticket.get("done") and note:
                         import workshop
-                        message += " · " + workshop.STATUS.get(note, "制作手记未确认")
+                        message += " · " + workshop.status_text(ticket["note"])
                 return self.add("status", message, "online")
             elif status.startswith("已取消"):
                 phase = "cancel"

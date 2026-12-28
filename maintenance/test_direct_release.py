@@ -491,6 +491,10 @@ class Local(unittest.TestCase):
         c.publish_active()
         self.assertEqual(f.ask.call_count,calls)
         self.assertFalse(f.files())
+        import workshop_audit as audit
+        trace=audit.recent(f.root)[0]
+        self.assertEqual(trace["status"],"未通过")
+        self.assertEqual([x["phase"] for x in trace["steps"]],["首稿","重写稿"])
 
     def test_halted_selection(self):
         f=self.fx

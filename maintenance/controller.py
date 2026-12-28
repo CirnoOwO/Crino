@@ -942,7 +942,7 @@ def complete_publication(state):
         result = read(STATE)["publication"]
         if (result["version"] == ticket["version"] and result.get("done") is True
                 and result["note"]["key"] == ticket["note"]["key"]):
-            return ticket["message"] + "\n" + workshop.STATUS[result["note"]["status"]]
+            return ticket["message"] + "\n" + workshop.status_text(result["note"])
     except Exception:
         pass
     return ticket["message"] + "\n制作手记未确认，可用 /维护 同步 重试"
@@ -1285,7 +1285,7 @@ def deployment_status(state):
         text += "\n" + publication["message"]
         if publication.get("done") and publication.get("note"):
             import workshop
-            text += "\n" + workshop.STATUS.get(publication["note"].get("status"), "制作手记未确认")
+            text += "\n" + workshop.status_text(publication["note"])
         if not publication["done"] and "隐私检查拦截" not in publication["message"]:
             text += "\n可发送 /维护 同步 重试。"
     return text

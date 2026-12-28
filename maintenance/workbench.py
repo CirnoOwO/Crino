@@ -113,6 +113,12 @@ class Hub:
             view = self.view(state)
             op = packet.get("op")
             if op == "view":
+                import publisher
+                import workshop_audit
+                view["noteReviews"] = workshop_audit.recent(publisher.ROOT)
+                last_note = (state.get("publication") or {}).get("note") or {}
+                if last_note.get("audit_missing"):
+                    view["noteReviewUnavailable"] = True
                 return view
             if packet.get("revision") != self.revision:
                 return dict(error="任务已变化，请核对最新状态后再操作")

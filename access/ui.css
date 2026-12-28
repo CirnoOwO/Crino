@@ -334,6 +334,31 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 #linkState:before{content:"";height:8px;width:8px;border-radius:50%;background:currentColor}
 #linkState.live{color:#0d805e}
 .stream{padding:0;margin-bottom:26px;overflow:hidden}
+.noteAudit{border-top:1px solid var(--line);font-size:13px}
+.noteAudit summary{display:flex;align-items:center;gap:10px;padding:10px 24px;cursor:pointer;list-style:none}
+.noteAudit summary::-webkit-details-marker{display:none}
+.noteAudit summary:focus-visible{outline:2px solid var(--blue);outline-offset:-3px}
+.noteAudit summary:hover{background:var(--wash,#f2f6ff)}
+.noteAudit summary:after{content:"";border:solid var(--muted);border-width:0 1.5px 1.5px 0;width:6px;height:6px;transform:rotate(45deg);margin:0 3px 3px}
+.noteAudit[open]>summary:after,.reviewItem[open]>summary:after{transform:rotate(225deg);margin-top:5px}
+.noteAudit svg{color:var(--blue);width:17px;height:17px}
+.reviewHint{margin-left:auto;color:var(--muted)}
+.reviewBadge{border-radius:6px;padding:1px 8px;font-size:12px;font-weight:600;background:var(--wash,#edf3ff);color:var(--blue)}
+.reviewBadge.ok{background:var(--good-bg,#e1f7ef);color:var(--good,rgb(17,103,76))}
+.reviewBadge.issue,.reviewWarning{background:var(--bad-bg,#fff0f1);color:var(--bad,#a6323b)}
+.reviewList{max-height:min(42vh,380px);overflow:auto;overscroll-behavior:contain;background:var(--well,#f7f9fc)}
+.reviewItem{border-top:1px solid var(--line)}
+.reviewItem summary{font-size:12px;color:var(--muted)}
+.reviewItem code{color:var(--text,rgb(52,73,103))}
+.reviewItem .reviewBadge{margin-left:auto}
+.reviewStep,.reviewWarning{padding:5px 24px 12px;line-height:1.8;overflow-wrap:anywhere}
+.reviewStep p{color:var(--soft,#485c77)}
+@media(max-width:540px){
+  .noteAudit summary{padding:10px 12px;gap:6px}
+  .reviewStep,.reviewWarning{padding:2px 12px 10px}
+  .reviewItem summary,.reviewItem code{font-size:11px}
+  .reviewBadge{padding:1px 5px}
+}
 .runInfo,.streamBottom{justify-content:space-between;padding:18px 24px}
 .runInfo small{display:block;color:var(--muted);font-size:13px}
 .runInfo strong{font-size:17px}

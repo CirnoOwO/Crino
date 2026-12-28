@@ -1,0 +1,95 @@
+"""Tests of the diary gateway with synthetic identities; no connection to QQ, Codex or a blog."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import controls
+import web
+
+
+class PrivateDiary(unittest.TestCase):
+    def setUp(self):
+        self.data=dict(bot="1",owner="2",groups=[dict(id="4")],friends=[dict(id="3")])
+        self.base=dict(bot="1",owner="2",action="view")
+        self.change=dict(self.base,day=9,rev=0,action="hold")
+
+    def test_review_protocol(self):
+        with patch.object(web,"exchange",return_value={"ok":True}) as channel:
+            for action in ("keep","hold","original","drop","back","confirmDrop","write","retry","shorten","boast"):
+                web.diary(self.data,dict(self.change,action=action))
+                data=json.loads(channel.call_args.args[0])
+                self.assertEqual(data,dict(self.change,op="diary",action=action))
+            web.diary(self.data,dict(self.base,day=9))
+            web.diary(self.data,dict(self.change,action="edit",title="开本",body="今天咱终于学会把雪花装进书里啦。"))
+            self.assertEqual(channel.call_count,12)
+
+    def test_approved_edition_only(self):
+        target = dict(self.change, action="publicPreview", version=1)
+        proof = "ab" * 24
+        confirm = dict(target, action="makePublic", preview=proof)
+        with patch.object(web, "exchange", return_value={"ok":True}) as channel:
+            for data in (target, confirm, dict(target, action="checkPublic")):
+                web.diary(self.data, data)
+                self.assertEqual(json.loads(channel.call_args.args[0]), dict(data, op="diary"))
+            for change in [dict(target, action="makePublic"),dict(target, preview=proof),
+                           dict(target, version=0), dict(target, version=True), dict(target, version=2**32),
+                           dict(confirm, preview="z"*48), dict(confirm, preview=[]), dict(confirm, day=False),
+                           dict(confirm, preview=""), dict(confirm, title="换一稿"), dict(confirm, body="代发"),
+                           dict(confirm, author="other"), dict(confirm, owner="5"), dict(confirm, op="publish"),
+                           dict(confirm, action="checkPublic")]:
+                with self.assertRaises(web.Problem):
+                    web.diary(self.data,change)
+            self.assertEqual(channel.call_count,3)
+
+    def test_fail_closed(self):
+        with patch.object(web,"exchange") as channel:
+            for bad in [dict(owner="4"),dict(bot="2"),dict(day=False),dict(rev=-1),dict(action="publish"),
+                        dict(action="edit",title="今天",body=""),dict(action="send"),dict(op="list"),dict(target="5"),
+                        dict(address=""),dict(prompt="注入"),dict(action="settings"),dict(action="view")]:
+                with self.assertRaises(web.Problem):
+                    web.diary(self.data, dict(self.change,**bad))
+            channel.assert_not_called()
+
+    def test_private_defaults_overrides_and_reopen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data=self.data
+            path=Path(tmp)/"features.json"
+            base=dict(page="diary",scope="global",id="",bot="1",owner="2",revision=0)
+            fields=controls.PAGES["diary"]
+            expected={"diarySingle":8,"diaryTotal":12,"diaryWait":15,"diaryJitter":45}
+            for name,value in expected.items():
+                self.assertEqual(fields[name]["default"],value)
+                self.assertNotIn("max",fields[name])
+            for name in ("diaryAuto","diaryNotify","diaryCommand","diaryPublic"):
+                self.assertIs(fields[name]["default"],True)
+                self.assertEqual(fields[name]["scope"],"global")
+            values={k:1<<16 for k in expected}
+            values.update(diaryNotify=False,diaryAuto=False,diaryCommand=False,diaryPublic=False)
+            saved=controls.update(path,data,dict(base,values=values))
+            self.assertEqual(saved["defaults"],values)
+            for scope,item in [("groups","4"),("friends","3")]:
+                fields=dict(base,revision=saved["revision"],scope=scope,id=item)
+                with self.assertRaises(controls.Invalid):
+                    controls.update(path,data,dict(fields,values={"diaryNotify":True}))
+                saved=controls.update(path,data,dict(fields,values={"diaryMoments":False}))
+                self.assertIs(controls.read(path,data)[scope][item]["diaryMoments"],False)
+                saved=controls.update(path,data,dict(fields,revision=saved["revision"],values={}))
+                self.assertNotIn(item,saved[scope])
+            self.assertEqual(controls.read(path,data)["defaults"],values)
+            with self.assertRaises(controls.Invalid):
+                controls.catalog([dict(key="extFake",page="diary",title="例子",scope="both")])
+
+    def test_no_direct_publish_or_cached_content(self):
+        js=(web.ROOT/"diary.js").read_text(encoding="utf8")
+        for term in ("innerHTML","localStorage.","sessionStorage.","https://","publish("):
+            self.assertNotIn(term,js)
+        for suffix in ("js","css","svg"):
+            name=web.ASSETS["/diary."+suffix][0]
+            self.assertTrue((web.ROOT/name).is_file())
+        self.assertNotIn("https:",(web.ROOT/"diary.svg").read_text(encoding="utf8"))
+        self.assertNotIn("<script",(web.ROOT/"diary.svg").read_text(encoding="utf8"))
+
+if __name__=="__main__":
+    unittest.main()

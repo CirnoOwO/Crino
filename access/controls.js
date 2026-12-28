@@ -3,13 +3,14 @@
 // UI text lives here. Ranges, defaults and scope restrictions come from the API.
 const ControlDesk = (() => {
   const sections = [
-    ["聊天互动", ["chat", "voiceTab", "history", "portraits", "search", "repeat"]],
+    ["聊天互动", ["chat", "voiceTab", "history", "portraits", "diary", "search", "repeat"]],
     ["媒体与绘图", ["drawing", "stickersTab", "vision", "media"]],
     ["签到与生活", ["skland", "netease", "power"]],
     ["用量与额度", ["usage"]],
     ["管理与安全", ["admin"]]
   ];
   const pages = {
+    diary: ["琪露诺的日记", "notebookIcon", "翻看每天的小结，私藏日记，或逐篇确认公开为博客瞬间。", "私藏本"],
     chat: ["自然聊天", "bubble", "设置聊天入口和日常回复方式。好友私聊权限在「聊天人格」中管理。"],
     voiceTab: ["聊天人格", "voices", "按群聊、好友选择人格，管理好友的私聊问答权限。", "人格与权限"],
     history: ["群聊上下文", "people", "设定普通群里每次聊天可参考的近期消息。"],
@@ -65,7 +66,8 @@ const ControlDesk = (() => {
     return Object.keys({...previous,...overrides}).some(k=>overrides[k]!==previous[k]);
   }
   function guard(next){
-    if(dirty()) ask("放弃当前设置？","切换后将丢弃本页尚未保存的功能设置。","放弃并切换",next);
+    if(DiaryDesk.dirty()) ask("放弃正在改的日记？","这次编辑还没有存进本子里。","放弃并切换",next);
+    else if(dirty()) ask("放弃当前设置？","切换后将丢弃本页尚未保存的功能设置。","放弃并切换",next);
     else next();
   }
   function toggleMenu(open){

@@ -37,6 +37,17 @@ PAGES = {
         "contextBudget": number("换新会话阈值", "Token", 60_000, 1),
         "carryTurns": number("换新时保留对话", "轮", 4, 0, hint="从最近几轮筛选同一会话的简短问答。填 0 不衔接旧文字，当前引用、群背景及画像不受影响。"),
     },
+    "diary": {
+        "diaryMoments": flag("记录自己的活动", "只记琪露诺完成了哪类活动和次数。可按群或好友单独关闭，不记录聊天、名字、图片和画像。"),
+        "diaryAuto": flag("自动写作和小结", "灵感够了就等一会儿再挑题。北京时间 22:30 收小结，白天还没决定时再想一次。可以留白。", "global"),
+        "diaryNotify": flag("私聊投稿", "每天最多主动发一篇到唯一管理员私聊。不补发，关闭后仍可在私藏本查看。", "global"),
+        "diaryCommand": flag("私聊审稿指令", "仅机器人管理员好友私聊可用。关闭后仍可在管理台审稿。", "global"),
+        "diaryPublic": flag("逐篇公开到博客", "仅限管理台预览后确认，或管理员私聊直接引用本稿回复「确认公开」。每篇单独确认。关闭后仍可私藏，已公开的瞬间保持不变。需连接日记接口。", "global"),
+        "diarySingle": number("单条灵感触发", "分", 8, 1, hint="合照 8 分，绘图与改图 5 分，音视频 4 分，读图 3 分，普通接话每天合计 1 分。", scope="global"),
+        "diaryTotal": number("累计灵感触发", "分", 12, 1, hint="单条或累计任一达标即可。是否写由琪露诺决定。", scope="global"),
+        "diaryWait": number("提笔前至少等", "分钟", 15, 0, hint="从下一次安排起生效，最晚在睡前整理时判断。", scope="global"),
+        "diaryJitter": number("额外随机等待", "分钟", 45, 0, hint="在基础等待上随机增加零到所填分钟数。填零表示不额外等待。", scope="global"),
+    },
     "history": {
         "history": flag("读取近期群聊", "仅在普通群提问时附上同群经过过滤的近期文字。", "groups"),
         "historyCount": number("最多附带", "条", 20, 1, hint="修改后使用新聊天会话，旧记录不删除。", scope="groups"),
@@ -143,7 +154,7 @@ def catalog(rows, *, previous=()):
                 required, numeric, numeric | {"max"}, numeric | {"max", "limit"}):
             raise Invalid("管理台声明字段不完整或含额外字段")
         page, key, title, scope = (row[k] for k in ("page", "key", "title", "scope"))
-        if not isinstance(page, str) or page not in pages or page == "admin":
+        if not isinstance(page, str) or page not in pages or page in ("admin", "diary"):
             raise Invalid("请选择已有的普通功能页")
         if not isinstance(key, str) or not EXT_KEY.fullmatch(key):
             raise Invalid("新设置键须用 ext 加大写字母开头的英文名称")

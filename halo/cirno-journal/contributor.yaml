@@ -1,0 +1,9 @@
+apiVersion: v1alpha1
+kind: Role
+metadata:
+  name: journal-contributor
+  annotations:
+    rbac.authorization.halo.run/display-name: 日记投稿人
+    rbac.authorization.halo.run/disallow-access-console: "true"
+    rbac.authorization.halo.run/redirect-on-login: "/uc"
+rules: []

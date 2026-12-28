@@ -1635,6 +1635,12 @@ pub(super) mod drawing {
                 o.line(bot, "图画好了，可是没能确认发出去……稍后再试试吧！").await;
                 return;
             }
+            if !o.teacher {
+                use crate::channel::qq::diary::{self, Moment};
+                let event = if o.picture.is_some() {Moment::Editing}
+                    else if ids.len() > 1 {Moment::Together} else {Moment::Drawing};
+                diary::record(crate::channel::qq::features::at(o.me,o.room,o.uid).on("diaryMoments"),event);
+            }
             if let Some(p) = permit {
                 match p.charge_for(now_unix_secs(), o.tone()) {
                     Ok(Some(text)) => { o.line(bot, &text).await; }

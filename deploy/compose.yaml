@@ -26,6 +26,8 @@ services:
       CIRNO_QQ_MEMORY: "1"
       CIRNO_DECISION_SOCKET: /maintenance-route/decision.sock
       CIRNO_PLUGIN_SOCKET: /ipc/plugins.sock
+      # Optional Halo journal. Enable only with the matching IPC mount below.
+      # CIRNO_JOURNAL_SOCKET: /journal/journal.sock
     healthcheck:
       test: ["CMD", "python3", "/app/health.py"]
       interval: 30s
@@ -47,6 +49,7 @@ services:
       - ./addons/ipc:/ipc:ro
       - ./health.py:/app/health.py:ro
       - ./probe.py:/app/probe.py:ro
+      # - ${CIRNO_JOURNAL_DIR:?set dedicated journal IPC directory}:/journal:ro
     mem_limit: 1536m
     cpus: 1.5
     pids_limit: 160

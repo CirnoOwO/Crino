@@ -8,11 +8,14 @@
   <link rel="stylesheet" href="/ui.css">
   <link rel="stylesheet" href="/controls.css">
   <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/diary.css">
   <script src="/controls.js" defer></script>
+  <script src="/diary.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
 <svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
+  <symbol id="notebookIcon" viewBox="0 0 24 24"><path d="M5 4a2 2 0 0 1 2-2h12v20H7a2 2 0 0 1-2-2zM5 19a2 2 0 0 1 2-2h12M3 7h4M3 12h4m4-10v9l2-2 2 2V2" stroke-linejoin="round" stroke-linecap="round"/></symbol>
   <symbol id="snow" viewBox="0 0 24 24"><path d="M12 1v22M2.5 6.5l19 11m-19 0 19-11M9 3l3 3 3-3M9 21l3-3 3 3M3 10l4-1-1-4m12 14-1-4 4-1M6 19l1-4-4-1m18-4-4-1 1-4"/></symbol>
   <symbol id="leaf" viewBox="0 0 24 24"><path d="M4 16C2 6 11 6 20 3c0 11-1 19-12 16M3 21 15 10"/></symbol>
   <symbol id="music" viewBox="0 0 24 24"><path d="M9 17V6l11-3v12M9 10l11-3"/><ellipse cx="6" cy="17.5" rx="3" ry="2.5"/><ellipse cx="17" cy="15" rx="3" ry="2.5"/></symbol>
@@ -89,6 +92,7 @@
     <div id="error" role="alert" hidden></div>
     <div id="featureTabs" role="group" aria-label="功能与设置"></div>
     <section id="featurePanel" aria-label="功能设置"></section>
+    <section id="diaryPanel" aria-label="琪露诺的私藏本" hidden></section>
     <section id="periodicPanel" aria-label="自动任务与报告" hidden></section>
     <div class="explain"><svg><use href="#shield"/></svg><div><strong>群聊需同时满足两项条件</strong><span>所在群已勾选，且发言人是已勾选好友或管理员。结果仅私发给发言人。</span>
     <div id="example"></div></div></div>

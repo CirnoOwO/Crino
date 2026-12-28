@@ -1013,6 +1013,14 @@ async function act(op,fields={}){
     await pollStream();
   }
 }
+function approveMaintenance(title,detail,label,task){
+  // Embedded consoles cannot use browser confirm(). Bind the decision to this revision.
+  const revision=desk?.revision;
+  ask(title,detail,label,async()=>{
+    if(!desk || desk.revision!==revision) return deskError("任务已变化，请核对后再操作。");
+    await task();
+  });
+}
 $("composer").onsubmit=e=>{
   e.preventDefault();
   const text=$("prompt").value.trim();
@@ -1021,15 +1029,15 @@ $("composer").onsubmit=e=>{
     writing=desk.revision;
     return deskError("任务在输入时发生变化，请核对会话和内容后再次发送。");
   }
-  if(desk.mode==="pending" && !confirm("新方案生成后，当前候选将作废，需要重新测试。继续吗？")) return;
-  act(desk.mode==="pending"?"revise":"say",{text});
+  if(desk.mode==="pending") return approveMaintenance("补充维护需求","新方案生成后，当前候选将作废，需要重新测试。","继续修改",()=>act("revise",{text}));
+  act("say",{text});
 };
 $("approve").onclick=()=>{
   if($("prompt").value.trim()) return deskError("还有未发送的补充，请先发送或清空。");
   act(desk.mode==="pending"?"review":desk.mode==="paused"?"resume":"start");
 };
 $("stopJob").onclick=()=>{
-  if(confirm("确认取消当前维护？未上线的修改将不会部署。")) act("cancel");
+  approveMaintenance("取消当前维护？","未上线的修改将不会部署。","确认取消维护",()=>act("cancel"));
 };
 $("quitRelease").onclick=clearReview;
 $("release").oncancel=()=>clearReview();
@@ -1428,7 +1436,7 @@ $("voiceQuery").oninput=showVoices;
 $("voiceRefresh").onclick=()=>loadVoices(true);
 document.addEventListener("visibilitychange",()=>{if(active==="voiceTab"&&!$("voicePanel").hidden) loadVoices();});
 function openArea(maint){
-  if(policy && (maint || location.hash==="#maintenance"))
+  if(window===window.top && policy && (maint || location.hash==="#maintenance"))
     history.replaceState(null,"",maint?"#maintenance":location.pathname);
   $("maintenance").hidden=!maint;
   $("pluginArea").hidden=$("sync").hidden=maint;

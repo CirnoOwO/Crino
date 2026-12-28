@@ -5,7 +5,7 @@
   const system = window.matchMedia("(prefers-color-scheme: dark)");
   const pickers = [];
   const valid = value => ["light", "dark"].includes(value) ? value : "system";
-  let choice = "system";
+  let choice = valid(document.documentElement.dataset.initialTheme);
   try {
     choice = valid(localStorage.getItem(key));
   } catch {

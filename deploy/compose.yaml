@@ -119,6 +119,8 @@ services:
       - ./data/state/profile-ipc:/profiles:ro
       - ./access/sessions:/sessions
       - ./access/emoji:/emoji-admin:ro
+      # Optional Halo console. Only this dedicated socket directory is shared.
+      # - ${CIRNO_PORTAL_DIR:?set dedicated console IPC directory}:/portal
 
   maint-listener:
     <<: *base

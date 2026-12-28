@@ -55,6 +55,10 @@ def bridge(packet):
 
 
 def workbench(body,ip,key,config):
+    return submit(body,ip,config,lambda:valid_session(key,ip,config))
+
+
+def submit(body,ip,config,recheck):
     fields={"review":set(),"start":set(),"cancel":set(),"resume":set(),"say":{"text"},
             "revise":{"text"},"deploy":{"password","candidate","review"}}
     op=body.get("op")
@@ -67,7 +71,7 @@ def workbench(body,ip,key,config):
         confirmation=packet.pop("password")
         with LOCK:
             verify_password(ip,config["user"],confirmation,config,403)
-            valid_session(key,ip,config)
+            recheck()
     result=bridge(packet)
     if result.get("error"):
         raise Problem(409,result["error"])
@@ -592,6 +596,10 @@ class Handler(BaseHTTPRequestHandler):
                     change_device(key,config,False)
                 SESSIONS.pop(key,None)
                 return self.reply(200,{},session_key="")
+        return self.authenticated(body,ip,config,lambda:valid_session(key,ip,config),remember,until,key)
+
+    def authenticated(self,body,ip,config,recheck,remember,until,key=None):
+        """Shared operations. Each transport supplies its own authenticated request guard."""
         if self.path=="/api/emoji":
             return self.reply(200,emoji(body,False))
         if self.path=="/api/maintenance":
@@ -602,10 +610,10 @@ class Handler(BaseHTTPRequestHandler):
                 data["desk"]=None
             return self.reply(200,data)
         if self.path=="/api/workbench":
-            return self.reply(200,workbench(body,ip,key,config))
+            return self.reply(200,submit(body,ip,config,recheck))
         data=contacts(self.path in ("/api/save","/api/features") or body.get("op")=="setPeriodic" or body.get("refresh") is True)
         with LOCK:
-            if valid_session(key,ip,config)!=(remember,until):
+            if recheck()!=(remember,until):
                 raise Problem(401,"请重新登录")
             rules=apply(data,body) if self.path=="/api/save" else current(data)
             if self.path=="/api/features":
@@ -634,7 +642,7 @@ class Handler(BaseHTTPRequestHandler):
                 settings,catalog=None,controls.PAGES
             result=dict(directory=data,policy=rules,remember=remember,settings=settings,catalog=catalog,
                         remaining=None if remember else max(1,int(until-time.monotonic())))
-        self.reply(200,result,session_key=key if remember else None,remember=remember)
+        return self.reply(200,result,session_key=key if remember else None,remember=remember)
 
     def read_json(self,size):
         self.body_started=True
@@ -697,4 +705,12 @@ def start(config,cert,key):
 if __name__=="__main__":
     os.umask(0o077)
     with start(json.loads(Path("/private/login.json").read_text()),"/private/lan.crt","/private/lan.key") as server:
+        if FEED.with_name("portal.uid").exists():
+            import sys
+            try:
+                import portal
+                portal.start(sys.modules[__name__],server.config,FEED.with_name("portal.uid"))
+            except Exception:
+                # An unavailable optional bridge must not take the LAN console down.
+                print("Halo console transport unavailable",file=sys.stderr)
         server.serve_forever()

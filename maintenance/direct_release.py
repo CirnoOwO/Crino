@@ -16,7 +16,7 @@ import workshop as w
 
 # Runtime files outside the bot snapshot. Never extend EDITABLE or CODE.
 WEB = frozenset("app.js controls.css controls.js controls.py directory.py index.html "
-                "theme.css theme.js ui.css web.py".split())
+                "theme.css theme.js ui.css web.py portal.py".split())
 HOST = frozenset(x+".py" for x in (
     "controller daemon dialogue direct_release feed listener overlay panel persona "
     "privacy_fix privacy_review publisher workbench workshop").split())
@@ -62,7 +62,7 @@ def matches(ticket, cursor):
             and pair["public"] == dict(version=cursor["version"],hash=cursor["hash"]))
 
 
-def checkpoint(confirmed=None, *, register_gateway=None):
+def checkpoint(confirmed=None, *, register_gateway=None, register_console=None):
     """Snapshot digests only. Never read chat data or retain source in receipts."""
     if not (p.ROOT/"workshop.dir").is_file():
         return
@@ -79,11 +79,24 @@ def checkpoint(confirmed=None, *, register_gateway=None):
     if anchor.is_symlink():
         raise ValueError("invalid baseline path")
     previous = c.read(anchor) if anchor.is_file() else {}
-    if register_gateway is not None and previous.get("parent") != cursor["commit"]:
+    if (register_gateway is not None or register_console is not None) and previous.get("parent") != cursor["commit"]:
         return
     if previous.get("parent")==cursor["commit"]:
         # The service may already be running the new code before Git acknowledges
         # the change. Keep the previous deployment until the head really advances.
+        portal = "access/portal.py"
+        if register_console is not None and portal not in previous["installed"]:
+            # First install only, under the release locks. Prove absence on both sides
+            # while the complete original installation is still in place.
+            if (not ticket.get("done") or ticket.get("note",{}).get("status") in ("waiting","retry")
+                    or previous.get("base") != ticket["version"] or previous.get("base_hash") != ticket["hash"]):
+                return
+            baseline = {**previous["installed"],portal:None}
+            if (installed()==baseline and not register_console.git("ls-tree",cursor["commit"],"--",portal)
+                    and c.read(anchor)==previous and c.read(c.STATE)==state and not c.JOURNAL.exists()
+                    and c.read(p.ROOT/"cursor.json")==cursor and installed()==baseline):
+                c.save(anchor,dict(previous,installed=baseline))
+            return
         if register_gateway is not None and GATEWAY not in previous["installed"]:
             # One-time upgrade under both operator locks, BEFORE replacing any
             # file. Never infer an old digest from a newly installed gateway.

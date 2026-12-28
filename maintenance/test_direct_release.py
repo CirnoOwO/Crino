@@ -128,6 +128,32 @@ class Local(unittest.TestCase):
         self.assertIn("show_snow",f.prompts[0])
         self.assertNotIn(self.host,f.prompts[0])
 
+    def test_portal_absence(self):
+        f = self.fx
+        name = "access/portal.py"
+        anchor = f.root/"direct-base.json"
+        old = c.read(anchor)
+        self.assertIsNone(old["installed"].pop(name))
+        c.save(anchor,old)
+        path = direct.paths()[name]
+        path.write_text("local_only\n")
+        direct.checkpoint(register_console=f.repo)
+        self.assertEqual(c.read(anchor),old)
+        path.unlink()
+        with patch.object(f.repo,"git",return_value="already published"):
+            direct.checkpoint(register_console=f.repo)
+        self.assertEqual(c.read(anchor),old)
+        direct.checkpoint(register_console=f.repo)
+        self.assertIsNone(c.read(anchor)["installed"][name])
+        code = "def console_bridge(): return True\n"
+        path.write_text(code)
+        self.confirm(f.repo.publish({name:(None,code)}))
+        direct.startup()
+        self.assertIn("已写入",c.publish_active())
+        self.assertIn("console_bridge",f.prompts[0])
+        self.assertNotIn("local_only",f.prompts[0])
+        self.assertFalse(c.EDITABLE.fullmatch(name))
+
     def legacy_gateway(self):
         f = self.fx
         old = "def inspect_image(): return True\n"

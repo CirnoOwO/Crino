@@ -187,5 +187,59 @@ class FeatureTests(unittest.TestCase):
             dispatch.assert_not_called()
 
 
+class PluginGuideTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parent
+        cls.html = (root / "index.html").read_text(encoding="utf-8")
+        cls.script = (root / "controls.js").read_text(encoding="utf-8")
+        literal = cls.script.split("const guides = ", 1)[1]
+        cls.guides = json.JSONDecoder().raw_decode(literal)[0]
+
+    def test_guide_for_every_page(self):
+        self.assertEqual(set(self.guides), set(controls.PAGES))
+        self.assertEqual(self.html.count('id="featureGuide"'), 1)
+        self.assertLess(self.html.index('id="featureGuide"'), self.html.index('id="featureTabs"'))
+        for page, (summary, note, *rows) in self.guides.items():
+            with self.subTest(page=page):
+                self.assertTrue(summary and note and rows)
+                self.assertTrue(any(len(row) > 2 for row in rows))
+                for action, explanation, *examples in rows:
+                    self.assertTrue(action and explanation)
+                    for text in [summary, note, action, explanation, *examples]:
+                        self.assertEqual(text, text.strip())
+                        self.assertTrue(text.isprintable() and text)
+                        self.assertNotRegex(text, r"[<>]|https?://|[0-9]{5,}")
+
+    def test_action_examples(self):
+        expected = {
+            "chat": ["/9 help", "/9 jobs", "/9 model"],
+            "voiceTab": ["@琪露诺 切换人格 慧音"],
+            "drawing": ["绘图进度", "取消绘图"],
+            "portraits": ["查看画像", "画像帮助"],
+            "usage": ["查询额度", "查询绘图额度", "使用重置卡"],
+            "skland": ["/9 skd"],
+            "netease": ["/9 网易记录", "/9 网易状态"],
+            "power": ["/9 电费", "/9 电费 刷新"],
+            "stickersTab": ["@琪露诺 添加表情"],
+            "diary": ["/日记", "私密收藏", "公开", "撤稿"],
+            "admin": ["/维护 状态", "/维护 差异 1", "继续维护", "取消维护"],
+        }
+        for page, commands in expected.items():
+            actual = {example for row in self.guides[page][2:] for example in row[2:]}
+            self.assertTrue(actual.issuperset(commands), page)
+        self.assertIn("私聊", self.guides["diary"][1])
+        self.assertIn("管理员", self.guides["admin"][1])
+        self.assertIn("群内", self.guides["usage"][1])
+        for page in ("skland", "netease", "power"):
+            self.assertIn("私发", str(self.guides[page]))
+        self.assertNotIn("确认部署 ", str(self.guides["admin"]))
+
+    def test_matches_available_features(self):
+        self.assertIn("管理员绑定", str(self.guides["skland"]))
+        self.assertIn("当前批次", str(self.guides["netease"]))
+        self.assertIn("好友私聊", str(self.guides["voiceTab"]))
+
+
 if __name__ == "__main__":
     unittest.main()

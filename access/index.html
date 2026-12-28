@@ -21,6 +21,7 @@
   <symbol id="music" viewBox="0 0 24 24"><path d="M9 17V6l11-3v12M9 10l11-3"/><ellipse cx="6" cy="17.5" rx="3" ry="2.5"/><ellipse cx="17" cy="15" rx="3" ry="2.5"/></symbol>
   <symbol id="bolt" viewBox="0 0 24 24"><path d="m14 2-11 12h8l-1 8L21 9h-8z"/></symbol>
   <symbol id="person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a8 6 0 0 1 16 0v1"/></symbol>
+  <symbol id="guideCopyIcon" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5Q16 3 14 3H5Q3 3 3 5V14Q3 16 5 16"/></symbol>
   <symbol id="book" viewBox="0 0 24 24"><path d="M12,6 C9,4 5,4 2,5 V19 C5,18 9,18 12,20 C15,18 19,18 22,19 V5 C19,4 15,4 12,6 V20"/></symbol>
   <symbol id="voices" viewBox="0 0 24 24"><path d="M5,4 H19 Q21,4 21,6 V16 Q21,18 19,18 H11 L5,22 V18 Q3,18 3,16 V6 Q3,4 5,4Z"/><path d="M8 9v1m8-1v1m-7 3q3 3 6 0"/></symbol>
   <symbol id="people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20a7 5 0 0 1 14 0M16 5a3.5 3.5 0 0 1 0 7m2 3a5 5 0 0 1 4 5"/></symbol>
@@ -81,7 +82,7 @@
     <div id="pluginArea">
       <button id="showCatalog" aria-controls="catalog" aria-expanded="false"><svg><use href="#bars"/></svg><span>选择功能</span></button>
       <aside id="catalog">
-        <label class="search"><svg><use href="#search"/></svg><input type="search" id="findFeature" aria-label="搜索功能或设置" placeholder="搜索功能或设置"></label>
+        <label class="search"><svg><use href="#search"/></svg><input type="search" id="findFeature" aria-label="搜索功能、设置或指令" placeholder="搜索功能、设置或指令"></label>
         <nav id="plugins" aria-label="插件分类"></nav>
         <p id="noFeatures" hidden>没有匹配的功能</p>
       </aside>
@@ -90,6 +91,10 @@
       <div class="actions"><button id="refresh"><svg><use href="#refreshIcon"/></svg>刷新名单</button><button id="save" class="primary" disabled><svg><use href="#check"/></svg><span>保存更改</span></button></div>
     </div>
     <div id="error" role="alert" hidden></div>
+    <details id="featureGuide">
+      <summary><svg aria-hidden="true"><use href="#book"/></svg><strong>使用方法</strong><span id="guideLead"></span></summary>
+      <div id="guideBody"></div>
+    </details>
     <div id="featureTabs" role="group" aria-label="功能与设置"></div>
     <section id="featurePanel" aria-label="功能设置"></section>
     <section id="diaryPanel" aria-label="琪露诺的私藏本" hidden></section>

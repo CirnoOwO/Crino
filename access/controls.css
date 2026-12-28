@@ -23,6 +23,40 @@
 #plugins .catalogItem i{font-size:11px;top:auto;right:8px}
 #plugins i:not(:empty) + .featureOff{display:none}
 #noFeatures{text-align:center;padding:16px 0}
+/* Per-plugin quick reference, outside the settings and editor forms. */
+#featureGuide{margin:0 0 20px;border:1px solid var(--line);border-radius:12px;background:var(--surface,#fff);overflow-wrap:anywhere}
+#featureGuide summary{display:flex;align-items:center;gap:9px;list-style:none;cursor:pointer;border-radius:inherit;padding:12px 18px;color:var(--blue)}
+#featureGuide summary::-webkit-details-marker{display:none}
+#featureGuide summary:hover{background:var(--hover,#f7faff)}
+#featureGuide summary:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+#featureGuide summary svg{width:18px;height:18px}
+#featureGuide summary strong{white-space:nowrap;font-size:14px}
+#guideLead{color:var(--soft,#526b89);line-height:1.6;font-size:13px;border-left:1px solid var(--line);padding-left:13px;margin-left:4px}
+#featureGuide summary::after{content:"";width:7px;height:7px;margin:-3px 4px 0 auto;border:solid currentColor;border-width:0 1.6px 1.6px 0;transform:rotate(45deg);flex:none}
+#featureGuide[open] summary{border-radius:12px 12px 0 0}
+#featureGuide[open] summary::after{transform:rotate(225deg);margin-top:4px}
+#guideBody{padding:0 18px 4px}
+#guideBody p{line-height:1.75;font-size:13px;color:var(--soft,#3e5069)}
+#guideBody .guideNote{background:var(--wash,#f1f6fe);border-radius:8px;padding:9px 13px;margin:0 0 2px}
+.guideRows,.guideRows dd,.guideRows dt{margin:0}
+.guideRow{display:grid;grid-template-columns:104px minmax(0,1fr);padding:13px 4px;gap:10px}
+.guideRow+.guideRow{border-top:1px solid var(--line)}
+.guideRow dt{font-size:14px;font-weight:600;line-height:1.7}
+.guideExamples{display:flex;flex-wrap:wrap;gap:7px;margin-top:7px}
+.guideCopy{font-weight:500;line-height:1.5;font-size:13px;color:var(--blue);background:var(--well,#f7faff);border:1px solid var(--line);padding:5px 10px;min-height:32px;max-width:100%;height:auto;white-space:normal;text-align:left;border-radius:7px}
+.guideCopy span{min-width:0;overflow-wrap:anywhere;user-select:text;cursor:copy}
+.guideCopy svg{width:14px;height:14px;opacity:.8;flex:none}
+.guideCopy:enabled:hover{background:var(--wash,#eaf2ff);border-color:var(--blue)}
+@media(max-width:650px){
+  #featureGuide{margin-bottom:16px}
+  #featureGuide summary{display:grid;grid-template-columns:18px minmax(0,1fr) 15px;gap:3px 8px;padding:11px 14px}
+  #featureGuide summary::after{grid-row:1;grid-column:3}
+  #guideLead{grid-column:2/-1;border:0;padding:0;margin:0;font-size:12px}
+  #guideBody{padding:0 13px 2px}
+  .guideRow{grid-template-columns:minmax(0,1fr);gap:3px;padding:12px 1px}
+  .guideCopy{min-height:36px}
+}
+
 #featureMain{min-width:0}
 #featureMain>.heading{margin:4px 0 21px}
 #featureMain>.heading h1{outline:none;font-size:26px}

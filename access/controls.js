@@ -32,6 +32,193 @@ const ControlDesk = (() => {
     netease: [["每日签到", "仅切换已绑定的 NCMM 每日签到计划，时间和参数保持不变。"], ["签到报告", "沿用现有订阅，重新开启时跳过停用期间的旧报告。"]],
     power: [["自动采集", "按原时段刷新。关闭后可手动刷新，已有数据保留。"], ["低余额提醒", "按原订阅和阈值发送。关闭自动采集后，仅根据已有或手动刷新的数据判断。"]]
   };
+  // Each entry has a short summary, access notes and rows of [action, guidance, ...examples].
+  // Examples are literal text. This view never sends a command or changes settings.
+  const guides = {
+    "chat": [
+      "群里 @ 提问，好友私聊直接说",
+      "群里可以用 QQ 的 @ 功能选中机器人。手打名字需要开启「文字 @」，名字后加一个空格。设置群只回应机器人管理员。",
+      ["普通群聊","开启文字 @ 后，也能写 @Cirno、@9、@⑨、@上白泽慧音、@慧音 或 @Keine。","@琪露诺 你今天在忙什么？"],
+      ["引用追问","开启免 @ 后，直接回复机器人即可。引用群友时仍要 @ 机器人。开头 @ 其他人会被视为找对方。","能再举个例子吗？"],
+      ["好友私聊","管理员可在「聊天人格 → 人格与权限」为好友开启私聊问答，开通后直接发文字提问。"],
+      ["管理会话","管理员私聊可新建、停止、查状态和列出会话。管理员在群里先 @ 机器人，也能新建或停止会话。","/9 help","/9 new","/9 stop","/9 status","/9 ls"],
+      ["切换与排队","管理员私聊用 /9 加会话编号切换会话，用 /9 jobs 查看后台任务。把问题接在 /9 fork 后可临时追问，接在 /9 queue 后可排队，接在 /9 takeover 后会将原任务转到后台。","/9 jobs"],
+      ["选择模型","管理员私聊用 /9 model 查看可用模型。要为当前会话切换模型，发送 /9 model switch 加模型名。","/9 model"]
+    ],
+    "voiceTab": [
+      "群里切换人格，按好友开放问答",
+      "群聊使用本群人格。好友私聊的人格与问答权限单独保存，在「人格与权限」中调整。",
+      ["切换人格","仅机器人管理员可在群里操作。省略名字时，在琪露诺与慧音之间切换。","@琪露诺 切换人格","@琪露诺 切换人格 慧音","@琪露诺 切换人格 琪露诺"],
+      ["私聊问答","选择「人格与权限 → 好友」，为指定好友开启问答并选择人格。未开通的普通好友不能通过私聊提问。"]
+    ],
+    "history": [
+      "提问时参考本群最近的文字",
+      "仅普通群。每次提问都会按设置附带同群最近的有效文字，包括其他成员没有 @ 机器人的发言。",
+      ["跟上话题","在群里提问即可。想指定哪一段，可以补充话题或时间。","@琪露诺 刚才大家在讨论什么？"],
+      ["指定消息","想问某一句时，直接引用那条消息并 @ 机器人。","@琪露诺 这句话是什么意思？"],
+      ["使用范围","近期文字会随提问交给聊天模型并计入用量。调整附带条数会开启新会话，保留旧记录。"]
+    ],
+    "portraits": [
+      "查看本人画像，管理员按群维护",
+      "群聊画像按群和成员分开，私聊另存。群里先 @ 机器人，查询结果在群内可见。查看他人或更改画像仅限机器人管理员。",
+      ["查看本人","私聊直接发送，群聊先 @ 机器人。","查看画像","画像帮助"],
+      ["指定群友","管理员可引用对方消息并 @ 机器人，再发「查看画像」。也可先 @ 机器人，再用 QQ 点名一位群友。","@琪露诺 查看画像"],
+      ["更正内容","先指定目标。可更正称呼、兴趣、偏好、常聊话题或互动风格。填「恢复自动」让模型重新维护该项。","更正画像 称呼 小雪","更正画像 称呼 恢复自动"],
+      ["清空画像","管理员可在「画像管理」选群、选人后操作。群里请先核对引用对象，清空后新发言可重新建档。","删除画像"]
+    ],
+    "diary": [
+      "管理员私聊审稿，逐篇决定是否公开",
+      "仅机器人管理员的好友私聊可以审稿。先打开最新稿，后续操作直接引用完整稿件。也可在「私藏本」核对该篇后操作。",
+      ["查看与邀稿","查看最近一稿，或请琪露诺从当天的活动里挑一件来写。没有合适的素材时她可以留白。","/日记","/日记 写一篇"],
+      ["聊聊当天","引用完整稿件提问，琪露诺自己决定要不要补写。有新稿请重新核对全文。","今天还有什么好玩的？"],
+      ["收藏或公开","引用最新完整稿，单独回复一个选项。选「公开」会直接发到博客瞬间。想先留着就选「私密收藏」。","私密收藏","公开"],
+      ["撤回稿件","引用对应的完整稿。待审稿收回私藏，已公开的会在核对博客回执后撤下并保留原稿。","撤稿"]
+    ],
+    "search": [
+      "提问时查资料，也能指定公开网页",
+      "有聊天权限的好友可在私聊直接提问。群里先 @ 机器人，开启「直接回复免 @」后也能回复机器人继续聊。",
+      ["主动检索","问需要新资料的问题，模型会判断是否搜索，也可以明确要求核对来源。","@琪露诺 查查最近有哪些天文现象，附上来源。"],
+      ["指定网页","把公开链接附在下面的提问里。不要发送带登录信息的链接。","@琪露诺 帮我概括这个网页的要点。"],
+      ["其他入口","音视频直链在「音频与视频」设置，维护模式的检索单独处理。"]
+    ],
+    "repeat": [
+      "两位成员连续发送相同文字后自动跟读",
+      "仅普通群。两位不同的成员在规定间隔内接连发出相同的安全纯文字，机器人会跟读一次。无需 @，也不调用聊天模型。",
+      ["试试复读","两位成员各发一次同样的文字。「+1」和其他纯文字一样，需要连续出现两次。","下雪啦","+1"],
+      ["没有跟读时","核对两条消息的间隔和本群冷却。图片、引用、@ 或斜杠指令均不参与复读。"]
+    ],
+    "drawing": [
+      "用一句话画图、改图或查询排队进度",
+      "有聊天权限的好友可在私聊直接提问。群里先 @ 机器人，开启「直接回复免 @」后也能回复机器人继续聊。",
+      ["新建绘图","直接描述主体、风格和背景。每人同时只能有一单。","@琪露诺 画只在雪地看星星的小狐狸"],
+      ["修改原图","直接附图，或引用同一会话的图片再说明怎么改。转交其他机器人时请先 @ 对方。","@琪露诺 把背景换成夜晚，保留主体"],
+      ["点名合照","群里先 @ 机器人，再用 QQ 逐个 @ 群友，例如「给这两位画张合照」。要画上自己或当前人格，请明确说「我」或「你」。"],
+      ["查看与取消","只处理自己的订单。群里先 @ 机器人。撤回原请求也会尝试取消，已发出的成图无法取消。","绘图进度","取消绘图"],
+      ["每日额度","新画和改图共用每日额度，一张合照算一次。失败或取消不扣，管理员豁免。额度可在「模型用量」中调整。","查询绘图额度"]
+    ],
+    "stickersTab": [
+      "自动配图，管理员可手动收录",
+      "收录后，图片和名称会同步到公开博客。请先确认内容适合公开。管理台中的标签仅影响机器人。",
+      ["聊天配图","琪露诺日常回复会按语境、概率和每个会话的限频规则决定是否附图，慧音不发。"],
+      ["群内收录","仅机器人管理员。引用本群的一张普通图片，明确 @ 机器人并单独发送指令。不能用闪照。","@琪露诺 添加表情","@琪露诺 存表情包"],
+      ["私聊收录","管理员将一张图和指令一起发送。省略标题时由模型看图取名。","公开添加表情","公开添加表情：雪地打滚"],
+      ["管理图库","在「表情图库」上传、编辑标签或停用。停用只影响机器人，不会删除博客原图，可随时恢复。"]
+    ],
+    "vision": [
+      "发送或引用图片、动图和合并转发",
+      "有聊天权限的好友可在私聊直接提问。群里先 @ 机器人，开启「直接回复免 @」后也能回复机器人继续聊。",
+      ["图片与动图","随图提问，或引用同一会话的图片。GIF 会按设置抽帧。","@琪露诺 这张动图里发生了什么？"],
+      ["合并转发","引用群友的转发时要 @ 机器人。开启展开后可读取嵌套转发中的文字和图片。","@琪露诺 帮我看一下转发里的第二张图"],
+      ["接着问","直接回复机器人的答案继续追问。若免 @ 已关闭，请同时 @ 机器人。","图的右下角是什么？"]
+    ],
+    "media": [
+      "听语音、看视频，也能读公开链接",
+      "有聊天权限的好友可在私聊直接提问。群里先 @ 机器人，开启「直接回复免 @」后也能回复机器人继续聊。",
+      ["语音与文件","发送或引用本会话的语音、音频文件，再说想听什么。","@琪露诺 这段语音讲了什么？"],
+      ["视频与原声","直接附上视频，或引用视频提问。机器人按设置抽取画面并读取原声。","@琪露诺 总结这段视频，标出关键时间点"],
+      ["链接与卡片","支持公开音视频直链、哔哩哔哩链接、短链和分享卡片。随消息附上链接，或引用原消息。","@琪露诺 帮我看看这个视频"],
+      ["读取范围","多段媒体按发送顺序共用单轮时长。遇到截取时查看回复里的实际范围。仅发送可交给模型处理的内容。"]
+    ],
+    "skland": [
+      "查签到记录，按需手动签到",
+      "好友须在本插件白名单内。群里还要勾选该群，管理员也一样。指令以 /9 开头即可直接发，结果只私发给提问人。共用管理员绑定的账号，授权前请确认可以共享查询结果。",
+      ["查询状态","查看最近记录，了解现有指令。","/9 森空岛状态","/9 森空岛帮助"],
+      ["手动签到","会为已绑定的账号执行签到，建议先查状态。","/9 skd"],
+      ["自动签到","在「功能设置」分别控制每日签到和签到报告。请在管理员私聊中管理绑定，不要在群内发送登录信息。"]
+    ],
+    "netease": [
+      "查看签到记录或手动发起签到",
+      "好友须在本插件白名单内。群里还要勾选该群，管理员也一样。指令以 /9 开头即可直接发，结果只私发给提问人。查询结果可能包含同批次的多个账号，只授权给可信任的好友。",
+      ["查询状态","查看最新状态、历史签到记录或插件帮助。","/9 网易状态","/9 网易记录","/9 网易帮助"],
+      ["手动签到","手动提交签到会作用于当前批次，请先查看记录。","/9 网易签到"],
+      ["登录与订阅","仅管理员私聊。登录会生成新的扫码会话，只在需要重新登录时使用。","/9 网易登录","/9 网易通知 开","/9 网易通知 关"],
+      ["定时和通知","每日签到与签到报告在「功能设置」中分别控制。关闭指令不会暂停定时任务。"]
+    ],
+    "power": [
+      "查询余额、刷新数据或查看用电报表",
+      "好友须在本插件白名单内。群里还要勾选该群，管理员也一样。指令以 /9 开头即可直接发，结果只私发给提问人。电费来自管理员的绑定，仅授权给可以查看这些信息的人。",
+      ["查余额","查看已有数据。需要最新读数时再用刷新指令。","/9 电费","/9 电费 刷新"],
+      ["用电详情","查看详情、近期记录或本轮用电情况。","/9 电费 详情","/9 电费 历史","/9 电费 本轮"],
+      ["月报","可指定本月或上月。","/9 电费 月报","/9 电费 月报 上月"],
+      ["提醒与绑定","仅机器人管理员私聊。先看帮助和当前提醒设置，低余额提醒还需开启管理台总开关。","/9 电费 帮助","/9 电费 提醒","/9 电费 提醒 10元","/9 电费 提醒 关闭","/9 电费 提醒 2天"]
+    ],
+    "usage": [
+      "查自己的余额、绘图次数和重置卡",
+      "普通群先 @ 机器人，群内回复对所有人可见。好友私聊可直接查聊天额度、使用重置卡，查绘图额度还需开通私聊问答。管理员豁免。",
+      ["聊天余额","查看自己剩余的聊天额度和重置卡数量。只查本人，跨群和私聊按同一账号计量。","查询额度","查询重置卡","查额度"],
+      ["使用重置卡","使用一张本人的卡，只重置个人五小时用量。共享用量、周额度和刷新时间保持不变。五小时限制不适用时暂停用卡。","使用重置卡"],
+      ["绘图余额","有聊天权限的成员可查询今日个人及共享绘图额度，按北京时间零点刷新。","查询绘图额度"],
+      ["发卡与调整","在「用量与额度」搜索成员后发卡。开启通知时优先私发好友，非好友在核对过的共同群内收到通知。"]
+    ],
+    "admin": [
+      "处理好友申请、发起维护或重启机器人",
+      "仅机器人管理员可操作。维护限好友私聊或设置群。群里先 @ 机器人，回复当次方案、进度或候选时可省略 @。差异和确认码在群内可见。",
+      ["好友申请","管理员私聊引用申请通知，单独回复「同意」或「拒绝」。也可发送「同意好友」或「拒绝好友」，空一格再填通知里的编号。申请七天内有效。"],
+      ["发起维护","直接描述要改什么，核对方案后回复「同意」或补充要求。方案一小时内有效。斜杠指令请单独发送，不要引用。","/维护","/维护 状态","/维护 差异 1"],
+      ["继续与取消","在原会话查询进度，暂停时可以继续。取消会结束对应的维护任务。","维护进度","继续维护","取消维护","查看差异 1"],
+      ["部署与同步","核对差异后，在原会话发「确认部署」加本次确认码，或在网页输入管理台密码。下面的同步指令可重试当前版本的 GitHub 同步和未确认的工房手记。","/维护 同步"],
+      ["同步人设","核对仓库公开人设，测试后仍需确认部署。","/维护 同步人设"],
+      ["重启机器人","管理员在允许的群聊或好友私聊明确 @ 机器人。重启会短暂中断回复，请等空闲时再发。","@琪露诺 重启"],
+      ["工房手记","开启后，部署通过健康检查且 GitHub 确认同步，才从当次公开改动里写一条制作手记。隐私或事实复核未通过就不发。"]
+    ]
+  };
+  function guideFor(key){
+    const [lead,note,...rows]=guides[key];
+    // Existing extension descriptors are display-only. Do not infer a command from a setting key.
+    for(const [id,item] of Object.entries(catalog?.[key] || {})){
+      if(/^ext[A-Z]/.test(id) && item.hint) rows.push([item.title,item.hint]);
+    }
+    return {lead,note,rows};
+  }
+  function guideKeywords(key){
+    const {lead,note,rows}=guideFor(key);
+    return [lead,note,...rows.flat()].join(" ").toLowerCase();
+  }
+  function exampleButton(example){
+    const words=node("span","",example);
+    const copy=button("",async()=>{
+      try{
+        await navigator.clipboard.writeText(example);
+        if(copy.isConnected) notify(example.startsWith("@") ? "已复制文字。若已关闭文字 @，请在 QQ 里点选机器人" : "已复制到剪贴板");
+      }catch{
+        if(!copy.isConnected) return;
+        const range=document.createRange(), selection=window.getSelection();
+        range.selectNodeContents(words);
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        notify("浏览器未允许复制，请手动复制选中的文字");
+      }
+    },"guideCopy");
+    copy.title="复制示例";
+    copy.setAttribute("aria-label","复制示例 "+example);
+    copy.append(words,icon("guideCopyIcon"));
+    return copy;
+  }
+  let displayedCatalog=null;
+  function renderGuide(){
+    const box=$("featureGuide");
+    if(box.dataset.page===active && catalog===displayedCatalog) return;
+    displayedCatalog=catalog;
+    box.dataset.page=active;
+    box.open=false;
+    const {lead,note,rows}=guideFor(active);
+    $("guideLead").textContent=lead;
+    const list=node("dl","guideRows");
+    for(const [action,explanation,...examples] of rows){
+      const item=node("div","guideRow");
+      const detail=node("dd");
+      detail.append(node("p","",explanation));
+      if(examples.length){
+        const commands=node("div","guideExamples");
+        commands.append(...examples.map(exampleButton));
+        detail.append(commands);
+      }
+      item.append(node("dt","",action),detail);
+      list.append(item);
+    }
+    $("guideBody").replaceChildren(node("p","guideNote",note),list);
+  }
+
   const reasons = {
     readonly:"当前计划由环境配置管理，只能查看。",
     changed:"绑定或任务参数发生变化，已停止写入。",
@@ -56,6 +243,11 @@ const ControlDesk = (() => {
     target=search="";
     previous={}; overrides={};
     settings=catalog=null;
+    $("featureGuide").open=false;
+    delete $("featureGuide").dataset.page;
+    displayedCatalog=null;
+    $("guideLead").textContent="";
+    $("guideBody").replaceChildren();
     $("featurePanel").replaceChildren();
     $("periodicPanel").replaceChildren();
     $("featureTabs").replaceChildren();
@@ -97,9 +289,14 @@ const ControlDesk = (() => {
         && Object.values(catalog?.[key] || {}).some(field=>field.title.toLowerCase().includes(term));
       detail=advanced || (!byField && !!pages[active][3] && !tasks[active]);
       scope="global"; target=search="";
+      const guideMatch=term && guideKeywords(key).includes(term)
+        && ((!byField && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term)))
+          || guideFor(key).rows.some(([, ,...examples])=>examples.some(x=>
+            x.toLowerCase()===term || x.startsWith("@琪露诺 ") && x.slice("@琪露诺 ".length).toLowerCase()===term)));
       $("findFeature").value="";
       toggleMenu(false);
       render();
+      if(guideMatch) $("featureGuide").open=true;
       $("featureMain").querySelector("h1").focus({preventScroll:true});
       window.scrollTo({top:0,behavior:"instant"});
     });
@@ -118,7 +315,7 @@ const ControlDesk = (() => {
         const [name,symbol,desc,sub]=pages[key];
         const btn=button("",()=>selectPage(key),"catalogItem");
         btn.id=plugins[key]?key:"menu-"+key;
-        btn.dataset.keywords=[title,name,desc,sub,...Object.values(catalog?.[key] || {}).map(v=>v.title),...((tasks[key]||[]).flat())].join(" ").toLowerCase();
+        btn.dataset.keywords=[title,name,desc,sub,guideKeywords(key),...Object.values(catalog?.[key] || {}).map(v=>v.title),...((tasks[key]||[]).flat())].join(" ").toLowerCase();
         btn.setAttribute("aria-pressed",key===active);
         const text=node("span","catalogText");
         text.append(node("strong","",name));
@@ -145,12 +342,17 @@ const ControlDesk = (() => {
     filterMenu();
     $("findFeature").oninput=filterMenu;
     $("findFeature").onkeydown=e=>{
-      if(e.key==="Enter") rail.querySelector("button:not([hidden])")?.click();
+      if(e.key==="Enter" && !e.isComposing){
+        // Don't let the same Enter also activate the newly focused dialog button.
+        e.preventDefault();
+        rail.querySelector("button:not([hidden])")?.click();
+      }
       if(e.key==="Escape") toggleMenu(false);
     };
     $("showCatalog").onclick=()=>toggleMenu(!$("catalog").classList.contains("open"));
   }
   function tabs(){
+    renderGuide();
     const list=$("featureTabs");
     const caption=pages[active][3];
     list.replaceChildren();

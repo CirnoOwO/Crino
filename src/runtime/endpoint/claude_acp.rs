@@ -281,7 +281,8 @@ async fn run_acp_turn(
         set_session_model(rpc, &session, model_id, &opts.policy, cancel_rx).await?;
     }
 
-    let (effective_prompt, injected_soul_hash) = opts.prompt(is_new_session);
+        let (mut effective_prompt, injected_soul_hash) = opts.prompt(is_new_session);
+        crate::runtime::restore_qq(&mut effective_prompt,is_new_session);
     let mut prompt_blocks = vec![json!({
         "type": "text",
         "text": effective_prompt,

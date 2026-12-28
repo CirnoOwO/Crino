@@ -9,6 +9,8 @@
 /kovi.plugin.toml
 
 # Local runtime state, sandbox homes, and legacy personal data
+qq-archive-v1/
+*.cirno
 /data/
 /guest_home/
 /empty_cwd/

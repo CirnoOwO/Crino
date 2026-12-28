@@ -348,6 +348,7 @@ impl AgentRuntime for HttpRunner {
             let dir = self.cfg.state_dir.join("http_sessions");
             let mut history = load_history(&dir, &conv_id);
             let mut user = req.prompt.to_owned();
+            crate::runtime::restore_qq(&mut user,history.is_empty());
             if self.api == HttpApi::Claude {
                 history = normalize_alternating_messages(&history);
                 if let Some(last) = history.pop_if(|m| m.role == "user") {

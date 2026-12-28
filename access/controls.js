@@ -39,6 +39,7 @@ const ControlDesk = (() => {
       "群里 @ 提问，好友私聊直接说",
       "群里可以用 QQ 的 @ 功能选中机器人。手打名字需要开启「文字 @」，名字后加一个空格。设置群只回应机器人管理员。",
       ["普通群聊","开启文字 @ 后，也能写 @Cirno、@9、@⑨、@上白泽慧音、@慧音 或 @Keine。","@琪露诺 你今天在忙什么？"],
+      ["对话档案","通过「对话档案」按群或私聊导出和导入。更换机器人 QQ 需确认重新绑定，成员 QQ 不变。长期整理开关、频率和恢复轮数在功能设置中管理。"],
       ["引用追问","开启免 @ 后，直接回复机器人即可。引用群友时仍要 @ 机器人。开头 @ 其他人会被视为找对方。","能再举个例子吗？"],
       ["好友私聊","管理员可在「聊天人格 → 人格与权限」为好友开启私聊问答，开通后直接发文字提问。"],
       ["管理会话","管理员私聊可新建、停止、查状态和列出会话。管理员在群里先 @ 机器人，也能新建或停止会话。","/9 help","/9 new","/9 stop","/9 status","/9 ls"],
@@ -291,7 +292,7 @@ const ControlDesk = (() => {
       const term=$("findFeature").value.trim().toLowerCase();
       const byField=term && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term))
         && Object.values(catalog?.[key] || {}).some(field=>field.title.toLowerCase().includes(term));
-      detail=advanced || (!byField && !!pages[active][3] && !tasks[active]);
+      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案"].includes(term)?"archive":advanced || (!byField && !!pages[active][3] && !tasks[active]);
       scope="global"; target=search="";
       const guideMatch=term && guideKeywords(key).includes(term)
         && ((!byField && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term)))
@@ -358,11 +359,11 @@ const ControlDesk = (() => {
   function tabs(){
     renderGuide();
     const list=$("featureTabs");
-    const caption=pages[active][3];
+    const caption=active==="chat"?"对话档案":pages[active][3];
     list.replaceChildren();
     list.hidden=!caption;
     if(!caption) return;
-    for(const which of (tasks[active]?[false,true]:[true,false])){
+    for(const which of (active==="chat"?[false,"archive"]:tasks[active]?[false,true]:[true,false])){
       const tab=button(which?caption:"功能设置",()=>{
         if(detail===which) return;
         guard(()=>{detail=which;render();});
@@ -448,11 +449,15 @@ const ControlDesk = (() => {
     const host=$("featurePanel");
     const schedules=$("periodicPanel");
     const seq=++ticket;
-    host.hidden=detail;
+    host.hidden=detail===true;
     host.replaceChildren();
     schedules.hidden=true;
     schedules.replaceChildren();
     previous={}; overrides={};
+    if(active==="chat" && detail==="archive"){
+      archiveDesk(host,seq);
+      return;
+    }
     if(detail) return;
     if(!settings || !catalog?.[active]){
       host.append(node("p","featureWarning","功能设置暂时无法读取，已禁止覆盖原文件。请刷新后重试。"));
@@ -636,6 +641,274 @@ const ControlDesk = (() => {
     }
   }
 
+  async function archiveDesk(host,seq){
+    const ids={bot:directory.bot,owner:directory.owner};
+    const rpc=(action,fields={})=>request("profiles",{...ids,op:"archive",action,...fields});
+    const live=()=>ticket===seq && host.isConnected && active==="chat" && detail==="archive";
+    const top=node("section","settingsBlock vault");
+    const head=node("div","vaultHead"), intro=node("div"), stats=node("div","vaultStats");
+    intro.append(node("h2","","本地对话档案"),node("p","","当前机器人 QQ "+ids.bot+" · 问答按成员、会话和人格隔离"));
+    head.append(intro,button("刷新",()=>panel()));
+    const tabs=node("div","vaultTabs"), content=node("div","vaultBody"), status=node("p","vaultStatus");
+    status.setAttribute("role","status");
+    status.hidden=true;
+    const busyText=node("p","scopeHint","正在核对本地记录…");
+    top.append(head,busyText,stats,tabs,content,status);
+    host.append(top);
+    let mode="export", snapshot, preview, file, transfer, waiting=false;
+    const counts=n=>Number(n).toLocaleString("zh-CN");
+    function message(text,error=false){
+      status.textContent=text;
+      status.classList.toggle("featureWarning",error);
+      status.hidden=!text;
+    }
+    async function execute(fn){
+      if(waiting||!live())return;
+      waiting=true;
+      [content,head,tabs].forEach(v=>v.inert=true);
+      try{await fn();}
+      catch(err){if(live())message(err.message,true);}
+      finally{
+        waiting=false;
+        [content,head,tabs].forEach(v=>v.inert=false);
+      }
+    }
+    function discard(){
+      if(transfer)rpc("discard",{handle:transfer.handle}).catch(()=>{});
+      transfer=preview=null;
+    }
+    async function refresh(){
+      snapshot=await rpc("list");
+      if(!live())return;
+      busyText.textContent="仅收录直接提问和成功回复的安全文字。不包含媒体、旁听消息、账号凭据、权限和额度。";
+      const entries=Object.entries(snapshot.plan.scopes);
+      const metric=(label,value)=>{
+        const item=node("div");
+        item.append(node("span","",label),node("strong","",counts(value)));
+        return item;
+      };
+      stats.replaceChildren(metric("已存问答",entries.reduce((n,[,p])=>n+p.rows.add,0)),
+        metric("会话范围",entries.length),metric("话题摘要",entries.reduce((n,[,p])=>n+p.notes.add,0)),
+        metric("全局表达习惯",snapshot.plan.growth.add));
+      const when=snapshot.last?" · 上次整理 "+new Date(snapshot.last*1000).toLocaleString("zh-CN",{hour12:false}):"";
+      const retry=snapshot.delayed?" · "+snapshot.delayed+" 个会话等待重试":"";
+      busyText.textContent+=" 待整理 "+counts(snapshot.waiting)+" 轮"+when+retry;
+    }
+    function switchTo(value){
+      discard();file=null;mode=value;message("");draw();
+    }
+    function choice(label,checked=true){
+      const item=node("label","vaultChoice"), box=node("input");
+      box.type="checkbox";box.checked=checked;
+      item.append(box,node("span","",label));
+      return {item,box};
+    }
+    function password(label,name){
+      const field=node("label","vaultField"), input=node("input");
+      input.type="password";input.autocomplete="off";input.id=name;
+      field.append(node("span","",label),input);
+      return {field,input};
+    }
+    const plus=c=>c.add+c.skip+c.blocked;
+    function draw(){
+      if(!live())return;
+      const importing=mode==="import";
+      const desc=importing?"先校验文件并预览。只补齐缺失记录，保留现有内容。":"选择内容后下载加密文件。到新管理台导入即可，换模型登录无需搬走档案。";
+      const buttons=["export","import"].map((v,i)=>{
+        const el=button(i?"导入档案":"导出档案",()=>{if(mode!==v)switchTo(v);});
+        el.setAttribute("aria-pressed",mode===v);
+        return el;
+      });
+      tabs.replaceChildren(...buttons);
+      content.replaceChildren(node("p","scopeHint",desc));
+      if(importing&&!preview){
+        const picker=node("input","vaultFile");
+        picker.type="file";picker.id="archiveFile";picker.accept=".cirno";
+        const fileBox=node("label","vaultField");
+        fileBox.append(node("span","","加密档案文件 · 单个文件最多 48 MiB"),picker);
+        picker.onchange=()=>{
+          file=picker.files[0];
+          message("");
+        };
+        content.append(fileBox);
+      }
+      let selected,overview,settings,confirm,buttonText;
+      if(!importing||preview){
+        const data=importing?preview:snapshot;
+        const entries=Object.entries(data.plan.scopes);
+        const places=new Map();
+        for(const [scope,type] of [["groups","group"],["friends","private"]]){
+          for(const person of directory[scope]) places.set(type+":"+person.id,person.name);
+        }
+        if(importing){
+          const cross=preview.source!==ids.bot;
+          const address=node("div","vaultAddress");
+          address.append(node("strong","",cross?"跨机器人迁移":"同一机器人恢复"),
+            node("p","","档案 QQ "+preview.source+" → 当前 QQ "+ids.bot),
+            node("p","",cross?"群号与成员 QQ 原样保留。导入不授予私聊或管理权限，也不会提交旧问答重新总结。":"不会重置当前用量、插件权限和好友绑定。"),
+            button("更换文件",()=>switchTo("import")));
+          content.append(address);
+          confirm=choice(cross?"我确认将旧机器人 "+preview.source+" 的所选档案绑定到当前机器人 "+ids.bot:"我已核对所选档案，只合并缺失内容",false);
+        }
+        const tags=node("div","vaultTags");
+        const options={};
+        for(const [key,label] of [["rows","安全问答"],["groups","群聊摘要"],["private","私聊摘要"],
+                    ["habits","会话习惯"],["growth","琪露诺全局成长"]]){
+          const has=key==="growth"?plus(data.plan.growth)>0:entries.some(([k,v])=>{
+            if(key==="groups"&&!k.startsWith("group:")||key==="private"&&!k.startsWith("private:"))return false;
+            return plus(v[key]||v.notes)>0;
+          });
+          const {item,box}=choice(label,has&&key!=="growth");
+          box.dataset.kind=key;box.disabled=!has;
+          options[key]=box;tags.append(item);
+        }
+        content.append(node("h3","","档案内容"),tags,node("p","scopeHint","全局成长独立选择，仅含语气和表达习惯。问答、摘要及会话习惯按下方范围处理。"));
+        const scopeList=node("div","vaultList"), bar=node("div","vaultBar");
+        const query=node("input");query.type="search";query.placeholder="搜索群名、好友或 QQ 号";
+        query.setAttribute("aria-label",query.placeholder);
+        const select=node("select");select.setAttribute("aria-label","会话类型");
+        for(const [value,label] of [["","全部会话"],["group:","群聊"],["private:","私聊"]])select.add(new Option(label,value));
+        const pickers=[];
+        function bulk(on){for(const row of pickers)if(!row.item.hidden)row.box.checked=on;update();}
+        bar.append(select,query,button("全选可见",()=>bulk(true)),button("取消可见",()=>bulk(false)));
+        for(const [key,p] of entries){
+          const [kind,id]=key.split(":");
+          const caption=(kind==="group"?"群聊":"私聊")+" · "+(places.get(key)||"未在当前名册")+" · "+id;
+          const {item,box}=choice(caption,false);
+          box.dataset.scope=key;
+          item.classList.add("vaultScope");
+          const info=counts(plus(p.rows))+" 轮问答 · "+plus(p.notes)+" 份摘要 · "+plus(p.habits)+" 份习惯";
+          item.append(node("small","",info));
+          pickers.push({item,box,key,label:caption.toLowerCase(),p});
+          scopeList.append(item);
+        }
+        const empty=node("p","scopeHint",entries.length?"没有匹配的会话":"暂无可选会话，新记录会在安全问答送达后出现。");
+        function filter(){
+          const word=query.value.toLowerCase().trim();
+          for(const row of pickers)row.item.hidden=!row.key.startsWith(select.value)||!row.label.includes(word);
+          empty.hidden=pickers.some(r=>!r.item.hidden);
+        }
+        query.oninput=select.onchange=filter;filter();
+        scopeList.append(empty);
+        overview=node("div","vaultOverview");
+        const period=node("details","vaultPeriod");
+        const dates=node("div","vaultCredentials");
+        function day(label){
+          const field=node("label","vaultField"),input=node("input");
+          input.type="date";
+          field.append(node("span","",label),input);dates.append(field);
+          return input;
+        }
+        const first=day("起始日期"), last=day("结束日期（含当天）");
+        period.append(node("summary","","按日期分批导出问答（可选）"),dates,
+          node("p","scopeHint","按本机时区选取。只有安全问答按日期筛选，已选摘要和表达习惯仍导出当前版本。单个文件最多 48 MiB。"));
+        function bounds(){
+          if(!first.value&&!last.value)return null;
+          const begin=new Date(first.value+"T00:00:00"),end=new Date(last.value+"T00:00:00");
+          end.setDate(end.getDate()+1);
+          return begin>=0&&end>begin?[+begin,+end]:false;
+        }
+        function update(){
+          settings=Object.fromEntries(Object.entries(options).map(([k,b])=>[k,b.checked]));
+          period.hidden=importing||!settings.rows;
+          const range=period.hidden?null:bounds();
+          if(range)settings.window=range;
+          selected=pickers.filter(r=>r.box.checked);
+          settings.scopes=selected.map(r=>r.key);
+          const tally={add:0,skip:0,blocked:0};
+          function sum(c){for(const k in tally)tally[k]+=c[k];}
+          for(const r of selected){
+            if(settings.rows)sum(r.p.rows);
+            if(settings.habits)sum(r.p.habits);
+            if(r.key.startsWith("group:")?settings.groups:settings.private)sum(r.p.notes);
+          }
+          if(settings.growth)sum(data.plan.growth);
+          const note="已选 "+selected.length+" 个会话 · ";
+          overview.textContent=note+(importing?"可新增 "+counts(tally.add)+" 项 · 重复 "+counts(tally.skip)+" 项 · 冲突或受保护 "+counts(tally.blocked)+" 项":"将导出 "+counts(tally.add)+" 项");
+          if(range)overview.textContent=note+"问答仅导出 "+first.value+" 至 "+last.value+" 的部分";
+          if(range===false)overview.textContent="请填写完整的起止日期，结束日期不能早于起始日期。";
+          buttonText.disabled=!tally.add || range===false || importing&&!confirm.box.checked;
+        }
+        tags.onchange=scopeList.onchange=update;
+        first.oninput=last.oninput=update;
+        if(confirm)confirm.box.onchange=update;
+        content.append(node("h3","","会话范围"),bar,scopeList,period,overview);
+        if(confirm)content.append(confirm.item);
+        buttonText=button(importing?"合并所选档案":"下载加密档案",submit,"primary");
+        update();
+      }else buttonText=button("验证并预览",submit,"primary");
+      const fields=node("div","vaultCredentials");
+      const admin=password("管理台密码","archiveAdmin");
+      const phrase=password(importing?"原档案口令（用于解密）":"设置独立档案口令","archiveSecret");
+      const again=password("再次输入档案口令","archiveAgain");
+      fields.append(admin.field,phrase.field);
+      if(!importing)fields.append(again.field);
+      const foot=node("div","vaultFoot");
+      foot.append(node("p","scopeHint",importing&&preview?"请再次验证两项密码。预览保留 10 分钟。":"档案口令至少 12 个字符，不能与管理台密码相同。请单独保管，遗失无法恢复。"),buttonText);
+      content.append(fields,foot);
+      async function submit(){
+        await execute(async()=>{
+          const [password,passphrase]=[admin.input.value,phrase.input.value];
+          if(!password||[...passphrase.trim()].length<12||passphrase===password)throw Error("请填写管理台密码和独立的档案口令，口令至少 12 个字符");
+          if(!importing&&passphrase!==again.input.value)throw Error("两次输入的档案口令不一致");
+          if(importing&&!preview&&(!file||file.size<16||file.size>48*1024*1024))
+            throw Error("请选择不超过 48 MiB 的加密档案");
+          admin.input.value=phrase.input.value=again.input.value="";
+          if(!importing){
+            message("正在加密所选档案…");
+            const task=await rpc("export",{password,passphrase,selection:settings});
+            try{
+              const parts=[];
+              for(let offset=0;offset<task.size;offset+=task.chunk){
+                if(!live())return;
+                const {part}=await rpc("download",{handle:task.handle,offset});
+                if(part.length!==Math.min(task.chunk,task.size-offset))throw Error("档案传输不完整，请重试");
+                parts.push(part);
+              }
+              if(!live())return;
+              const url=URL.createObjectURL(new Blob(parts,{type:"application/octet-stream"}));
+              const link=node("a");
+              const date=t=>new Date(t).toLocaleDateString("sv-SE").replace(/[^0-9-]/g,"");
+              const suffix=settings.window?date(settings.window[0])+"_"+date(settings.window[1]-1):date(Date.now());
+              link.href=url;link.download="cirno-"+suffix+".cirno";
+              link.textContent="保存加密文件";
+              message("已生成加密档案。若未开始下载，请点击 ");
+              status.append(link);link.click();
+              setTimeout(()=>{URL.revokeObjectURL(url);link.remove();},60*1000);
+            }finally{await rpc("discard",{handle:task.handle}).catch(()=>{});}
+          }else if(!preview){
+            discard();message("正在传输加密文件…");
+            const input=file;
+            transfer=await rpc("begin",{password,size:input.size});
+            for(let offset=0;offset<input.size;offset+=transfer.chunk){
+              if(!live()){discard();return;}
+              const part=await input.slice(offset,offset+transfer.chunk).text();
+              await rpc("upload",{handle:transfer.handle,offset,part});
+            }
+            message("正在核对来源、版本和重复记录…");
+            preview=await rpc("preview",{password,passphrase,handle:transfer.handle});
+            if(!live()){discard();return;}
+            message("");draw();
+          }else{
+            if(!confirm.box.checked)throw Error("请核对并确认绑定目标");
+            message("正在合并，请勿重复提交…");
+            const {source,revision}=preview;
+            const result=await rpc("import",{password,passphrase,selection:settings,source,revision,
+              handle:transfer.handle,bind:source===ids.bot?null:[source,ids.bot]});
+            if(!live())return;
+            const total=Object.values(result.plan.scopes).reduce((n,s)=>n+s.rows.add+s.notes.add+s.habits.add,result.plan.growth.add);
+            preview=file=transfer=null;
+            await refresh();
+            if(!live())return;
+            draw();
+            message("已合并 "+counts(total)+" 项。已有记录保留，下一次聊天会按原群号和成员 QQ 读取。");
+          }
+        });
+      }
+    }
+    await execute(async()=>{await refresh();draw();});
+  }
+
   async function syncTask(key,seq,data=null){
     const host=$("periodicPanel");
     const task=tasks[key];
@@ -692,6 +965,6 @@ const ControlDesk = (() => {
     clear,dirty,guard,
     sendsCardNotice(){return settings?.defaults?.cardNotice!==false;},
     init(data){settings=data.settings;catalog=data.catalog;},
-    render(){menu();tabs();panel();return detail;}
+    render(){menu();tabs();panel();return detail===true;}
   };
 })();

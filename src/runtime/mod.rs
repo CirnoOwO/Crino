@@ -16,6 +16,8 @@ pub(crate) use common::{http_client::build_http_client, is_cancelled, wait_cance
 use endpoint::{agy, claude_acp, codex_app_server, llm_http};
 pub(crate) use endpoint::codex_app_server::qq_quota::notice as qq_quota_notice;
 pub(crate) use endpoint::codex_app_server::{qq_quota, usage};
+#[cfg(unix)]
+pub(crate) use endpoint::codex_app_server::continuity;
 
 // Scope the authenticated QQ sender to the individual inference future. This
 // must remain independent of tool privileges and shared conversation storage.
@@ -24,6 +26,23 @@ tokio::task_local! {
 }
 tokio::task_local! {
     pub(crate) static QQ_OFFLINE: bool;
+}
+tokio::task_local! {
+    pub(crate) static QQ_RECOVERY: Option<String>;
+}
+
+/// Fresh native sessions only. Never alter the live question or share
+/// history with intent classification, autonomous tasks or other channels.
+pub(crate) fn restore_qq(prompt: &mut String, fresh: bool) {
+    if !fresh { return }
+    let _=QQ_RECOVERY.try_with(|history|{
+        if let Some(text)=history
+            && let Some(i)=prompt.rfind(crate::core::persona::QQ_QUESTION)
+            && !prompt[..i].ends_with(text.as_str())
+        {
+            prompt.insert_str(i,text);
+        }
+    });
 }
 use std::future::Future;
 use std::path::{Path, PathBuf};

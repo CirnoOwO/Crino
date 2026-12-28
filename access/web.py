@@ -158,6 +158,146 @@ def apply(data,body):
         return write_policy(old,clean)
 
 
+# The HTTPS and Halo transports use the same authenticated profiles route.
+# Staging holds only ciphertext. No raw questions, passphrases or CLI state.
+ARCHIVE_LIMIT=48*1024*1024
+ARCHIVE_CHUNK=128*1024
+ARCHIVE_LOCK=threading.Lock()
+ARCHIVE_BUFFERS={}
+
+
+def archive_exchange(packet):
+    try:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+            conn.settimeout(20)
+            conn.connect("/profiles/dialogue.sock")
+            conn.sendall(json.dumps(packet,ensure_ascii=False,separators=(",",":")).encode()+b"\n")
+            with conn.makefile("rb") as stream:
+                response=json.loads(stream.read(ARCHIVE_LIMIT+1024*1024))
+        if not isinstance(response,dict):
+            raise ValueError()
+    except (OSError,ValueError,RecursionError):
+        raise Problem(503,"本地档案服务无响应，请刷新后核对结果")
+    if "error" in response:
+        raise Problem(409,str(response["error"]))
+    return response
+
+
+def archive_drop(handle):
+    with ARCHIVE_LOCK:
+        ARCHIVE_BUFFERS.pop(handle,None)
+
+
+def archive_slot(client,direction,size,content=b""):
+    for ticket,slot in list(ARCHIVE_BUFFERS.items()):
+        if slot["client"]==client or slot["expires"]<=time.monotonic():
+            del ARCHIVE_BUFFERS[ticket]
+    if len(ARCHIVE_BUFFERS)>=2:
+        raise Problem(429,"正在处理其他档案，请稍后重试")
+    handle=secrets.token_urlsafe(32)
+    ARCHIVE_BUFFERS[handle]=dict(client=client,direction=direction,expires=time.monotonic()+600,
+                                  size=size,content=bytearray(content),review=None)
+    timer=threading.Timer(600,archive_drop,args=(handle,))
+    timer.daemon=True
+    timer.start()
+    return dict(handle=handle,size=size,chunk=ARCHIVE_CHUNK)
+
+
+def archive_action(data,body,ip,key,config,guard):
+    fields={"list":set(),"export":{"password","passphrase","selection"},
+            "begin":{"password","size"},"upload":{"handle","offset","part"},
+            "download":{"handle","offset"},"discard":{"handle"},
+            "preview":{"handle","password","passphrase"},
+            "import":{"handle","password","passphrase","source","revision","selection","bind"}}
+    action=body.get("action")
+    if not isinstance(action,str) or action not in fields or set(body)!=fields[action]|{"op","bot","owner","action"}:
+        raise Problem(400,"不支持的档案操作")
+    if body["bot"]!=data["bot"] or body["owner"]!=data["owner"]:
+        raise Problem(409,"登录身份已变化，请刷新")
+    if not key and ip!="halo":
+        raise Problem(401,"请重新登录")
+    client=(ip,hashlib.sha256((key or "halo").encode()).digest(),data["bot"],data["owner"])
+    if not ARCHIVE_LOCK.acquire(blocking=False):
+        raise Problem(429,"本机档案正在处理，请稍后重试")
+    try:
+        guard()
+        if "password" in fields[action]:
+            verify_password(ip,config["user"],body["password"],config,403)
+        packet=dict(action=action,bot=data["bot"],owner=data["owner"])
+        if "passphrase" in fields[action]:
+            phrase=body["passphrase"]
+            if (not isinstance(phrase,str) or len(phrase.strip())<12 or len(phrase.encode())>512
+                or phrase==body["password"]):
+                raise Problem(400,"档案口令至少 12 个字符，最多 512 字节，请与管理台密码分开")
+            packet["passphrase"]=phrase
+        if "selection" in fields[action]:
+            s=body["selection"]
+            kinds={"rows","groups","private","growth","habits"}
+            if (not isinstance(s,dict) or set(s)-{"window"}!=kinds|{"scopes"} or not isinstance(s["scopes"],list)
+                or any(type(s[k]) is not bool for k in kinds) or not any(s[k] for k in kinds)
+                or any(not isinstance(k,str) or len(k)>32 for k in s["scopes"])
+                or (not s["scopes"] and not s["growth"])):
+                raise Problem(400,"请重新选择会话和档案类型")
+            if "window" in s:
+                span=s["window"]
+                if (action!="export" or not s["rows"] or not isinstance(span,list) or len(span)!=2
+                     or not all(type(t) is int and 0<=t<2**53 for t in span) or span[0]>=span[1]):
+                    raise Problem(400,"请核对导出问答的起止日期")
+            packet["selection"]=s
+        if action=="list":
+            return archive_exchange(packet)
+        if action=="export":
+            output=archive_exchange(packet)["archive"].encode("ascii")
+            if not output.startswith(b"CIRNO-ARCHIVE-1.") or len(output)>ARCHIVE_LIMIT:
+                raise Problem(409,"请缩小单次导出范围")
+            guard()
+            return archive_slot(client,"download",len(output),output)
+        if action=="begin":
+            size=body["size"]
+            if type(size) is not int or not 0<size<=ARCHIVE_LIMIT:
+                raise Problem(413,"请选择不超过 48 MiB 的加密档案")
+            return archive_slot(client,"upload",size)
+        handle=body.get("handle")
+        slot=ARCHIVE_BUFFERS.get(handle) if isinstance(handle,str) else None
+        if not slot or slot["client"]!=client or slot["expires"]<=time.monotonic():
+            raise Problem(409,"临时档案已失效，请重新选择文件")
+        if action=="discard":
+            del ARCHIVE_BUFFERS[handle]
+            return dict(ok=True)
+        if slot["direction"]!=("download" if action=="download" else "upload"):
+            raise Problem(400,"传输方向错误")
+        chunk=slot["content"]
+        if action in ("upload","download"):
+            offset=body["offset"]
+            if type(offset) is not int or not 0<=offset<slot["size"]:
+                raise Problem(400,"档案分段位置错误")
+            if action=="download":
+                return dict(part=chunk[offset:offset+ARCHIVE_CHUNK].decode("ascii"))
+            part=body["part"]
+            if (not isinstance(part,str) or not part.isascii() or not part.isprintable() or
+                not 0<len(part)<=min(slot["size"]-offset,ARCHIVE_CHUNK) or offset!=len(chunk)):
+                raise Problem(400,"档案分段不连续或格式错误")
+            chunk.extend(part.encode("ascii"))
+            return dict(received=len(chunk))
+        if len(chunk)!=slot["size"]:
+            raise Problem(409,"文件未传完整")
+        packet["archive"]=chunk.decode("ascii")
+        if action=="preview":
+            slot["review"]=None
+            result=archive_exchange(packet)
+            guard()
+            slot["review"]=(result["source"],result["revision"])
+            return result
+        if slot["review"]!=(body["source"],body["revision"]):
+            raise Problem(409,"请先预览本次导入")
+        packet.update({k:body[k] for k in ("revision","source","bind")})
+        guard()
+        del ARCHIVE_BUFFERS[handle]
+        return archive_exchange(packet)
+    finally:
+        ARCHIVE_LOCK.release()
+
+
 def profiles(data,body):
     group=body.get("group")
     op=body.get("op")
@@ -627,7 +767,14 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path=="/api/periodic":
             result=periodic(data,body)
         elif self.path=="/api/profiles":
-            result=profiles(data,body)
+            if body.get("op")=="archive":
+                def ensure_current():
+                    with LOCK:
+                        if recheck()!=(remember,until):
+                            raise Problem(401,"请重新登录")
+                result=archive_action(data,body,ip,key,config,ensure_current)
+            else:
+                result=profiles(data,body)
         elif self.path=="/api/voices":
             result=voices(data,body)
         elif self.path=="/api/quota":

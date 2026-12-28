@@ -170,8 +170,9 @@ impl AgyRunner {
             (Some(_), None) => true,
             _ => false,
         };
-        let (effective_prompt, injected_soul_hash) =
+        let (mut effective_prompt, injected_soul_hash) =
             compose_runtime_prompt(&self.cfg, &req, is_new_session, compacted);
+        crate::runtime::restore_qq(&mut effective_prompt,is_new_session);
         let injected_compaction_step = if injected_soul_hash.is_some() {
             eprintln!(
                 "[soul] full injection (new={} compacted={} pre_cp={:?} last_cp={:?} turns_since={})",

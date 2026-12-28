@@ -897,6 +897,7 @@ dependencies = [
  "kovi",
  "kovi-onebot",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

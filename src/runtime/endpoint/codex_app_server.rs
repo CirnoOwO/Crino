@@ -279,11 +279,11 @@ fn role_update(id: &str, teacher: bool, admin: bool) -> Value {
 // Recover only the small, explicit question and the assistant's final natural
 // answer. Never copy an entire Codex prompt, system block, quoted text, tool
 // output, profile, audio or image into a fresh thread.
-mod continuity {
+pub(crate) mod continuity {
     use serde_json::{json, Value};
     use crate::core::persona::{assigns_role, QQ_EXTERNAL, QQ_QUESTION};
 
-    fn safe(s: &str) -> bool {
+    pub(crate) fn safe(s: &str) -> bool {
         let s = s.trim();
         if s.is_empty() || s.starts_with(['/', '／', '#', '⚙', '!', '>', '！'])
             || s.contains(['<','>','[',']','{','}','@','＠','\u{200b}','\u{202e}','\u{feff}'])
@@ -300,7 +300,7 @@ mod continuity {
           .iter().any(|bad| lower.contains(bad))
     }
 
-    fn question(text: &str) -> Option<String> {
+    pub(crate) fn question(text: &str) -> Option<String> {
         if text.contains(QQ_EXTERNAL) || text.contains("[合并转发中") || text.contains("[转发来源 #") {
             return None;
         }
@@ -634,6 +634,7 @@ async fn run_turn_session(
     let force_context = !can_reuse
         && usage::ACTIVE.try_with(|ctx| ctx.previous.is_some()).unwrap_or(false);
     let (mut effective_prompt, injected_soul_hash) = opts.prompt(fresh_context || force_context);
+    crate::runtime::restore_qq(&mut effective_prompt,is_new_session && carry.is_none());
     if let Some(history) = carry.as_deref().filter(|v| !v.is_empty())
         && let Some(idx) = effective_prompt.rfind(crate::core::persona::QQ_QUESTION)
     {
@@ -1450,7 +1451,7 @@ pub(crate) mod usage {
                 at: now(),
                 bot: self.bot,
                 gid: self.gid,
-                uid: Some(self.uid),
+                uid: if kind=="archive" && self.gid.is_some(){None}else{Some(self.uid)},
                 kind: kind.to_string(),
                 model: clean_label(model).to_owned(),
                 effort: clean_label(effort).to_owned(),
@@ -1580,13 +1581,14 @@ pub(crate) mod usage {
                     if r.at <= begin || r.at > at || r.bot != bot {
                         continue;
                     }
-                    if system != r.uid.is_none()
+                    let shared_digest=!system && r.kind=="archive" && r.gid.is_some();
+                    if (system||shared_digest) != r.uid.is_none()
                         || (system && r.gid.is_some())
                         || r.uid.is_some_and(|id| id <= 0)
                         || r.gid.is_some_and(|id| id <= 0)
                         || clean_label(&r.model) != r.model || clean_label(&r.effort) != r.effort
                         || !matches!(r.kind.as_str(), "chat" | "draw" | "intent" | "profile" | "diary"
-                            | "privacy" | "research" | "maintenance" | "stickerPick")
+                            | "privacy" | "research" | "maintenance" | "stickerPick" | "archive")
                             && !(r.kind == "sticker" && r.uid == Some(admin))
                         || r.value
                             .as_ref()

@@ -67,6 +67,11 @@ fn check_enabled_channels(cfg: &AppConfig) -> Result<Vec<&'static str>, String> 
 }
 
 fn main() {
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref()==Some("--inspect-qq-archive"){
+        if !channel::qq::inspect_offline(){std::process::exit(1)}
+        return;
+    }
     #[cfg(target_os = "linux")]
     channel::qq::restart::take_handoff();
     run();

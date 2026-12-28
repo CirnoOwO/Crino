@@ -35,7 +35,12 @@ PAGES = {
         "textWaitMs": number("纯文字合并等待", "毫秒", 250, 0, hint="群内 @ 或直接回复时生效。等待越短，连发越容易分成多轮。私聊和媒体沿用原设置。", scope="groups"),
         "shortContext": flag("长对话自动换新会话", "按上一轮最后一次推理的输入量判断。保留近期安全文字，按现有开关读取群聊背景和画像。媒体追问可延后切换，旧记录不删除。"),
         "contextBudget": number("换新会话阈值", "Token", 60_000, 1),
-        "carryTurns": number("换新时保留对话", "轮", 4, 0, hint="从最近几轮筛选同一会话的简短问答。填 0 不衔接旧文字，当前引用、群背景及画像不受影响。"),
+        "carryTurns": number("换新时保留对话", "轮", 4, 0, hint="新会话、换模型或迁移后，按同一成员和人格衔接近期安全问答。填 0 不带旧问答。恢复文本合计不超过 64 KiB。"),
+        "archive": flag("本地对话存档", "长期保存本人提问和已发送成功的安全文字回答。群聊按成员和人格隔离，私聊另存。关闭后保留旧档，暂停读写和整理。"),
+        "longDigest": flag("长期话题和约定", "后台用低档模型整理。群内所有人可以参考本群摘要，私聊只在原私聊使用。只处理存档开启后的安全问答。"),
+        "growth": flag("琪露诺的成长与习惯", "只积累表达方式，区分全局和本会话。不会改变身份或权限，也不会影响慧音。"),
+        "digestTurns": number("合并整理", "轮", 10, 1, hint="首次攒足这些新问答即可整理。整理会使用模型额度，不回填导入的旧消息。"),
+        "digestMinutes": number("整理间隔", "分钟", 60, 1, hint="距上次至少相隔此时长。低频会话等到最早一轮满此时长也会整理。"),
     },
     "diary": {
         "diaryMoments": flag("记录自己的活动", "只记琪露诺完成了哪类活动和次数。可按群或好友单独关闭，不记录聊天、名字、图片和画像。"),
@@ -122,6 +127,7 @@ PAGES = {
 
 # Only changes to the context or tool boundary rotate a model conversation.
 ISOLATE = {"history", "historyCount", "profiles", "search", "blogDirect", "forward", "vision",
+           "archive", "longDigest", "growth",
            "sound", "video", "bili", "directLink"}
 
 

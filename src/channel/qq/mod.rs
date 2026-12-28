@@ -1,5 +1,9 @@
 #[cfg(unix)]
 mod extensions;
+#[cfg(unix)]
+mod archive;
+#[cfg(unix)]
+pub(crate) use archive::inspect_offline;
 #[cfg(target_os = "linux")]
 pub(crate) use extensions::restart;
 mod forward;
@@ -7621,6 +7625,7 @@ async fn send_reply_bubbles(
     bot: &RuntimeBot,
     event: &MsgEvent,
     bubbles: Vec<String>,
+    mut receipt: Option<&mut bool>,
     image_policy: &LocalImagePolicy,
     quote_target: Option<i32>,
     short_mode: bool,
@@ -7702,6 +7707,7 @@ async fn send_reply_bubbles(
                             dispatch_poke_action(bot, action).await;
                         }
                     }
+                    if let Some(sent)=receipt { *sent=true; }
                     return;
                 }
             }
@@ -7709,6 +7715,7 @@ async fn send_reply_bubbles(
     }
 
     let mut sent_any = false;
+    let mut confirmed=true;
     for (idx, (bubble, msgs, poke_actions)) in prepared.into_iter().enumerate() {
         if is_cancelled(cancel_rx) {
             return;
@@ -7731,7 +7738,21 @@ async fn send_reply_bubbles(
             }
         }
         for msg in msgs {
-            if is_group && !sent_any {
+            if receipt.is_some() && !is_temp_session {
+                let msg=match (is_group && !sent_any,quote_target) {
+                    (true,Some(id))=>prepend_reply_segment(msg,id),
+                    _=>msg,
+                };
+                let parts=message_to_onebot_segments(&msg);
+                let (action,params)=if let Some(gid)=event.group_id{
+                    ("send_group_msg",serde_json::json!({"group_id":gid,"message":parts}))
+                }else{
+                    ("send_private_msg",serde_json::json!({"user_id":event.user_id,"message":parts}))
+                };
+                // Once submitted, never retry an ambiguous timeout.
+                confirmed &= matches!(tokio::time::timeout(Duration::from_secs(10),
+                    bot.send_api_return(action,params)).await,Ok(Ok(resp)) if resp.retcode==0);
+            }else if is_group && !sent_any {
                 if let Some(qid) = quote_target {
                     event.reply(prepend_reply_segment(msg, qid));
                 } else {
@@ -7749,6 +7770,7 @@ async fn send_reply_bubbles(
             dispatch_poke_action(bot, action).await;
         }
     }
+    if let Some(sent)=receipt.take(){*sent=sent_any&&confirmed&&!is_temp_session;}
 }
 
 fn is_noreply_response(text: &str) -> bool {
@@ -10505,7 +10527,7 @@ mod memory {
         }
         Ok(n)
     }
-    fn console_identity(admin: i64, live: &Value, req: &Value) -> Result<i64> {
+    pub(super) fn console_identity(admin: i64, live: &Value, req: &Value) -> Result<i64> {
         let bot = web_id(&req["bot"])?;
         let now = now_unix_secs();
         if live["bot"] != req["bot"]
@@ -11434,6 +11456,7 @@ mod memory {
                     .join("ids.json");
                 let dir = cfg.state_dir.clone();
                 let admin = *cfg.owner_qq.iter().next().expect("single owner");
+                super::archive::start(dir.clone(),admin,live.clone());
                 tokio::spawn(async move {
                     if serve_profiles(dir, admin, live, bot).await.is_err() {
                         eprintln!("[profile] admin socket unavailable");
@@ -11584,6 +11607,8 @@ mod memory {
             RecallScope::Private(u) if u == uid => None,
             _ => return,
         };
+        #[cfg(unix)]
+        super::archive::recall(&cfg.state_dir,bot,group,uid,key.message_id);
         let path = profile_path(
             &cfg.state_dir.join("qq-memory").join(bot.to_string()),
             group,
@@ -11642,7 +11667,7 @@ mod memory {
             self.profile(self.sender)
                 .with_file_name("profile-revision.json")
         }
-        fn revision(&self) -> Result<u64> {
+        pub(super) fn revision(&self) -> Result<u64> {
             let path = self.epoch_file();
             if !path.try_exists().map_err(|_| UNAVAILABLE)? {
                 return Ok(0);
@@ -13574,6 +13599,8 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 let mut store = ctx.state.lock().await;
                 store.clear_active(&chat_key)
             };
+            #[cfg(unix)]
+            if res.is_ok(){ archive::reset(&ctx.cfg,&event).await; }
             if is_cancelled(&cancel_rx) {
                 return;
             }
@@ -13949,6 +13976,11 @@ async fn drain_burst_worker(
 
         let latest_event = Arc::clone(&active_batch.last().unwrap().event);
         let latest_recall_key = active_batch.last().unwrap().recall_key;
+        #[cfg(unix)]
+        let receipts=active_batch.iter().filter(|it| it.event.self_id==latest_event.self_id
+            && it.event.user_id==latest_event.user_id && it.event.group_id==latest_event.group_id
+            && archive::only_text(&it.event) && memory::Scope::new(&ctx.cfg,&it.event).authentic(&it.event))
+            .map(|it|(i64::from(it.event.message_id),it.cancel_rx.clone())).collect();
 
         let mut cancel_rxs = Vec::with_capacity(active_batch.len());
         let mut recall_guards = Vec::with_capacity(active_batch.len());
@@ -13967,7 +13999,7 @@ async fn drain_burst_worker(
 
         // Dispatch asynchronously so subsequent messages from the same user while this batch
         // runs can immediately enter the concurrency router without being blocked by this loop!
-        tokio::spawn(dispatch_coalesced_batch(
+        let dispatch=dispatch_coalesced_batch(
             Arc::clone(&ctx),
             Arc::clone(&bot),
             latest_event,
@@ -13980,7 +14012,10 @@ async fn drain_burst_worker(
             latest_recall_key,
             batch_cancel_rx,
             recall_guards,
-        ));
+        );
+        #[cfg(unix)]
+        let dispatch=archive::BATCH.scope(receipts,dispatch);
+        tokio::spawn(dispatch);
     }
 }
 
@@ -15339,6 +15374,20 @@ async fn run_ask_core(
     if let Some(scope) = &profile_scope {
         if features::get(&event).on("profiles") { profile_text = scope.profiles(&ctx.cfg, &event, &quoted_chain); }
     }
+    #[cfg(unix)]
+    let portable=if is_side_branch || profile_scope.is_none() {
+        archive::Context::default()
+    } else {
+        archive::context(&ctx.cfg,&event,teacher,ctx.runner.backend_kind().as_str(),force_new).await
+    };
+    #[cfg(unix)]
+    let (active_uuid,chat_window,last_soul_hash)={
+        profile_text.push_str(&portable.background);
+        if portable.fresh {
+            plan=prefix::Plan::new(&event,chat_key,model.as_deref().unwrap_or("default"),None);
+            (None,None,None)
+        }else{(active_uuid,chat_window,last_soul_hash)}
+    };
     let mut matched_repos = Vec::new();
     let mut public_guest_repos = Vec::new();
     if event.is_group() {
@@ -15787,6 +15836,9 @@ async fn run_ask_core(
                 cancel_rx.clone(),
             ),
         );
+    #[cfg(unix)]
+    let ask=crate::runtime::QQ_RECOVERY.scope(
+        if plan.revoked()||force_new{None}else{portable.carry.clone()},ask);
     let alias = event.sender.nickname.as_deref().unwrap_or("").trim().chars()
         .filter(|c| !c.is_control()).take(64).collect::<String>();
     let ask_res = crate::runtime::qq_quota::GUEST_NAME.scope(
@@ -15827,7 +15879,7 @@ async fn run_ask_core(
                         reply.injected_compaction_step,
                     );
                 } else {
-                    let _ = store.record_measured_turn(
+                    let _saved = store.record_measured_turn(
                         chat_key,
                         full_access,
                         &reply.conversation_id,
@@ -15838,6 +15890,11 @@ async fn run_ask_core(
                         next_input.get().filter(|_| ctx.cfg.owner_private_only)
                             .map(|&input| crate::core::state::QqCheckpoint { input, rules }),
                     );
+                    drop(store);
+                    #[cfg(unix)]
+                    if _saved.is_ok() && !is_cancelled(&cancel_rx) {
+                        portable.attached().await;
+                    }
                 }
             }
             if is_cancelled(&cancel_rx) {
@@ -15930,11 +15987,22 @@ async fn run_ask_core(
                     // mistaken for natural dialogue or matched as a sticker.
                     let limit = reply.quota_notice.as_deref().map(|m|
                         crate::runtime::qq_quota::limit_text(m, teacher));
+                    #[cfg(unix)]
+                    let natural=bubbles.join("\n");
+                    #[cfg(unix)]
+                    let record=!is_backgrounded && !is_side_branch && !loop_guidance.strip_quote_and_at_sender
+                        && incoming_media.is_empty() && attached_images.is_empty() && !has_av && !blog_only
+                        && quoted_chain.iter().all(|q|q.sender_id==Some(event.self_id))
+                        && archive::receipts(&event,merged_count).is_some() && portable.accepts(prompt,&natural);
+                    #[cfg(not(unix))]
+                    let record=false;
+                    let mut acknowledged=false;
                     tone.attach(&mut bubbles, is_backgrounded, &playback_notice, limit.as_deref());
                     send_reply_bubbles(
                         &bot,
                         &event,
                         bubbles,
+                        record.then_some(&mut acknowledged),
                         &reply_image_policy,
                         quote_target,
                         short,
@@ -15942,6 +16010,13 @@ async fn run_ask_core(
                         &mut cancel_rx,
                     )
                     .await;
+                    #[cfg(unix)]
+                    if record && acknowledged && !is_cancelled(&cancel_rx)
+                        && let Some(refs)=archive::receipts(&event,merged_count)
+                        && memory::dialogue(&ctx.cfg,&event,&chat_scope_key(full_access,event.is_group(),
+                            event.group_id,event.user_id)).is_ok_and(|(key,voice)|key==chat_key && voice==teacher) {
+                        portable.delivered(refs,prompt,&natural).await;
+                    }
                     #[cfg(unix)]
                     if reply_image_policy.allow_stickers && !is_backgrounded && !is_side_branch
                         && !loop_guidance.strip_quote_and_at_sender && !is_cancelled(&cancel_rx)

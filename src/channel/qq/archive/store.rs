@@ -106,6 +106,9 @@ pub(super) struct Summary {
     pub pending: Vec<Pending>,
     pub retry: u64,
     pub failures: u32,
+    // Priority and completed migration markers share the summary commit point.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub manual: BTreeMap<String, manual::Stage>,
 }
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
@@ -177,16 +180,27 @@ impl Store {
         Ok(result)
     }
     // Find just the requested tail, even for a member with years of history.
-    pub fn pending(&self, lane: Lane, after: u64, wanted: &BTreeSet<&str>) -> Result<Vec<Row>> {
+    pub fn pending(
+        &self,
+        lane: Lane,
+        after: u64,
+        wanted: &BTreeSet<&str>,
+        history: &BTreeSet<&str>,
+    ) -> Result<Vec<Row>> {
         let key = lane.key();
         let mut out = Vec::new();
         if let Some(track) = self.book.tracks.get(&key) {
             for hash in track.pages.iter().rev() {
                 for row in self.page(&key, hash)?.into_iter().rev() {
-                    if row.time < after || row.time <= track.since || out.len() == wanted.len() {
+                    if row.time < after || out.len() == wanted.len() {
                         return Ok(out);
                     }
-                    if wanted.contains(row.id.as_str()) && row.valid() {
+                    let prior = row.messages.is_empty() && history.contains(row.id.as_str());
+                    if (row.time > track.since || prior)
+                        && wanted.contains(row.id.as_str())
+                        && !self.book.withdrawn.contains(&row.id)
+                        && row.valid()
+                    {
                         out.push(row)
                     }
                 }
@@ -288,6 +302,9 @@ impl Store {
         if profile_changed || matches!(lane.room, Room::Private(_)) {
             self.clear_summary(lane);
         } else if let Some(n) = self.book.notes.get_mut(&lane.summary_key()) {
+            for p in n.pending.iter().filter(|p| p.lane == lane) {
+                n.manual.remove(&p.id);
+            }
             n.pending.retain(|p| p.lane != lane);
         }
         self.changed();

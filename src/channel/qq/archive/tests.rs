@@ -475,6 +475,401 @@ async fn restore_once_per_new_thread() {
     crate::runtime::restore_qq(&mut outside, true);
     assert_eq!(outside, initial);
 }
+fn migrated_row(lane: Lane, time: u64, question: &str) -> Row {
+    let mut r = sample(lane, time, question);
+    r.messages.clear();
+    r
+}
+fn digest_request(d: &Path, scopes: &[&str]) -> (Value, Value) {
+    let mut req = json!({"action":"digestPlan","scopes":scopes});
+    let preview = transfer::api(d, 1, &req).unwrap();
+    req["revision"] = preview["revision"].clone();
+    req["action"] = json!("digestStart");
+    (preview["plan"].clone(), req)
+}
+fn illustrated() -> digest::Output {
+    digest::Output {
+        facts: vec!["话题：雪人造型".into()],
+        habits: vec![Style::俏皮],
+    }
+}
+#[test]
+fn manual_migrated_pool() {
+    let tmp = Temp::new();
+    let d = &tmp.0;
+    let recovery_counts = |s: &store::Store| -> Result<usize> {
+        let mut n = 0;
+        for k in s.book.tracks.keys() {
+            n += s.latest(Lane::parse(k).unwrap(), 64)?.len();
+        }
+        Ok(n)
+    };
+    store::with(d, 1, |s| {
+        for i in 0..39 {
+            let slot = i % 8;
+            let lane = if i < 6 {
+                dm()
+            } else {
+                Lane {
+                    room: Room::Group(if slot < 4 { 3 } else { 6 }),
+                    sender: 4 + slot,
+                    teacher: slot == 3,
+                }
+            };
+            let question = if i < 6 {
+                "纸飞机"
+            } else if slot == 3 {
+                "几何课"
+            } else if slot < 4 {
+                "雪人造型"
+            } else {
+                "湖边赏月"
+            };
+            let t = (i + 1) as u64;
+            s.append(migrated_row(lane, t, question))?;
+            let track = s.book.tracks.get_mut(&lane.key()).unwrap();
+            track.generation = 1;
+            if i < 17 {
+                track.since = t;
+            }
+        }
+        assert_eq!(s.book.tracks.len(), 9);
+        assert_eq!(recovery_counts(s)?, 22);
+        assert!(digest::next(s, d, now_unix_secs())?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    let scopes = ["group:3", "private:4", "group:6"];
+    let file = d.join("qq-archive-v1/1/index.json");
+    let prior = fs::read(&file).unwrap();
+    let (plan, req) = digest_request(d, &scopes);
+    assert_eq!(prior, fs::read(&file).unwrap());
+    let total = |field: &str| {
+        scopes
+            .iter()
+            .map(|k| plan[*k][field].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!(
+        (total("ready"), total("migrated"), total("former")),
+        (39, 39, 17)
+    );
+    assert_eq!(plan["private:4"]["former"], 6);
+    assert!(!plan.to_string().contains("雪人"));
+    let mut changed = req.clone();
+    changed["scopes"] = json!(["group:3"]);
+    assert!(transfer::api(d, 1, &changed).is_err());
+    assert_eq!(transfer::api(d, 1, &req).unwrap()["queued"], 39);
+    assert!(transfer::api(d, 1, &req).is_err());
+    assert_eq!(digest_request(d, &scopes).0["private:4"]["queued"], 6);
+    // Reopen the store on every operation, including between batches.
+    let now = now_unix_secs();
+    let mut topics = BTreeSet::new();
+    for _ in 0..4 {
+        store::with(d, 1, |s| {
+            let work = digest::next(s, d, now)?.unwrap();
+            let prompt = work.prompt();
+            assert!(prompt.contains("迁移的历史资料"));
+            let matched = ["纸飞机", "几何课", "雪人造型", "湖边赏月"]
+                .into_iter()
+                .filter(|q| prompt.contains(q))
+                .collect::<Vec<_>>();
+            assert_eq!(matched.len(), 1);
+            assert!(topics.insert(matched[0]));
+            let out = digest::Output {
+                facts: vec![format!("话题：{}", matched[0])],
+                habits: vec![Style::俏皮],
+            };
+            digest::commit(s, work, Some(out), now)
+        })
+        .unwrap();
+    }
+    store::with(d, 1, |s| {
+        assert_eq!(recovery_counts(s)?, 22);
+        assert_eq!(s.book.growth[&Style::俏皮], 3);
+        assert!(s.book.notes["group:3:keine"].habits.is_empty());
+        assert_eq!(s.book.notes["private:4:cirno"].facts, vec!["话题：纸飞机"]);
+        assert!(digest::next(s, d, now + 3600)?.is_none());
+        assert_eq!(transfer::inventory(&s.book)?["manual"]["queued"], 0);
+        Ok(())
+    })
+    .unwrap();
+    let (again, empty) = digest_request(d, &scopes);
+    assert!(scopes.iter().all(|k| again[*k]["ready"] == 0));
+    assert!(transfer::api(d, 1, &empty).is_err());
+}
+#[test]
+fn priority_is_scoped() {
+    let tmp = Temp::new();
+    let d = &tmp.0;
+    let now = now_unix_secs();
+    let append = |s: &mut store::Store, offset, question: &str| -> Result<()> {
+        let time = now * 1000 + offset;
+        let r = sample(group(), time, question);
+        let id = r.id.clone();
+        s.append(r)?;
+        let n = s.book.notes.entry(group().summary_key()).or_default();
+        n.at = now;
+        n.pending.push(store::Pending {
+            id,
+            lane: group(),
+            time,
+            facts: true,
+            style: false,
+        });
+        Ok(())
+    };
+    store::with(d, 1, |s| {
+        append(s, 1, "雪人造型")?;
+        s.append(sample(group(), now * 1000 + 2, "已整理的老话题"))?;
+        s.append(migrated_row(dm(), 1, "私聊纸飞机"))?;
+        assert!(digest::next(s, d, now)?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    let (plan, req) = digest_request(d, &["group:3"]);
+    assert_eq!(plan["group:3"]["settled"], 1);
+    assert_eq!(plan["group:3"]["ready"], 1);
+    assert!(plan.get("private:4").is_none());
+    transfer::api(d, 1, &req).unwrap();
+    store::with(d, 1, |s| {
+        append(s, 3, "更晚的西瓜")?;
+        let job = digest::next(s, d, now)?.unwrap();
+        let text = job.prompt();
+        assert!(text.contains("雪人造型"));
+        for word in ["纸飞机", "老话题", "雪屋", "西瓜"] {
+            assert!(!text.contains(word))
+        }
+        digest::commit(s, job, None, now)?;
+        assert_eq!(transfer::inventory(&s.book)?["manual"]["retry"], 1);
+        assert!(digest::next(s, d, now + 1)?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    store::with(d, 1, |s| {
+        let job = digest::next(s, d, now + 121)?.unwrap();
+        digest::commit(s, job, Some(illustrated()), now + 121)?;
+        let n = &s.book.notes[&group().summary_key()];
+        assert_eq!(n.pending.len(), 1);
+        assert!(n.manual.is_empty() && s.book.growth.is_empty());
+        assert!(digest::next(s, d, now + 122)?.is_none());
+        Ok(())
+    })
+    .unwrap();
+}
+#[test]
+fn reset_stops_history() {
+    let tmp = Temp::new();
+    let d = &tmp.0;
+    store::with(d, 1, |s| {
+        s.append(migrated_row(group(), 1, "最早的雪人造型"))?;
+        s.append(migrated_row(group(), 2, "近期的雪人造型"))?;
+        s.book.tracks.get_mut(&group().key()).unwrap().since = 1;
+        Ok(())
+    })
+    .unwrap();
+    let (_, stale) = digest_request(d, &["group:3"]);
+    store::with(d, 1, |s| {
+        s.append(sample(group(), 4, "新的提问"))?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(transfer::api(d, 1, &stale).is_err());
+    let (_, req) = digest_request(d, &["group:3"]);
+    transfer::api(d, 1, &req).unwrap();
+    store::with(d, 1, |s| {
+        let job = digest::next(s, d, 5)?.unwrap();
+        let t = s.book.tracks.get_mut(&group().key()).unwrap();
+        t.since = 5;
+        t.restart();
+        s.forget_pending(group(), false);
+        digest::commit(s, job, Some(illustrated()), 6)?;
+        assert!(s.book.growth.is_empty());
+        assert!(digest::next(s, d, 7)?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(digest_request(d, &["group:3"]).0["group:3"]["ready"], 0);
+    store::with(d, 1, |s| {
+        s.append(migrated_row(group(), 8, "新迁入的雪人造型"))?;
+        s.append(sample(group(), 9, "一条将要撤回的问答"))?;
+        Ok(())
+    })
+    .unwrap();
+    let (_, plan) = digest_request(d, &["group:3"]);
+    transfer::api(d, 1, &plan).unwrap();
+    store::with(d, 1, |s| {
+        let job = digest::next(s, d, 10)?.unwrap();
+        s.recall(group().room, group().sender, 9)?;
+        digest::commit(s, job, Some(illustrated()), 11)?;
+        assert!(s.book.notes.is_empty() && s.book.growth.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(digest_request(d, &["group:3"]).0["group:3"]["ready"], 0);
+}
+#[test]
+fn migration_alone() {
+    let tmp = Temp::new();
+    let d = &tmp.0;
+    let now = now_unix_secs();
+    let lane = group();
+    store::with(d, 1, |s| {
+        let row = sample(lane, now * 1000, "橘子冰沙");
+        s.book
+            .notes
+            .entry(lane.summary_key())
+            .or_default()
+            .pending
+            .push(store::Pending {
+                id: row.id.clone(),
+                lane,
+                time: row.time,
+                facts: true,
+                style: true,
+            });
+        s.append(migrated_row(lane, 1, "早期的雪人造型"))?;
+        s.append(row)?;
+        Ok(())
+    })
+    .unwrap();
+    let mut req = json!({"action":"digestPlan","scopes":["group:3"],"migratedOnly":true});
+    let result = transfer::api(d, 1, &req).unwrap();
+    assert_eq!(result["plan"]["group:3"]["ready"], 1);
+    req["action"] = json!("digestStart");
+    req["revision"] = result["revision"].clone();
+    let mut altered = req.clone();
+    altered["migratedOnly"] = json!(false);
+    assert!(transfer::api(d, 1, &altered).is_err());
+    assert_eq!(transfer::api(d, 1, &req).unwrap()["queued"], 1);
+    store::with(d, 1, |s| {
+        let job = digest::next(s, d, now)?.unwrap();
+        assert!(job.prompt().contains("雪人造型") && !job.prompt().contains("橘子"));
+        digest::commit(s, job, Some(illustrated()), now)?;
+        assert!(digest::next(s, d, now)?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    let (remaining, _) = digest_request(d, &["group:3"]);
+    assert_eq!(remaining["group:3"]["ready"], 1);
+    assert_eq!(remaining["group:3"]["migrated"], 0);
+}
+
+#[test]
+fn mixed_digest_batches() {
+    let tmp = Temp::new();
+    let d = &tmp.0;
+    let now = now_unix_secs();
+    let room = group();
+    let key = room.summary_key();
+    let time = now * 1000;
+    store::with(d, 1, |s| {
+        let mut rows: Vec<_> = (1..=130)
+            .map(|i| migrated_row(room, i, "以前讨论雪人造型"))
+            .collect();
+        let current = sample(room, time, "现在聊纸飞机吧");
+        s.book
+            .notes
+            .entry(key.clone())
+            .or_default()
+            .pending
+            .push(store::Pending {
+                id: current.id.clone(),
+                lane: room,
+                time,
+                facts: true,
+                style: true,
+            });
+        rows.push(current);
+        s.replace(&room.key(), rows)
+    })
+    .unwrap();
+    let (counts, req) = digest_request(d, &["group:3"]);
+    assert_eq!(counts["group:3"]["ready"], 131);
+    transfer::api(d, 1, &req).unwrap();
+    store::with(d, 1, |s| {
+        let first = digest::next(s, d, now)?.unwrap();
+        assert!(first.prompt().contains("纸飞机") && !first.prompt().contains("雪人"));
+        let answer = digest::Output {
+            facts: vec!["话题：纸飞机".into()],
+            habits: vec![Style::简短],
+        };
+        digest::commit(s, first, Some(answer), now)
+    })
+    .unwrap();
+    for remaining in [2, 0] {
+        store::with(d, 1, |s| {
+            let job = digest::next(s, d, now)?.unwrap();
+            let stale = digest::next(s, d, now)?.unwrap();
+            assert!(job.prompt().contains("雪人") && !job.prompt().contains("现在聊"));
+            digest::commit(s, job, Some(illustrated()), now)?;
+            digest::commit(s, stale, Some(illustrated()), now)?;
+            let n = &s.book.notes[&key];
+            assert_eq!(n.pending.len(), remaining);
+            assert_eq!(n.habits, vec![Style::简短]);
+            assert_eq!(n.facts, vec!["话题：纸飞机", "话题：雪人造型"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+    store::with(d, 1, |s| {
+        assert_eq!(s.book.growth[&Style::简短], 1);
+        assert_eq!(s.book.growth[&Style::俏皮], 2);
+        assert!(digest::next(s, d, now)?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    let (counts, _) = digest_request(d, &["group:3"]);
+    assert_eq!(counts["group:3"]["settled"], 131);
+}
+
+#[test]
+fn digest_moves_once() {
+    let tmp = Temp::new();
+    let d = &tmp.0;
+    let select = serde_json::from_value(choose()).unwrap();
+    store::with(d, 1, |s| {
+        s.append(migrated_row(group(), 1, "最早的雪人造型"))?;
+        s.book.tracks.get_mut(&group().key()).unwrap().since = 1;
+        s.append(sample(group(), 3, "不再收录的对话"))?;
+        s.book.notes.entry(group().summary_key()).or_default().facts =
+            vec!["约定：周末看星星".into()];
+        Ok(())
+    })
+    .unwrap();
+    let copy = |dest| {
+        let doc = store::with(d, 1, |s| transfer::Package::collect(s, &select)).unwrap();
+        store::with(d, dest, |s| doc.merge(s, Some(&select))).unwrap();
+        transfer::api(
+            d,
+            dest,
+            &json!({"action":"digestPlan","scopes":["group:3"]}),
+        )
+        .unwrap()
+    };
+    assert_eq!(copy(2)["plan"]["group:3"]["former"], 1);
+    store::with(d, 2, |s| {
+        let t = s.book.tracks.get_mut(&group().key()).unwrap();
+        t.since = 5;
+        t.restart();
+        s.forget_pending(group(), false);
+        Ok(())
+    })
+    .unwrap();
+    let check = transfer::api(d, 2, &json!({"action":"digestPlan","scopes":["group:3"]})).unwrap();
+    assert_eq!(check["plan"]["group:3"]["ready"], 0);
+    let (_, start) = digest_request(d, &["group:3"]);
+    transfer::api(d, 1, &start).unwrap();
+    store::with(d, 1, |s| {
+        let job = digest::next(s, d, now_unix_secs())?.unwrap();
+        digest::commit(s, job, Some(illustrated()), now_unix_secs())?;
+        let n = &s.book.notes[&group().summary_key()];
+        assert_eq!(n.facts, vec!["约定：周末看星星", "话题：雪人造型"]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(copy(7)["plan"]["group:3"]["ready"], 0);
+}
 #[test]
 fn encrypted_rebind_and_merge() {
     let tmp = Temp::new();

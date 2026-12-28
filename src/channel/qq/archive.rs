@@ -2,6 +2,7 @@
 //! No assembled prompts, caller-provided identity or native sessions.
 mod digest;
 mod legacy;
+mod manual;
 mod store;
 mod transfer;
 pub(crate) fn inspect_offline() -> bool {
@@ -301,6 +302,9 @@ struct Row {
     answer: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     messages: Vec<i64>,
+    // Encrypted transfers can narrow, never expand, future digest use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest_use: Option<manual::Uses>,
 }
 impl Row {
     fn new(
@@ -318,6 +322,7 @@ impl Row {
             question,
             answer,
             messages,
+            digest_use: None,
         })
     }
     fn valid(&self) -> bool {

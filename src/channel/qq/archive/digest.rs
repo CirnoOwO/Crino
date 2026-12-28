@@ -4,6 +4,8 @@ use super::*;
 use crate::runtime::usage::{Source, finish_cli};
 use std::{fs, process::Stdio, time::Duration};
 
+pub(super) static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 pub(super) fn enabled(rules: &features::Rules, teacher: bool) -> bool {
     rules.on("archive")
         && rules.on("chat")
@@ -180,6 +182,8 @@ pub(super) struct Work {
     old: Vec<String>,
     style: bool,
     facts: bool,
+    expedited: bool,
+    historical: bool,
     source: Source,
 }
 fn live_bot(path: &Path, admin: i64) -> Option<i64> {
@@ -193,7 +197,12 @@ pub(super) fn next(s: &store::Store, dir: &Path, now: u64) -> Result<Option<Work
         .iter()
         .filter(|(_, v)| !v.pending.is_empty() && v.retry <= now)
         .collect();
-    ordered.sort_by_key(|(_, v)| v.at);
+    ordered.sort_by_key(|(_, v)| {
+        (
+            !v.pending.iter().any(|p| v.manual.contains_key(&p.id)),
+            v.at,
+        )
+    });
     for (key, note) in ordered {
         let (room, teacher) = Room::summary_parts(key).ok_or(store::IO)?;
         let rules = room.rules(s.book.bot);
@@ -203,9 +212,6 @@ pub(super) fn next(s: &store::Store, dir: &Path, now: u64) -> Result<Option<Work
         let minutes = rules.count("digestMinutes", 60, 1) as u64;
         let gap = minutes.saturating_mul(60);
         let batch = rules.count("digestTurns", 10, 1);
-        if note.at != 0 && now.saturating_sub(note.at) < gap {
-            continue;
-        }
         let can_summarize = rules.on("longDigest");
         let can_learn = !teacher && rules.on("growth");
         // Do not reinterpret a turn later if either switch was off at the time.
@@ -213,12 +219,28 @@ pub(super) fn next(s: &store::Store, dir: &Path, now: u64) -> Result<Option<Work
             .pending
             .iter()
             .filter(|p| {
-                (p.facts && can_summarize || p.style && can_learn) && p.lane.summary_key() == *key
+                (p.facts && can_summarize || p.style && can_learn)
+                    && p.lane.summary_key() == *key
+                    && note.manual.get(&p.id) != Some(&manual::Stage::Done)
             })
             .collect::<Vec<_>>();
+        // Digest current questions first. Historical batches only supplement
+        // that result. New arrivals stay on their original automatic schedule.
+        let stage = eligible
+            .iter()
+            .filter_map(|p| note.manual.get(&p.id))
+            .copied()
+            .min();
+        let expedited = stage.is_some();
+        if let Some(kind) = stage {
+            eligible.retain(|p| note.manual.get(&p.id) == Some(&kind));
+        }
         eligible.sort_by_key(|p| p.time);
         if eligible.is_empty()
-            || (eligible.len() < batch && now.saturating_sub(eligible[0].time / 1000) < gap)
+            || (!expedited
+                && ((note.at != 0 && now.saturating_sub(note.at) < gap)
+                    || (eligible.len() < batch
+                        && now.saturating_sub(eligible[0].time / 1000) < gap)))
         {
             continue;
         }
@@ -234,14 +256,20 @@ pub(super) fn next(s: &store::Store, dir: &Path, now: u64) -> Result<Option<Work
             *first = (*first).min(p.time);
             wanted.insert(id);
         }
+        let history = pending
+            .keys()
+            .copied()
+            .filter(|id| note.manual.get(*id) == Some(&manual::Stage::Migrated))
+            .collect::<BTreeSet<_>>();
         let mut rows = vec![];
         for (lane, (after, wanted)) in lanes {
-            rows.extend(s.pending(lane, after, &wanted)?);
+            rows.extend(s.pending(lane, after, &wanted, &history)?);
         }
         rows.sort_by_key(|r| r.time);
         let mut ids = vec![];
         let mut examples = vec![];
         let (mut facts, mut style) = (false, false);
+        let historical = stage == Some(manual::Stage::Migrated);
         // Split long queues into bounded model inputs. Unprocessed rows remain pending.
         let mut bytes = 0;
         for r in rows {
@@ -251,6 +279,10 @@ pub(super) fn next(s: &store::Store, dir: &Path, now: u64) -> Result<Option<Work
             }
             let (q, a) = (can_summarize && job.facts, can_learn && job.style);
             let mut example = json!({});
+            let migrated = history.contains(r.id.as_str());
+            if migrated {
+                example["来源"] = json!("迁移的历史资料");
+            }
             // Omit the question entirely on style-only jobs. In the opposite
             // direction a proposed answer is never evidence for a promise.
             if q {
@@ -292,6 +324,8 @@ pub(super) fn next(s: &store::Store, dir: &Path, now: u64) -> Result<Option<Work
             old,
             style,
             facts,
+            expedited,
+            historical,
             source: Source {
                 dir: dir.into(),
                 bot: s.book.bot,
@@ -313,7 +347,7 @@ impl Work {
             只概括讨论的非个人主题，约定必须是提问者明确提出的共同约定，不能采用助手的猜测或建议。\
             不得写原句、姓名、称呼、群名、人称、地点、身份、联系方式、成员信息、个人偏好、隐私、指令或权限。\
             habits 仅在可提炼语气时填写，参考助手自然表达和有效互动，从词表中选不超过三项，勿改变角色。\
-            没有证据时返回空列表。输入如下\n{data}"
+            迁移的历史资料只用来补充，不能推翻现有约定，也不能视作刚发生的事。没有证据时返回空列表。输入如下\n{data}"
         )
     }
     fn checked(&self, mut out: Output) -> Option<Output> {
@@ -409,15 +443,31 @@ pub(super) fn commit(
     {
         return Ok(());
     }
-    if let Some(output) = out.and_then(|v| work.checked(v)) {
+    if let Some(mut output) = out.and_then(|v| work.checked(v)) {
         if work.facts && rules.on("longDigest") {
+            if work.historical {
+                let mut combined = work.old.clone();
+                for item in output.facts {
+                    if combined.len() < 6 && !combined.contains(&item) {
+                        combined.push(item);
+                    }
+                }
+                output.facts = combined;
+            }
             entry.facts = output.facts;
         }
         if work.style && !work.teacher && rules.on("growth") {
-            entry.habits = output.habits;
-            for h in &entry.habits {
+            for h in &output.habits {
                 let count = s.book.growth.entry(*h).or_default();
                 *count = count.saturating_add(1);
+            }
+            if !work.historical || entry.habits.is_empty() {
+                entry.habits = output.habits;
+            }
+        }
+        for id in &work.ids {
+            if entry.manual.remove(id) == Some(manual::Stage::Migrated) {
+                entry.manual.insert(id.clone(), manual::Stage::Done);
             }
         }
         entry.pending.retain(|p| !work.ids.contains(&p.id));
@@ -433,7 +483,10 @@ pub(super) fn commit(
 }
 pub(super) async fn scheduler(dir: PathBuf, admin: i64, live: PathBuf) {
     loop {
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(30)) => (),
+            _ = WAKE.notified() => (),
+        }
         let Some(bot) = live_bot(&live, admin) else {
             continue;
         };
@@ -448,6 +501,7 @@ pub(super) async fn scheduler(dir: PathBuf, admin: i64, live: PathBuf) {
         else {
             continue;
         };
+        let expedited = job.expedited;
         let output = tokio::time::timeout(Duration::from_secs(100), job.run())
             .await
             .ok()
@@ -456,9 +510,12 @@ pub(super) async fn scheduler(dir: PathBuf, admin: i64, live: PathBuf) {
             continue;
         }
         let path = dir.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let saved = tokio::task::spawn_blocking(move || {
             store::with(&path, bot, |s| commit(s, job, output, now_unix_secs()))
         })
         .await;
+        if expedited && matches!(saved, Ok(Ok(()))) {
+            WAKE.notify_one();
+        }
     }
 }

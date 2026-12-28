@@ -39,7 +39,8 @@ const ControlDesk = (() => {
       "群里 @ 提问，好友私聊直接说",
       "群里可以用 QQ 的 @ 功能选中机器人。手打名字需要开启「文字 @」，名字后加一个空格。设置群只回应机器人管理员。",
       ["普通群聊","开启文字 @ 后，也能写 @Cirno、@9、@⑨、@上白泽慧音、@慧音 或 @Keine。","@琪露诺 你今天在忙什么？"],
-      ["对话档案","进入「查看档案」看琪露诺的成长档案。选择群聊或私聊，按人格查看长期记忆摘要和会话表达习惯。只读，不展示问答原文。"],
+      ["对话档案","进入「查看档案」看琪露诺的成长档案。选择群聊或私聊，按人格查看长期记忆摘要和会话表达习惯。查看时不展示问答原文。"],
+      ["手动整理","点击「手动整理」，选当前、多个或全部会话。先预览数量，确认后才会用现有模型整理，包括符合条件的迁移问答。已整理的内容不会重复累计。"],
       ["档案迁移","可按群或私聊导出和导入，需再次验证密码。更换机器人 QQ 需确认重新绑定，成员 QQ 不变。长期整理开关、频率和恢复轮数在功能设置中管理。"],
       ["引用追问","开启免 @ 后，直接回复机器人即可。引用群友时仍要 @ 机器人。开头 @ 其他人会被视为找对方。","能再举个例子吗？"],
       ["好友私聊","管理员可在「聊天人格 → 人格与权限」为好友开启私聊问答，开通后直接发文字提问。"],
@@ -293,7 +294,7 @@ const ControlDesk = (() => {
       const term=$("findFeature").value.trim().toLowerCase();
       const byField=term && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term))
         && Object.values(catalog?.[key] || {}).some(field=>field.title.toLowerCase().includes(term));
-      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案","查看档案","成长档案","长期记忆","表达习惯","摘要"].includes(term)?"archive":advanced || (!byField && !!pages[active][3] && !tasks[active]);
+      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案","查看档案","成长档案","长期记忆","表达习惯","摘要","手动整理","整理档案"].includes(term)?"archive":advanced || (!byField && !!pages[active][3] && !tasks[active]);
       scope="global"; target=search="";
       const guideMatch=term && guideKeywords(key).includes(term)
         && ((!byField && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term)))
@@ -664,19 +665,33 @@ const ControlDesk = (() => {
     const top=node("section","settingsBlock vault");
     const head=node("div","vaultHead"), intro=node("div"), stats=node("div","vaultStats");
     intro.append(node("h2","","本地对话档案"),node("p","","当前机器人 QQ "+ids.bot+" · 问答按成员、会话和人格隔离"));
-    head.append(intro,button("刷新",()=>{
+    const actions=node("div","arrangeActions"), queue=node("p","vaultOverview arrangeProgress");
+    queue.setAttribute("role","status");
+    queue.hidden=true;
+    const organize=button("手动整理",()=>{
+      if(mode!=="view" || waiting || !snapshot)return;
+      stopPoll();
+      const current=reader.key;
+      pick=new Set(snapshot.plan.scopes[current]?.rows.add?[current]:[]);
+      message("");draw();
+    },"primary");
+    organize.hidden=true;
+    const reload=button("刷新",()=>{
       if(mode!=="view")return panel();
       content.replaceChildren();
       message("");
       execute(async()=>{await refresh();draw();});
-    }));
+    });
+    actions.append(reload,organize);
+    head.append(intro,actions);
     const tabs=node("div","vaultTabs"), content=node("div","vaultBody"), status=node("p","vaultStatus");
     status.setAttribute("role","status");
     status.hidden=true;
     const busyText=node("p","scopeHint","正在核对本地记录…");
-    top.append(head,busyText,stats,tabs,content,status);
+    top.append(head,busyText,stats,queue,tabs,content,status);
     host.append(top);
     let mode="view", snapshot, preview, file, transfer, waiting=false;
+    let pick, receipt, timer, run=0, migratedOnly=false;
     const counts=n=>Number(n).toLocaleString("zh-CN");
     function message(text,error=false){
       status.textContent=text;
@@ -696,12 +711,42 @@ const ControlDesk = (() => {
     }
     function discard(){
       if(transfer)rpc("discard",{handle:transfer.handle}).catch(()=>{});
+      if(receipt)rpc("discard",{handle:receipt.handle}).catch(()=>{});
+      receipt=pick=null;
+      migratedOnly=false;
       transfer=preview=null;
     }
-    async function refresh(){
-      snapshot=await rpc("list");
-      if(!live())return;
-      if(snapshot.bot!==ids.bot)throw Error("机器人身份已变化，请刷新名单");
+    function stopPoll(){
+      clearTimeout(timer);
+      ++run;
+    }
+    function progress(){
+      stopPoll();
+      const {queued=0,retry=0,paused=0}=snapshot.manual||{};
+      queue.hidden=!(queued+retry+paused);
+      if(queue.hidden || pick || mode!=="view")return;
+      const parts=[queued&&counts(queued)+" 轮待处理",retry&&counts(retry)+" 轮等待重试",
+        paused&&counts(paused)+" 轮已暂停，请核对会话开关"].filter(Boolean);
+      queue.textContent="手动整理 · "+parts.join(" · ");
+      if(!queued&&!retry)return;
+      const stamp=run;
+      const current=()=>live()&&stamp===run&&!waiting;
+      function poll(){
+        if(!live()||stamp!==run)return;
+        if(document.hidden||waiting){timer=setTimeout(poll,4000);return;}
+        refresh(current).then(()=>{
+          if(!live()||!queue.hidden||pick||mode!=="view"||waiting)return;
+          message("手动队列已清空。只有稳定的话题、约定和表达习惯会写入档案。");
+          draw();
+        }).catch(()=>{if(current())queue.textContent="暂时无法核对进度，请点「刷新」。";});
+      }
+      timer=setTimeout(poll,(queued?4:30)*1000);
+    }
+    async function refresh(current=live){
+      const result=await rpc("list",{},current);
+      if(!current())return;
+      if(result.bot!==ids.bot)throw Error("机器人身份已变化，请刷新名单");
+      snapshot=result;
       busyText.textContent="仅收录直接提问和成功回复的安全文字。不包含媒体、旁听消息、账号凭据、权限和额度。";
       const entries=Object.entries(snapshot.plan.scopes);
       const metric=(label,value)=>{
@@ -715,6 +760,7 @@ const ControlDesk = (() => {
       const when=snapshot.last?" · 上次整理 "+new Date(snapshot.last*1000).toLocaleString("zh-CN",{hour12:false}):"";
       const retry=snapshot.delayed?" · "+snapshot.delayed+" 个会话等待重试":"";
       busyText.textContent+=" 待整理 "+counts(snapshot.waiting)+" 轮"+when+retry;
+      progress();
     }
     function switchTo(value){
       reader.key="growth";
@@ -731,6 +777,116 @@ const ControlDesk = (() => {
       input.type="password";input.autocomplete="off";input.id=name;
       field.append(node("span","",label),input);
       return {field,input};
+    }
+    function arrange(){
+      const keys=Object.keys(snapshot.plan.scopes).filter(k=>snapshot.plan.scopes[k].rows.add);
+      const roomName=k=>(k.startsWith("group:")?"群聊":"私聊")+" · "+(places.get(k)||"未在当前名册")+" · "+k.split(":")[1];
+      keys.sort((a,b)=>roomName(a).localeCompare(roomName(b),"zh-CN",{numeric:true}));
+      function leave(){discard();message("");draw();}
+      const header=node("div","vaultFoot"), list=node("div","vaultList arrangeList");
+      const title=node("h3","",receipt?"核对整理范围":"选择要整理的会话");
+      title.tabIndex=-1;
+      header.append(title,button("返回档案",leave));
+      content.append(header);
+      title.focus({preventScroll:true});
+      const footer=node("div","vaultFoot");
+      if(!receipt){
+        const bar=node("div","vaultBar arrangeBar"), query=node("input");
+        query.type="search";query.placeholder="搜索群名、好友或号码";
+        query.setAttribute("aria-label","搜索待整理会话");
+        const selected=node("p","scopeHint"), options=new Map();
+        const submit=button("预览整理范围",()=>execute(async()=>{
+          message("正在核对可整理的问答数量…");
+          try{
+            receipt=await rpc("digestPlan",{scopes:[...pick],migratedOnly});
+            message("");draw();
+          }catch(err){message(err.message,true);}
+        }),"primary");
+        const empty=node("p","scopeHint",keys.length?"没有匹配的会话":"有安全问答后即可整理。");
+        function update(){
+          const term=query.value.trim().toLowerCase();
+          let visible=0;
+          for(const [k,{item,box}] of options){
+            item.hidden=!roomName(k).toLowerCase().includes(term);
+            if(!item.hidden)visible++;
+            box.checked=pick.has(k);
+          }
+          empty.hidden=visible>0;
+          submit.disabled=!pick.size;
+          selected.textContent="已选 "+counts(pick.size)+" / "+counts(keys.length)+" 个会话。预览只统计数量，不调用模型。";
+        }
+        for(const k of keys){
+          const opt=choice(roomName(k),pick.has(k));
+          opt.item.classList.add("vaultScope");
+          opt.item.append(node("small","",counts(snapshot.plan.scopes[k].rows.add)+" 轮问答"));
+          opt.box.onchange=()=>{if(opt.box.checked)pick.add(k);else pick.delete(k);update();};
+          list.append(opt.item);
+          options.set(k,opt);
+        }
+        query.oninput=update;
+        const history=choice("只整理迁移问答",migratedOnly);
+        history.box.onchange=()=>{migratedOnly=history.box.checked;};
+        bar.append(query,button("全选会话",()=>{pick=new Set(keys);query.value="";update();}),
+          button("清空选择",()=>{pick.clear();update();}));
+        list.append(empty);
+        footer.append(selected,submit);
+        content.append(node("p","scopeHint","可单选或多选。全选会话包含搜索范围外的所有群聊和私聊。"),bar,list,
+          history.item,node("p","scopeHint","勾选后，新问答仍按原来的节奏整理。列表显示各会话总轮数，可整理数量以预览为准。"),footer);
+        update();
+        return;
+      }
+      const plan=receipt.plan;
+      if(migratedOnly)title.textContent="核对整理范围 · 只整理迁移问答";
+      const sum=k=>Object.values(plan).reduce((n,row)=>n+row[k],0);
+      const ready=sum("ready"), former=sum("former"), migrated=sum("migrated");
+      const stats=node("div","vaultStats arrangeStats");
+      for(const [name,value] of [["所选会话",pick.size],["可整理问答",ready],["其中迁移问答",migrated],["其中仅归档",former]]){
+        const item=node("div");
+        item.append(node("span","",name),node("strong","",counts(value)));
+        stats.append(item);
+      }
+      for(const key of keys.filter(k=>pick.has(k))){
+        const row=plan[key], entry=node("div","arrangeRow");
+        const extra=[[row.migrated,"迁移"],[row.former,"仅归档"],[row.queued,"已排队"],
+          [row.disabled,"开关限制"],[row.protected,"受保护"],[row.settled,"已处理或未参与"]]
+          .filter(([n])=>n).map(([n,label])=>label+" "+counts(n)).join(" · ");
+        entry.append(node("span","",roomName(key)),node("strong","",counts(row.ready)+" 轮可整理"));
+        if(extra)entry.append(node("small","",extra));
+        list.append(entry);
+      }
+      function back(){
+        if(receipt)rpc("discard",{handle:receipt.handle}).catch(()=>{});
+        receipt=null;message("");draw();
+      }
+      const submit=button(ready?"确认整理 "+counts(ready)+" 轮":"暂无可整理问答",()=>execute(async()=>{
+        const handle=receipt.handle;
+        receipt=null;
+        message("正在提交，请勿重复操作…");
+        let result;
+        try{result=await rpc("digestStart",{handle});}
+        catch(err){draw();message(err.message,true);return;}
+        if(!live())return;
+        pick=null;migratedOnly=false;
+        try{
+          await refresh();
+          draw();
+          message("已提交 "+counts(result.queued)+" 轮。可继续使用管理台，后台会保存整理进度。");
+        }catch(err){
+          draw();message("已提交 "+counts(result.queued)+" 轮。请点「刷新」核对进度。",true);
+        }
+      }),"primary");
+      submit.disabled=!ready;
+      footer.append(button("重新选择",back),submit);
+      content.append(stats,list);
+      if(ready){
+        const notice=node("div","vaultAddress");
+        notice.append(node("strong","","确认后会调用模型并计入用量"),
+          node("p","","按会话和人格分开整理。摘要供同群成员参考，私聊独立。仅琪露诺累计表达习惯，遵循各会话的开关。"));
+        if(former)notice.append(node("p","","仅归档的旧问答只用于提炼摘要和习惯，不会恢复原始问答。"));
+        notice.append(node("p","","已处理、撤回或清除的问答不重复使用。预览 10 分钟内有效。"));
+        content.append(notice);
+      }else content.append(node("p","scopeHint","无需重复提交。可核对会话开关，或等待新的安全问答。"));
+      content.append(footer);
     }
     function readArchive(){
       const grid=node("div","archiveReader"), nav=node("div","archiveScope");
@@ -869,7 +1025,7 @@ const ControlDesk = (() => {
         if(v.summaryOn){
           if(v.waiting)msg+="新问答正在等待后台整理。";
           else if(v.at)msg+="上一次整理没有提炼出稳定的话题或约定。";
-          else msg+="导入的问答不会自动补做摘要，新对话会按设置整理。";
+          else msg+="导入的问答不会自动补做摘要。可点「手动整理」预览可用轮数。";
         }
         block.append(node("p","scopeHint archiveEmpty",msg));
       }
@@ -880,16 +1036,22 @@ const ControlDesk = (() => {
     const plus=c=>c.add+c.skip+c.blocked;
     function draw(){
       if(!live())return;
+      stopPoll();
+      reload.hidden=Boolean(pick);
+      organize.hidden=mode!=="view"||Boolean(pick)||!snapshot?.manual;
+      queue.hidden=true;
       const importing=mode==="import";
       const desc=importing?"先校验文件并预览。只补齐缺失记录，保留现有内容。":"选择内容后下载加密文件。到新管理台导入即可，换模型登录无需搬走档案。";
       const buttons=[["view","查看档案"],["export","导出档案"],["import","导入档案"]].map(([v,label])=>{
-        const el=button(label,()=>{if(mode!==v)switchTo(v);});
+        const el=button(label,()=>{if(mode!==v)switchTo(v);else if(pick){discard();message("");draw();}});
         el.setAttribute("aria-pressed",mode===v);
         return el;
       });
       tabs.replaceChildren(...buttons);
       if(mode==="view"){
         content.replaceChildren();
+        if(pick){arrange();return;}
+        progress();
         readArchive();
         return;
       }

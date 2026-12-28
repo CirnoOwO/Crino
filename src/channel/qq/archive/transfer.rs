@@ -143,13 +143,14 @@ impl Plan {
 pub(super) fn inventory(book: &store::Book) -> Result<Value> {
     let mut plan = Plan::default();
     let (mut waiting, mut delayed, mut last) = (0, 0, 0);
+    let (mut queued, mut paused, mut retry) = (0usize, 0usize, 0usize);
     for (k, t) in &book.tracks {
         if t.rows > 0 {
             plan.one(Lane::parse(k).ok_or(store::IO)?.room).rows.add += t.rows;
         }
     }
     for (k, n) in &book.notes {
-        let (room, _) = Room::summary_parts(k).ok_or(store::IO)?;
+        let (room, teacher) = Room::summary_parts(k).ok_or(store::IO)?;
         if !n.facts.is_empty() {
             plan.one(room).notes.add += 1
         }
@@ -159,10 +160,26 @@ pub(super) fn inventory(book: &store::Book) -> Result<Value> {
         waiting += n.pending.len();
         delayed += usize::from(n.failures != 0);
         last = last.max(n.at);
+        if !n.manual.is_empty() && !n.pending.is_empty() {
+            let rules = room.rules(book.bot);
+            for p in n.pending.iter().filter(|p| n.manual.contains_key(&p.id)) {
+                if !digest::enabled(&rules, teacher)
+                    || !(p.facts && rules.on("longDigest")
+                        || p.style && !teacher && rules.on("growth"))
+                {
+                    paused += 1;
+                } else if n.failures > 0 {
+                    retry += 1;
+                } else {
+                    queued += 1;
+                }
+            }
+        }
     }
     plan.growth.add = book.growth.len();
     Ok(
-        json!({"plan":plan,"waiting":waiting,"delayed":delayed,"last":last,"bot":book.bot.to_string()}),
+        json!({"plan":plan,"waiting":waiting,"delayed":delayed,"last":last,"bot":book.bot.to_string(),
+          "manual":{"queued":queued,"paused":paused,"retry":retry}}),
     )
 }
 // Never open dialogue pages or serialize a Book, Summary, Pending or Lane here.
@@ -320,10 +337,21 @@ impl Package {
         };
         let mut bytes = 0;
         for (k, t) in &s.book.tracks {
-            let room = Lane::parse(k).ok_or(store::IO)?.room;
+            let lane = Lane::parse(k).ok_or(store::IO)?;
+            let room = lane.room;
             if !sel.wants(room, "rows") || t.rows == 0 {
                 continue;
             }
+            let old = manual::legacy_cut(s, k, t)?;
+            let active = s
+                .book
+                .notes
+                .get(&lane.summary_key())
+                .into_iter()
+                .flat_map(|n| &n.pending)
+                .filter(|p| p.lane == lane)
+                .map(|p| (p.id.as_str(), p))
+                .collect::<BTreeMap<_, _>>();
             let mut rows = vec![];
             let mut count = 0;
             for page in &t.pages {
@@ -335,6 +363,13 @@ impl Package {
                     {
                         continue;
                     }
+                    r.digest_use = Some(manual::permissions(
+                        &s.book,
+                        &r,
+                        t.since,
+                        old,
+                        active.get(r.id.as_str()).copied(),
+                    ));
                     r.messages.clear();
                     bytes += serde_json::to_vec(&r).map_err(|_| store::IO)?.len() + 1;
                     if bytes > MAX * 3 / 4 {
@@ -400,7 +435,7 @@ impl Package {
             let new = !s.book.tracks.contains_key(&k);
             let cutoff = s.book.tracks.get(&k).map_or(0, |t| t.since);
             let mut written = false;
-            for row in t.rows {
+            for mut row in t.rows {
                 if lane.sender == s.book.bot || s.book.withdrawn.contains(&row.id) {
                     count.blocked += 1;
                     continue;
@@ -422,6 +457,16 @@ impl Package {
                 existing.insert(row.time, row.id.clone());
                 count.add += 1;
                 if selection.is_some() {
+                    // An incoming backup cannot grant access across a local reset.
+                    // Old exports had no record of the user's digest choices.
+                    let uses = row.digest_use.get_or_insert(manual::Uses {
+                        facts: true,
+                        style: !lane.teacher,
+                        boundary: 0,
+                    });
+                    if !new || uses.boundary != t.since || row.time > t.since {
+                        uses.boundary = 0;
+                    }
                     rows.push(row);
                     written = true;
                 }
@@ -519,6 +564,14 @@ pub(super) fn api(dir: &Path, bot: i64, req: &Value) -> Result<Value> {
         Some("view") => {
             let scope = req["scope"].as_str().ok_or(SELECT)?;
             store::with(dir, bot, |s| view(&s.book, scope))
+        }
+        Some("digestPlan" | "digestStart") => {
+            let apply = req["action"] == "digestStart";
+            let response = store::with(dir, bot, |s| manual::process(s, req, apply))?;
+            if apply {
+                digest::WAKE.notify_one()
+            }
+            Ok(response)
         }
         Some("export") => {
             let sel = selection()?;

@@ -219,6 +219,22 @@
 .vaultFoot p{flex:1 1 210px}
 .vault [inert]{opacity:.75}
 .vault{container:archive/inline-size}
+.arrangeActions{display:flex;flex-wrap:wrap;gap:8px}
+.arrangeActions button[hidden],.arrangeList [hidden],.arrangeProgress[hidden]{display:none}
+.arrangeProgress{color:var(--blue);font-size:13px}
+.arrangeRow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;padding:11px 14px;align-items:start;overflow-wrap:anywhere}
+.arrangeRow+.arrangeRow{border-top:1px solid var(--line)}
+.arrangeRow small{grid-column:1/-1;color:var(--muted);font-size:12px}
+.arrangeRow strong{color:var(--blue);font-size:13px;font-variant-numeric:tabular-nums}
+.vault .arrangeStats strong{font-size:18px}
+.vault .arrangeStats>div{background:var(--wash,#eef4ff);border-color:transparent}
+.vault .arrangeList{overscroll-behavior:contain}
+@container archive (max-width:520px){
+  .vault .arrangeBar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .arrangeBar input{grid-column:1/-1;width:100%}
+  .arrangeRow{grid-template-columns:minmax(0,1fr);gap:3px}
+  .vault .arrangeStats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+}
 .archiveReader{display:grid;grid-template-columns:minmax(224px,32%) minmax(0,1fr);gap:16px;align-items:start}
 .archiveReader :is(section,article,div,span){min-width:0}
 .archiveScope{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}

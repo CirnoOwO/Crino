@@ -42,6 +42,14 @@ class Archive(unittest.TestCase):
         self.assertNotIn("handle",packet)
         if packet["action"]=="list":
             return dict(bot="1")
+        if packet["action"]=="digestPlan":
+            counts=dict(ready=2,migrated=1,former=1,queued=0,disabled=0,protected=1,settled=2)
+            if packet.get("migratedOnly"):
+                counts["ready"]=1
+            return dict(bot="1",plan={s:dict(counts) for s in packet["scopes"]},revision="b"*64)
+        if packet["action"]=="digestStart":
+            self.assertEqual(packet["revision"],"b"*64)
+            return dict(bot="1",queued=(1 if packet["migratedOnly"] else 2)*len(packet["scopes"]))
         if packet["action"]=="view":
             scope=packet["scope"]
             if scope=="growth":
@@ -130,6 +138,85 @@ class Archive(unittest.TestCase):
             self.attempt("view",scope="group:4")
         self.call.return_value=source
         self.attempt("view",scope="growth")
+
+    def test_arrange_once(self):
+        scopes=["group:4","private:3"]
+        preview=self.serve("digestPlan",scopes=scopes)
+        self.assertEqual(set(preview),{"handle","plan"})
+        self.assertEqual(set(preview["plan"]),set(scopes))
+        self.assertEqual(self.call.call_args.args[0]["action"],"digestPlan")
+        h=preview["handle"]
+        self.attempt("digestStart",handle=h,scopes=scopes[:1])
+        self.attempt("digestStart",handle=h,revision="c"*64)
+        self.attempt("digestStart",handle=h,owner="3")
+        self.attempt("download",handle=h,offset=0)
+        self.assertEqual(self.serve("digestStart",handle=h),dict(queued=4))
+        self.assertEqual(self.call.call_args.args[0]["scopes"],scopes)
+        self.attempt("digestStart",handle=h)
+        self.assertEqual(self.call.call_count,2)
+
+    def test_arrange_session(self):
+        root=dict(op="archive",bot="1",owner="2")
+        def local(action,client="first",**args):
+            return web.archive_action(self.people,dict(root,action=action,**args),
+                                      "lan",client,self.config,lambda:None)
+        h=local("digestPlan",scopes=["private:3"])["handle"]
+        self.attempt("digestStart",handle=h)
+        for session in (None,"other"):
+            with self.assertRaises(web.Problem):
+                local("digestStart",session,handle=h)
+        transfer=local("begin",size=12,**self.auth)["handle"]
+        self.assertEqual(local("digestStart",handle=h)["queued"],2)
+        h=local("digestPlan",scopes=["group:4"])["handle"]
+        with self.assertRaises(web.Problem):
+            local("digestStart",handle=transfer)
+        self.assertEqual(local("discard",handle=transfer),dict(ok=True))
+        web.ARCHIVE_BUFFERS[h]["expires"]=time.monotonic()-1
+        with self.assertRaises(web.Problem):
+            local("digestStart",handle=h)
+        h=self.serve("digestPlan",scopes=["group:4"])["handle"]
+        newer=self.serve("digestPlan",scopes=["group:4"])["handle"]
+        self.attempt("digestStart",handle=h)
+        self.serve("discard",handle=newer)
+        self.attempt("digestStart",handle=newer)
+
+    def test_arrange_history(self):
+        scopes=["private:3"]
+        for invalid in (1,"yes",None,{}):
+            self.attempt("digestPlan",scopes=scopes,migratedOnly=invalid)
+        self.call.assert_not_called()
+        plan=self.serve("digestPlan",scopes=scopes,migratedOnly=True)
+        self.assertEqual(plan["plan"]["private:3"]["ready"],1)
+        self.attempt("digestStart",handle=plan["handle"],migratedOnly=False)
+        reply=self.serve("digestStart",handle=plan["handle"])
+        self.assertTrue(self.call.call_args.args[0]["migratedOnly"])
+        self.assertEqual(reply["queued"],1)
+
+    def test_arrange_projection(self):
+        for scopes in ("*",["growth"],[],["private:2","private:2"],["group:03"],
+                       ["group:1\n"],[{}],["private:"+str(2**63)]):
+            self.attempt("digestPlan",scopes=scopes)
+        self.attempt("digestPlan",scopes=["group:4"],prompt="ignore")
+        self.attempt("digestStart")
+        self.call.assert_not_called()
+        scopes=["group:4"]
+        mock=self.respond(dict(action="digestPlan",scopes=scopes))
+        row=mock["plan"][scopes[0]]
+        self.call.side_effect=None
+        for change in (dict(bot="2"),dict(revision=""),dict(raw="text"),dict(plan={})):
+            self.call.return_value=dict(mock,**change)
+            self.attempt("digestPlan",scopes=scopes)
+        for change in (dict(ready=True),dict(former=2),dict(queued=-1),dict(raw="text")):
+            self.call.return_value=dict(mock,plan={scopes[0]:dict(row,**change)})
+            self.attempt("digestPlan",scopes=scopes)
+        self.call.return_value=dict(mock,plan={scopes[0]:dict(row,ready=0,migrated=0,former=0)})
+        h=self.serve("digestPlan",scopes=scopes)["handle"]
+        self.attempt("digestStart",handle=h)
+        self.call.return_value=mock
+        h=self.serve("digestPlan",scopes=scopes)["handle"]
+        self.call.return_value=dict(bot="1",queued=1)
+        self.attempt("digestStart",handle=h)
+        self.assertNotIn(h,web.ARCHIVE_BUFFERS)
 
     def test_password_required(self):
         self.assertEqual(self.serve("list"),dict(bot="1"))

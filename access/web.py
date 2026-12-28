@@ -190,10 +190,12 @@ def archive_drop(handle):
 
 
 def archive_slot(client,direction,size,content=b""):
+    def same_pool(slot):
+        return (slot["direction"]=="digest")==(direction=="digest")
     for ticket,slot in list(ARCHIVE_BUFFERS.items()):
-        if slot["client"]==client or slot["expires"]<=time.monotonic():
+        if (slot["client"]==client and same_pool(slot)) or slot["expires"]<=time.monotonic():
             del ARCHIVE_BUFFERS[ticket]
-    if len(ARCHIVE_BUFFERS)>=2:
+    if sum(same_pool(slot) for slot in ARCHIVE_BUFFERS.values())>=2:
         raise Problem(429,"正在处理其他档案，请稍后重试")
     handle=secrets.token_urlsafe(32)
     ARCHIVE_BUFFERS[handle]=dict(client=client,direction=direction,expires=time.monotonic()+600,
@@ -204,12 +206,42 @@ def archive_slot(client,direction,size,content=b""):
     return dict(handle=handle,size=size,chunk=ARCHIVE_CHUNK)
 
 
+def archive_scope(scope):
+    match=isinstance(scope,str) and re.fullmatch(r"(?:group|private):([1-9][0-9]{0,18})",scope)
+    return bool(match and int(match[1])<2**63)
+
+
+def digest_plan(client,packet,scopes,guard,migrated_only):
+    if (not isinstance(scopes,list) or not scopes or not all(archive_scope(s) for s in scopes)
+        or len(set(scopes))!=len(scopes) or type(migrated_only) is not bool):
+        raise Problem(400,"请选择要整理的会话")
+    result=archive_exchange(dict(packet,scopes=scopes,migratedOnly=migrated_only))
+    guard()
+    plan=result.get("plan")
+    revision=result.get("revision")
+    if (result.get("bot")!=packet["bot"] or set(result)!={"bot","plan","revision"}
+        or not isinstance(plan,dict) or set(plan)!=set(scopes)
+        or not isinstance(revision,str) or not re.fullmatch("[0-9a-f]{64}",revision)):
+        raise Problem(409,"无法核对整理范围，请重新预览")
+    for row in plan.values():
+        if (not isinstance(row,dict)
+            or set(row)!={"ready","migrated","former","queued","disabled","protected","settled"}
+            or not all(type(n) is int and n>=0 for n in row.values())
+            or not row["former"]<=row["migrated"]<=row["ready"]
+            or (migrated_only and row["migrated"]!=row["ready"])):
+            raise Problem(409,"无法核对整理数量，请重新预览")
+    total=sum(row["ready"] for row in plan.values())
+    # A preview is owned by the logged-in client. Never accept scope changes
+    # or model input from a subsequent confirmation request.
+    handle=archive_slot(client,"digest",total)["handle"]
+    ARCHIVE_BUFFERS[handle]["review"]=dict(scopes=list(scopes),revision=revision,migratedOnly=migrated_only)
+    return dict(handle=handle,plan=plan)
+
+
 def archive_view(packet,scope,guard):
     """Only one summary projection per request. Never proxy raw storage fields."""
-    if scope!="growth":
-        match=isinstance(scope,str) and re.fullmatch(r"(?:group|private):([1-9][0-9]{0,18})",scope)
-        if not match or int(match[1])>=2**63:
-            raise Problem(400,"请选择一个群聊或私聊")
+    if scope!="growth" and not archive_scope(scope):
+        raise Problem(400,"请选择一个群聊或私聊")
     result=archive_exchange(dict(packet,scope=scope))
     guard()
     kind="growth" if scope=="growth" else "voices"
@@ -241,11 +273,14 @@ def archive_view(packet,scope,guard):
 
 def archive_action(data,body,ip,key,config,guard):
     fields={"list":set(),"view":{"scope"},"export":{"password","passphrase","selection"},
+            "digestPlan":{"scopes"},"digestStart":{"handle"},
             "begin":{"password","size"},"upload":{"handle","offset","part"},
             "download":{"handle","offset"},"discard":{"handle"},
             "preview":{"handle","password","passphrase"},
             "import":{"handle","password","passphrase","source","revision","selection","bind"}}
     action=body.get("action")
+    if action=="digestPlan" and "migratedOnly" in body:
+        fields[action].add("migratedOnly")
     if not isinstance(action,str) or action not in fields or set(body)!=fields[action]|{"op","bot","owner","action"}:
         raise Problem(400,"不支持的档案操作")
     if body["bot"]!=data["bot"] or body["owner"]!=data["owner"]:
@@ -284,6 +319,8 @@ def archive_action(data,body,ip,key,config,guard):
             return archive_exchange(packet)
         if action=="view":
             return archive_view(packet,body["scope"],guard)
+        if action=="digestPlan":
+            return digest_plan(client,packet,body["scopes"],guard,body.get("migratedOnly",False))
         if action=="export":
             output=archive_exchange(packet)["archive"].encode("ascii")
             if not output.startswith(b"CIRNO-ARCHIVE-1.") or len(output)>ARCHIVE_LIMIT:
@@ -298,10 +335,22 @@ def archive_action(data,body,ip,key,config,guard):
         handle=body.get("handle")
         slot=ARCHIVE_BUFFERS.get(handle) if isinstance(handle,str) else None
         if not slot or slot["client"]!=client or slot["expires"]<=time.monotonic():
+            if action=="digestStart":
+                raise Problem(409,"整理预览已失效，请重新预览")
             raise Problem(409,"临时档案已失效，请重新选择文件")
         if action=="discard":
             del ARCHIVE_BUFFERS[handle]
             return dict(ok=True)
+        if action=="digestStart":
+            if slot["direction"]!="digest" or not slot["review"] or not slot["size"]:
+                raise Problem(409,"没有可提交的整理记录，请重新预览")
+            del ARCHIVE_BUFFERS[handle]
+            result=archive_exchange(dict(packet,**slot["review"]))
+            guard()
+            if (set(result)!={"bot","queued"} or result["bot"]!=packet["bot"]
+                or type(result["queued"]) is not int or result["queued"]!=slot["size"]):
+                raise Problem(409,"无法确认排队结果，请刷新档案核对")
+            return dict(queued=result["queued"])
         if slot["direction"]!=("download" if action=="download" else "upload"):
             raise Problem(400,"传输方向错误")
         chunk=slot["content"]

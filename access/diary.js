@@ -2,8 +2,8 @@
 
 // Only authenticated views come from the bot. No browser storage is used.
 const DiaryDesk = (() => {
-  let serial=0, current=null, timer, editing=false, sending=false, mode="all";
-  const label={Review:"待审",Hold:"暂存",Saved:"已收好",Rejected:"已退稿",ConfirmDrop:"待确认退稿"};
+  let serial=0, current=null, timer, asking=false, sending=false, mode="all";
+  const label={Review:"待审",Hold:"暂存",Saved:"已私藏",Rejected:"已退稿",ConfirmDrop:"待审"};
   const delivery={Verified:"QQ 私聊已核对",Submitted:"QQ 已接收",Unclear:"私聊回执待核实，不会重发",Sending:"私聊投递中",
     Queued:"等待私聊投递",Silent:"仅存管理台"};
   const pad=n=>String(n).padStart(2,"0");
@@ -22,14 +22,15 @@ const DiaryDesk = (() => {
   }
   function title(p){
     if(p.publication==="Published")return "已公开";
-    if(p.publication==="Checking")return "待核对";
+    if(p.publication==="Checking" || p.publication==="Withdrawing")return "待核对";
+    if(p.publication==="Withdrawn")return "已撤稿 · 私藏";
     if(p.busy) return p.job==="Recap"?"整理小结中":"正在处理";
     return label[p.status] || (p.failed?"待重试":p.decided||p.summary?"留白":"攒灵感");
   }
   function close(){
     serial++;
     clearTimeout(timer);
-    current=null;editing=sending=false;mode="all";
+    current=null;asking=sending=false;mode="all";
     $("diaryPanel").inert=false;
     $("diaryPanel").hidden=true;
     $("diaryPanel").replaceChildren();
@@ -41,7 +42,7 @@ const DiaryDesk = (() => {
     refresh();
   }
   function guard(fn){
-    if(editing) ask("放弃正在改的稿子？","本页尚未保存。","放弃编辑",()=>{editing=false;return fn();});
+    if(asking) ask("放弃这次追问？","这句话还没有问琪露诺。","放弃追问",()=>{asking=false;const field=$("diaryQuestion");if(field){field.value="";field.dispatchEvent(new Event("input"));}return fn();});
     else fn();
   }
   function refresh(){
@@ -63,14 +64,16 @@ const DiaryDesk = (() => {
       if(requestVersion!==serial || !policy || host.hidden) return;
       const focus=host.querySelector(".diaryDays")?.scrollTop || 0;
       current=next;
-      editing=false;
+      asking=false;
       draw();
       $("diaryPanel").querySelector(".diaryDays").scrollTop=focus;
       if(action==="publicPreview")reviewPublic(next);
-      else if(action==="makePublic" || action==="checkPublic")notify(next.page.publication==="Published"?
-        "已核对，日记已公开到博客瞬间。":"未查到公开记录。保留私稿，若要发布请重新预览。");
-      else if(action!=="view") notify(({keep:"这篇已收好，仅供私下查看。",write:"已请琪露诺挑题。",edit:"已保存新稿，待重新审阅。",
-        confirmDrop:"稿件已退回，小结保留。",hold:"已暂存这篇稿件。",shorten:"已请她写短些。",boast:"已请她再得意一点。"})[action] || "日记已更新");
+      else if(action==="makePublic" || action==="checkPublic"){
+        const result=next.page.publication;
+        notify(result==="Published"?"已核对，这篇在博客公开可见。":result==="Withdrawn"?
+          "博客已撤下，原稿存入私藏本。":"未查到公开记录。保留私稿，若要发布请重新预览。");
+      }else if(action!=="view") notify(({keep:"已私密收藏。",write:"已请琪露诺挑题。",reflect:"已请琪露诺回想这一天。",
+        withdraw:"这篇已撤回日记本，原文保留。"})[action] || "日记已更新");
     }catch(e){
       if(requestVersion!==serial || !policy || host.hidden) return;
       let err=host.querySelector(".diaryProblem");
@@ -85,31 +88,31 @@ const DiaryDesk = (() => {
     }finally{
       if(requestVersion===serial){
         host.inert=sending=false;
-        if(current && !editing) poll();
+        if(current && !asking) poll();
       }
     }
   }
   function poll(){
     clearTimeout(timer);
     timer=setTimeout(async()=>{
-      if(!current || editing || $("diaryPanel").hidden) return;
+      if(!current || asking || $("diaryPanel").hidden) return;
       if(document.hidden || $("pluginArea").hidden || $("confirm").open) {poll();return;}
       // Don't replace the user's selection or scroll position on an unchanged page.
       const requestVersion=serial;
       const date=current.page.day;
       try{
         const next=await request("diary",{bot:directory.bot,owner:directory.owner,action:"view",day:date});
-        if(requestVersion!==serial || !current || editing || !policy) return;
+        if(requestVersion!==serial || !current || asking || !policy) return;
         if(JSON.stringify(current)!==JSON.stringify(next)){
           const host=$("diaryPanel");
           const y=host.querySelector(".diaryDays")?.scrollTop || 0;
-          const expanded=host.querySelector("details")?.open;
+          const expanded=[...host.querySelectorAll("details")].map(e=>e.open);
           current=next; draw();
           host.querySelector(".diaryDays").scrollTop=y;
-          if(expanded && host.querySelector("details")) host.querySelector("details").open=true;
+          host.querySelectorAll("details").forEach((e,i)=>{e.open=!!expanded[i];});
         }
       }catch{ if(requestVersion===serial && current)notify("暂未取得日记更新，可手动刷新。"); }
-      if(requestVersion===serial && current && !editing)poll();
+      if(requestVersion===serial && current && !asking)poll();
     },current.page.busy?2400:30000);
   }
   function reviewPublic(next){
@@ -121,28 +124,82 @@ const DiaryDesk = (() => {
     }
     const heading="博客瞬间  ·  琪露诺  ·  #琪露诺的日记";
     const contents=heading+"\n"+dateText(p.day,true)+"  ·  第 "+p.version+" 稿\n\n《"+p.draft.title+"》\n\n"+p.draft.body+
-      "\n\n任何人都能看到上面的标题和正文。私藏小结不会公开。确认后请在博客管理这条瞬间。";
+      "\n\n任何人都能看到上面的标题和正文。私藏小结不会公开。若要撤下，可在日记本选择撤稿。";
     ask("公开这一稿？",contents,"确认公开",()=>{
-      if(!current || current.page!==p || !policy || !current.publicEnabled || editing || $("diaryPanel").hidden){
+      if(!current || current.page!==p || !policy || !current.publicEnabled || asking || $("diaryPanel").hidden){
         notify("稿件已变化，请重新预览。"); return;
       }
       return load("makePublic",{version:p.version,preview:proof},p.day);
     });
     $("confirm").addEventListener("close",()=>{$("proceed").onclick=null;},{once:true});
   }
+  function withdraw(p){
+    const online=p.publication==="Published";
+    const contents="《"+p.draft.title+"》 · 第 "+p.version+" 稿\n\n"+(online?
+      "核对博客作者、标签、收据和全文后，将这一篇瞬间改为私密。日记本保留原文，这篇不再向博客投稿。":
+      "结束这次审阅，保留日记原文。之前的私聊邀请会失效，之后仍可从日记本重新预览。");
+    ask(online?"从博客撤下这一篇？":"把这篇撤回日记本？",contents,"撤稿并私藏",()=>{
+      if(!current || current.page!==p || !policy || $("diaryPanel").hidden){
+        notify("这页已经变了，请刷新后核对。");return;
+      }
+      return load("withdraw",{version:p.version},p.day);
+    });
+    $("confirm").addEventListener("close",()=>{$("proceed").onclick=null;},{once:true});
+  }
   function blogActions(letter,p,data){
-    const row=node("div","diaryJournal");
-    if(p.publication==="Published"){
-      row.append(node("strong","","已公开到博客瞬间"),node("p","diaryHint","琪露诺 · #琪露诺的日记　这份稿件已锁定，私藏小结仍仅你可见。"));
-    } else if(p.publication==="Checking"){
-      row.append(node("strong","","需要核对发布结果"),node("p","diaryHint",data.publicEnabled?
-        "核对只查回执，不会再发。确认结果之前，先保留这版原稿。":"请开启「逐篇公开到博客」并连接日记接口后核对回执。"));
-      if(data.publicEnabled && !p.busy)row.append(button("核对回执",()=>load("checkPublic",{version:p.version})));
-    } else if(data.publicEnabled && !p.busy && p.publication==="Private" && ["Review","Saved","Hold"].includes(p.status)){
-      row.append(node("div","", "博客瞬间"),node("p","diaryHint","收好只存私藏本。预览并确认后，才会以琪露诺署名公开这一稿。"),
-        button("预览公开稿",()=>load("publicPreview",{version:p.version})));
-    } else return;
-    letter.append(row);
+    const area=node("section","diaryDecide");
+    const actions=node("div","diaryActions");
+    if(p.publication==="Withdrawn"){
+      area.append(node("p","diaryHint","这篇已从博客撤下，原稿留在日记本里。"));
+    }else if(p.publication==="Published"){
+      area.append(node("strong","","已公开到博客瞬间"),node("p","diaryHint","琪露诺 · #琪露诺的日记　小结和追问仅你可见。"));
+      if(data.connected && !p.busy)actions.append(button("撤稿",()=>withdraw(p),"diaryDanger"));
+    }else if(p.publication==="Checking" || p.publication==="Withdrawing"){
+      area.append(node("strong","",p.publication==="Withdrawing"?"需要核对撤稿结果":"需要核对发布结果"),
+        node("p","diaryHint",data.connected?"只查回执，不会重复提交。":"请先连接日记接口再核对回执。"));
+      if(data.connected && !p.busy)actions.append(button("核对回执",()=>load("checkPublic",{version:p.version})));
+    }else if(p.publication==="Private" && !p.busy){
+      if(data.publicEnabled)actions.append(button("预览公开稿",()=>guard(()=>load("publicPreview",{version:p.version})),"primary"));
+      if(p.status!=="Saved"){
+        actions.append(button("私密收藏",()=>guard(()=>load("keep")),data.publicEnabled?"":"primary"),
+          button("撤稿",()=>guard(()=>withdraw(p)),"diaryDanger"));
+      }
+      const status=p.status==="Saved"?"已私密收藏。":"";
+      area.append(node("p","diaryHint",status+(data.publicEnabled?"确认公开后，博客访客可见这一稿的标题和正文。":"博客发布已关闭，这一页只留在日记本里。")));
+    }else return;
+    if(actions.childElementCount)area.append(actions);
+    letter.append(area);
+  }
+  function followUp(letter,p,data){
+    if(p.answer){
+      const reply=node("section","diaryAnswer");
+      reply.append(node("strong","","琪露诺的回答"),node("span","diaryHint","仅你可见"),node("p","",p.answer));
+      letter.append(reply);
+    }
+    if(!data.canAsk || p.busy || p.publication!=="Private" || !p.written)return;
+    const box=node("form","diaryFollow");
+    const title=node("label","","问问琪露诺");
+    const input=node("input");
+    input.id="diaryQuestion";
+    input.placeholder="今天还有什么好玩的？";
+    input.autocomplete="off";input.maxLength=180;input.required=true;
+    title.htmlFor=input.id;
+    const submit=node("button","","追问");
+    submit.type="submit";submit.disabled=true;
+    input.oninput=()=>{
+      asking=!!input.value.trim();submit.disabled=!asking;
+      if(asking) clearTimeout(timer);else poll();
+    };
+    box.onsubmit=event=>{
+      event.preventDefault();
+      if(asking && current?.page===p && !sending)load("reflect",{question:input.value.trim(),version:p.version});
+    };
+    const row=node("div","diaryQuestionRow");
+    row.append(input,submit);
+    const hint=node("p","diaryHint","只回想这一天的活动，由她决定要不要补写。"+(data.notify?"有新稿会私聊发来全文，等你重新选择。":"私聊投稿已关，请在这里查看新稿。"));
+    hint.id="diaryQuestionHint";input.setAttribute("aria-describedby",hint.id);
+    box.append(title,row,hint);
+    letter.append(box);
   }
   function cover(data){
     const strip=node("div","diaryCover");
@@ -157,18 +214,18 @@ const DiaryDesk = (() => {
   }
   function archive(data){
     const rail=node("div","diaryArchive"),head=node("div","diaryHead");
-    const todo=p=>p.publication==="Checking" || (p.publication!=="Published" && ["Review","ConfirmDrop"].includes(p.status));
+    const todo=p=>p.publication==="Checking" || p.publication==="Withdrawing" || (p.publication!=="Published" && ["Review","ConfirmDrop"].includes(p.status));
     const count=data.days.filter(todo).length;
     head.append(node("h2","","日记目录"),node("span","diaryHint",count+" 篇待审"));
     const filters=node("div","diaryFilters");
-    for(const [key,name] of [["all","全部"],["todo","待审"],["saved","已收好"],["public","已公开"]]){
+    for(const [key,name] of [["all","全部"],["todo","待审"],["saved","私藏"],["public","已公开"]]){
       const b=button(name,()=>{mode=key;rail.replaceWith(archive(data));});
       b.setAttribute("aria-pressed",key===mode);
       filters.append(b);
     }
     const rows=node("div","diaryDays");
     for(const day of data.days){
-      if(mode==="saved" && (day.status!=="Saved" || day.publication!=="Private"))continue;
+      if(mode==="saved" && (day.status!=="Saved" || !["Private","Withdrawn"].includes(day.publication)))continue;
       if(mode==="public" && day.publication!=="Published")continue;
       if(mode==="todo" && !todo(day))continue;
       const row=button("",()=>guard(()=>load("view",{},day.day)),"diaryRow");
@@ -183,32 +240,18 @@ const DiaryDesk = (() => {
     if(data.page.day!==data.today)rail.append(button("回到今天",()=>guard(()=>load("view",{},data.today)),"diaryToday"));
     return rail;
   }
-  function edit(host,p){
-    clearTimeout(timer);editing=true;
-    const box=node("div","diaryEditor");
-    const name=node("input"),body=node("textarea");
-    name.value=p.draft.title; body.value=p.draft.body;
-    name.setAttribute("aria-label","日记标题");body.setAttribute("aria-label","日记正文");
-    name.maxLength=32;body.maxLength=440;body.rows=7;
-    const save=button("另存为新稿",()=>load("edit",{title:name.value.trim(),body:body.value.trim()}),"primary");
-    const cancel=button("取消",()=>{editing=false;draw();poll();});
-    const line=node("div","diaryActions");
-    line.append(save,cancel);
-    box.append(name,body,node("p","diaryHint","请用中文，正文 12～440 字。只保存到私藏本，手改内容不交给模型。"),line);
-    host.replaceChildren(box);name.focus();
-  }
   function pageBody(data){
     const p=data.page;
     const panel=node("article","diaryPage");
     const cap=node("div","diaryHead");
     cap.append(node("span","",dateText(p.day,true)),node("span","diaryState",title(p)));
     panel.append(cap);
-    const notice=p.busy?(p.job==="Shorten"||p.job==="Boast"?"琪露诺在改稿，原稿先留在这里。":
+    const notice=p.busy?(p.job==="Reflect"?"琪露诺正在回想那天的事，原稿先留在这里。":
       p.job==="Recap"?"正在收好今天的小结。":"正在挑题、写作或核对稿件，请稍等。"):p.failed?
       "这次生成或复核没有通过，未发新稿。原有内容保留。":"";
     if(notice){
       const hint=node("div","diaryHint",notice);
-      if(!p.busy && p.failed && p.publication==="Private")hint.append(button("重试一次",()=>load("retry")));
+      if(!p.busy && p.failed && p.failed!=="Reflect" && p.publication==="Private")hint.append(button("重试一次",()=>load("retry")));
       panel.append(hint);
     }
     const letter=node("div","diaryLetter");
@@ -218,31 +261,16 @@ const DiaryDesk = (() => {
       stamp.append(icon("snow"),node("span","","琪露诺  ·  第 "+p.version+" 稿"));
       letter.append(stamp);
       if(p.delivery!=="None"){
-        const line=node("p","diaryHint","首稿 · "+(delivery[p.delivery]||"未核对"));
+        const line=node("p","diaryHint","本稿 · "+(delivery[p.delivery]||"未核对"));
         letter.append(line);
       }
-      if(!p.busy && p.publication==="Private"){
-        const tools=node("div","diaryActions");
-        if(p.status==="ConfirmDrop"){
-          letter.append(node("p","diaryHint","退稿会移除这一篇的原稿和改稿，保留小结，不会撤回已发的私聊。"));
-          tools.append(button("确认退稿",()=>load("confirmDrop"),"diaryDanger"),button("取消退稿",()=>load("back")));
-        } else {
-          if(p.status!=="Saved")tools.append(button("收好",()=>load("keep"),"primary"));
-          if(p.status!=="Hold" && p.status!=="Saved")tools.append(button("先别发",()=>load("hold")));
-          tools.append(button("改一改",()=>edit(letter,p)));
-          if(p.status==="Saved"||p.status==="Hold")tools.append(button("重新审阅",()=>load("back")));
-          tools.append(button("退稿",()=>load("drop"),"diaryDanger"));
-        }
-        letter.append(tools);
-        if(p.status!=="ConfirmDrop"){
-          const revise=node("div","diaryRevisions");
-          revise.append(node("span","diaryHint","按初稿改写"),button("再短一点",()=>load("shorten")),
-            button("再得意点",()=>load("boast")));
-          if(p.hasOriginal)revise.append(button("换回原稿",()=>load("original")));
-          letter.append(revise);
-        }
-      }
       blogActions(letter,p,data);
+      followUp(letter,p,data);
+      if(p.initial){
+        const first=node("details","diaryOriginal");
+        first.append(node("summary","","翻看最初的一稿"),node("p","","《"+p.initial.title+"》"),node("p","",p.initial.body));
+        letter.append(first);
+      }
     } else if(!p.busy){
       const invite=p.day===data.today && !p.version && (!data.opened || p.score>0) && !p.failed;
       letter.append(node("h2","",p.status==="Rejected"?"这一页退回了":p.decided?"今天就留白吧":p.scheduled?
@@ -268,8 +296,9 @@ const DiaryDesk = (() => {
   function draw(){
     const columns=node("div","diarySpread");
     columns.append(archive(current),pageBody(current));
-    const hint=node("p","diaryHint","私聊发「/日记」查看最新稿，引用稿件可说「收好」「先别发」或「再短一点」。收好只存私藏本，普通聊天读不到。"+(current.publicEnabled?"要发博客，请直接引用当前稿件，单独回复「确认公开」。":""));
+    const hint=node("p","diaryHint","私聊发「/日记」看最新稿，直接引用全文回复「私密收藏」"+
+      (current.publicEnabled?"或「公开」":"")+"。引用回复「撤稿」可撤回并保留原文。");
     $("diaryPanel").replaceChildren(cover(current),columns,hint);
   }
-  return {open,close,refresh,dirty:()=>editing};
+  return {open,close,refresh,dirty:()=>asking};
 })();

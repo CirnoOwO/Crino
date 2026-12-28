@@ -209,7 +209,7 @@ def diary(data, body):
     if action == "view":
         if "day" in body:
             keys.add("day")
-    elif action in ("publicPreview", "makePublic", "checkPublic"):
+    elif action in ("publicPreview", "makePublic", "checkPublic", "withdraw", "reflect"):
         keys.update(("day", "rev", "version"))
         version = body.get("version")
         if type(version) is not int or not 0 < version < 2**32:
@@ -219,15 +219,14 @@ def diary(data, body):
             ticket = body.get("preview")
             if not isinstance(ticket, str) or len(ticket) != 48 or any(ch not in "0123456789abcdef" for ch in ticket):
                 raise Problem(400, "请重新预览当前稿件")
-    elif action in ("write", "retry", "shorten", "boast", "keep", "hold", "original",
-                    "edit", "drop", "back", "confirmDrop"):
+        if action == "reflect":
+            keys.add("question")
+            question = body.get("question")
+            if (not isinstance(question, str) or not question.strip() or len(question) > 180
+                    or not question.isprintable()):
+                raise Problem(400, "请用一句简短的问题追问当天的事")
+    elif action in ("write", "retry", "keep"):
         keys.update(("day", "rev"))
-        if action == "edit":
-            keys.update(("title","body"))
-            for k, limit in (("title",32),("body",440)):
-                value = body.get(k)
-                if not isinstance(value,str) or not 0 < len(value.strip()) <= limit:
-                    raise Problem(400, "请检查标题和正文长度")
     else:
         raise Problem(400, "不支持的日记操作")
     if set(body) != keys or any(type(body[k]) is not int or not 0 <= body[k] < 2**53

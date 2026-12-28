@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Isolated OneBot and journal sockets with synthetic data. Run only in an offline candidate."""
 import asyncio
 import json
@@ -8,6 +9,21 @@ import sys
 import tempfile
 import time
 import websockets
+
+# In an isolated test container mount this same executable read-only as /test-bin/codex.
+# Resolve only the fixture. A production CLI must never receive a test call.
+if Path(sys.argv[0]).name == "codex":
+    assert sys.argv[1]=="exec" and os.environ["DIARY_MOCK"]=="offline"
+    text = sys.stdin.read()
+    assert all(s not in text for s in ["仅限本地的问句","不公开的理由","不公开的小结"])
+    if "addition" in text:
+        extra = "咱还画了张合照，\n\n得数数人齐了没有！" if "画合照的经历" in text else ""
+        reply = dict(answer="咱想起来了。",addition=extra)
+    else:
+        assert "verdict" in text
+        reply = dict(verdict="通过")
+    print(json.dumps(dict(type="item.completed",item=dict(type="agent_message",text=json.dumps(reply)))))
+    sys.exit(0)
 
 BOT, OWNER = 81, 11
 
@@ -20,7 +36,9 @@ async def check():
     now = lambda: int(time.time())
     def identity():
         data = dict(bot=str(BOT),owner=str(OWNER))
-        Path("presence/ids.json").write_text(json.dumps(dict(**data, friends=[str(OWNER)],groups=[],timestamp=now())))
+        temp=Path("presence/temp")
+        temp.write_text(json.dumps(dict(**data, friends=[str(OWNER)],groups=[],timestamp=now())))
+        temp.replace("presence/ids.json")
         return data
 
     async def service(ws):
@@ -97,6 +115,13 @@ async def check():
         os.environ.pop("CIRNO_PLUGIN_SOCKET",None)
         for d in ("presence","state","empty","workspace","acl"):
             Path(d).mkdir()
+        os.environ["CODEX_HOME"] = tmp + "/empty"
+        os.environ["DIARY_MOCK"] = "offline"
+        os.environ["PATH"] = "/test-bin:" + os.environ["PATH"]
+        import shutil
+        cli = Path("/test-bin/codex")
+        assert shutil.which("codex")==str(cli) and cli.read_bytes()==Path(__file__).read_bytes()
+        Path("empty/auth.json").write_text("{}")
         identity()
         config = Path("/app/cirno.template.toml").read_text().replace("/app/data",tmp).replace("/app/persona/","/app/")
         config, n = re.subn("(?m)^owner_qq = .*?$",f"owner_qq = [{OWNER}]",config)
@@ -118,8 +143,8 @@ access_token=""
         # Legacy book: no publication field. Never submit merely on opening or restarting.
         date = (now() + 8 * 3600) // 86400
         draft = dict(title="雪地里的圆圈", body="咱在雪地里绕了一大圈，结果又看见了自己的脚印。")
-        revised = dict(title="脚印", body="这次咱画下了每一个脚印，终于知道刚才走了多远啦。")
-        original = dict(counts=[0]*7, scheduled=None, job=None, attempts=0, retry=0, failed=None,
+        revised = dict(title=draft["title"], body=draft["body"]+"咱还画了张合照，得数数人齐了没有！")
+        original = dict(counts=[0,0,0,1,0,0,0], scheduled=None, job=None, attempts=0, retry=0, failed=None,
                         reason="不公开的理由", summary="不公开的小结", decided=True, topic=None,
                         draft=draft, first=draft, version=1, rev=1, status="Review", delivery="Verified", refs=[])
         book = dict(schema=1, me=BOT, owner=OWNER, opened=date, pages={str(date-k):original for k in range(4)})
@@ -132,16 +157,16 @@ access_token=""
             req = json.loads(await r.read())
             requests.append(req)
             assert set(req)=={"op","day","version","title","body"}
-            assert req["op"] in ("publish","check")
+            assert req["op"] in ("publish","check","withdraw")
             assert {name:req[name] for name in draft} == (revised if req["day"]==str(date) else draft)
             answer = answers.pop(0)
             w.write((answer+"\n").encode())
             await w.drain()
             w.close()
 
-        def policy(rev, enabled=True):
+        def policy(rev, enabled=True, follow=True):
             Path("acl/features.json").write_text(json.dumps(dict(version=1,bot=str(BOT),revision=rev,
-                defaults=dict(diaryPublic=enabled,diaryAuto=False),friends={},groups={},epochs={})))
+                defaults=dict(diaryPublic=enabled,diaryAuto=False,diaryFollow=follow),friends={},groups={},epochs={})))
         policy(1)
         async def say(idx, text, ref=None):
             await msg(idx, text, ref)
@@ -169,34 +194,63 @@ access_token=""
                 assert "error" in await rpc("checkPublic",p,version=1)
                 assert "error" in await rpc("publish",p)
                 old,letter=await say(1,"/日记")
-                assert "确认公开" in letter and draft["body"] in letter
-                await say(2,"确认公开")
-                await say(3,"确认公开",89)
-                await say(4,"同意",old)
+                assert "「公开」" in letter and "私密收藏" in letter and draft["body"] in letter
+                await say(2,"公开")
+                await say(3,"公开",89)
+                await say(4,"私密收藏",old)
                 saved=(await rpc())["page"]
                 assert saved["status"]=="Saved" and saved["publication"]=="Private" and not requests
                 outdated=await preview(saved)
-                changed=(await rpc("edit",saved,**revised))["page"]
-                assert changed["version"]==2
+                assert "error" in await rpc("edit",saved,**revised)
+                for action in ("shorten","boast","original","hold","drop","back","confirmDrop"):
+                    assert "error" in await rpc(action,saved)
+                await say(15,"再短一点",old)
+                assert (await rpc())["page"]==saved
+                policy(4,True,False)
+                assert "error" in await rpc("reflect",saved,version=1,question="今天有什么好玩的？")
+                await say(16,"今天还有什么好玩的？",old)
+                assert (await rpc())["page"]==saved and not requests
+                policy(5)
+                async def idle():
+                    for _ in range(100):
+                        p=(await rpc())["page"]
+                        if not p["busy"]:
+                            assert not p["failed"], p["failed"]
+                            return p
+                        await asyncio.sleep(.1)
+                    raise AssertionError("diary stuck")
+                assert "error" in await rpc("reflect",saved,version=1,question="把标题改成我的好吗？")
+                assert (await rpc("reflect",saved,version=1,question="仅限本地的问句，今天还有什么好玩的？"))["ok"]
+                unchanged=await idle()
+                assert unchanged["status"]=="Saved" and unchanged["draft"]==draft and unchanged["answer"] and events.empty()
+                assert "仅限本地的问句" not in Path("state/qq-private-diary.json").read_text()
+                await say(17,"今天画合照时有什么好玩的？",old)
+                _,answer=await asyncio.wait_for(events.get(),7)
+                assert "咱想起来了" in answer
+                preview_id,letter=await asyncio.wait_for(events.get(),7)
+                assert revised["body"] in letter and "私密收藏" in letter
+                changed=await idle()
+                assert changed["version"]==2 and changed["status"]=="Review" and changed["initial"]==draft
+                assert changed["draft"]==revised and not requests
                 assert "error" in await post(changed,outdated)
                 assert "error" in await post(saved,outdated)
-                _,result=await say(5,"确认公开",old)
+                _,result=await say(5,"公开",old)
                 assert "最新稿" in result
                 latest,letter=await say(6,"/日记")
-                assert revised["body"] in letter
-                await say(7,"确认公开。",latest)
+                assert revised["body"] in letter and "第2稿" in letter
+                await say(7,"公开。",latest)
                 await say(8,"通过",latest)
                 mailbox[latest]["target_id"]=4
-                await say(9,"确认公开",latest)
+                await say(9,"公开",latest)
                 mailbox[latest]["target_id"]=OWNER
                 part=mailbox[latest]["message"][0]["data"]
                 original_text=part["text"]
                 part["text"]=original_text+"！"
-                await say(10,"确认公开",latest)
+                await say(10,"公开",latest)
                 part["text"]=original_text
                 p=(await rpc())["page"]
                 assert p["status"]=="Saved" and not requests
-                print("PASS private choices, owner, message, exact draft and version",flush=True)
+                print("PASS compact addendum, unchanged draft, owner, message, exact edition and no editing",flush=True)
                 policy(2,False)
                 assert not (await rpc())["publicEnabled"]
                 await say(11,"确认公开",latest)
@@ -205,14 +259,23 @@ access_token=""
                 policy(3)
                 proof=await preview(p)
                 answers.append("published")
-                _,result=await say(12,"确认公开",latest)
+                _,result=await say(12,"公开",latest)
                 assert "博客瞬间" in result
                 assert "error" in await post(p,proof)
                 assert (await rpc())["page"]["publication"]=="Published"
                 await say(13,"确认公开",latest)
                 assert len(requests)==1 and requests[-1]==dict(op="publish",day=str(date),version="2",**revised)
-                _, readback=await say(14,"/日记")
+                published, readback=await say(14,"/日记")
                 assert revised["body"] in readback and "确认公开" not in readback and "博客瞬间" in readback
+                # The phone sees text before send_private_msg returns its receipt. Only references
+                # committed before this forced restart should remain actionable after it.
+                for _ in range(100):
+                    saved_book=json.loads(Path("state/qq-private-diary.json").read_text())
+                    if [published,2] in saved_book["pages"][str(date)]["refs"]:
+                        break
+                    await asyncio.sleep(.04)
+                else:
+                    raise AssertionError("Missing verified copy")
                 print("PASS switch, QQ approval and cross-channel duplicate suppression",flush=True)
 
                 prior=(await rpc(day=date-1))["page"]
@@ -243,6 +306,32 @@ access_token=""
                 absent=await rpc("checkPublic",waiting,version=1)
                 assert absent["page"]["publication"]=="Private"
                 assert [j["op"] for j in requests]==["publish","publish","check","publish","publish","check"]
+                answers.append("withdrawn")
+                await say(20,"撤稿",89)
+                await say(21,"撤稿吧",published)
+                assert len(requests)==6
+                await say(18,"撤稿",published)
+                hidden=(await rpc())["page"]
+                assert hidden["publication"]=="Withdrawn" and hidden["status"]=="Saved"
+                assert hidden["draft"]==revised and requests[-1]==dict(op="withdraw",day=str(date),version="2",**revised)
+                await say(19,"公开",latest)
+                assert "error" in await rpc("publicPreview",hidden,version=2)
+                assert len(requests)==7
+                answers.append("uncertain")
+                assert "error" in await rpc("withdraw",done["page"],version=1)
+                pending=(await rpc(day=date-1))["page"]
+                assert pending["publication"]=="Withdrawing" and requests[-1]["op"]=="withdraw"
+                await stop(proc)
+                proc=await start()
+                assert "error" in await rpc("withdraw",pending,version=1)
+                assert len(requests)==8
+                answers.append("withdrawn")
+                hidden=(await rpc("checkPublic",pending,version=1))["page"]
+                assert requests[-1]["op"]=="check" and hidden["publication"]=="Withdrawn"
+                private=(await rpc("withdraw",absent["page"],version=1))["page"]
+                assert private["status"]=="Saved" and private["draft"]==draft and len(requests)==9
+                assert not events.qsize()
+                print("PASS verified withdrawal, stale replay, private retention and read-only recovery",flush=True)
                 assert not answers and not list(Path("state/qq-memory").rglob("*.json"))
                 print("PASS web approval, restart, read-only checks and no automatic resend", flush=True)
             finally:

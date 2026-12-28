@@ -66,7 +66,7 @@ const ControlDesk = (() => {
     return Object.keys({...previous,...overrides}).some(k=>overrides[k]!==previous[k]);
   }
   function guard(next){
-    if(DiaryDesk.dirty()) ask("放弃正在改的日记？","这次编辑还没有存进本子里。","放弃并切换",next);
+    if(DiaryDesk.dirty()) ask("放弃这次追问？","这句话还没有问琪露诺。","放弃并切换",next);
     else if(dirty()) ask("放弃当前设置？","切换后将丢弃本页尚未保存的功能设置。","放弃并切换",next);
     else next();
   }

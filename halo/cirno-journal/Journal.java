@@ -127,12 +127,12 @@ public final class Journal implements DisposableBean {
             URLEncoder.encode(TAG,StandardCharsets.UTF_8)).attr("data-pjax","").text(TAG);
         return root.html();
     }
-    private static boolean same(Moment entry,String owner,String text) {
+    private static boolean same(Moment entry,String owner,String text, Moment.MomentVisible visibility) {
         var s = entry.getSpec();
         if (s == null || s.getContent()==null || entry.getMetadata().getDeletionTimestamp()!=null) return false;
         var c = s.getContent();
         return owner.equals(s.getOwner()) && Boolean.TRUE.equals(s.getApproved())
-            && s.getVisible()==Moment.MomentVisible.PUBLIC && Set.of(TAG).equals(s.getTags())
+            && s.getVisible()==visibility && Set.of(TAG).equals(s.getTags())
             && s.getReleaseTime()!=null && !s.getReleaseTime().isAfter(Instant.now())
             && text.equals(c.getRaw()) && text.equals(c.getHtml())
             && (c.getMedium()==null || c.getMedium().isEmpty());
@@ -163,7 +163,7 @@ public final class Journal implements DisposableBean {
         need(request.keySet().equals(Set.of("op","day","version","title","body")), "invalid");
         String op = request.get("op"), day = request.get("day"), version = request.get("version");
         String title = request.get("title"), body = request.get("body");
-        need(Set.of("publish","check").contains(op) && day.matches("[1-9][0-9]{0,5}")
+        need(Set.of("publish","check","withdraw").contains(op) && day.matches("[1-9][0-9]{0,5}")
                 && version.matches("[1-9][0-9]{0,9}") && !title.contains("\n"), "invalid");
         LocalDate date = LocalDate.ofEpochDay(Long.parseLong(day));
         need(!date.isAfter(LocalDate.now(ZONE)), "invalid");
@@ -180,10 +180,25 @@ public final class Journal implements DisposableBean {
         if (Files.exists(receipt,LinkOption.NOFOLLOW_LINKS)) {
             if (!Files.isRegularFile(receipt,LinkOption.NOFOLLOW_LINKS) || Files.size(receipt)!=stamp.length()
                 || !stamp.equals(Files.readString(receipt))) return "conflict";
-            // Never recreate an entry removed or edited by a moderator.
-            return prior.filter(m -> same(m,owner,text)).isPresent() ? "published" : "conflict";
+            // Recognize the exact entry, including the original owner, markup and tag.
+            // A stale publication request may never make a hidden moment public again.
+            Moment existing = prior.orElse(null);
+            if (existing == null) return "conflict";
+            if (same(existing,owner,text,Moment.MomentVisible.PRIVATE)) {
+                return op.equals("publish") ? "conflict" : "withdrawn";
+            }
+            if (!same(existing,owner,text,Moment.MomentVisible.PUBLIC)) return "conflict";
+            if (!op.equals("withdraw")) return "published";
+            need(!stopped && owner.equals(members.author()), "invalid");
+            // Preserve content and receipt. Use the fetched metadata version, never overwrite
+            // a newer moderation decision on conflict, and verify the committed visibility.
+            existing.getSpec().setVisible(Moment.MomentVisible.PRIVATE);
+            db.update(existing);
+            return db.fetch(Moment.class,name)
+                .filter(m -> same(m,owner,text,Moment.MomentVisible.PRIVATE)).isPresent()
+                ? "withdrawn" : "uncertain";
         }
-        if (prior.isPresent()) return "conflict";
+        if (prior.isPresent() || op.equals("withdraw")) return "conflict";
         if (op.equals("check")) return "absent";
         need(!stopped && owner.equals(members.author()),"invalid");
         // Reserve once before storage. Even an ambiguous create must not be retried blindly.
@@ -193,7 +208,7 @@ public final class Journal implements DisposableBean {
             output.force(true);
         }
         db.create(entry(name,owner,text));
-        return db.fetch(Moment.class,name).filter(m -> same(m,owner,text)).isPresent()
+        return db.fetch(Moment.class,name).filter(m -> same(m,owner,text,Moment.MomentVisible.PUBLIC)).isPresent()
             ? "published" : "uncertain";
     }
 }

@@ -274,6 +274,20 @@ class Dialogue(unittest.TestCase):
         daemon.execute(req,self.replies.append,self.router.begin(req))
         return self.router.claimed((55,self.index))
 
+    def test_request_stickers_during_review(self):
+        self.assertTrue(self.send("给表情包插件加个设置"))
+        draft = c.read(c.STATE)["draft"]
+        self.ask.reset_mock()
+        for text, group in (("发点你的表情包", None), ("看看你表情库里最热闹的那张", 55),
+                            ("请给我来两张开心的表情", 55)):
+            self.assertFalse(self.send(text, group))
+            self.assertEqual(self.router.decision((group or 0, self.index)), b"C")
+        self.ask.assert_not_called()
+        self.assertEqual(c.read(c.STATE)["draft"], draft)
+        self.send("看看表情包插件能不能加个设置")
+        self.ask.assert_called_once()
+        self.generate.assert_not_called()
+
     def test_skip_sticker_commands(self):
         ref = dict(type="reply", data=dict(id="3"))
         for text in ("存表情包", "添加表情"):

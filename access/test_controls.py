@@ -137,10 +137,25 @@ class FeatureTests(unittest.TestCase):
                     with self.subTest(key=key,n=n),self.assertRaises(controls.Invalid):
                         self.save(page=page,values={key:n})
 
+    def test_sticker_request_controls(self):
+        page = "stickersTab"
+        self.assertTrue(controls.PAGES[page]["stickerRequests"]["default"])
+        self.save(page=page, values=dict(emoji=False, stickerRequests=True))
+        self.save(page=page, scope="groups", id="4",
+                  values=dict(stickerRequests=False, emoji=True, requestBurst=3))
+        self.save(page=page, scope="friends", id="4", values=dict(requestWindow=10))
+        book = controls.read(self.path, self.data)
+        self.assertEqual(book["groups"]["4"], dict(stickerRequests=False, emoji=True, requestBurst=3))
+        self.assertEqual(book["friends"]["4"], dict(requestWindow=10))
+        reset = self.save(page=page, scope="groups", id="4")
+        self.assertNotIn("4", reset["groups"])
+        self.assertTrue(reset["defaults"]["stickerRequests"])
+        self.assertFalse(reset["defaults"]["emoji"])
+
     def test_expandable_settings(self):
         defaults = dict(queue=10, gifFrames=12, clips=2, minutes=20, frames=24,
                         historyCount=20, bubbleCount=3, repeatGap=300, repeatCooldown=10,
-                        threshold=20, batch=25, window=60, burst=2)
+                        threshold=20, batch=25, window=60, burst=2, requestWindow=60, requestBurst=2)
         for page, fields in controls.PAGES.items():
             for key, item in fields.items():
                 if key not in defaults:
@@ -237,7 +252,7 @@ class PluginGuideTests(unittest.TestCase):
             "skland": ["/9 skd"],
             "netease": ["/9 网易记录", "/9 网易状态"],
             "power": ["/9 电费", "/9 电费 刷新"],
-            "stickersTab": ["@琪露诺 添加表情"],
+            "stickersTab": ["@琪露诺 添加表情", "@琪露诺 发点你的表情包", "来一张开心的表情包"],
             "diary": ["/日记", "私密收藏", "公开", "撤稿"],
             "admin": ["/维护 状态", "/维护 差异 1", "继续维护", "取消维护"],
         }

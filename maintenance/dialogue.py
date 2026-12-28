@@ -55,6 +55,10 @@ SENSITIVE = re.compile(r"(?i)(?:密码|密钥|验证码|口令|凭据|bearer\s|c
 PLUGIN = re.compile(r"^(?:skd\w*|森空岛(?:签到|帮助|状态|记录|解绑)?|网易(?:云)?(?:签到|通知|状态|记录|登录|帮助)|电费(?:查询|历史|提醒|刷新|详情|月报|本轮|帮助|绑定|解绑)?|插件|签到帮助|electricity)(?:\s.*)?$",re.I)
 SMALL_TALK = re.compile(r"(?:琪露诺[，, ]*)?(?:早[安呀]?|早上好|下午好|晚上好|晚安|你好[呀啊]?|在吗|谢谢[你啦]?|不客气|哈哈+|好[的呀]?|收到|再见|[你您]今天心情怎么样|[你您]叫什么|hi|hello|ok)[！？?!。~～]*",re.I)
 CHANGE = re.compile(r"维护|插件|机器人|功能|修复|改[进动成为一]|增加|添加|优化|调整|支持|bug|bot",re.I)
+# Only a routing hint. The QQ plugin still authenticates, parses and sends.
+STICKER_REQUEST = re.compile(
+    r"(?:麻烦你?|请你?)?(?:你?能不能|你?可以|你?能|我想|让我)?(?:给我|帮我|给大家)?(?:随机|随便)?"
+    r"(?:发|来|整|挑|找|分享|看看|瞅瞅|康康|看下|看一看|要)[^，。！？,;；\n]*表情[^，。！？,;；\n]*[！？?!。~～]*")
 PERSONA_REQUEST = re.compile(
     r"(?:请|麻烦|帮我|给我|你|把|将|现在)*(?:同步|拉取|加载|应用|更新)(?:一下|下)?"
     r"(?:(?:我|用户|刚刚|刚|在|改好|修改|提交|更新|最新|这个|本|的|上|里|中|github|crino|仓库|主分支|main|琪露诺))*"
@@ -149,6 +153,11 @@ def route(state, event, notify, decide):
     local = draft if draft and draft["group"] == group else None
     same = pending and pending.get("group_id") == group
     plain = text.rstrip("。！!？? ")
+    if ("表情" in text and len(text) <= 96 and not CHANGE.search(text)
+            and not re.search(r"改|修|设置|启用|停用|关闭|开启|删除|下架|上架|接入|部署|开发|加个|画|生成|制作", text)
+            and STICKER_REQUEST.fullmatch(text.replace(" ", ""))):
+        decide("chat")
+        return
     if (not text or text.startswith("/") or text.startswith(("森空岛绑定","电费绑定","网易登录","网易云登录"))
             or (PLUGIN.fullmatch(text) and (text=="插件" or not CHANGE.search(text)))
             or (not local and not same and SMALL_TALK.fullmatch(text))):

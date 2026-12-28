@@ -12922,6 +12922,15 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         return;
     }
     #[cfg(unix)]
+    if ctx.cfg.owner_private_only && (!is_group || addressed)
+        && prefs.on("chat") && matches!(parsed_cmd.as_ref(), Some(Command::Ask(_)))
+        && extensions::emoji::requests::handle(
+            &ctx.cfg, &bot, &event, incoming.text.trim(), &mut cancel_rx,
+        ).await
+    {
+        return;
+    }
+    #[cfg(unix)]
     if (!is_group || addressed)
         && extensions::drawing::handle(&ctx.cfg, &bot, &event, incoming.text.trim(), route, quoted.as_ref(), &mut cancel_rx).await
     {

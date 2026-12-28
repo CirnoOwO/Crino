@@ -195,6 +195,7 @@ const tasks={chat:"自然聊天",diary:"日记与小结",profile:"画像总结",
 const scopesLegend={all:"全部来源",system:"系统任务",private:"私聊",other:"已退出群聊"};
 const dims={kinds:"功能",models:"模型与推理档位",groups:"群聊或来源",members:"成员"};
 tasks.sticker="表情取名";
+tasks.stickerPick="表情挑选";
 const shortDate=(time,mode="both")=>{
   const d=new Date(time*1000);
   const n=x=>String(x).padStart(2,"0");

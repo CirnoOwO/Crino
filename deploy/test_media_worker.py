@@ -103,6 +103,93 @@ class Transport(unittest.TestCase):
             self.assertNotIn("tracking",str(get.call_args_list))
 
 
+class PublicBlog(unittest.TestCase):
+    def setUp(self):
+        self.cfg = worker.blog_config(dict(host="blog.example.org", author="sprite",
+                                           label="小雪", tag="小雪日记"))
+        from datetime import date
+        self.key = "cirno-diary-" + date(2030, 1, 2).isoformat()
+
+    def moment(self, body, day="02", writer="小雪", tag="小雪日记", kind="cirno-diary-"):
+        stamp = f"2030-01-{day}"
+        return (f'<article><div class="truncate font-bold">{writer}</div>'
+                f'<time datetime="{stamp}T09:10:00Z"></time>'
+                f'<div class="moment-feed-content"><p>{body}</p><a class="tag">其他标签</a></div>'
+                f'<a href="/moments?tag={tag}">标签</a>'
+                f'<button class="moment-upvote-btn" data-moment="{kind}{stamp}"></button>'
+                '<div class="comments">评论不属于日记</div></article>')
+
+    def visit(self, page, routes):
+        raw = ("<main>" + page + "</main>").encode()
+        with patch.object(worker, "public_get", return_value=raw) as get:
+            return worker.blog_read(self.cfg, routes), get
+
+    def test_latest_published_diary(self):
+        page = (self.moment("别的作者", "06", writer="小雨") + self.moment("普通动态", "05", tag="随想")
+                + self.moment("别的记录", "04", kind="memo-") + self.moment("新鲜事")
+                + self.moment("较早的日记", "01"))
+        result, get = self.visit(page, ["latest"])
+        self.assertEqual([i["text"] for i in result["items"]], ["新鲜事"])
+        entry = result["items"][0]
+        self.assertEqual(entry["source"], link(self.cfg["host"], "/moments/" + self.key))
+        self.assertIn("owner=sprite&tag=", get.call_args.args[0])
+        self.assertEqual(get.call_args.kwargs, {"visitor": True})
+        self.assertFalse(result["partial"])
+        self.assertEqual(self.visit(self.moment("别人的日记", writer="小雨"), ["latest"])[0], {"error":"empty"})
+
+    def test_link_detail_dedup_and_hidden(self):
+        page = self.moment('雪人<br>戴帽子<script>脚本</script><span inert>忽略</span>'
+                           '<i hidden>不可见</i><span style="display: none">隐藏</span><span style="visibility:hidden">忽略</span>')
+        route = "/moments?owner=sprite&language=zh-CN"
+        result, get = self.visit(page, [route, route, "/moments/" + self.key])
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual([i["text"] for i in result["items"]], ["雪人\n戴帽子"])
+        self.assertEqual(self.visit(page, ["/moments/gone"])[0], {"error":"empty"})
+        self.assertEqual(self.visit("<article>暂无内容</article>", [route])[0], {"error":"empty"})
+
+    def test_public_article(self):
+        page = ('<article><div id="post-container" data-ak-visibility="PUBLIC" data-ak-slug="snow">'
+                '<h1>雪山</h1><div id="content" class="markdown-content"><p>下雪啦！</p>'
+                '<nav>导航</nav><halo-comment>留言</halo-comment><form>填写</form></div></div></article>')
+        route = "/archives/snow"
+        result, _ = self.visit(page, [route])
+        self.assertEqual(result["items"], [dict(title="雪山", text="下雪啦！", source=link(self.cfg["host"],route))])
+        self.assertEqual(self.visit(page.replace("PUBLIC", "PRIVATE"), [route])[0], {"error":"empty"})
+        self.assertEqual(self.visit(page, ["/archives/other"])[0], {"error":"empty"})
+
+    def test_only_configured_visitor_pages(self):
+        blocked = ["/console", "//else.invalid/moments", "/moments/../console", "/moments/%2fconsole",
+                   "/apis/notes", "/moments?draft=1", "/moments?owner=x&owner=y", "/archives/snow?preview=1",
+                   "/moments?tag=a#b", "/moments?language=bad%0Avalue", "/moments?next=somewhere"]
+        for page in blocked:
+            result, get = self.visit("", ["/moments",page])
+            self.assertEqual(result, {"error":"denied"}, page)
+            get.assert_not_called()
+        for host in ["localhost", "x.local", "x.internal", "x.invalid:81", "a/b", "bad host"]:
+            self.assertRaises(ValueError, worker.blog_config, dict(self.cfg, host=host))
+        self.assertRaises(ValueError, worker.blog_config, dict(self.cfg, unexpected=True))
+
+    def test_no_redirect_or_non_html(self):
+        rows = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("test.invalid",443))]
+        for status, mime in [(302,"text/html"),(200,"application/json")]:
+            headers = {"Location": link(self.cfg["host"], "/moments"), "Content-Type": mime}
+            response = Mock(status=status)
+            response.getheader.side_effect = headers.get
+            with (patch("socket.getaddrinfo",return_value=rows) as dns, patch("socket.socket"),
+                  patch.object(worker, "public_ip", return_value=True), patch("ssl.create_default_context"), patch("http.client.HTTPSConnection") as conn):
+                conn.return_value.getresponse.return_value.__enter__.return_value = response
+                self.assertRaises(ValueError,worker.blog_read,self.cfg,["/moments"])
+                self.assertEqual(dns.call_count, 1)
+                response.read.assert_not_called()
+                sent = conn.return_value.request.call_args.kwargs["headers"]
+                self.assertEqual(set(sent), {"User-Agent","Accept","Accept-Encoding","Connection","Cache-Control"})
+
+    def test_truncation_is_explicit(self):
+        result, _ = self.visit(self.moment("花"*worker.BLOG_TEXT_BUDGET), ["/moments"])
+        self.assertTrue(result["partial"])
+        self.assertLess(len(result["items"][0]["text"]), worker.BLOG_TEXT_BUDGET)
+
+
 class Decode(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

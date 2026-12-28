@@ -46,6 +46,22 @@ class FeatureTests(unittest.TestCase):
         self.assertNotIn("global",book["epochs"])
         self.assertEqual(book,controls.read(self.path,self.data))
 
+    def test_blog_read_scope(self):
+        self.assertIs(controls.PAGES["search"]["blogDirect"]["default"], True)
+        self.save(page="search", values=dict(search=True, blogDirect=False))
+        self.save(page="search", scope="groups", id="4", values=dict(blogDirect=True))
+        self.save(page="search", scope="friends", id="4", values=dict(search=False))
+        book = controls.read(self.path, self.data)
+        self.assertEqual(book["defaults"], dict(search=True, blogDirect=False))
+        self.assertEqual(book["groups"]["4"], dict(blogDirect=True))
+        self.assertEqual(book["friends"]["4"], dict(search=False))
+        old = book["epochs"]["groups"]["4"]
+        inherited = self.save(page="search", scope="groups", id="4")
+        self.assertNotIn("4", inherited["groups"])
+        self.assertGreater(inherited["epochs"]["groups"]["4"], old)
+        with self.assertRaises(controls.Invalid):
+            self.save(page="search", values=dict(blogDirect="true"))
+
     def test_conversation_boundary(self):
         self.assertFalse(controls.read(self.path, self.data)["defaults"])
         self.assertFalse(self.path.exists())

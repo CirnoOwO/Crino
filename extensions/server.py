@@ -121,7 +121,7 @@ def media_url(raw, domains=()):
     return u
 
 
-def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None):
+def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, visitor=False):
     """Pin connections to checked numeric addresses and validate every hop."""
     import http.client
     import re
@@ -139,6 +139,8 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None):
             raise ValueError
         headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36",
                    "Accept": "*/*", "Accept-Encoding": "identity", "Connection": "close"}
+        if visitor:
+            headers.update({"Accept": "text/html", "Cache-Control": "no-cache"})
         if referer:
             headers["Referer"] = referer
         if span is not None:
@@ -174,6 +176,8 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None):
             conn.request("GET", target, headers=headers)
             with conn.getresponse() as r:
                 if r.status in (301, 302, 303, 307, 308) and r.getheader("Location"):
+                    if visitor:
+                        raise ValueError
                     new = urljoin(raw, r.getheader("Location"))
                     if u.scheme == "https" and media_url(new, domains).scheme != "https":
                         raise ValueError
@@ -199,6 +203,8 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None):
                     if len(data) != stop-start:
                         raise NoRange
                     return data
+                if visitor and r.getheader("Content-Type", "").split(";", 1)[0].strip().lower() != "text/html":
+                    raise ValueError
                 if r.status != 200:
                     raise ValueError
                 if r.length is not None and r.length > limit:
@@ -212,6 +218,275 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None):
         finally:
             conn.close()
     raise ValueError
+
+
+# This short-lived reader has no logged-in client, no write API and no journal socket.
+BLOG_FILE = Path("/settings/public-blog.json")
+BLOG_SLOTS = asyncio.Semaphore(3)
+BLOG_TEXT_BUDGET = 12 * 1024  # Bound untrusted text added to a single model input.
+
+
+def blog_config(values):
+    import re
+    if not isinstance(values, dict) or set(values) != {"host", "author", "tag", "label"}:
+        raise ValueError
+    if not all(isinstance(v, str) and v.isprintable() and v == v.strip() and v for v in values.values()):
+        raise ValueError
+    host = values["host"]
+    if (len(host) > 253 or not re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)
+            or media_host(host, ("local", "localhost", "internal", "home.arpa"))
+            or not re.fullmatch(r"[\w-]{1,64}", values["author"], re.ASCII)
+            or max(len(values["tag"]), len(values["label"])) > 80):
+        raise ValueError
+    return values
+
+
+def blog_route(config, route):
+    """Rebuild a same-site visitor URL from known fields. No previews or signed links."""
+    import re
+    from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+    if route == "latest":
+        route = "/moments?" + urlencode({"owner": config["author"], "tag": config["tag"]})
+    if (not isinstance(route, str) or not route.startswith("/") or route.startswith("//")
+            or len(route) > 2048 or "\\" in route or "#" in route
+            or any(not ch.isprintable() or ch.isspace() for ch in route)):
+        raise ValueError
+    u = urlsplit(route)
+    path = unquote(u.path.removesuffix("/"), errors="strict")
+    if u.scheme or u.netloc or not re.fullmatch(r"/(?:moments|(?:archives|moments)/[\w-]{1,240})", path):
+        raise ValueError
+    query = {}
+    for key, value in parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=4):
+        if key in query or not value:
+            raise ValueError
+        if key == "language" and re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z]{2,8})?", value):
+            pass
+        elif path != "/moments":
+            raise ValueError
+        elif key == "owner" and re.fullmatch(r"[\w-]{1,64}", value, re.ASCII):
+            pass
+        elif key == "tag" and re.fullmatch(r"[\w \-]{1,80}", value):
+            pass
+        elif key == "page" and re.fullmatch(r"[1-9][0-9]{0,3}", value, re.ASCII):
+            pass
+        else:
+            raise ValueError
+        query[key] = value
+    return path, urlunsplit(("https", config["host"], quote(path), urlencode(query), ""))
+
+
+def blog_items(config, path, payload, latest=False):
+    """Read only rendered public article bodies, never page chrome or comments."""
+    import re
+    from datetime import datetime
+    from html.parser import HTMLParser
+    from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
+
+    class Reader(HTMLParser):
+        voids = set("area base br col embed hr img input link meta param source track wbr".split())
+        ignore = set("script style nav aside footer template noscript form button iframe svg object canvas audio video textarea".split())
+        blocks = set("p div br hr section pre blockquote li h1 h2 h3 h4 h5 h6 tr figcaption".split())
+
+        def __init__(self):
+            super().__init__()
+            self.stack = []
+            self.opened = None
+            self.items = []
+            self.post = path.startswith("/archives/")
+
+        def handle_starttag(self, tag, attrs):
+            d = dict(attrs)
+            names = (d.get("class") or "").split()
+            parent = self.stack[-1][1] if self.stack else ""
+            scope = parent
+            article = self.opened
+            style = "".join((d.get("style") or "").lower().split())
+            if parent == "skip":
+                pass
+            elif ("hidden" in d or d.get("aria-hidden") == "true" or "inert" in d
+                  or d.get("id") in ("comment", "comments") or any(n in names for n in ("hidden", "comments", "comment", "comment-list"))
+                  or "display:none" in style or "visibility:hidden" in style):
+                scope = "skip"
+            elif tag == "main" and not parent:
+                scope = "main"
+            elif tag == "article" and parent == "main" and article is None:
+                self.opened = dict(parts=[], title=[], author=[], tags=set(), key="", stamp="", body=False)
+                scope = "article"
+            elif (tag == "button" and parent == "article" and article is not None
+                  and "moment-upvote-btn" in names):
+                article["key"] = d.get("data-moment") or ""
+                scope = "skip"
+            elif tag in self.ignore or tag.startswith("halo-comment"):
+                scope = "skip"
+            elif article is not None:
+                if parent == "article" and self.post and d.get("id") == "post-container":
+                    scope = "post" if (d.get("data-ak-visibility") == "PUBLIC"
+                                       and d.get("data-ak-slug") == path.split("/")[-1]) else "skip"
+                elif parent == "post" and tag == "h1":
+                    scope = "title"
+                elif parent == "article" and not self.post and tag == "time" and not article["body"]:
+                    article["stamp"] = d.get("datetime") or ""
+                elif (parent == "article" and not self.post and not article["body"]
+                      and tag in ("div", "h1") and {"truncate", "font-bold"}.issubset(names)):
+                    scope = "author"
+                elif ((parent == "post" and d.get("id") == "content" and "markdown-content" in names)
+                      or (parent == "article" and not self.post and "moment-feed-content" in names)):
+                    if article["body"]:
+                        raise ValueError
+                    article["body"] = True
+                    scope = "body"
+                elif tag == "a" and not self.post and "tag" in names and parent == "body":
+                    scope = "skip"
+                elif tag == "a" and not self.post and parent == "article" and article["body"]:
+                    target = urlsplit(d.get("href") or "")
+                    if target.path == "/moments" and not target.netloc:
+                        article["tags"].update(parse_qs(target.query, max_num_fields=4).get("tag", []))
+                if parent == "body" and tag in self.blocks:
+                    article["parts"].append("\n")
+            if tag not in self.voids:
+                if len(self.stack) >= 200:
+                    raise ValueError
+                self.stack.append((tag, scope))
+
+        def handle_endtag(self, tag):
+            for i in range(len(self.stack)-1, -1, -1):
+                if self.stack[i][0] == tag:
+                    scope = self.stack[i][1]
+                    if tag == "article" and self.opened is not None and scope == "article":
+                        self.items.append(self.opened)
+                        self.opened = None
+                    elif self.opened and scope == "body" and tag in self.blocks:
+                        self.opened["parts"].append("\n")
+                    del self.stack[i:]
+                    break
+
+        def handle_data(self, data):
+            if self.opened and self.stack:
+                field = {"body": "parts", "title": "title", "author": "author"}.get(self.stack[-1][1])
+                if field:
+                    self.opened[field].append(data)
+
+    reader = Reader()
+    reader.feed(payload.decode("utf-8"))
+    reader.close()
+    found = []
+    for item in reader.items:
+        text = "\n".join(line for raw in "".join(item["parts"]).splitlines()
+                         if (line := " ".join(raw.split())))
+        if not item["body"] or not text:
+            continue
+        if reader.post:
+            title = " ".join("".join(item["title"]).split())
+            if not title:
+                continue
+            found.append(dict(title=title[:200], text=text, path=path))
+            continue
+        key = item["key"]
+        if not re.fullmatch(r"[\w-]{1,240}", key) or path not in ("/moments", "/moments/" + key):
+            continue
+        if latest and (config["tag"] not in item["tags"]
+                       or "".join(item["author"]).strip() != config["label"]
+                       or not re.fullmatch(r"cirno-diary-\d{4}-\d{2}-\d{2}", key)):
+            continue
+        try:
+            when = datetime.fromisoformat(item["stamp"].replace("Z", "+00:00"))
+            if not when.tzinfo:
+                continue
+        except ValueError:
+            continue
+        found.append(dict(text=text, path="/moments/" + key, published=when.isoformat()))
+    if latest and found:
+        found = [max(found, key=lambda x: datetime.fromisoformat(x["published"]))]
+    for row in found:
+        row["source"] = urlunsplit(("https", config["host"], quote(row.pop("path")), "", ""))
+    return found
+
+
+def blog_read(config, routes):
+    if not isinstance(routes, list) or not routes or "latest" in routes and routes != ["latest"]:
+        raise ValueError
+    limit = BLOG_TEXT_BUDGET
+    seen, rows = set(), []
+    partial = False
+    # Validate the complete batch before making the first network request.
+    try:
+        paths = dict.fromkeys(blog_route(config, route) for route in routes)
+    except ValueError:
+        return {"error": "denied"}
+    for path, url in paths:
+        if limit <= 0:
+            partial = True
+            break
+        raw = public_get(url, 2*MIB, (config["host"],), visitor=True)
+        items = blog_items(config, path, raw, routes == ["latest"])
+        if not items:
+            return {"error": "empty"}
+        for item in items:
+            if item["source"] in seen:
+                continue
+            seen.add(item["source"])
+            overhead = len(item["source"]) + len(item.get("title", "")) + 120
+            if limit <= overhead:
+                partial = True
+                break
+            limit -= overhead
+            partial |= len(item["text"]) > limit
+            item["text"] = item["text"][:limit]
+            limit -= len(item["text"])
+            rows.append(item)
+    return {"items": rows, "partial": partial} if rows else {"error": "empty"}
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--public-blog"]:
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (192*MIB,)*2)
+    resource.setrlimit(resource.RLIMIT_CPU, (4, 5))
+    try:
+        profile, sources = json.loads(sys.stdin.buffer.read(24*1024))
+        response = blog_read(blog_config(profile), sources)
+    except TimeoutError:
+        response = {"error": "timeout"}
+    except Exception:
+        response = {"error": "unavailable"}
+    sys.stdout.buffer.write(json.dumps(response, ensure_ascii=False).encode())
+    sys.exit(0)
+
+
+async def send_blog(reader, writer):
+    # Handshake: the bot can discard foreign links before sending any request.
+    # No request text, user identifiers or history enter the reader.
+    if not BLOG_FILE.is_file() or BLOG_FILE.is_symlink() or BLOG_FILE.stat().st_size > 2048:
+        return
+    cfg = blog_config(json.loads(BLOG_FILE.read_bytes()))
+    writer.write(cfg["host"].encode("ascii") + b"\n")
+    await writer.drain()
+    line = await asyncio.wait_for(reader.readline(), 2)
+    if not line or len(line) > 16*1024:
+        return
+    routes = json.loads(line)
+    try:
+        async with asyncio.timeout(10):
+            async with BLOG_SLOTS:
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, "-I", "-B", __file__, "--public-blog",
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL, env={}, cwd="/tmp")
+                try:
+                    payload = json.dumps([cfg, routes], ensure_ascii=False).encode()
+                    result, _ = await proc.communicate(payload)
+                    if proc.returncode or not 1 <= len(result) <= 64*1024:
+                        raise ValueError
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+    except TimeoutError:
+        result = b'{"error":"timeout"}'
+    except (OSError, ValueError):
+        result = b'{"error":"unavailable"}'
+    writer.write(struct.pack(">I", len(result)) + result)
+    await asyncio.wait_for(writer.drain(), 2)
 
 
 def bili_parts(raw):
@@ -685,6 +960,9 @@ async def serve(app,reader,writer):
     pending=None
     try:
         line=await asyncio.wait_for(reader.readline(),5)
+        if line == b"public-blog-v1\n":
+            await send_blog(reader, writer)
+            return
         if line in (b"image-preview-v2\n", b"media-input-v2\n"):
             frames = int.from_bytes(await asyncio.wait_for(reader.readexactly(4), 3), "big")
             if frames < 1:

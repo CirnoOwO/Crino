@@ -4555,6 +4555,7 @@ mod prefix {
             usage::Turn {
                 window: None,
                 refresh_rules: false,
+                blog_read: false,
                 next_input: Arc::default(),
                 source: usage::Source {
                     dir: cfg.state_dir.clone(),
@@ -15622,6 +15623,37 @@ async fn run_ask_core(
         }
     }
     let bubble_rules = features::get(&event);
+    #[cfg(unix)]
+    let blog_only = if ctx.cfg.owner_private_only && bubble_rules.on("search") && bubble_rules.on("blogDirect")
+        && extensions::blog::permits_web(&ctx.cfg.codex.args)
+    {
+        let result = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => return,
+            result = extensions::blog::lookup(prompt, quoted_chain) => result,
+        };
+        match result {
+            Ok(Some((evidence, site_only))) => {
+                let current = features::get(&event);
+                if !current.on("search") || !current.on("blogDirect") || current.epoch() != bubble_rules.epoch() {
+                    if let Some(task) = hb_handle.as_ref() { task.abort(); }
+                    send_as(&event, "咱这边的联网设置刚变啦，请再问一遍吧！", "联网设置刚有变动，请再提问一次。");
+                    return;
+                }
+                model_prompt.push_str(crate::core::persona::QQ_EXTERNAL);
+                model_prompt.push_str(&evidence);
+                site_only
+            }
+            Ok(None) => false,
+            Err(reason) => {
+                if let Some(task) = hb_handle.as_ref() { task.abort(); }
+                if !is_cancelled(&cancel_rx) { reason.notify(&event); }
+                return;
+            }
+        }
+    } else { false };
+    #[cfg(not(unix))]
+    let blog_only = false;
     let bubble_cap = if bubble_rules.on("bubbles") { bubble_rules.count("bubbleCount", 3, 1) } else { 1 };
     if ctx.cfg.owner_private_only {
         model_prompt.push_str("[当前是文字聊天，本轮没有启动绘图或改图。不能声称画好或发出了图片。若用户要求实际出图却进入聊天，请直接说明本轮未开始绘图，不得虚构结果。]\n");
@@ -15677,6 +15709,12 @@ async fn run_ask_core(
         } else {
             prompt
         };
+        #[cfg(unix)]
+        let question = if blog_only && extensions::blog::is_link_only(question) {
+            "（对方分享了上面已读到的博客页面。聊聊正文里有意思的细节吧。）"
+        } else {
+            question
+        };
         model_prompt.push_str(crate::core::persona::QQ_QUESTION);
         model_prompt.push_str(&source_text(question));
     } else {
@@ -15702,6 +15740,7 @@ async fn run_ask_core(
         &profile_text, referenced, room_block, &model_prompt,
     );
     let mut turn = plan.turn(&ctx.cfg, &model_prompt, short);
+    turn.blog_read = blog_only;
     let rules = crate::core::persona::qq_rule_tag(teacher, ctx.cfg.is_owner(event.user_id));
     turn.refresh_rules = chat_window.and_then(|(prior, _)| prior).is_none_or(|prev| prev.rules != rules);
     if ctx.cfg.owner_private_only && profile_scope.is_some() && !plan.revoked()
@@ -15744,7 +15783,7 @@ async fn run_ask_core(
     let ask_res = crate::runtime::qq_quota::GUEST_NAME.scope(
         (alias, event.group_id), crate::runtime::usage::ACTIVE.scope(turn,
             crate::core::persona::QQ_TEACHER.scope(teacher,
-                crate::runtime::QQ_OFFLINE.scope(!features::get(&event).on("search"), ask))),
+                crate::runtime::QQ_OFFLINE.scope(blog_only || !features::get(&event).on("search"), ask))),
     ).await;
 
     if let Some(handle) = hb_handle {

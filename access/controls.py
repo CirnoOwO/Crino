@@ -55,6 +55,7 @@ PAGES = {
     },
     "search": {
         "search": flag("聊天联网检索", "允许聊天模型搜索和读取公开网页。音视频直链、维护检索另行处理。"),
+        "blogDirect": flag("博客公开内容直读", "需开启聊天联网检索并配置博客。读取当前消息或直接引用里的公开文章、瞬间，也可询问琪露诺最新公开日记。"),
     },
     "voiceTab": {
         "switchRole": flag("允许群内切换人格", "仅机器人管理员可操作，管理台始终可切换。", "groups"),
@@ -117,7 +118,7 @@ PAGES = {
 }
 
 # Only changes to the context or tool boundary rotate a model conversation.
-ISOLATE = {"history", "historyCount", "profiles", "search", "forward", "vision",
+ISOLATE = {"history", "historyCount", "profiles", "search", "blogDirect", "forward", "vision",
            "sound", "video", "bili", "directLink"}
 
 

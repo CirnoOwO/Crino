@@ -1,4 +1,5 @@
-//! Password-encrypted export. Plaintext never crosses the local socket.
+//! Password-encrypted export and scoped, read-only views of the summary index.
+//! Plaintext question/answer pairs never cross the local socket.
 //! Preview returns counts only. Selections and merges are checked again
 //! against the original ciphertext and the exact destination revision.
 use super::*;
@@ -164,6 +165,74 @@ pub(super) fn inventory(book: &store::Book) -> Result<Value> {
         json!({"plan":plan,"waiting":waiting,"delayed":delayed,"last":last,"bot":book.bot.to_string()}),
     )
 }
+// Never open dialogue pages or serialize a Book, Summary, Pending or Lane here.
+// In particular, a group summary has no individual contributors in the response.
+fn view(book: &store::Book, scope: &str) -> Result<Value> {
+    let bot = book.bot.to_string();
+    if scope == "growth" {
+        let growth = digest::ranked_growth(book)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (style, n))| {
+                json!({
+                    "style":style, "count":n.to_string(), "common":i < digest::COMMON_STYLES
+                })
+            })
+            .collect::<Vec<_>>();
+        return Ok(json!({"bot":bot,"scope":scope,"growth":growth}));
+    }
+    let room = Room::parse(scope).ok_or(SELECT)?;
+    let mut rows = [0usize; 2];
+    for (k, t) in &book.tracks {
+        let lane = Lane::parse(k).ok_or(store::IO)?;
+        if lane.room == room {
+            let total = &mut rows[usize::from(lane.teacher)];
+            *total = total.checked_add(t.rows).ok_or(store::IO)?;
+        }
+    }
+    let rules = room.rules(book.bot);
+    let mut voices = Vec::new();
+    for (teacher, count) in [false, true].into_iter().zip(rows) {
+        let key = room.summary_key(teacher);
+        let empty = store::Summary::default();
+        let n = book.notes.get(&key).unwrap_or(&empty);
+        if count == 0 && n.facts.is_empty() && n.habits.is_empty() {
+            continue;
+        }
+        if !digest::valid_facts(&n.facts)
+            || !digest::valid_habits(&n.habits)
+            || (teacher && !n.habits.is_empty())
+        {
+            return Err(store::IO);
+        }
+        let enabled = digest::enabled(&rules, teacher);
+        let summarize = enabled && rules.on("longDigest");
+        let learn = enabled && !teacher && rules.on("growth");
+        let waiting = n
+            .pending
+            .iter()
+            .filter(|p| (p.facts && summarize || p.style && learn) && p.lane.summary_key() == key)
+            .count();
+        let entries = |prefix: &str| {
+            n.facts
+                .iter()
+                .filter_map(|f| f.strip_prefix(prefix))
+                .collect::<Vec<_>>()
+        };
+        voices.push(json!({
+            "persona":if teacher { "keine" } else { "cirno" },
+            "rows":count, "topics":entries("话题："), "agreements":entries("约定："),
+            "habits":n.habits, "at":n.at, "waiting":waiting,
+            "retry":if waiting > 0 { n.retry } else { 0 },
+            "summaryOn":summarize, "habitsOn":learn
+        }));
+    }
+    if voices.is_empty() {
+        return Err("此会话暂无档案，请刷新会话列表");
+    }
+    Ok(json!({"bot":bot,"scope":scope,"voices":voices}))
+}
+
 impl Package {
     // A busy unrelated room must not make a migration impossible. Recheck
     // the input file and every local record that can affect this preview.
@@ -447,6 +516,10 @@ pub(super) fn api(dir: &Path, bot: i64, req: &Value) -> Result<Value> {
         || serde_json::from_value::<Selection>(req["selection"].clone()).map_err(|_| SELECT);
     match req["action"].as_str() {
         Some("list") => store::with(dir, bot, |s| inventory(&s.book)),
+        Some("view") => {
+            let scope = req["scope"].as_str().ok_or(SELECT)?;
+            store::with(dir, bot, |s| view(&s.book, scope))
+        }
         Some("export") => {
             let sel = selection()?;
             let doc = store::with(dir, bot, |s| Package::collect(s, &sel))?;

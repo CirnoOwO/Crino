@@ -42,6 +42,13 @@ class Archive(unittest.TestCase):
         self.assertNotIn("handle",packet)
         if packet["action"]=="list":
             return dict(bot="1")
+        if packet["action"]=="view":
+            scope=packet["scope"]
+            if scope=="growth":
+                return dict(bot="1",scope=scope,growth=[dict(style="俏皮",count="8",common=True)])
+            return dict(bot="1",scope=scope,voices=[
+                dict(persona="cirno",topics=["堆雪人"],agreements=[],habits=["简短"],
+                     at=1,waiting=0,retry=0,rows=2,summaryOn=True,habitsOn=True)])
         self.assertEqual(packet["passphrase"],self.phrase)
         if packet["action"]=="export":
             return dict(archive=self.data)
@@ -77,6 +84,52 @@ class Archive(unittest.TestCase):
         for values in ({"digestTurns":0},{"digestMinutes":False},{"growth":1}):
             with self.assertRaises(controls.Invalid):
                 save(4,"global","",values)
+
+    def test_read_only_views(self):
+        for scope in ("growth","group:4","private:3"):
+            response=self.serve("view",scope=scope)
+            packet=dict(action="view",scope=scope,bot="1",owner="2")
+            self.assertEqual(response,self.respond(packet))
+            self.call.assert_called_with(packet)
+            checks=[]
+            self.assertEqual(web.archive_action(self.people,dict(packet,op="archive"),
+                "lan","session",self.config,lambda:checks.append(True)),response)
+            self.assertEqual(len(checks),2)
+        self.assertFalse(web.ARCHIVE_BUFFERS)
+        self.assertFalse(web.ATTEMPTS)
+
+    def test_view_access(self):
+        for scope in ("","*",[],{},"private:0","group:04","private:3\n","group:4:cirno",
+                      "private:３","growth:all","group:"+str(2**63),None):
+            self.attempt("view",scope=scope)
+        self.attempt("view")
+        self.attempt("view",scope="growth",selection=self.selection)
+        self.attempt("view",scope="private:3",owner="4")
+        self.attempt("view",scope="group:4",bot="3")
+        body=dict(action="view",scope="group:4",bot="1",owner="2",op="archive")
+        with self.assertRaises(web.Problem):
+            web.archive_action(self.people,body,"lan",None,self.config,lambda:None)
+        self.call.assert_not_called()
+        def guard():
+            if self.call.called:
+                raise web.Problem(401,"已退出")
+        with self.assertRaises(web.Problem):
+            web.archive_action(self.people,body,"lan","session",self.config,guard)
+        self.call.assert_called_once()
+
+    def test_view_projections(self):
+        source=self.respond(dict(action="view",scope="group:4"))
+        self.call.side_effect=None
+        row=source["voices"][0]
+        for result in (dict(source,scope="private:3"),dict(source,bot="2"),dict(source,archive=self.data),
+                       dict(source,voices=[]),
+                       dict(source,voices=[dict(row,pending=[])]),dict(source,voices=[row,row]),
+                       dict(source,voices=[dict(row,persona="keine")]),
+                       dict(source,voices=[dict(row,topics=[dict(text="原文")])])):
+            self.call.return_value=result
+            self.attempt("view",scope="group:4")
+        self.call.return_value=source
+        self.attempt("view",scope="growth")
 
     def test_password_required(self):
         self.assertEqual(self.serve("list"),dict(bot="1"))

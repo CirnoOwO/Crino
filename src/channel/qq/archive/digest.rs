@@ -105,6 +105,20 @@ pub(super) fn valid_facts(f: &[String]) -> bool {
         && f.iter().collect::<BTreeSet<_>>().len() == f.len()
         && f.iter().all(|v| valid_fact(v))
 }
+
+// Keep the console's highlighted expressions in exactly the same order as chat.
+pub(super) const COMMON_STYLES: usize = 2;
+pub(super) fn ranked_growth(book: &store::Book) -> Vec<(Style, u64)> {
+    let mut ranked: Vec<_> = book
+        .growth
+        .iter()
+        .filter(|(_, n)| **n > 0)
+        .map(|(&style, &n)| (style, n))
+        .collect();
+    ranked.sort_by_key(|&(style, n)| (std::cmp::Reverse(n), style));
+    ranked
+}
+
 pub(super) fn background(book: &store::Book, lane: Lane, rules: &features::Rules) -> String {
     if !enabled(rules, lane.teacher) {
         return String::new();
@@ -126,12 +140,17 @@ pub(super) fn background(book: &store::Book, lane: Lane, rules: &features::Rules
         );
     }
     if !lane.teacher && rules.on("growth") {
-        let mut ranked: Vec<_> = book.growth.iter().filter(|(_, v)| **v > 0).collect();
-        ranked.sort_by_key(|(k, v)| (std::cmp::Reverse(**v), **k));
+        let ranked = ranked_growth(book);
         if !ranked.is_empty() {
             map.insert(
                 "琪露诺常用表达".into(),
-                json!(ranked.iter().take(2).map(|i| i.0).collect::<Vec<_>>()),
+                json!(
+                    ranked
+                        .iter()
+                        .take(COMMON_STYLES)
+                        .map(|i| i.0)
+                        .collect::<Vec<_>>()
+                ),
             );
         }
         if let Some(note) = entry

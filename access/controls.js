@@ -39,7 +39,8 @@ const ControlDesk = (() => {
       "群里 @ 提问，好友私聊直接说",
       "群里可以用 QQ 的 @ 功能选中机器人。手打名字需要开启「文字 @」，名字后加一个空格。设置群只回应机器人管理员。",
       ["普通群聊","开启文字 @ 后，也能写 @Cirno、@9、@⑨、@上白泽慧音、@慧音 或 @Keine。","@琪露诺 你今天在忙什么？"],
-      ["对话档案","通过「对话档案」按群或私聊导出和导入。更换机器人 QQ 需确认重新绑定，成员 QQ 不变。长期整理开关、频率和恢复轮数在功能设置中管理。"],
+      ["对话档案","进入「查看档案」看琪露诺的成长档案。选择群聊或私聊，按人格查看长期记忆摘要和会话表达习惯。只读，不展示问答原文。"],
+      ["档案迁移","可按群或私聊导出和导入，需再次验证密码。更换机器人 QQ 需确认重新绑定，成员 QQ 不变。长期整理开关、频率和恢复轮数在功能设置中管理。"],
       ["引用追问","开启免 @ 后，直接回复机器人即可。引用群友时仍要 @ 机器人。开头 @ 其他人会被视为找对方。","能再举个例子吗？"],
       ["好友私聊","管理员可在「聊天人格 → 人格与权限」为好友开启私聊问答，开通后直接发文字提问。"],
       ["管理会话","管理员私聊可新建、停止、查状态和列出会话。管理员在群里先 @ 机器人，也能新建或停止会话。","/9 help","/9 new","/9 stop","/9 status","/9 ls"],
@@ -292,7 +293,7 @@ const ControlDesk = (() => {
       const term=$("findFeature").value.trim().toLowerCase();
       const byField=term && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term))
         && Object.values(catalog?.[key] || {}).some(field=>field.title.toLowerCase().includes(term));
-      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案"].includes(term)?"archive":advanced || (!byField && !!pages[active][3] && !tasks[active]);
+      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案","查看档案","成长档案","长期记忆","表达习惯","摘要"].includes(term)?"archive":advanced || (!byField && !!pages[active][3] && !tasks[active]);
       scope="global"; target=search="";
       const guideMatch=term && guideKeywords(key).includes(term)
         && ((!byField && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term)))
@@ -301,7 +302,7 @@ const ControlDesk = (() => {
       $("findFeature").value="";
       toggleMenu(false);
       render();
-      if(guideMatch) $("featureGuide").open=true;
+      if(guideMatch && detail!=="archive") $("featureGuide").open=true;
       $("featureMain").querySelector("h1").focus({preventScroll:true});
       window.scrollTo({top:0,behavior:"instant"});
     });
@@ -643,19 +644,39 @@ const ControlDesk = (() => {
 
   async function archiveDesk(host,seq){
     const ids={bot:directory.bot,owner:directory.owner};
-    const rpc=(action,fields={})=>request("profiles",{...ids,op:"archive",action,...fields});
-    const live=()=>ticket===seq && host.isConnected && active==="chat" && detail==="archive";
+    const live=()=>ticket===seq && host.isConnected && active==="chat" && detail==="archive"
+      && directory?.bot===ids.bot && directory.owner===ids.owner;
+    // The archive socket serializes requests. Skip superseded selections before sending.
+    let pending=Promise.resolve();
+    function rpc(action,fields={},current=()=>true){
+      const run=pending.then(()=>{
+        if(!live()||!current())throw Error("已切换档案");
+        return request("profiles",{...ids,op:"archive",action,...fields});
+      });
+      pending=run.then(()=>{},()=>{});
+      return run;
+    }
+    const reader={key:"growth",term:"",kind:""};
+    const places=new Map();
+    for(const [scope,type] of [["groups","group"],["friends","private"]]){
+      for(const person of directory[scope]) places.set(type+":"+person.id,person.name);
+    }
     const top=node("section","settingsBlock vault");
     const head=node("div","vaultHead"), intro=node("div"), stats=node("div","vaultStats");
     intro.append(node("h2","","本地对话档案"),node("p","","当前机器人 QQ "+ids.bot+" · 问答按成员、会话和人格隔离"));
-    head.append(intro,button("刷新",()=>panel()));
+    head.append(intro,button("刷新",()=>{
+      if(mode!=="view")return panel();
+      content.replaceChildren();
+      message("");
+      execute(async()=>{await refresh();draw();});
+    }));
     const tabs=node("div","vaultTabs"), content=node("div","vaultBody"), status=node("p","vaultStatus");
     status.setAttribute("role","status");
     status.hidden=true;
     const busyText=node("p","scopeHint","正在核对本地记录…");
     top.append(head,busyText,stats,tabs,content,status);
     host.append(top);
-    let mode="export", snapshot, preview, file, transfer, waiting=false;
+    let mode="view", snapshot, preview, file, transfer, waiting=false;
     const counts=n=>Number(n).toLocaleString("zh-CN");
     function message(text,error=false){
       status.textContent=text;
@@ -680,6 +701,7 @@ const ControlDesk = (() => {
     async function refresh(){
       snapshot=await rpc("list");
       if(!live())return;
+      if(snapshot.bot!==ids.bot)throw Error("机器人身份已变化，请刷新名单");
       busyText.textContent="仅收录直接提问和成功回复的安全文字。不包含媒体、旁听消息、账号凭据、权限和额度。";
       const entries=Object.entries(snapshot.plan.scopes);
       const metric=(label,value)=>{
@@ -695,6 +717,7 @@ const ControlDesk = (() => {
       busyText.textContent+=" 待整理 "+counts(snapshot.waiting)+" 轮"+when+retry;
     }
     function switchTo(value){
+      reader.key="growth";
       discard();file=null;mode=value;message("");draw();
     }
     function choice(label,checked=true){
@@ -709,17 +732,167 @@ const ControlDesk = (() => {
       field.append(node("span","",label),input);
       return {field,input};
     }
+    function readArchive(){
+      const grid=node("div","archiveReader"), nav=node("div","archiveScope");
+      nav.setAttribute("role","group");
+      nav.setAttribute("aria-label","选择档案");
+      const pane=node("section","archivePage");
+      pane.setAttribute("aria-live","polite");
+      pane.setAttribute("aria-label","档案内容");
+      const list=node("div","archiveRooms");
+      const controls=node("div","vaultBar archiveFilter"), kind=node("select"), query=node("input");
+      kind.setAttribute("aria-label","筛选会话类型");
+      for(const [value,name] of [["","全部"],["group:","群聊"],["private:","私聊"]])kind.add(new Option(name,value));
+      kind.value=reader.kind;
+      query.type="search";query.placeholder="群名、好友或号码";query.value=reader.term;
+      query.setAttribute("aria-label","搜索档案会话");
+      controls.append(kind,query);
+      const choices=new Map();
+      function option(key,symbol,title,sub,detail){
+        const btn=button("",()=>choose(key),"archiveEntry");
+        const text=node("span"), badge=node("span","archiveBadge");
+        badge.append(icon(symbol));
+        text.append(node("strong","",title),node("small","",sub));
+        if(detail)text.append(node("small","",detail));
+        btn.append(badge,text);
+        btn.dataset.scope=key;
+        btn.title=title;
+        choices.set(key,{btn,title,sub,symbol});
+        return btn;
+      }
+      nav.append(option("growth","snow","琪露诺的成长","全局表达习惯"),controls,list);
+      const rooms=Object.entries(snapshot.plan.scopes);
+      rooms.sort(([a],[b])=>a.split(":")[0].localeCompare(b.split(":")[0]) ||
+        (places.get(a)||a).localeCompare(places.get(b)||b,"zh-CN",{numeric:true}));
+      for(const [key,p] of rooms){
+        const [type,id]=key.split(":"), group=type==="group";
+        const label=(group?"群聊 · ":"私聊 · ")+id;
+        const detail=[counts(p.rows.add)+" 轮问答",p.notes.add?counts(p.notes.add)+" 份摘要":"",
+          p.habits.add?"含习惯":""].filter(Boolean).join(" · ");
+        list.append(option(key,group?"people":"person",places.get(key)||"未在当前名册",label,
+          detail));
+      }
+      const empty=node("p","scopeHint",rooms.length?"没有匹配的会话":"有了安全问答后，会话会出现在这里。");
+      list.append(empty);
+      function filter(){
+        reader.kind=kind.value;reader.term=query.value;
+        const term=reader.term.trim().toLowerCase();
+        let total=0;
+        for(const [key,{btn,title,sub}] of choices){
+          if(key==="growth")continue;
+          btn.hidden=!key.startsWith(reader.kind)||!(title+" "+sub).toLowerCase().includes(term);
+          if(!btn.hidden)total++;
+        }
+        empty.hidden=total!==0;
+      }
+      query.oninput=kind.onchange=()=>{
+        filter();
+        if(choices.get(reader.key)?.btn.hidden)choose("growth");
+      };
+      filter();
+      grid.append(nav,pane);content.append(grid);
+      let stamp=0;
+      async function choose(key){
+        const token=++stamp;
+        const current=()=>live() && mode==="view" && pane.isConnected && stamp===token;
+        reader.key=key;
+        for(const [scope,item] of choices)item.btn.setAttribute("aria-pressed",scope===key);
+        const {title,sub,symbol}=choices.get(key);
+        const heading=node("div","archiveHeading");
+        heading.append(icon(symbol),node("h3","",key==="growth"?"琪露诺的成长档案":title));
+        const main=node("div","archiveDetail");
+        pane.setAttribute("aria-busy","true");
+        pane.replaceChildren(heading,node("p","scopeHint",key==="growth"
+          ?"汇总各会话中学到的表达习惯。聊天时优先参考排名前两项。":sub+
+          (key.startsWith("group:")?" · 同群共享摘要，成员问答各自隔离":" · 仅此私聊")),main);
+        main.append(node("p","scopeHint","正在读取档案…"));
+        try{
+          const result=await rpc("view",{scope:key},current);
+          if(!current())return;
+          if(result.bot!==ids.bot || result.scope!==key)throw Error("档案来源已变化，请刷新");
+          main.replaceChildren();
+          if(key==="growth")showGrowth(main,result.growth);
+          else for(const v of result.voices)showVoice(main,v);
+        }catch(err){
+          if(current())main.replaceChildren(node("p","featureWarning",err.message),button("重新读取",()=>choose(key)));
+        }finally{
+          if(current())pane.setAttribute("aria-busy","false");
+        }
+      }
+      choose(choices.has(reader.key)&&!choices.get(reader.key).btn.hidden?reader.key:"growth");
+    }
+    function showGrowth(main,entries){
+      if(!entries.length){
+        const blank=node("div","archiveBlank");
+        blank.append(icon("snow"),node("strong","","还没有积累表达习惯"),
+          node("p","scopeHint","开启「琪露诺的成长与习惯」后，新对话经过后台整理，学到的习惯会出现在这里。"));
+        main.append(blank);
+        return;
+      }
+      const chart=node("ol","archiveChart");
+      for(const item of entries){
+        const row=node("li"), label=node("span","archiveTrait"), bar=node("progress");
+        label.append(node("strong","",item.style));
+        if(item.common)label.append(node("small","","常用"));
+        const times=BigInt(item.count).toLocaleString("zh-CN")+" 次";
+        bar.max=Number(entries[0].count);bar.value=Number(item.count);
+        bar.setAttribute("aria-label",item.style);bar.setAttribute("aria-valuetext",times);
+        row.append(label,bar,node("span","",times));chart.append(row);
+      }
+      main.append(chart,node("p","scopeHint","次数按后台整理时选中该习惯的次数累计，每次整理可选多项。"));
+    }
+    function showVoice(main,v){
+      const cirno=v.persona==="cirno";
+      const block=node("article","archiveVoice"), line=node("div","archiveLine");
+      const time=seconds=>new Date(seconds*1000).toLocaleString("zh-CN",{hour12:false});
+      line.append(node("h4","",cirno?"琪露诺":"上白泽慧音"),node("small","",counts(v.rows)+" 轮问答"));
+      const status=[];
+      if(v.at)status.push("上次整理 "+time(v.at));
+      if(v.waiting)status.push(counts(v.waiting)+" 轮待整理");
+      if(v.retry)status.push(v.retry*1000>Date.now()?"预计重试 "+time(v.retry):"等待重试");
+      if(!v.summaryOn)status.push("长期摘要已关闭");
+      if(cirno&&!v.habitsOn)status.push("成长记录已关闭");
+      block.append(line);
+      if(status.length)block.append(node("p","scopeHint",status.join(" · ")));
+      function part(title,values,css){
+        const field=node("div","archivePart"), items=node(css?"div":"ul",css);
+        field.append(node("strong","",title));
+        for(const text of values)items.append(node(css?"span":"li","",text));
+        field.append(values.length?items:node("span","scopeHint","暂无"));
+        block.append(field);
+      }
+      if(v.topics.length||v.agreements.length){
+        part("常聊话题",v.topics,"archiveTags");
+        part("长期约定",v.agreements,"");
+      }else{
+        let msg="还没有长期摘要。";
+        if(v.summaryOn){
+          if(v.waiting)msg+="新问答正在等待后台整理。";
+          else if(v.at)msg+="上一次整理没有提炼出稳定的话题或约定。";
+          else msg+="导入的问答不会自动补做摘要，新对话会按设置整理。";
+        }
+        block.append(node("p","scopeHint archiveEmpty",msg));
+      }
+      if(cirno)part("表达习惯",v.habits,"archiveTags archiveTone");
+      else block.append(node("p","scopeHint","仅琪露诺积累会话表达习惯。"));
+      main.append(block);
+    }
     const plus=c=>c.add+c.skip+c.blocked;
     function draw(){
       if(!live())return;
       const importing=mode==="import";
       const desc=importing?"先校验文件并预览。只补齐缺失记录，保留现有内容。":"选择内容后下载加密文件。到新管理台导入即可，换模型登录无需搬走档案。";
-      const buttons=["export","import"].map((v,i)=>{
-        const el=button(i?"导入档案":"导出档案",()=>{if(mode!==v)switchTo(v);});
+      const buttons=[["view","查看档案"],["export","导出档案"],["import","导入档案"]].map(([v,label])=>{
+        const el=button(label,()=>{if(mode!==v)switchTo(v);});
         el.setAttribute("aria-pressed",mode===v);
         return el;
       });
       tabs.replaceChildren(...buttons);
+      if(mode==="view"){
+        content.replaceChildren();
+        readArchive();
+        return;
+      }
       content.replaceChildren(node("p","scopeHint",desc));
       if(importing&&!preview){
         const picker=node("input","vaultFile");
@@ -736,10 +909,6 @@ const ControlDesk = (() => {
       if(!importing||preview){
         const data=importing?preview:snapshot;
         const entries=Object.entries(data.plan.scopes);
-        const places=new Map();
-        for(const [scope,type] of [["groups","group"],["friends","private"]]){
-          for(const person of directory[scope]) places.set(type+":"+person.id,person.name);
-        }
         if(importing){
           const cross=preview.source!==ids.bot;
           const address=node("div","vaultAddress");

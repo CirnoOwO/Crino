@@ -4,6 +4,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -203,8 +204,43 @@ def archive_slot(client,direction,size,content=b""):
     return dict(handle=handle,size=size,chunk=ARCHIVE_CHUNK)
 
 
+def archive_view(packet,scope,guard):
+    """Only one summary projection per request. Never proxy raw storage fields."""
+    if scope!="growth":
+        match=isinstance(scope,str) and re.fullmatch(r"(?:group|private):([1-9][0-9]{0,18})",scope)
+        if not match or int(match[1])>=2**63:
+            raise Problem(400,"请选择一个群聊或私聊")
+    result=archive_exchange(dict(packet,scope=scope))
+    guard()
+    kind="growth" if scope=="growth" else "voices"
+    if (set(result)!={"bot","scope",kind} or result["bot"]!=packet["bot"]
+        or result["scope"]!=scope or not isinstance(result[kind],list)
+        or (kind=="voices" and not result[kind])):
+        raise Problem(409,"档案来源已变化，请刷新")
+    seen=set()
+    for item in result[kind]:
+        if kind=="growth":
+            valid=(isinstance(item,dict) and set(item)=={"style","count","common"}
+                   and type(item["common"]) is bool and isinstance(item["count"],str)
+                   and re.fullmatch("[1-9][0-9]*",item["count"]) and isinstance(item["style"],str))
+        else:
+            valid=(isinstance(item,dict) and set(item)=={"persona","topics","agreements","habits",
+                   "rows","at","waiting","retry","summaryOn","habitsOn"}
+                   and item["persona"] in ("cirno","keine") and item["persona"] not in seen
+                   and all(type(item[k]) is int and item[k]>=0 for k in ("rows","at","waiting","retry"))
+                   and all(type(item[k]) is bool for k in ("summaryOn","habitsOn"))
+                   and all(isinstance(item[k],list) and all(isinstance(v,str) for v in item[k])
+                           for k in ("topics","agreements","habits"))
+                   and (item["persona"]=="cirno" or not (item["habits"] or item["habitsOn"])))
+            if valid:
+                seen.add(item["persona"])
+        if not valid:
+            raise Problem(409,"无法核对档案内容，请刷新")
+    return result
+
+
 def archive_action(data,body,ip,key,config,guard):
-    fields={"list":set(),"export":{"password","passphrase","selection"},
+    fields={"list":set(),"view":{"scope"},"export":{"password","passphrase","selection"},
             "begin":{"password","size"},"upload":{"handle","offset","part"},
             "download":{"handle","offset"},"discard":{"handle"},
             "preview":{"handle","password","passphrase"},
@@ -246,6 +282,8 @@ def archive_action(data,body,ip,key,config,guard):
             packet["selection"]=s
         if action=="list":
             return archive_exchange(packet)
+        if action=="view":
+            return archive_view(packet,body["scope"],guard)
         if action=="export":
             output=archive_exchange(packet)["archive"].encode("ascii")
             if not output.startswith(b"CIRNO-ARCHIVE-1.") or len(output)>ARCHIVE_LIMIT:

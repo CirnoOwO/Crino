@@ -95,6 +95,152 @@ fn fill(d: &Path) {
     .unwrap();
 }
 #[test]
+fn scoped_index_view() {
+    let tmp = Temp::new();
+    let d = &tmp.0;
+    fill(d);
+    store::with(d, 1, |s| {
+        let note = s.book.notes.get_mut("group:3:cirno").unwrap();
+        note.facts.push("约定：周末堆雪人".into());
+        note.pending.push(store::Pending {
+            id: "private-turn-reference".into(),
+            lane: group(),
+            time: 2,
+            facts: true,
+            style: false,
+        });
+        note.at = 17;
+        note.retry = 42;
+        s.book
+            .notes
+            .entry("group:3:keine".into())
+            .or_default()
+            .facts = vec!["话题：平面几何".into()];
+        // Same digits as the group. This is a different, summary-only archive.
+        s.book
+            .notes
+            .entry("private:3:cirno".into())
+            .or_default()
+            .facts = vec!["话题：泡泡糖".into()];
+        s.changed();
+        Ok(())
+    })
+    .unwrap();
+    let dir = d.join("qq-archive-v1/1");
+    let index = fs::read(dir.join("index.json")).unwrap();
+    let mut pages = 0;
+    for e in fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "page") {
+            fs::rename(&path, path.with_extension("offline")).unwrap();
+            pages += 1;
+        }
+    }
+    assert!(pages > 0);
+    let view = |scope| transfer::api(d, 1, &json!({"action":"view","scope":scope}));
+    let room = view("group:3").unwrap();
+    assert_eq!(
+        room,
+        json!({"bot":"1","scope":"group:3","voices":[
+            {"persona":"cirno","rows":2,"topics":["堆雪人"],"agreements":["周末堆雪人"],"habits":["俏皮"],
+             "at":17,"waiting":1,"retry":42,"summaryOn":true,"habitsOn":true},
+            {"persona":"keine","rows":1,"topics":["平面几何"],"agreements":[],"habits":[],
+             "at":0,"waiting":0,"retry":0,"summaryOn":true,"habitsOn":false}
+        ]})
+    );
+    assert_eq!(
+        view("private:3").unwrap()["voices"][0]["topics"],
+        json!(["泡泡糖"])
+    );
+    assert_eq!(
+        view("private:4").unwrap()["voices"][0]["topics"],
+        json!(["小雨伞"])
+    );
+    assert_eq!(view("group:6").unwrap()["voices"][0]["topics"], json!([]));
+    let list = transfer::api(d, 1, &json!({"action":"list"}))
+        .unwrap()
+        .to_string();
+    for hidden in [
+        "周末堆雪人",
+        "泡泡糖",
+        "俏皮",
+        "平面几何",
+        "private-turn-reference",
+        "雪屋",
+        "小雨伞",
+    ] {
+        assert!(!list.contains(hidden));
+    }
+    for bad in [
+        "group:03",
+        "private:0",
+        "group:3:cirno",
+        "group:4",
+        "private:5",
+        "*",
+        "all",
+        "",
+    ] {
+        assert!(view(bad).is_err());
+    }
+    assert!(transfer::api(d, 2, &json!({"action":"view","scope":"group:3"})).is_err());
+    assert_eq!(fs::read(dir.join("index.json")).unwrap(), index);
+}
+
+#[test]
+fn chat_style_ranking() {
+    let tmp = Temp::new();
+    let d = &tmp.0;
+    let read = || transfer::api(d, 1, &json!({"action":"view","scope":"growth"})).unwrap();
+    assert_eq!(read(), json!({"bot":"1","scope":"growth","growth":[]}));
+    fill(d);
+    store::with(d, 1, |s| {
+        s.book.growth.insert(Style::温柔, 2);
+        s.book.growth.insert(Style::打比方, u64::MAX);
+        s.book.growth.insert(Style::多举例, 0);
+        s.changed();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        read(),
+        json!({"bot":"1","scope":"growth","growth":[
+            {"style":"打比方","count":u64::MAX.to_string(),"common":true},
+            {"style":"简短","count":"2","common":true},
+            {"style":"温柔","count":"2","common":false}
+        ]})
+    );
+}
+
+#[test]
+fn safe_summary_view() {
+    let tmp = Temp::new();
+    let d = &tmp.0;
+    fill(d);
+    store::with(d, 1, |s| {
+        s.book
+            .notes
+            .get_mut("private:4:cirno")
+            .unwrap()
+            .facts
+            .push("话题：成员的住处".into());
+        s.book
+            .notes
+            .entry("group:3:keine".into())
+            .or_default()
+            .habits
+            .push(Style::简短);
+        s.changed();
+        Ok(())
+    })
+    .unwrap();
+    for scope in ["group:3", "private:4"] {
+        assert!(transfer::api(d, 1, &json!({"action":"view","scope":scope})).is_err());
+    }
+    assert!(transfer::api(d, 1, &json!({"action":"view","scope":"group:6"})).is_ok());
+}
+
+#[test]
 fn scoped_and_durable() {
     let tmp = Temp::new();
     let d = &tmp.0;

@@ -20,11 +20,13 @@ WEB = frozenset("app.js controls.css controls.js controls.py directory.py index.
 HOST = frozenset(x+".py" for x in (
     "controller daemon dialogue direct_release feed listener overlay panel persona "
     "privacy_fix privacy_review publisher workbench workshop").split())
+GATEWAY = "maintenance/emoji_gateway.py"
 
 
 def paths():
     return {**{"access/"+x:c.APP/"access"/"code"/x for x in WEB},
-            **{"maintenance/"+x:c.HERE/x for x in HOST}}
+            **{"maintenance/"+x:c.HERE/x for x in HOST},
+            GATEWAY: c.APP/"private"/"emoji"/"gateway.py"}
 
 
 def fingerprint(path):
@@ -60,7 +62,7 @@ def matches(ticket, cursor):
             and pair["public"] == dict(version=cursor["version"],hash=cursor["hash"]))
 
 
-def checkpoint(confirmed=None):
+def checkpoint(confirmed=None, *, register_gateway=None):
     """Snapshot digests only. Never read chat data or retain source in receipts."""
     if not (p.ROOT/"workshop.dir").is_file():
         return
@@ -76,9 +78,31 @@ def checkpoint(confirmed=None):
     anchor = p.ROOT/"direct-base.json"
     if anchor.is_symlink():
         raise ValueError("invalid baseline path")
-    if anchor.is_file() and c.read(anchor).get("parent")==cursor["commit"]:
+    previous = c.read(anchor) if anchor.is_file() else {}
+    if register_gateway is not None and previous.get("parent") != cursor["commit"]:
+        return
+    if previous.get("parent")==cursor["commit"]:
         # The service may already be running the new code before Git acknowledges
         # the change. Keep the previous deployment until the head really advances.
+        if register_gateway is not None and GATEWAY not in previous["installed"]:
+            # One-time upgrade under both operator locks, BEFORE replacing any
+            # file. Never infer an old digest from a newly installed gateway.
+            if (not ticket.get("done") or ticket.get("note",{}).get("status") in ("waiting","retry")
+                    or previous.get("base") != ticket["version"] or previous.get("base_hash") != ticket["hash"]):
+                return
+            observed = installed()
+            digest = observed.pop(GATEWAY)
+            if not digest or digest == "invalid" or observed != previous["installed"]:
+                return
+            revision = cursor["commit"]
+            entry = register_gateway.git("ls-tree",revision,"--",GATEWAY).split()
+            if len(entry)!=4 or not stat.S_ISREG(int(entry[0],8)) or entry[1]!="blob" or entry[3]!=GATEWAY:
+                return
+            blob = register_gateway.git("cat-file","blob",revision+":"+GATEWAY)
+            if (hashlib.sha256(blob.encode()).hexdigest()==digest and c.read(anchor)==previous
+                    and c.read(c.STATE)==state and c.read(p.ROOT/"cursor.json")==cursor
+                    and not c.JOURNAL.exists() and fingerprint(paths()[GATEWAY])==digest):
+                c.save(anchor,dict(previous,installed={**observed,GATEWAY:digest}))
         return
     p.release(ticket["version"],ticket["hash"])
     c.save(anchor,dict(parent=cursor["commit"], base=ticket["version"],
@@ -211,6 +235,8 @@ def extra(repo, receipt, name):
     pair = []
     for revision,side in (("parent","before"),("commit","after")):
         rev = receipt[revision]
+        if name not in receipt["direct"][side]:
+            return None
         expected = receipt["direct"][side][name]
         entry = repo.git("ls-tree",rev,"--",name).strip()
         if not entry and expected is None:

@@ -1,5 +1,6 @@
 """In-memory storage only. Never contact the real catalog."""
 import base64
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -7,7 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageOps
+from PIL.PngImagePlugin import PngInfo
 import emoji_gateway as gw
 
 
@@ -156,7 +158,9 @@ class Catalog(unittest.TestCase):
             self.assertEqual((im.format, im.size), ("JPEG", (32, 48)))
         result = self.store.handle(dict(op="add", image=raw, title="小兔挥手"))
         self.assertTrue(result["added"])
-        self.assertEqual(self.store.images[result["item"]["path"]], out.getvalue())
+        stored = self.store.images[result["item"]["path"]]
+        self.assertNotIn(b"untrusted filename", stored)
+        self.assertEqual(visible(stored), visible(out.getvalue()))
         self.assertEqual(self.store.doc["items"][-1]["title"], "小兔挥手")
         self.assertIn("打招呼", self.store.handle(dict(op="list"))["items"][-1]["tags"])
         self.assertEqual(self.store.handle(request), dict(state="known"))
@@ -198,3 +202,214 @@ class Catalog(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.manage(plan)
         self.assertEqual(self.store.generation, 2)
+
+
+MARK = b"mock-hidden-caption"
+
+
+def encoded(im, fmt, **options):
+    output = io.BytesIO()
+    im.save(output, fmt, **options)
+    return output.getvalue()
+
+
+def face():
+    im = Image.new("RGB", (72, 48), "skyblue")
+    im.paste("white", (6, 3, 44, 30))
+    im.paste("red", (20, 24, 42, 32))
+    return im
+
+
+def note(orientation=1):
+    meta = Image.Exif()
+    meta[274] = orientation
+    meta[270] = MARK.decode()
+    return meta.tobytes()
+
+
+def visible(data):
+    with Image.open(io.BytesIO(data)) as im:
+        result = []
+        count = getattr(im, "n_frames", 1)
+        for i in range(count):
+            im.seek(i)
+            im.load()
+            frame = ImageOps.exif_transpose(im).convert("RGBA")
+            result.append((frame.size, frame.tobytes(), im.info.get("duration") if count > 1 else None))
+        return result, im.info.get("loop") if count > 1 else None
+
+
+class Sanitize(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.enterContext(patch.object(gw, "LABELS", Path(temp.name)/"labels.json"))
+        self.store = Storage()
+
+    def prepare(self, data):
+        return self.store.handle(dict(op="prepare", image=base64.b64encode(data).decode(), frames=12))
+
+    def add(self, data, *, console=False):
+        request = dict(op="add", image=base64.b64encode(data).decode(), title="冰花")
+        if console:
+            return self.store.manage(dict(request, tags=["冬天"]))
+        return self.store.handle(request)
+
+    def roundtrip(self, data, *, console=False):
+        plan = self.prepare(data)
+        self.assertEqual(plan["state"], "preview")
+        self.assertNotIn(MARK, base64.b64decode(plan["image"]))
+        before = len(self.store.images)
+        reply = self.add(data, console=console)
+        self.assertTrue(reply["added"])
+        key = reply["item"]["path"]
+        clean = self.store.images[key]
+        self.assertEqual(len(self.store.images), before + 1)
+        self.assertNotIn(MARK, clean)
+        self.assertIn(hashlib.sha256(clean).hexdigest(), key)
+        self.assertEqual(gw.clean_picture(clean), clean)
+        with Image.open(io.BytesIO(clean)) as im:
+            self.assertTrue(key.endswith("." + gw.FORMATS[im.format][0]))
+            for i in range(getattr(im, "n_frames", 1)):
+                im.seek(i)
+                im.load()
+                self.assertFalse(im.getexif())
+                self.assertFalse(set(im.info) & {"exif", "xmp", "comment", "icc_profile"})
+        self.assertEqual(self.prepare(clean), {"state":"known"})
+        self.assertFalse(self.add(data, console=not console)["added"])
+        return clean
+
+    def test_jpeg_scans(self):
+        for progressive in (False, True):
+            with self.subTest(progressive=progressive):
+                raw = encoded(face(), "JPEG", exif=note(), xmp=MARK, comment=MARK,
+                              icc_profile=MARK, progressive=progressive)
+                iptc = bytes((0xff, 0xed)) + (len(MARK)+2).to_bytes(2,"big") + MARK
+                raw = raw[:2] + iptc + raw[2:-2] + iptc + raw[-2:] + MARK
+                clean = self.roundtrip(raw)
+                self.assertEqual(clean, encoded(face(), "JPEG", progressive=progressive))
+                self.assertEqual(visible(clean), visible(raw))
+
+    def test_camera_orientation_and_preview(self):
+        for orientation in range(2, 9):
+            with self.subTest(orientation=orientation):
+                data = encoded(face(), "JPEG", exif=note(orientation))
+                before = visible(data)
+                plan = self.prepare(data)
+                with Image.open(io.BytesIO(base64.b64decode(plan["image"]))) as preview:
+                    self.assertEqual(preview.size, before[0][0][0])
+                self.assertEqual(visible(self.roundtrip(data)), before)
+
+    def test_png_metadata_and_alpha(self):
+        info = PngInfo()
+        info.add_text("Title", MARK.decode())
+        info.add_text("Comment", MARK.decode(), zip=True)
+        info.add_itxt("XML:com.adobe.xmp", MARK.decode())
+        info.add(b"vpAg", MARK, after_idat=True)
+        im = face().convert("RGBA")
+        im.putpixel((2, 3), (9, 5, 6, 0))
+        raw = encoded(im, "PNG", pnginfo=info, exif=note(), icc_profile=MARK) + MARK
+        clean = self.roundtrip(raw, console=True)
+        self.assertEqual(visible(clean), visible(raw))
+        self.assertEqual(self.store.manage({"op":"list"})["items"][0]["tags"], ["冬天"])
+        self.assertEqual(clean, encoded(im, "PNG"))
+
+    def test_gif_png_webp_preserve_frames(self):
+        a = face().convert("RGBA")
+        a.paste((0,0,0,0), (0,0,10,20))
+        b = a.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        options = dict(save_all=True, append_images=[b, a], duration=[60,130,80], loop=3)
+        for kind, attrs in [("GIF", dict(disposal=2, comment=MARK)),
+                            ("PNG", dict(exif=note(), disposal=[0,1,0])),
+                            ("WEBP", dict(lossless=True, exif=note(), xmp=MARK, icc_profile=MARK))]:
+            with self.subTest(kind=kind):
+                raw = encoded(a, kind, **attrs, **options)
+                self.assertIn(MARK, raw)
+                self.assertEqual(self.prepare(raw)["sampled"], 3)
+                clean = self.roundtrip(raw + MARK)
+                self.assertEqual(visible(clean), visible(raw))
+
+    def test_oriented_animation(self):
+        a = face()
+        b = a.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        for kind in ("PNG", "WEBP"):
+            with self.subTest(kind=kind):
+                self.store = Storage()
+                raw = encoded(a, kind, save_all=True, append_images=[b], duration=[90, 210],
+                              loop=2, lossless=True, exif=note(6))
+                clean = self.roundtrip(raw)
+                self.assertEqual(visible(clean), visible(raw))
+
+    def test_oriented_webp_still(self):
+        raw = encoded(face(), "WEBP", exif=note(6), xmp=MARK)
+        clean = self.roundtrip(raw, console=True)
+        self.assertEqual(visible(clean), visible(raw))
+        with Image.open(io.BytesIO(clean)) as im:
+            self.assertEqual((im.size, im.is_animated), ((48, 72), False))
+
+    def test_same_still_with_notes(self):
+        for kind in ("PNG", "JPEG", "GIF", "WEBP"):
+            with self.subTest(kind=kind):
+                original = encoded(face(), kind, lossless=True)
+                attrs = dict(comment=MARK) if kind == "GIF" else dict(exif=note())
+                tagged = encoded(face(), kind, lossless=True, **attrs)
+                self.assertEqual(self.roundtrip(tagged), original)
+                self.assertEqual(self.prepare(original), {"state":"known"})
+        self.assertEqual(len(self.store.images),4)
+
+    def test_legacy_and_clean_keys(self):
+        raw = encoded(face(), "JPEG", exif=note())
+        other = encoded(face(), "JPEG", comment=b"another comment")
+        self.roundtrip(raw)
+        self.assertEqual(self.prepare(other), {"state":"known"})
+        self.assertFalse(self.add(other, console=True)["added"])
+        self.assertEqual(len(self.store.images), 1)
+        old = encoded(face(), "JPEG", comment=MARK)
+        key = "Cirno/cirno-" + hashlib.sha256(old).hexdigest()+".jpg"
+        self.store.doc["items"][1]["path"] = key
+        gw.save_options(key, None, True)
+        self.assertEqual(self.prepare(old), {"state":"known"})
+        self.assertFalse(self.add(old)["added"])
+        self.assertEqual(self.store.handle({"op":"list"})["items"], [])
+
+    def test_oriented_poster_and_old_key(self):
+        a = face().convert("RGBA")
+        b = a.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        raw = encoded(a, "PNG", save_all=True, append_images=[b, a], default_image=True,
+                      duration=[100,220], loop=1, exif=note(8))
+        clean = self.roundtrip(raw)
+        self.assertEqual(visible(clean), visible(raw))
+        jpeg = encoded(face(), "JPEG", exif=note(6))
+        key = "Cirno/cirno-" + hashlib.sha256(jpeg).hexdigest()+".jpg"
+        self.store.doc["items"][1]["path"] = key
+        self.assertEqual(self.prepare(jpeg), {"state":"known"})
+        self.assertFalse(self.add(jpeg)["added"])
+
+    def test_post_clean_limits(self):
+        data = encoded(face(), "JPEG", exif=note(6))
+        with patch.object(gw,"clean_picture",return_value=bytes(len(data)+1)), patch.object(gw,"LIMIT",len(data)):
+            self.assertEqual(self.prepare(data), {"state":"invalid"})
+            with self.assertRaises(ValueError):
+                self.add(data)
+        frames = [Image.new("RGB", (2,2), "red" if i % 2 else "green") for i in range(301)]
+        gif = encoded(frames[0], "GIF", save_all=True, append_images=frames[1:], duration=80)
+        self.assertEqual(self.prepare(gif), {"state":"invalid"})
+        with self.assertRaises(ValueError):
+            self.add(gif, console=True)
+        self.assertEqual(self.store.images,{})
+
+    def test_no_raw_fallback(self):
+        data = encoded(face(), "JPEG", exif=note())
+        for bad in (data[:-3], encoded(face(), "GIF")[:-1], encoded(face(), "PNG")[:-1],
+                    encoded(face(), "WEBP")[:-2], encoded(Image.new("L",(4097,1)), "PNG"),
+                    data[:2] + bytes((0xff,0xe1,0,1)) + data[2:]):
+            self.assertEqual(self.prepare(bad), {"state":"invalid"})
+            with self.assertRaises((ValueError, OSError, SyntaxError)):
+                self.add(bad)
+        with patch.object(gw, "LIMIT", len(data)-1):
+            self.assertEqual(self.prepare(data), {"state":"invalid"})
+        with patch.object(gw, "clean_picture", return_value=data):
+            self.assertEqual(self.prepare(data), {"state":"invalid"})
+            with self.assertRaises(ValueError):
+                self.add(data, console=True)
+        self.assertEqual((self.store.generation,self.store.images),(1,{}))

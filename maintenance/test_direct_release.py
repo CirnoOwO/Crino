@@ -128,6 +128,74 @@ class Local(unittest.TestCase):
         self.assertIn("show_snow",f.prompts[0])
         self.assertNotIn(self.host,f.prompts[0])
 
+    def legacy_gateway(self):
+        f = self.fx
+        old = "def inspect_image(): return True\n"
+        path = direct.paths()[direct.GATEWAY]
+        path.parent.mkdir(parents=True)
+        path.write_text(old)
+        head = f.repo.publish({direct.GATEWAY:(None,old)})
+        self.confirm(head)
+        # Reproduce the old checkpoint without registering any other files.
+        paths = direct.paths()
+        del paths[direct.GATEWAY]
+        with patch.object(direct, "paths", return_value=paths):
+            direct.checkpoint()
+        return path,old
+
+    def test_register_gateway_once(self):
+        f = self.fx
+        path, old = self.legacy_gateway()
+        anchor = f.root/"direct-base.json"
+        baseline = c.read(anchor)
+        path.with_name("settings.json").write_text("never read neighboring files")
+        direct.checkpoint(register_gateway=f.repo)
+        registered = c.read(anchor)
+        self.assertEqual(registered["installed"].pop(direct.GATEWAY),direct.fingerprint(path))
+        self.assertEqual(registered,baseline)
+        new = "def clean_image(): return True\n"
+        path.write_text(new)
+        head = f.repo.publish({direct.GATEWAY:(old,new)})
+        self.confirm(head)
+        direct.startup()
+        self.assertIn("已写入",c.publish_active())
+        self.assertIn("clean_image",f.prompts[0])
+        self.assertNotIn("never read",f.prompts[0])
+        self.assertNotIn(direct.GATEWAY,f.prompts[0])
+        direct.startup()
+        c.publish_active()
+        self.assertEqual(len(f.files()),1)
+        self.assertEqual(f.ask.call_count,2)
+
+    def test_refuse_gateway_drift(self):
+        f = self.fx
+        path, old = self.legacy_gateway()
+        anchor = f.root/"direct-base.json"
+        baseline = anchor.read_bytes()
+        path.write_text("unpublished local gateway\n")
+        direct.checkpoint(register_gateway=f.repo)
+        self.assertEqual(anchor.read_bytes(),baseline)
+        path.write_text(old)
+        self.web.write_text(self.newer)
+        direct.checkpoint(register_gateway=f.repo)
+        self.assertEqual(anchor.read_bytes(),baseline)
+        self.web.write_text(self.older)
+        path.unlink()
+        path.symlink_to(self.web)
+        direct.checkpoint(register_gateway=f.repo)
+        self.assertEqual(anchor.read_bytes(),baseline)
+        self.silent()
+
+    def test_missing_gateway_checkpoint(self):
+        f = self.fx
+        path, old = self.legacy_gateway()
+        path.write_text("def clean_image(): return True\n")
+        head = f.repo.publish({direct.GATEWAY:(old,path.read_text())})
+        self.confirm(head)
+        direct.startup()
+        self.assertIn("没有可单独公开",c.publish_active())
+        self.silent()
+
     def test_no_backfill(self):
         f = self.fx
         (f.root/"direct-base.json").unlink()

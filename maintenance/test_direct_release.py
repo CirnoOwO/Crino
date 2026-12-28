@@ -1,5 +1,6 @@
 """Host releases and controller releases use the same isolated Git fixture."""
 import concurrent.futures
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -149,10 +150,46 @@ class Local(unittest.TestCase):
         path.write_text(code)
         self.confirm(f.repo.publish({name:(None,code)}))
         direct.startup()
+        original=f.ask.side_effect
+        def portal_copy(prompt,**kwargs):
+            result=original(prompt,**kwargs)
+            if kwargs.get("workshop"):
+                return dict(label="从博客后台打开管理台",text="管理台有了新的入口。")
+            return result
+        f.ask.side_effect=portal_copy
         self.assertIn("已写入",c.publish_active())
         self.assertIn("console_bridge",f.prompts[0])
         self.assertNotIn("local_only",f.prompts[0])
         self.assertFalse(c.EDITABLE.fullmatch(name))
+
+    def test_console_focus_and_scope(self):
+        f=self.fx
+        additions={"access/portal.py":"def portal_entry(): return console_panel()\n",
+                   "access/theme.js":"const initial = readTheme();\n",
+                   "maintenance/direct_release.py":"def checkpoint(): return snapshot()\n"}
+        for name,code in additions.items():
+            path=direct.paths()[name]
+            path.parent.mkdir(exist_ok=True,parents=True)
+            path.write_text(code)
+        head=f.repo.publish({name:(None,code) for name,code in additions.items()})
+        self.confirm(head)
+        direct.startup()
+        wrong=dict(label="主题更新",text="工房页面先看看有没有指定的主题。")
+        correct=dict(label="从博客后台打开机器人管理台",text="博客后台也有管理台入口了。")
+        f.ask.side_effect=[wrong,correct,support.OK]
+        self.assertIn("已写入",c.publish_active())
+        first,rewrite,review=f.ask.call_args_list
+        brief=json.loads(first.args[0].removeprefix(w.WRITER))
+        self.assertEqual(brief["primary"],[w.PORTAL])
+        self.assertCountEqual(brief["support"],[w.STYLE,w.RELEASE])
+        self.assertNotIn(wrong["text"],str((rewrite,review)))
+        self.assertIn(w.REWRITE,rewrite.args[0])
+        self.assertTrue(review.kwargs["privacy_review"])
+        self.assertEqual(c.read(f.files()[0])["label"],correct["label"])
+        for name in additions:
+            self.assertNotIn(name,str(f.ask.call_args_list))
+        vague=dict(label="换了个入口",text="沿用了原来的配色。")
+        self.assertFalse(w.on_topic(vague,brief))
 
     def legacy_gateway(self):
         f = self.fx
@@ -406,16 +443,66 @@ class Local(unittest.TestCase):
         self.assertIn("没有可单独公开",c.publish_active())
         self.silent()
 
-    def test_too_large_file_omitted(self):
-        f=self.fx
-        code="def large(): return True\n"*1200
+    def large_change(self):
+        code=("def large(): return True\n"*1200 + "print('last_note')\n" +
+              "echo("+"z"*1300+"管理员密码"+ "x"*1000+")\n")
         path=direct.paths()["access/controls.py"]
         path.write_text(code)
         self.files["access/controls.py"]=(None,code)
-        self.publish()
+        return self.publish()
+
+    def test_last_file_reaches_selector(self):
+        f=self.fx
+        head=self.large_change()
+        original=f.ask.side_effect
+        def answer(text,**kw):
+            self.assertNotIn("管理员密码",text)
+            if kw.get("output")==w.PICKS:
+                f.prompts.append(text)
+                group=json.loads(text.removeprefix(w.EXTRACT))
+                return dict(keep=[1,len(group)])
+            return original(text,**kw)
+        f.ask.side_effect=answer
         self.assertIn("已写入",c.publish_active())
-        self.assertIn("const snow",f.prompts[0])
-        self.assertNotIn("def large",f.prompts[0])
+        self.assertTrue(any("def large" in p and p.startswith(w.EXTRACT) for p in f.prompts))
+        for prompt in f.prompts[-2:]:
+            self.assertIn("const snow",prompt)
+            self.assertIn("last_note",prompt)
+            self.assertIn("def large",prompt)
+            self.assertNotIn("number",prompt)
+        self.assertEqual([f.folder/(head+".json")],f.files())
+        size=len(f.prompts)
+        c.publish_active()
+        self.assertEqual(len(f.prompts),size)
+
+    def test_selection_still_reviewed(self):
+        f=self.fx
+        self.large_change()
+        def reject(text,**kw):
+            if kw["output"]==w.PICKS:
+                return dict(keep=[1])
+            if kw.get("privacy_review"):
+                return dict(support.OK,privacy="private")
+            return dict(support.COPY)
+        f.ask.side_effect=reject
+        self.assertIn("未通过隐私",c.publish_active())
+        self.assertEqual(c.read(f.root/"note-receipt.json")["rewrite"],"started")
+        calls=f.ask.call_count
+        c.publish_active()
+        self.assertEqual(f.ask.call_count,calls)
+        self.assertFalse(f.files())
+
+    def test_halted_selection(self):
+        f=self.fx
+        self.large_change()
+        def disable(*args,**kw):
+            self.assertIs(kw["output"],w.PICKS)
+            f.set_switch(False)
+            return dict(keep=[1])
+        f.ask.side_effect=disable
+        self.assertIn("已关闭",c.publish_active())
+        self.assertEqual(f.ask.call_count,1)
+        self.assertFalse(f.files())
 
     def test_changed_unrelated_private_text(self):
         f=self.fx

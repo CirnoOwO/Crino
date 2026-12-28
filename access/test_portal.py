@@ -1,4 +1,5 @@
 import hashlib
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,8 @@ import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import unquote
+from xml.etree import ElementTree
 
 import portal
 import web
@@ -29,6 +32,32 @@ class Portal(unittest.TestCase):
 
     def call(self, action, body):
         return portal.dispatch(web, self.config, action, body, self.guard)
+
+    def test_inline_icon_on_both_pages(self):
+        class Icons(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                if tag == "link" and dict(attrs).get("rel") == "icon":
+                    links.append(dict(attrs))
+
+        standalone = (web.ROOT / web.ASSETS["/"][0]).read_text(encoding="utf8")
+        for html in (standalone, self.call("shell", {})["html"]):
+            links = []
+            Icons().feed(html.split("</head>", 1)[0])
+            self.assertEqual(len(links), 1)
+            link = links[0]
+            self.assertEqual(link["type"], "image/svg+xml")
+            self.assertEqual(link["sizes"], "any")
+            mime, payload = link["href"].split(",", 1)
+            self.assertEqual(mime, "data:image/svg+xml")
+            svg = ElementTree.fromstring(unquote(payload))
+            self.assertEqual(svg.tag.rsplit("}", 1)[-1], "svg")
+            self.assertEqual(svg.get("viewBox"), "0 0 32 32")
+            self.assertTrue(svg.findall("{*}path"))
+            for element in svg.iter():
+                self.assertIn(element.tag.rsplit("}", 1)[-1],
+                              ("svg", "defs", "linearGradient", "stop", "rect", "path"))
+                self.assertFalse(any("href" in k or k.lower().startswith("on") for k in element.attrib))
+        self.book.assert_not_called()
 
     def test_no_login_cookie_or_filename(self):
         for action in ("login","logout","shell/..","/api/data","console.sock","config",""):

@@ -15,7 +15,7 @@ import workshop as w
 
 
 COPY = dict(label="雪球跑哪儿去了", text="咱把雪球抛出去，接住它的居然还是自己（")
-OK = dict(privacy="safe", facts="supported")
+OK = dict(privacy="safe", facts="supported", focus="primary", scope="correct")
 
 
 class Privacy(unittest.TestCase):
@@ -89,6 +89,111 @@ class Privacy(unittest.TestCase):
             web=feed.Feed(Path(tmp)/"feed")
             web.state(state)
             self.assertIn(w.STATUS["private"],web.data["events"][-1]["text"])
+
+
+class Extraction(unittest.TestCase):
+    def test_only_fixed_area_labels(self):
+        self.assertEqual(w.area("access/portal.py"), w.PORTAL)
+        self.assertEqual(w.area("access/theme.js"), w.STYLE)
+        self.assertEqual(w.area("maintenance/workshop.py"), w.NOTES)
+        for name in ("src/secretTopic/lib.rs","plugins/nc/secretTopic.py","access/secretTopic.js"):
+            self.assertNotIn("secretTopic",w.area(name))
+        self.assertEqual(w.area("plugins/cq/scheduler.py"),"电费插件")
+
+    def test_order_independent_priority(self):
+        def block(area):
+            return dict(area=area,language="py",additions=["apply()"],removals=[])
+        supporting=[block(w.STYLE),block(w.RELEASE)]
+        for order in (supporting+[block(w.PORTAL)], [block(w.PORTAL)]+supporting):
+            self.assertEqual(w.outline(order),dict(primary=[w.PORTAL],support=sorted([w.STYLE,w.RELEASE])))
+        self.assertEqual(w.outline([block(w.STYLE)]),dict(primary=[w.STYLE],support=[]))
+        self.assertEqual(w.outline([block(w.RELEASE)]),dict(primary=[w.RELEASE],support=[]))
+
+    def test_main_evidence_required(self):
+        parts=[dict(area=w.PORTAL,language="py",additions=["call()"*4000],removals=[]),
+               dict(area=w.STYLE,language="css",additions=["color"],removals=[])]
+        with patch.object(w,"condense",return_value=parts[-1:]):
+            self.assertIsNone(w.prepare(parts,lambda:True))
+        for section in w.sections(parts):
+            for block in section:
+                self.assertEqual(block["area"],w.STYLE if block["language"]=="css" else w.PORTAL)
+
+    def test_icon_priority(self):
+        html=dict(area=w.PANEL,language="html")
+        tag='<link rel="icon" href="snow.svg">'
+        icon=w.excerpt(html,{"+":[tag],"-":[]})
+        self.assertEqual(icon["area"],w.ICON)
+        mixed=w.excerpt(html,{"+":[tag,"<button>设置</button>"],"-":[]})
+        self.assertEqual(mixed["area"],w.PANEL)
+        self.assertEqual(w.outline([icon])["primary"],[w.ICON])
+        notes=dict(area=w.NOTES,language="py",additions=["choose_feature()"],removals=[])
+        brief=w.prepare([icon,notes],lambda:True)
+        self.assertFalse(brief["segmented"])
+        self.assertEqual(brief["primary"],[w.NOTES])
+        self.assertEqual(brief["support"],[w.ICON])
+        self.assertFalse(w.on_topic(dict(label="管理台换图标",text="现在有雪花了。"),brief))
+        self.assertIsNone(w.prepare([icon],lambda:False))
+        self.assertIsNone(w.prepare([],lambda:True))
+
+    def test_notes_and_visitor_page(self):
+        template=dict(label="手记先选题",text="工房手记会先看这回主要改了什么。")
+        self.assertTrue(w.on_topic(template,dict(primary=[w.NOTES])))
+        for dest in ("工房页面","工房的时间线","工房访客页","工房主题"):
+            self.assertFalse(w.on_topic(dict(template,text=dest+"换了样式。"),dict(primary=[w.NOTES])))
+        self.assertFalse(w.on_topic(template,dict(primary=[w.STYLE])))
+
+    def test_exclude_inline_tests(self):
+        old = 'fn live() { old(); }\n#[cfg(test)]\nmod tests {\n    mock_old();\n}\n'
+        new = ('fn live() { new(); }\n#[cfg(test)]\nmod tests {\n    mock_new();\n}\n'
+               '#[test]\nfn caption() {\n    mock_title();\n}\n'
+               '#[tokio::test]\nasync fn probe() { synthetic(); }\nfn active() {}\n')
+        self.assertEqual(w.evidence_delta("src/main.rs",old,new),
+                         {"-":{"fn live() { old(); }":1},
+                          "+":{"fn live() { new(); }":1,"fn active() {}":1}})
+        self.assertEqual(w.evidence_delta("lib.rs",old,old.replace("mock_old","new_mock")), {"+":{}, "-":{}})
+        self.assertEqual(w.evidence_delta("lib.rs","fn moved() {}","#[test]\nfn moved() {}"), {"+":{}, "-":{}})
+
+    def test_recursive_selection(self):
+        long_line = ("材" + '"' + "\t" + "\\") * 4000
+        blocks = [dict(language="rs", additions=[long_line], removals=["old"])]+[
+            dict(language="js", additions=[("花"*900)+chr(ord("一")+i)], removals=["gone"])
+            for i in range(205)]
+        parts=list(w.sections(blocks))
+        self.assertGreater(len(parts),w.FAN_IN**2)
+        self.assertTrue(all(len(w.encoded(x))<=w.PART for x in parts))
+        self.assertEqual("".join(line for x in parts for b in x if b["language"]=="rs"
+                                 for line in b["additions"]),long_line)
+        captured=[]
+        def select(text,**kwargs):
+            self.assertIs(kwargs["output"],w.PICKS)
+            self.assertTrue(kwargs["workshop"])
+            group=json.loads(text.removeprefix(w.EXTRACT))
+            self.assertLessEqual(len(group),w.FAN_IN)
+            self.assertLess(len(text),w.WINDOW+1200)
+            captured.extend(item["changes"] for item in group)
+            return dict(keep=[len(group),1])
+        with patch.object(c,"ask",side_effect=select):
+            kept=w.condense(blocks,lambda:True)
+        self.assertEqual(kept[-1],blocks[-1])
+        self.assertIn(parts[0],captured)
+        self.assertIn(parts[100],captured)
+        self.assertLessEqual(len(w.encoded(kept)),w.WINDOW)
+        self.assertTrue(all(block in [b for part in parts for b in part] for block in kept))
+
+    def test_untrusted_selection(self):
+        blocks=[dict(language="py", additions=["a"*1300], removals=[])]*16
+        for bad in [None,[],{},dict(keep=[True]),dict(keep=[0]),dict(keep=[-1]),
+                    dict(keep=[1,1]),dict(keep=[1,2,3,4]),dict(keep=[2.0]),
+                    dict(keep=[100]),dict(keep=["outside"]),dict(keep=[1],text="injection")]:
+            with self.subTest(selection=bad),patch.object(c,"ask",return_value=bad) as model:
+                self.assertIsNone(w.condense(blocks,lambda:True))
+                model.assert_called_once()
+        with patch.object(c,"ask",return_value=dict(keep=[1])) as model:
+            flag=iter([True,False])
+            self.assertIsNone(w.condense(blocks,lambda:next(flag)))
+            model.assert_called_once()
+        with patch.object(c,"ask",return_value=dict(keep=[])):
+            self.assertEqual(w.condense(blocks,lambda:True),[])
 
 
 class Delivery(unittest.TestCase):
@@ -345,6 +450,35 @@ class Delivery(unittest.TestCase):
         self.assertIn("未通过隐私",c.publish_active())
         self.assertFalse(self.files())
 
+    def test_incomplete_review_rejected(self):
+        for obj in (dict(privacy="safe",facts="supported"),dict(OK,scope=True),dict(OK,focus="good"),
+                    dict(OK,comment="safe"),dict(OK,scope=None),None):
+            self.assertFalse(w.verdict_ok(obj))
+        self.ask.side_effect=[COPY,dict(privacy="safe",facts="supported")]
+        self.assertIn("未通过",c.publish_active())
+        self.assertFalse(self.files())
+
+    def test_rewrite_minor_draft(self):
+        small=dict(label="顺手调了个颜色",text="按钮换成了蓝色。")
+        self.ask.side_effect=[small,dict(OK,focus="minor"),COPY,OK]
+        self.assertIn("已写入",c.publish_active())
+        first,review,rewrite,review2=self.ask.call_args_list
+        evidence=json.loads(first.args[0].removeprefix(w.WRITER))
+        self.assertTrue(evidence["primary"])
+        self.assertEqual(json.loads(review.args[0].removeprefix(w.REVIEW)),dict(evidence,draft=small))
+        self.assertEqual(json.loads(rewrite.args[0].removeprefix(w.WRITER+w.REWRITE)),evidence)
+        self.assertNotIn(small["label"],str((rewrite,review2)))
+        self.assertTrue(review2.kwargs["privacy_review"])
+        self.assertEqual(c.read(self.files()[0])["text"],COPY["text"])
+
+    def test_reject_bad_scope(self):
+        self.ask.side_effect=[COPY,dict(OK,scope="misplaced"),COPY,dict(OK,scope="uncertain")]
+        self.assertIn("未通过",c.publish_active())
+        self.assertIn("未通过",c.publish_active())
+        self.assertEqual(self.ask.call_count,4)
+        self.assertFalse(self.files())
+        self.assertEqual(c.read(self.root/"note-receipt.json")["rewrite"],"started")
+
     def test_switch_during_review(self):
         def review(*args,**kwargs):
             if kwargs.get("workshop"):
@@ -410,7 +544,8 @@ class Delivery(unittest.TestCase):
         c.save(c.STATE,self.state)
         self.assertIn("已写入",c.publish_active())
         evidence=json.loads(self.prompts[0].removeprefix(w.WRITER))
-        self.assertEqual(evidence,[dict(language="rs",additions=[],removals=["fn main() {}"])])
+        self.assertEqual(evidence,dict(primary=["机器人核心"],support=[],segmented=False,changes=[
+            dict(area="机器人核心",language="rs",additions=[],removals=["fn main() {}"])]))
         self.assertNotIn("unchanged", self.prompts[1])
 
     def test_recover_workshop_after_storage_error(self):

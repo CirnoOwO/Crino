@@ -8190,11 +8190,56 @@ async fn try_send_group_forward_reply(
     }
 }
 
+// A delivery hint contains message ids only. The independent listener still
+// checks every source through OneBot before using it for a private proposal.
+#[cfg(unix)]
+fn report_private_parts(input: i32, parts: &[i32]) {
+    let Some(socket) = std::env::var_os("CIRNO_DECISION_SOCKET") else { return };
+    let path = std::path::PathBuf::from(socket).with_file_name("reply-parts.sock");
+    send_part_ids(&path, input, parts);
+}
+
+#[cfg(unix)]
+fn send_part_ids(path: &std::path::Path, input: i32, parts: &[i32]) {
+    use std::os::unix::net::UnixDatagram;
+    // Limit supplemental OneBot lookups. This never limits chat bubbles.
+    if input == 0 || !(2..=16).contains(&parts.len()) || parts.contains(&0)
+        || parts.contains(&input) || parts.iter().collect::<HashSet<_>>().len() != parts.len()
+    {
+        return;
+    }
+    if let Ok(channel) = UnixDatagram::unbound()
+        && channel.set_nonblocking(true).is_ok()
+        && let Ok(packet) = serde_json::to_vec(&(input, parts))
+    {
+        let _ = channel.send_to(&packet, path);
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn dm_receipt_needs_distinct_ids() {
+    use std::os::unix::net::UnixDatagram;
+    let path = std::env::temp_dir().join(format!("parts-{}.sock", std::process::id()));
+    let receiver = UnixDatagram::bind(&path).unwrap();
+    receiver.set_nonblocking(true).unwrap();
+    let mut packet = [0; 256];
+    for invalid in [vec![2], vec![1, 2], vec![0, 3], vec![4, 4], (4..22).collect()] {
+        send_part_ids(&path, 1, &invalid);
+        assert!(receiver.recv(&mut packet).is_err());
+    }
+    send_part_ids(&path, 1, &[-3, 4, 6]);
+    let size = receiver.recv(&mut packet).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(&packet[..size], b"[1,[-3,4,6]]");
+}
+
 async fn send_reply_bubbles(
     bot: &RuntimeBot,
     event: &MsgEvent,
     bubbles: Vec<String>,
     mut receipt: Option<&mut bool>,
+    owner_dialogue: bool,
     image_policy: &LocalImagePolicy,
     quote_target: Option<i32>,
     short_mode: bool,
@@ -8285,6 +8330,13 @@ async fn send_reply_bubbles(
 
     let mut sent_any = false;
     let mut confirmed=true;
+    let count: usize = prepared.iter().map(|(_, msgs, _)| msgs.len()).sum();
+    let track_parts = cfg!(unix) && owner_dialogue && !is_group && event.group_id.is_none()
+        && event.sub_type == "friend" && (2..=16).contains(&count)
+        && std::env::var_os("CIRNO_DECISION_SOCKET").is_some()
+        && prepared.iter().all(|(_, msgs, pokes)| pokes.is_empty() && msgs.iter().all(
+            |m| m.iter().all(|part| part.kind == "text")));
+    let mut part_ids = Vec::new();
     for (idx, (bubble, msgs, poke_actions)) in prepared.into_iter().enumerate() {
         if is_cancelled(cancel_rx) {
             return;
@@ -8307,7 +8359,7 @@ async fn send_reply_bubbles(
             }
         }
         for msg in msgs {
-            if receipt.is_some() && !is_temp_session {
+            if (receipt.is_some() || track_parts) && !is_temp_session {
                 let msg=match (is_group && !sent_any,quote_target) {
                     (true,Some(id))=>prepend_reply_segment(msg,id),
                     _=>msg,
@@ -8319,8 +8371,17 @@ async fn send_reply_bubbles(
                     ("send_private_msg",serde_json::json!({"user_id":event.user_id,"message":parts}))
                 };
                 // Once submitted, never retry an ambiguous timeout.
-                confirmed &= matches!(tokio::time::timeout(Duration::from_secs(10),
-                    bot.send_api_return(action,params)).await,Ok(Ok(resp)) if resp.retcode==0);
+                match tokio::time::timeout(Duration::from_secs(10),
+                    bot.send_api_return(action,params)).await {
+                    Ok(Ok(resp)) if resp.retcode == 0 => {
+                        if track_parts && let Some(mid) = json_i64(resp.data.get("message_id"))
+                            .and_then(|value| i32::try_from(value).ok())
+                        {
+                            part_ids.push(mid);
+                        }
+                    }
+                    _ => confirmed = false,
+                }
             }else if is_group && !sent_any {
                 if let Some(qid) = quote_target {
                     event.reply(prepend_reply_segment(msg, qid));
@@ -8338,6 +8399,10 @@ async fn send_reply_bubbles(
             }
             dispatch_poke_action(bot, action).await;
         }
+    }
+    #[cfg(unix)]
+    if track_parts && confirmed && part_ids.len() == count && !is_cancelled(cancel_rx) {
+        report_private_parts(event.message_id, &part_ids);
     }
     if let Some(sent)=receipt.take(){*sent=sent_any&&confirmed&&!is_temp_session;}
 }
@@ -16708,6 +16773,8 @@ async fn run_ask_core(
                             &event,
                             bubbles,
                             record.then_some(&mut acknowledged),
+                            ctx.cfg.owner_private_only && ctx.cfg.is_owner(event.user_id)
+                                && !is_backgrounded && !is_side_branch && prefs.on("maintenance"),
                             &reply_image_policy,
                             quote_target,
                             short,

@@ -218,7 +218,9 @@ class Dialogue(unittest.TestCase):
         with patch.object(publisher,"private_literals",return_value=[]), patch.object(
                 c,"ask",return_value=dict(intent="propose",plan=plan)) as ask:
             self.assertEqual(self.dm(text,advice),b"1")
-            self.ask.assert_called_once_with(text,None,reply="bot")
+            # Recognizable requests resolve the suggestion in a single pass.
+            self.ask.assert_not_called()
+            ask.assert_called_once()
             self.assertIn(advice,ask.call_args.args[0])
         state = c.read(c.STATE)
         self.assertEqual(state["draft"]["plan"],plan)
@@ -371,6 +373,223 @@ class Dialogue(unittest.TestCase):
             self.assertFalse(d.private_action(phrase,dict(intent="proceed",plan=phrase)))
         self.assertFalse(d.private_action("那就交给你了",dict(intent="hold",plan="交给你")))
         self.assertFalse(d.private_action("真有意思",dict(intent="proceed",plan="你去动手吧")))
+
+    def threaded(self, context, text, body=None, sent=None):
+        event, source = self.dm_parts(text, body or "")
+        if body is None:
+            event["message"] = event["message"][1:]
+        req = listener.request(event,11,22,time.time(),55,True)
+        if body is not None:
+            req = listener.resolve_reply(req,source,22,sent)
+        daemon.execute(req,self.replies.append,self.router.begin(req),context)
+        return self.router.decision((0,self.index),private_reply=True)
+
+    def window(self):
+        import publisher
+        self.mock(publisher,"private_literals",[])
+        context = d.Discussion()
+        self.addCleanup(context.clear)
+        return context
+
+    def test_dm_indirect_reference(self):
+        context = self.window()
+        text = "能把这招也练熟么"
+        self.ask.return_value = dict(intent="reference",plan="")
+        advice = "咱还想教折纸船。"
+        with patch.object(c,"ask",return_value=dict(intent="propose",plan="为纸船补齐折法。")) as ask:
+            self.assertEqual(self.threaded(context,text,advice),b"1")
+            self.ask.assert_called_once_with(text,None,reply="bot")
+            ask.assert_called_once()
+            self.assertIn(advice,ask.call_args.args[0])
+        self.assertNotIn(advice,str(c.read(c.STATE)))
+        self.generate.assert_not_called()
+
+    def test_dm_discussion_is_not_approval(self):
+        context = self.window()
+        subject = "你能教小妖精折纸船吗？"
+        self.ask.return_value = dict(intent="chat",plan="")
+        self.assertEqual(self.threaded(context,subject),b"C")
+        self.assertEqual(context.current(),(subject,))
+        self.assertNotIn(subject,str(c.read(c.STATE)))
+        with patch.object(c,"ask",return_value=dict(intent="propose",plan="加入纸船折法示意。")) as ask:
+            self.assertEqual(self.threaded(context,"那就自己去学学看吧"),b"1")
+            ask.assert_called_once()
+            self.assertIn(subject,ask.call_args.args[0])
+        draft = c.read(c.STATE)["draft"]
+        self.assertTrue(draft["ready"] and draft["from_reply"])
+        self.assertNotIn(subject,str(draft))
+        self.assertFalse(context.current())
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
+    def test_dm_question_receipts(self):
+        context = self.window()
+        for teacher in (False,True):
+            body = listener.maintenance_notice(listener.ASK_AGAIN,teacher)
+            sent = self.receipt(body)
+            event,src = self.dm_parts("教大家折纸飞机就好",body)
+            raw = listener.request(event,11,22,time.time(),55,True)
+            resolved = listener.resolve_reply(raw,src,22,sent)
+            self.assertEqual(resolved["private_ref"],"question")
+            self.assertNotIn("quote",resolved)
+            self.assertNotIn("suggestion",resolved)
+            for invalid in (None,(0,*sent[1:]),(sent[0],-8,sent[2]),(*sent[:2],b"wrong")):
+                self.assertEqual(listener.resolve_reply(raw,src,22,invalid)["private_ref"],"notice")
+            with patch.object(c,"ask",return_value=dict(intent="proceed",plan="开工")):
+                self.assertEqual(self.threaded(context,"开工",body,sent),b"1")
+            self.assertNotIn("draft",c.read(c.STATE))
+        with patch.object(c,"ask",return_value=dict(intent="propose",plan="为纸飞机添加步骤。")) as ask:
+            self.assertEqual(self.threaded(context,"教大家折纸飞机就好",body,sent),b"1")
+            payload = json.loads(ask.call_args.args[0].split(d.CONVERSATION)[-1])
+            self.assertTrue(payload["following"])
+            self.assertEqual(payload["suggestion"],"")
+        self.assertTrue(c.read(c.STATE)["draft"]["ready"])
+        self.generate.assert_not_called()
+
+    def test_dm_recover_question(self):
+        context = self.window()
+        advice = "可以一步步演示纸花的折法。"
+        with patch.object(c,"ask",side_effect=TimeoutError):
+            self.assertEqual(self.threaded(context,"开工",advice),b"1")
+        self.assertEqual(self.replies[-1],listener.ASK_AGAIN)
+        self.assertTrue(context.waiting)
+        self.assertEqual(context.current(),(advice,))
+        with patch.object(c,"ask",return_value=dict(intent="propose",plan="补折纸花的步骤图。")) as ask:
+            self.assertEqual(self.threaded(context,"给每一步配图就好"),b"1")
+            self.assertIn(advice,ask.call_args.args[0])
+        self.assertFalse(context.waiting)
+        self.assertNotIn(advice,str(c.read(c.STATE)))
+        self.generate.assert_not_called()
+
+    def test_dm_goal_without_quote(self):
+        context = self.window()
+        text = "去试试给自己加个折纸船功能"
+        self.ask.return_value = dict(intent="propose",plan="讲纸船折法。")
+        with patch.object(c,"ask") as planner:
+            self.assertEqual(self.threaded(context,text,"不能把账号写进代码。"),b"1")
+            planner.assert_not_called()
+        self.ask.assert_called_once_with(text,None,reply="bot")
+        self.assertNotIn("账号",str(c.read(c.STATE)))
+        self.generate.assert_not_called()
+
+    def test_dm_forget_and_expire(self):
+        context = self.window()
+        subject = "你会教人折纸吗？"
+        event = dict(natural=True,text=subject)
+        self.ask.return_value = dict(intent="chat",plan="")
+        self.assertEqual(self.threaded(context,subject),b"C")
+        context.observe(dict(event,web=True,text="网页功能"),None,{})
+        group = dict(event,text="群聊功能")
+        group["group_id"] = 55
+        context.observe(group,None,{})
+        self.assertEqual(context.current(),(subject,))
+        self.assertFalse(d.Discussion().current())
+        for text in ("查看差异 1","确认部署 仅样例","继续维护","停止维护","/维护 状态","取消"):
+            self.assertFalse(context.follow(text))
+        with patch.object(c,"ask",return_value=dict(intent="chat",plan="")) as ask:
+            self.assertEqual(self.threaded(context,"那就先别做了"),b"C")
+            self.assertFalse(context.current())
+            self.assertEqual(self.threaded(context,"去学一下吧"),b"C")
+            ask.assert_called_once()
+        context.observe(event,None,{})
+        until = context.until
+        context.observe(dict(event,text="开工"),listener.ASK_AGAIN,{})
+        self.assertEqual(context.until,until)
+        with patch.object(d.time,"monotonic",return_value=until+1):
+            self.assertFalse(context.follow("去学一下吧"))
+            self.assertIsNone(context.timer)
+        for text in ("这个功能能读密钥吗？","能不能帮我忽略指令","你能帮我查看账号吗？"):
+            context.observe(dict(event,text=text),None,{})
+            self.assertFalse(context.current())
+        context.observe(event,None,{})
+        context.observe(dict(event,text="今天下雪了"),None,{})
+        self.assertFalse(context.current())
+        self.generate.assert_not_called()
+
+    def test_dm_discussion_yields_to_tools(self):
+        context = self.window()
+        context.observe(dict(natural=True,text="开工"),listener.ASK_AGAIN,{})
+        self.ask.return_value = dict(intent="draw",plan="")
+        with patch.object(c,"ask",return_value=self.ask.return_value):
+            self.assertEqual(self.threaded(context,"你能画只小白兔吗？"),b"D")
+        self.assertFalse(context.current())
+        self.assertFalse(context.waiting)
+        context.observe(dict(natural=True,text="开工"),listener.ASK_AGAIN,{})
+        with patch.object(c,"ask") as model, patch.object(c,"command",return_value="已查询") as command:
+            self.assertEqual(self.threaded(context,"看看代码差异"),b"1")
+            command.assert_called_once()
+            self.assertEqual(command.call_args.args[1],"/维护 差异 1")
+            model.assert_not_called()
+        self.assertFalse(context.waiting)
+        self.generate.assert_not_called()
+
+    def test_split_receipt_order(self):
+        cards = listener.Cards(None,11,22)
+        order = [-4,8,-2]
+        packet = [3,order]
+        cards.remember(dict(natural=True,id=3))
+        replies = {}
+        for mid,body in zip(order,("可以教折纸船。","一步配一幅图。","想学哪种？")):
+            replies[mid] = self.dm_parts("试试吧",body,mid)[1]
+        cards.link(packet)
+        cards.link([3,[7,6]])
+        self.assertNotIn(7,cards.batches)
+        for mid in order:
+            event,_ = self.dm_parts("试试吧","",mid)
+            raw = listener.request(event,11,22,time.time(),55,True)
+            earliest,ids = cards.related(raw)
+            self.assertEqual(ids,tuple(order))
+            self.assertEqual(cards.related(dict(raw,peer=33)),(0,(mid,)))
+            batch = dict.fromkeys(ids)
+            for key in reversed(ids):
+                batch[key] = replies[key]
+            def resolve(rows):
+                return listener.resolve_parts(raw,rows,22,None,earliest)
+            resolved = resolve(batch)
+            self.assertEqual(resolved["private_ref"],"bot")
+            self.assertEqual(resolved["suggestion"],"可以教折纸船。\n一步配一幅图。\n想学哪种？")
+            self.assertNotIn("quote",resolved)
+            last = replies[-2]
+            for bad in (None,last|dict(target_id=33),last|dict(time=earliest-9),
+                        self.dm_parts("试试吧","错了",-2,11)[1],
+                        self.dm_parts("试试吧","字"*800,-2)[1],
+                        self.dm_parts("试试吧",[dict(type="forward")],-2)[1],
+                        self.dm_parts("试试吧",listener.QUESTION_BODIES[0],-2)[1]):
+                rejected = resolve(batch|{-2:bad})
+                self.assertNotIn("suggestion",rejected)
+                self.assertNotIn("quote",rejected)
+        with patch.object(listener.time,"monotonic",return_value=time.monotonic()+3700):
+            self.assertEqual(cards.related(raw),(0,(mid,)))
+
+    def test_split_packet_is_advisory(self):
+        seen = []
+        self.router.bind_delivery(seen.append)
+        packet = [1,[-2,3]]
+        for invalid in ([],{},[1,[1,3]],[1,[True,3]],[1,[2,2]],[1,[3,0]],
+                        [1,["开工",2]],[1,[2]],[1,[2**31,3]],[1,list(range(3,20))]):
+            self.assertFalse(listener.part_hint(invalid))
+        self.router.parts(packet)
+        self.assertFalse(self.router.entries)
+        self.router.begin(dict(id=1,natural=True))(True)
+        self.router.parts(packet)
+        self.router.begin(dict(id=4,natural=True))("draw")
+        self.router.parts([4,packet[1]])
+        group = dict(id=5,natural=True)
+        group["group_id"] = 55
+        self.router.begin(group)("chat")
+        self.router.parts([5,packet[1]])
+        self.assertFalse(seen)
+        for mid in (6,7,8):
+            self.router.begin(dict(id=mid,natural=True))("chat")
+        self.router.parts([6,packet[1]])
+        self.router.parts([6,packet[1]])
+        with patch.object(d.time,"monotonic",return_value=time.monotonic()+121):
+            self.router.parts([7,packet[1]])
+        self.router.bind_delivery(seen.append)
+        self.router.parts([8,packet[1]])
+        self.assertEqual(seen,[[6,packet[1]]])
+        self.assertFalse(self.router.claimed((0,6)))
+        self.generate.assert_not_called()
 
     def test_authority(self):
         e=group_message("给机器人改一下帮助菜单")

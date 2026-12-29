@@ -51,6 +51,7 @@ def deploy_code(text):
     return match[1].lower() if match else None
 
 
+ASK_AGAIN = "请说明希望修改的功能，重新确认方案后再开工。"
 QUESTION_END = "\n补充后我会先向你确认方案。"
 PLAN_PREFIX = "我打算这样改：\n"
 ADVICE_PREFIX = "我建议这样改：\n"
@@ -104,7 +105,7 @@ LINES = {
     "未能核对当前私聊方案，未开始修改。请发「维护状态」后直接引用最新的 ⚙ 方案。": (
         "咱没对上这份方案，还没动手哦！发「维护状态」，再回复咱最新的 ⚙ 方案吧。",
         "老师没有核对到当前方案，尚未开始修改。请发「维护状态」，再回复最新的 ⚙ 方案。"),
-    "请说明希望修改的功能，重新确认方案后再开工。": (
+    ASK_AGAIN: (
         "咱还没弄清要学什么新本事。用自己的话说一遍吧，咱先拟好方案给你看！",
         "请说说希望修改的功能。老师会先整理方案，等你确认后再动手。"),
     "当前方案已保留，未开始修改。": (
@@ -428,9 +429,12 @@ def private_reply(req, data, bot, sent):
     if body.lstrip().startswith("⚙"):
         result["private_ref"] = "notice"
         plan = notice_plan(body)
-        if (sent and plan and len(plan) <= 520 and sent[0] > time.monotonic()
-                and sent[1] == req["reply_id"] and sent[2] == hashlib.sha256(body.encode()).digest()):
-            result.update(private_ref="plan", quote=dict(time=data["time"], plan=plan))
+        if (sent and sent[0] > time.monotonic() and sent[1] == req["reply_id"]
+                and sent[2] == hashlib.sha256(body.encode()).digest()):
+            if plan and len(plan) <= 520:
+                result.update(private_ref="plan", quote=dict(time=data["time"], plan=plan))
+            elif body in QUESTION_BODIES:
+                result["private_ref"] = "question"
         return result
     # This is ephemeral input to the local privacy gate. Only a request to
     # adopt an idea can send the filtered text to a non-executing planner.
@@ -489,15 +493,75 @@ def checked_quote(data, req, bot):
         return {"time":data["time"], "plan":plan}
 
 
+QUESTION_BODIES = tuple(maintenance_notice(ASK_AGAIN, flag) for flag in (False, True))
+
+
+def part_hint(packet):
+    # Nothing but a source id and distinct delivery ids. A hint alone cannot
+    # cause a lookup, open a conversation or supply content to a model.
+    if not isinstance(packet, list) or len(packet) != 2:
+        return False
+    source, ids = packet
+    if not isinstance(ids, list) or not 2 <= len(ids) <= 16:
+        return False
+    return (all(type(i) is int and i and -(2**31) <= i < 2**31 for i in [source, *ids])
+            and source not in ids and len(set(ids)) == len(ids))
+
+
+def resolve_parts(req, replies, bot, sent, earliest):
+    target = req["reply_id"]
+    event = resolve_reply(req, replies.get(target), bot, sent)
+    if len(replies) == 1 or not event or event.get("private_ref") != "bot":
+        return event
+    # Only the verified single reply may ever be a plan. A batch is
+    # advisory, all or nothing, in delivery order rather than lookup order.
+    event.pop("suggestion", None)
+    fragments = []
+    last = earliest - 5
+    for mid, raw in replies.items():
+        part = private_reply(dict(req, reply_id=mid), raw, bot, None)
+        text = part.get("suggestion")
+        if not text or not text.strip() or raw["time"] < last:
+            return event
+        fragments.append(text.strip())
+        last = raw["time"]
+    text = "\n".join(fragments)
+    if len(text) <= 800:
+        event["suggestion"] = text
+    return event
+
+
 class Cards:
     """Route only freshly posted receipts. Approval belongs to the addressed owner."""
     def __init__(self, ws, owner, bot):
         self.ws, self.owner, self.bot = ws, owner, bot
         self.rooms, self.sent, self.acks, self.lookups = {}, {}, {}, {}
         self.plan_tag = self.plan = None
+        self.origins, self.batches = {}, {}
+
+    def link(self, packet):
+        if not part_hint(packet):
+            return
+        self.prune()
+        origin, ids = packet
+        record = self.origins.get(origin)
+        if not record or any(i in self.batches or i in self.origins for i in ids):
+            return
+        self.origins.pop(origin)
+        batch = (time.monotonic()+3600, record[1], tuple(ids))
+        if len(self.batches) + len(ids) <= 512:
+            self.batches.update(dict.fromkeys(ids, batch))
+
+    def related(self, req):
+        self.prune()
+        mid = req["reply_id"]
+        if req.get("peer") == self.owner and mid in self.batches:
+            _, earliest, ids = self.batches[mid]
+            return earliest, ids
+        return 0, (mid,)
 
     def track_plan(self, body):
-        if not notice_plan(body):
+        if not notice_plan(body) and body not in QUESTION_BODIES:
             return "maint-reply"
         self.prune()
         self.plan = None
@@ -507,12 +571,17 @@ class Cards:
 
     def prune(self):
         now = time.monotonic()
-        for rows in (self.rooms, self.sent, self.acks):
+        for rows in (self.rooms, self.sent, self.acks, self.origins, self.batches):
             for key in [k for k, v in rows.items() if v[0] <= now]:
                 rows.pop(key, None)
 
     def remember(self, event):
         self.prune()
+        if (event.get("natural") and event.get("group_id") is None
+                and not event.get("classroom") and type(event.get("id")) is int):
+            self.origins[event["id"]] = (time.monotonic()+120, int(time.time()))
+            if len(self.origins)>128:
+                self.origins.pop(next(iter(self.origins)))
         if event.get("classroom") == "idea" and len(self.rooms) < 256:
             self.rooms[(event["group_id"], event["id"])] = (time.monotonic()+200,)
 
@@ -663,6 +732,9 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
         while line := await stream.readline():
             reply = json.loads(line)
             echo = "maint-reply"
+            if isinstance(reply, dict) and set(reply) == {"parts"}:
+                cards.link(reply["parts"])
+                continue
             if isinstance(reply, dict) and "todo" in reply:
                 await cards.deliver(reply)
                 continue
@@ -688,10 +760,12 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
             await ws.close()
 
     lookups = {}
-    def expired(tag):
-        # Resolve the routing decision even when OneBot never returns get_msg.
-        item = lookups.pop(tag,None)
-        if item and (req := resolve_reply(item[1],None,bot)):
+    def finish(batch):
+        for key in batch["keys"]:
+            lookups.pop(key, None)
+        batch["timer"].cancel()
+        req = resolve_parts(batch["request"], batch["results"], bot, cards.plan, batch["earliest"])
+        if req:
             cards.remember(req)
             emit(req)
 
@@ -717,10 +791,12 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
                         emit({"undelivered": True})
                     continue
                 if isinstance(tag,str) and tag in lookups:
-                    timer, req = lookups.pop(tag)
-                    timer.cancel()
+                    batch, mid = lookups.pop(tag)
                     valid = event.get("retcode") == 0 and "post_type" not in event
-                    req = resolve_reply(req, event.get("data") if valid else None, bot, cards.plan)
+                    batch["results"][mid] = event.get("data") if valid else None
+                    if not any(key in lookups for key in batch["keys"]):
+                        finish(batch)
+                    continue
                 else:
                     req = cards.answer(event, now, names) if natural else None
                     if req is None and natural:
@@ -728,9 +804,17 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
                     if req is None:
                         req = request(event, owner, bot, now, group, natural, names)
                     if req and "reply_id" in req and "github" not in req:
-                        tag = "plan-" + secrets.token_hex(12)
-                        lookups[tag] = (asyncio.get_running_loop().call_later(5,expired,tag),req)
-                        await ws.send(json.dumps(dict(action="get_msg",params=dict(message_id=req["reply_id"]),echo=tag)))
+                        earliest, ids = cards.related(req)
+                        batch = dict(request=req, results=dict.fromkeys(ids), keys=[], earliest=earliest)
+                        batch["timer"] = asyncio.get_running_loop().call_later(5,finish,batch)
+                        for mid in ids:
+                            tag = "plan-" + secrets.token_hex(12)
+                            batch["keys"].append(tag)
+                            lookups[tag] = (batch, mid)
+                        for tag, mid in zip(batch["keys"], ids):
+                            if tag not in lookups:
+                                break
+                            await ws.send(json.dumps(dict(action="get_msg", params=dict(message_id=mid), echo=tag)))
                         continue
                 if req:
                     cards.remember(req)
@@ -738,8 +822,8 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
     finally:
-        for timer,_ in lookups.values():
-            timer.cancel()
+        for batch,_ in lookups.values():
+            batch["timer"].cancel()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 

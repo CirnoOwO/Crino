@@ -21,7 +21,7 @@ from controller import (JOB_LOCK, JOURNAL, ROOT, STATE, Failure,
                         busy_control, command, complete_publication, production, publish_active, read, recover, run, save)
 
 
-def execute(event, reply, decide=None):
+def execute(event, reply, decide=None, discussion=None):
     state = read(STATE)
     group = event.get("group_id")
     key = f"group:{group}:{event['id']}" if group else event["id"]
@@ -50,7 +50,10 @@ def execute(event, reply, decide=None):
             mark()
             result = dialogue.revise_candidate(state, event)
         elif event.get("natural"):
+            routed_draw = False
             def reserve(taken):
+                nonlocal routed_draw
+                routed_draw = taken == "draw"
                 if decide(taken):
                     mark()
                     return True
@@ -58,7 +61,12 @@ def execute(event, reply, decide=None):
             draft = state.get("draft")
             reading = dialogue.read_plan_reply(event, draft)
             with self_review.authorized(event, draft, reading=reading):
-                result = dialogue.route(state,event,reply,reserve,reading=reading)
+                result = dialogue.route(state,event,reply,reserve,reading=reading,discussion=discussion)
+            if discussion is not None:
+                if routed_draw:
+                    discussion.clear()
+                else:
+                    discussion.observe(event, result, state)
             if not result and event.get("web"):
                 workbench.record("web", event["text"])
                 result = "我没识别到维护需求。请说明要修改的功能或补充条件。"
@@ -136,6 +144,8 @@ def listen(pool, running, decisions, hub):
                     try:
                         dispatch(conn, pool, running, decisions, hub)
                     finally:
+                        if decisions:
+                            decisions.bind_delivery(None)
                         hub.attach(None)
         finally:
             path.unlink(missing_ok=True)
@@ -192,6 +202,7 @@ def teacher_for(group):
 def dispatch(conn, pool, running, decisions, hub=None):
     lock = threading.Lock()
     github = github_actions.Session()
+    discussion = dialogue.Discussion()
     with conn.makefile("r", encoding="utf8") as events:
         def respond(text, *, group, preview=None):
             try:
@@ -210,6 +221,11 @@ def dispatch(conn, pool, running, decisions, hub=None):
             except (ValueError, OSError):
                 feed.emit("add","error","QQ 连接已断开，回复未送达")
                 print("reply lost, check status", flush=True)
+
+        def link_parts(packet):
+            if qq_maintenance():
+                with lock:
+                    conn.sendall((json.dumps({"parts": packet}) + "\n").encode())
 
         def send_card(number, title, event=None):
             import classroom
@@ -280,6 +296,8 @@ def dispatch(conn, pool, running, decisions, hub=None):
                     finish = decisions.begin({"id":event["id"]})
                     if finish:
                         finish(True)
+                if event.get("group_id") is None:
+                    discussion.clear()
                 approve_card(event)
                 continue
             if "classroom" in event:
@@ -297,6 +315,7 @@ def dispatch(conn, pool, running, decisions, hub=None):
             if "github" in event:
                 if not github_actions.trusted_envelope(event):
                     continue
+                discussion.clear()
                 answer = partial(respond, group=None)
                 with JOB_LOCK:
                     if not qq_maintenance():
@@ -310,6 +329,7 @@ def dispatch(conn, pool, running, decisions, hub=None):
                 if decisions:
                     from suggestions import faults
                     decisions.desk.notify = faults.notify = send_card
+                    decisions.bind_delivery(link_parts)
                 if hub:
                     hub.attach(respond)
                 print("OneBot verified, private maintenance online", flush=True)
@@ -323,11 +343,14 @@ def dispatch(conn, pool, running, decisions, hub=None):
             # Bind this request's destination even if another chat sends a command while it runs.
             send = partial(respond, group=event.get("group_id"))
             decide = None
+            if event.get("group_id") is None and not event.get("natural"):
+                discussion.clear()
             if event.get("natural"):
                 decide = decisions.begin(event) if decisions else None
                 if not decide:
                     continue
             if not qq_maintenance():
+                discussion.clear()
                 claimed = disabled_request(event)
                 if (not decide or decide(claimed)) and claimed:
                     send("QQ 维护入口已关闭，请在管理台的维护工作台操作。")
@@ -342,7 +365,10 @@ def dispatch(conn, pool, running, decisions, hub=None):
                     send("正在恢复上个版本，暂时锁定维护。")
                     running[0] = pool.submit(restore, send)
                 else:
-                    running[0] = pool.submit(execute, event, send, decide)
+                    if event.get("group_id") is None and decide:
+                        running[0] = pool.submit(execute, event, send, decide, discussion)
+                    else:
+                        running[0] = pool.submit(execute, event, send, decide)
                     running[0].add_done_callback(lambda _, reply=send: restore(reply) if JOURNAL.exists() else None)
 
 

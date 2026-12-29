@@ -1,8 +1,8 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const plugins = {
-  skland: ["森空岛","leaf","/9 skd","森空岛账号签到与状态"],
-  netease: ["网易云","music","/9 网易云签到","网易云账号签到与状态"],
+  skland: ["森空岛","leaf","/9 skd","森空岛个人签到"],
+  netease: ["网易云","music","/9 网易记录","网易云个人签到记录"],
   power: ["重庆大学电费","bolt","/9 电费","电费余额、用电详情与历史"],
 };
 const scopes = {friends:"好友", groups:"群聊"};
@@ -1587,7 +1587,10 @@ function counts() {
   $("save").disabled=!diff.length;
   $("save").querySelector("span").textContent=diff.length?"保存更改 ("+diff.length+")":"保存更改";
   $("undo").hidden=!diff.length;
-  $("notice").textContent="启用指令后，已勾选好友可在私聊使用。管理员私聊无需勾选。";
+  $("notice").textContent=active==="skland" ?
+    "勾选后，好友私聊发「/9 skd 绑定 08:30」扫码开通，发「/9 skd 时间 08:30」改时间。取消勾选会暂停签到和报告，保留绑定。":
+    active==="netease" ? "这里只授权查询。好友还需要分到自己的账号才能查记录。接收报告请到「账号分配」设置。":
+    "启用指令后，已勾选好友可在私聊使用。管理员私聊无需勾选。";
   for(const key in plugins) {
     const tab=$(key);
     tab.setAttribute("aria-pressed",key===active);
@@ -1667,7 +1670,10 @@ function render() {
   if(!gallery) stickerEpoch++;
   $("meter").hidden=!metering;
   $("lists").hidden=$("save").hidden=$("notice").parentElement.hidden=readOnly;
-  if(!readOnly) $("example").textContent="群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
+  if(!readOnly) $("example").textContent=active==="skland" ?
+    "好友和管理员各用自己的森空岛账号。群里可发 /9 skd、/9 skd status 或 /9 skd help。绑定和改时间请私聊。":
+    active==="netease" ? "好友可发送「/9 网易状态」或「/9 网易记录」，结果只私发本人。群里触发还需勾选该群。整批签到仅限管理员。":
+    "群内可直接发送 "+plugins[active][2]+"，也可先 @琪露诺 再发指令。";
   $("example").parentElement.parentElement.hidden=readOnly;
   stopMeter();
   if(readOnly) {
@@ -1722,7 +1728,13 @@ $("save").onclick=()=>{
   if(ControlDesk.dirty()) return notify("请先保存或撤销当前功能设置。");
   if(!diff.length) return;
   const rows=diff.map(x=>(x.add?"新增":"移除")+" · "+plugins[x.key][0]+" · "+scopes[x.scope]+" · "+x.who);
-  const grants=[...new Set(diff.filter(x=>x.add).map(x=>plugins[x.key][3]))];
+  if(diff.some(x=>x.key==="skland" && x.add))
+    rows.unshift("森空岛只授权成员操作自己的账号。扫码授权、设置时间和解绑仅限本人好友私聊。\n");
+  if(diff.some(x=>x.key==="skland" && !x.add && x.scope==="friends"))
+    rows.unshift("移出名单后暂停这位好友的森空岛签到和报告，保留绑定。重新勾选后恢复，不补签。\n");
+  if(diff.some(x=>x.key==="netease"))
+    rows.unshift("网易云白名单只控制查询。好友只能查询分配给自己的账号，接收私聊报告由账号分配单独控制。\n");
+  const grants=[...new Set(diff.filter(x=>x.add && x.key==="power").map(x=>plugins[x.key][3]))];
   if(grants.length) rows.unshift("使用你的绑定。获授权的好友可以使用或查看"+grants.join("、")+"。结果只私发给触发人。\n");
   ask("确认 "+diff.length+" 项更改",rows.join("\n"),"确认保存",async()=>{
     load(await request("save",{revision:policy.revision,bot:policy.bot,owner:policy.owner,plugins:draft}));

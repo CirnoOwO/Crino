@@ -21,15 +21,15 @@ const ControlDesk = (() => {
     stickersTab: ["表情包", "smile", "管理图库和标签，设置主动索图、聊天配图与手动收录。", "表情图库"],
     vision: ["识图与转发", "photo", "管理图片、动图和合并转发的读取。"],
     media: ["音频与视频", "film", "选择可读取的媒体来源，限制每轮处理量。"],
-    skland: ["森空岛", "leaf", "配置签到指令、定时签到与私聊报告。", "白名单"],
-    netease: ["网易云", "music", "配置签到指令、每日签到与私聊报告。", "白名单"],
+    skland: ["森空岛", "leaf", "好友独立扫码，各自签到。账号和结果不共享。", "白名单"],
+    netease: ["网易云", "music", "网易云账号分配、签到计划、私聊报告和指令权限。", "白名单"],
     power: ["重庆大学电费", "bolt", "配置电费查询、定时采集与低余额提醒。", "白名单"],
     usage: ["模型用量", "chart", "查看用量和缓存命中率，管理聊天额度、绘图额度与重置卡。", "用量与额度"],
     admin: ["管理入口", "shield", "管理 QQ 入口和工房自动手记。网页维护、管理员身份校验和部署确认始终保留。"]
   };
   const tasks = {
-    skland: [["每日签到", "按原时间执行，关闭后仍可按权限手动签到。"], ["签到报告", "自动签到后私发结果给管理员。"]],
-    netease: [["每日签到", "仅切换已绑定的 NCMM 每日签到计划，时间和参数保持不变。"], ["签到报告", "沿用现有订阅，重新开启时跳过停用期间的旧报告。"]],
+    skland: [["每日签到", "全局总开关。好友按各自设定的时间签到，关闭后仍可按权限手动签到。"], ["签到报告", "全局总开关。只私发给相应账号的绑定人，不汇总给管理员。"]],
+    netease: [["每日签到", "仅切换已绑定的 NCMM 每日签到计划，时间和参数保持不变。"], ["签到报告", "总开关。按账号分配私发新结果，未分配不发。重新开启不会补发旧报告。"]],
     power: [["自动采集", "按原时段刷新。关闭后可手动刷新，已有数据保留。"], ["低余额提醒", "按原订阅和阈值发送。关闭自动采集后，仅根据已有或手动刷新的数据判断。"]]
   };
   // Each entry has a short summary, access notes and rows of [action, guidance, ...examples].
@@ -39,12 +39,12 @@ const ControlDesk = (() => {
       "群里 @ 提问，好友私聊直接说",
       "群里可以用 QQ 的 @ 功能选中机器人。手打名字需要开启「文字 @」，名字后加一个空格。设置群只回应机器人管理员。",
       ["普通群聊","开启文字 @ 后，也能写 @Cirno、@9、@⑨、@上白泽慧音、@慧音 或 @Keine。","@琪露诺 你今天在忙什么？"],
+      ["引用追问","开启免 @ 后，直接回复机器人即可。引用群友时仍要 @ 机器人。开头 @ 其他人会被视为找对方。","能再举个例子吗？"],
       ["对话档案","进入「查看档案」看琪露诺的成长档案。选择群聊或私聊，按人格查看长期记忆摘要和会话表达习惯。查看时不展示问答原文。"],
       ["手动整理","点击「手动整理」，选当前、多个或全部会话。先预览数量，确认后才会用现有模型整理，包括符合条件的迁移问答。已整理的内容不会重复累计。"],
       ["档案迁移","可按群或私聊导出和导入，需再次验证密码。更换机器人 QQ 需确认重新绑定，成员 QQ 不变。长期整理开关、频率和恢复轮数在功能设置中管理。"],
-      ["引用追问","开启免 @ 后，直接回复机器人即可。引用群友时仍要 @ 机器人。开头 @ 其他人会被视为找对方。","能再举个例子吗？"],
-      ["好友私聊","管理员可在「聊天人格 → 人格与权限」为好友开启私聊问答，开通后直接发文字提问。"],
-      ["管理会话","管理员私聊可新建、停止、查状态和列出会话。管理员在群里先 @ 机器人，也能新建或停止会话。","/9 help","/9 new","/9 stop","/9 status","/9 ls"],
+      ["好友私聊","在「聊天人格 → 人格与权限」为好友单独开启私聊问答。私聊发送帮助指令，可查看自己有权限的功能。","/9 help"],
+      ["管理会话","管理员私聊可新建、停止、查状态和列出会话。管理员在群里先 @ 机器人，也能新建或停止会话。","/9 new","/9 stop","/9 status","/9 ls"],
       ["切换与排队","管理员私聊用 /9 加会话编号切换会话，用 /9 jobs 查看后台任务。把问题接在 /9 fork 后可临时追问，接在 /9 queue 后可排队，接在 /9 takeover 后会将原任务转到后台。","/9 jobs"],
       ["选择模型","管理员私聊用 /9 model 查看可用模型。要为当前会话切换模型，发送 /9 model switch 加模型名。","/9 model"]
     ],
@@ -127,19 +127,22 @@ const ControlDesk = (() => {
       ["读取范围","多段媒体按发送顺序共用单轮时长。遇到截取时查看回复里的实际范围。仅发送可交给模型处理的内容。"]
     ],
     "skland": [
-      "查签到记录，按需手动签到",
-      "好友须在本插件白名单内。群里还要勾选该群，管理员也一样。指令以 /9 开头即可直接发，结果只私发给提问人。共用管理员绑定的账号，授权前请确认可以共享查询结果。",
-      ["查询状态","查看最近记录，了解现有指令。","/9 森空岛状态","/9 森空岛帮助"],
-      ["手动签到","会为已绑定的账号执行签到，建议先查状态。","/9 skd"],
-      ["自动签到","在「功能设置」分别控制每日签到和签到报告。请在管理员私聊中管理绑定，不要在群内发送登录信息。"]
+      "先在私聊扫码绑定，再按个人时间签到",
+      "好友须在本插件白名单内。群里还要勾选该群，管理员也一样。指令以 /9 开头即可直接发，结果只私发给提问人。",
+      ["首次绑定","白名单好友在私聊申请，用森空岛 App 扫自己的码。时间可省略。开启自动签到后，绑定成功会立即尝试一次。","/9 skd 绑定 08:30"],
+      ["签到与查询","群聊或私聊均可。签到、查记录和接收报告都只涉及本人的绑定。","/9 skd","/9 skd status","/9 skd help"],
+      ["时间与换绑","仅本人私聊。时间按北京时间填写，换绑时新账号验证成功才会替换原账号。","/9 skd 时间 08:30","/9 skd 换绑"],
+      ["取消或解绑","本人私聊可取消待处理的扫码或解绑。确认解绑会移除本人的绑定和本地签到记录，收到提示后 90 秒内确认。","/9 skd 取消","/9 skd 解绑","/9 skd 确认解绑"],
+      ["自动签到","在「功能设置」开启每日签到和报告，再检查该好友的单独设置。移出白名单会暂停签到与报告，保留绑定。"]
     ],
     "netease": [
-      "查看签到记录或手动发起签到",
-      "好友须在本插件白名单内。群里还要勾选该群，管理员也一样。指令以 /9 开头即可直接发，结果只私发给提问人。查询结果可能包含同批次的多个账号，只授权给可信任的好友。",
-      ["查询状态","查看最新状态、历史签到记录或插件帮助。","/9 网易状态","/9 网易记录","/9 网易帮助"],
-      ["手动签到","手动提交签到会作用于当前批次，请先查看记录。","/9 网易签到"],
-      ["登录与订阅","仅管理员私聊。登录会生成新的扫码会话，只在需要重新登录时使用。","/9 网易登录","/9 网易通知 开","/9 网易通知 关"],
-      ["定时和通知","每日签到与签到报告在「功能设置」中分别控制。关闭指令不会暂停定时任务。"]
+      "按账号分配私聊报告，查询需另授权",
+      "在「账号分配」为每个账号选择一位接收人并保存。只发送分配后的新报告，未分配不发。接收通知和使用指令分别授权。",
+      ["个人查询","好友须在白名单内，且只能查分配给自己的账号。群里还要勾选该群。可直接发 /9 指令，结果只私发本人。","/9 网易状态","/9 网易记录","/9 网易帮助"],
+      ["手动签到","仅机器人管理员可发起整批签到。请先查看记录，确认今天是否已完成。","/9 网易签到"],
+      ["账号管理","仅管理员私聊。登录会创建新的扫码会话，只在需要重新登录时使用。","/9 网易登录"],
+      ["定时和通知","在「功能设置」分别开启每日签到和签到报告，同时核对接收人的「接收分配的报告」。关闭指令不会停掉每日任务。"],
+      ["管理本人订阅","管理员可在私聊开关自己的报告订阅。要接收本人报告，还需将对应账号分配给自己。","/9 网易通知 开","/9 网易通知 关"]
     ],
     "power": [
       "查询余额、刷新数据或查看用电报表",
@@ -294,7 +297,9 @@ const ControlDesk = (() => {
       const term=$("findFeature").value.trim().toLowerCase();
       const byField=term && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term))
         && Object.values(catalog?.[key] || {}).some(field=>field.title.toLowerCase().includes(term));
-      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案","查看档案","成长档案","长期记忆","表达习惯","摘要","手动整理","整理档案"].includes(term)?"archive":advanced || (!byField && !!pages[active][3] && !tasks[active]);
+      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案","查看档案","成长档案","长期记忆","表达习惯","摘要","手动整理","整理档案"].includes(term)?"archive":
+        key==="netease" && term && "账号分配".includes(term)?"accounts":
+        advanced || (!byField && !!pages[active][3] && !tasks[active]);
       scope="global"; target=search="";
       const guideMatch=term && guideKeywords(key).includes(term)
         && ((!byField && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term)))
@@ -365,8 +370,9 @@ const ControlDesk = (() => {
     list.replaceChildren();
     list.hidden=!caption;
     if(!caption) return;
-    for(const which of (active==="chat"?[false,"archive"]:tasks[active]?[false,true]:[true,false])){
-      const tab=button(which?caption:"功能设置",()=>{
+    const views=active==="chat"?[false,"archive"]:active==="netease"?[false,"accounts",true]:tasks[active]?[false,true]:[true,false];
+    for(const which of views){
+      const tab=button(which==="accounts"?"账号分配":which?caption:"功能设置",()=>{
         if(detail===which) return;
         guard(()=>{detail=which;render();});
       });
@@ -458,6 +464,10 @@ const ControlDesk = (() => {
     previous={}; overrides={};
     if(active==="chat" && detail==="archive"){
       archiveDesk(host,seq);
+      return;
+    }
+    if(active==="netease" && detail==="accounts"){
+      accountDesk(host,seq);
       return;
     }
     if(detail) return;
@@ -631,7 +641,8 @@ const ControlDesk = (() => {
       link.prepend(icon("chart"));host.append(link);
     }
     if(tasks[active] && global) syncTask(active,seq);
-    else if(tasks[active]) host.append(node("p","featureFootnote","自动任务与报告按绑定账号运行，请在全局默认中设置。"));
+    else if(active==="netease") host.append(node("p","featureFootnote","收件人在「账号分配」中选择。接收报告不要求指令权限，查询记录须同时获得账号分配和白名单授权。"));
+    else if(tasks[active]) host.append(node("p","featureFootnote",active==="skland" ? (scope==="friends" ? "好友须在森空岛白名单内。自动签到和报告还受全局总开关控制，解绑始终可以在本人私聊操作。" : "群聊仅控制指令。每位好友的自动签到和私聊报告，请在按好友设置中调整。") : "自动任务与报告按绑定账号运行，请在全局默认中设置。"));
     async function persist(values){
       if(seq!==ticket || !policy) return;
       const response=await request("features",{owner:settings.owner,bot:settings.bot,revision:settings.revision,
@@ -1238,6 +1249,150 @@ const ControlDesk = (() => {
       }
     }
     await execute(async()=>{await refresh();draw();});
+  }
+
+  async function accountDesk(host,seq,view=null){
+    const current=()=>seq===ticket && policy && active==="netease" && detail==="accounts";
+    if(!current()) return;
+    const base={plugin:"netease",bot:settings.bot,owner:settings.owner};
+    const wrap=node("div","settingsBlock ncAccounts");
+    const caption=node("div","settingCaption");
+    const heading=node("div","settingTarget");
+    const reload=button("刷新账号",()=>accountDesk(host,++ticket),"clear");
+    reload.prepend(icon("refreshIcon"));
+    heading.append(icon("music"),node("h2","","账号分配"));
+    caption.append(heading,reload);
+    wrap.append(caption);
+    host.replaceChildren(wrap);
+    if(!view){
+      reload.disabled=true;
+      const loading=node("p","featureFootnote","正在核对网易云账号…");
+      wrap.append(loading);
+      try{view=await request("periodic",{...base,op:"getAccounts"});}
+      catch(err){if(current())loading.textContent=err.message;return;}
+      finally{reload.disabled=false;}
+      if(!current()) return;
+      loading.remove();
+    }
+    const accounts=view.accounts;
+    const people=directory.friends.filter(p=>p.id!==base.bot);
+    const book=new Map(people.map(p=>[p.id,p]));
+    const who=person=>(person.id===base.owner?"我 · ":"")+label(person);
+    const summary=id=>id ? (book.has(id)?who(book.get(id)):"已非好友")+" · "+id : "未分配";
+    const known=accounts.filter(a=>a.key && !a.inactive);
+    const assigned=known.filter(a=>a.user);
+    const count=node("span","ncCount",assigned.length+" / "+known.length+" 已分配");
+    heading.append(count);
+    wrap.append(node("p","ncLead","每个账号选一位收件人。仅私聊发送新签到结果，未分配不发送。分配不会开启指令权限。"));
+    if(!view.reports){
+      wrap.append(node("p","ncWarning","签到报告总开关已关闭。请到「功能设置 → 全局默认」开启。"));
+    }
+    if(!accounts.length){
+      wrap.append(node("p","ncBlank","还没有可分配的账号。请先在 NCMM 中添加网易云账号，再刷新。"));
+      return;
+    }
+    const cards=node("div","ncCards");
+    wrap.append(cards);
+    let opened=null;
+    function role(a){
+      if(a.inactive) return "原分配";
+      if(a.main) return "主账号";
+      return "副账号";
+    }
+    function paused(a){
+      if(a.inactive || !a.key) return "无法核验账号。请在 NCMM 检查登录后刷新。";
+      if(!a.user) return "";
+      if(!book.has(a.user)) return "收件人已不在好友列表，请更换。";
+      if(!view.reports) return "签到报告总开关已关闭。";
+      if(a.user===base.owner && !view.ownerNotify) return "你的个人通知已关闭。私聊发送「网易通知 开」恢复。";
+      if((settings.friends[a.user]?.neteaseReport ?? settings.defaults.neteaseReport ?? true)===false)
+        return "收件人的报告开关已关闭。可在「功能设置」中调整。";
+      return "";
+    }
+    function confirmChange(a,id){
+      if(!current() || id===a.user) return;
+      const msg=[role(a)+" · "+a.name,"当前收件人　"+summary(a.user),
+        id?"新收件人　　"+summary(id):"取消后将停止发送这个账号的报告。",
+        "",id?"仅发送分配后的新结果。如对方已有查询权限，也可查看该账号最近的签到记录。":"网易云账号和签到计划不受影响。"].join("\n");
+      ask(id?"确认分配收件人？":"取消这个分配？",msg,id?"确认分配":"取消分配",async()=>{
+        if(!current()) return;
+        try{
+          const result=await request("periodic",{...base,op:"setAccount",revision:view.revision,key:a.key,user:id});
+          if(!current()) return;
+          await accountDesk(host,++ticket,result);
+          notify(id?"已更新私聊收件人":"已取消分配");
+        }catch(err){
+          if(current()) await accountDesk(host,++ticket);
+          throw err;
+        }
+      });
+    }
+    for(const a of accounts){
+      const card=node("section","ncCard");
+      const top=node("div","ncTop"),title=node("div","ncTitle");
+      const symbol=node("span","ncSymbol");
+      symbol.append(icon("music"));
+      const text=node("div");
+      text.append(node("span","ncRole",role(a)),node("h3","",a.name));
+      title.append(symbol,text);
+      const why=paused(a);
+      const state=why?"paused":a.user?"assigned":"free";
+      top.append(title,node("span","ncState "+state,why?"已暂停":a.user?"已分配":"未分配"));
+      const recipient=node("div","ncRecipient");
+      recipient.append(node("span","ncRole","QQ 私聊收件人"));
+      if(a.user){
+        const friend=book.get(a.user);
+        recipient.append(node("strong","",friend?who(friend):"已非好友"),node("span","ncQQ","QQ "+a.user));
+      }else recipient.append(node("strong","ncEmpty",a.key?"尚未选择收件人":"等待核验"));
+      card.append(top,recipient);
+      if(why) card.append(node("p","ncHint",why));
+      const actions=node("div","ncActions");
+      const slot=node("div","ncPicker");
+      slot.hidden=true;
+      if(a.user) actions.append(button("取消分配",()=>confirmChange(a,""),"clear ncClear"));
+      if(a.key && !a.inactive){
+        const assign=button(a.user?"更换收件人":"选择收件人",()=>{
+          if(opened){const close=opened;opened=null;close();if(close===hide)return;}
+          opened=hide;
+          assign.setAttribute("aria-expanded","true");
+          slot.hidden=false;
+          const field=node("input");
+          field.type="search";
+          field.placeholder="搜索昵称、备注或 QQ 号";
+          field.setAttribute("aria-label",a.name+"的收件人");
+          const filter=node("label","search");
+          filter.append(icon("search"),field);
+          const options=node("div","ncPeople");
+          const draw=()=>{
+            const q=field.value.trim().toLowerCase();
+            options.replaceChildren();
+            const matches=people.filter(p=>(who(p)+" "+p.id).toLowerCase().includes(q));
+            matches.sort((a,b)=>Number(b.id===base.owner)-Number(a.id===base.owner));
+            for(const person of matches){
+              const pick=button("",()=>confirmChange(a,person.id),"ncPerson");
+              pick.append(node("span","",who(person)),node("small","","QQ "+person.id));
+              if(person.id===a.user){
+                pick.disabled=true;
+                pick.append(node("small","ncCurrent","当前"));
+              }
+              options.append(pick);
+            }
+            if(!matches.length) options.append(node("p","ncBlank","没有匹配的好友"));
+          };
+          field.oninput=draw;
+          slot.onkeydown=e=>{if(e.key==="Escape"){hide();opened=null;assign.focus();}};
+          slot.replaceChildren(filter,options);
+          draw();field.focus();
+        },"ncSelect");
+        function hide(){slot.hidden=true;slot.replaceChildren();assign.setAttribute("aria-expanded","false");}
+        assign.setAttribute("aria-expanded","false");
+        assign.setAttribute("aria-label",a.name+" · "+assign.textContent);
+        actions.append(assign);
+      }
+      if(actions.childElementCount)card.append(actions,slot);
+      cards.append(card);
+    }
+    wrap.append(node("p","ncFooter","想让好友查记录？还需在「白名单」中勾选好友，在群内查询还需勾选该群。整批手动签到仅限管理员。"));
   }
 
   async function syncTask(key,seq,data=null){

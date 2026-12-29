@@ -167,9 +167,13 @@ access_token="dummy"
                         await writer.drain()
                         return
                     plugin_requests.append(req.get("command"))
-                    if req.get("owner") != str(OWNER) or req.get("command") not in (
-                        "skdstatus", "网易云状态", "电费 历史", "插件", "电费"
-                    ):
+                    if req.get("owner") != str(OWNER):
+                        return
+                    if req.get("op") == "skd_v2":
+                        if (req.get("member") != str(OWNER) or req.get("action") != "status"
+                                or req.get("private") is not True):
+                            return
+                    elif req.get("command") not in ("网易云状态","电费 历史","插件","电费"):
                         return
                     source, backend = await asyncio.open_unix_connection(target)
                     backend.write(line)
@@ -781,12 +785,17 @@ access_token="dummy"
                     assert replies.empty() and not any(key.split()[-1] in {str(i) for i in range(301,319)} for key in decisions)
                     print("PASS local group echo, isolation, cooldown, recall and command exclusion",flush=True)
                 await send(5,"/9")
-                assert "琪露诺" in await receive()
+                main_help=await receive()
+                assert "琪露诺" in main_help and "/9 jobs" in main_help
+                await send(43,"/9 help")
+                assert await receive() == main_help
                 print("PASS private owner, blocked guests, no mention, all, other @, quote, group plugins, temp, self",flush=True)
                 if mentions:
                     await send(60,"/9",kind="group",subtype="normal")
                     group_help=await group_reply()
                     assert "群聊" in group_help and "电费" not in group_help and "签到" not in group_help
+                    await send(44,"/9 help",kind="group",subtype="normal")
+                    assert await group_reply() == group_help
                     print("PASS owner group direct mention and separate help", flush=True)
                 if mentions and "--dialogue" in sys.argv:
                     for n, label in enumerate(("@琪露诺 /9", "＠TestBot：/9", "@琪露诺\u2005/9")):

@@ -11,6 +11,113 @@ import controls
 import web
 
 
+class AccountSettings(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path=Path(tmp.name)/"netease.json"
+        self.data=dict(bot="1",owner="2",friends=[dict(id=n) for n in ("2","3","4")])
+        self.keys=["a"*24,"b"*24]
+        self.roster=[dict(name=name,key=k,main=i==0) for i,(name,k) in enumerate(zip(("春风","雪花"),self.keys))]
+        self.get=dict(bot="1",owner="2",plugin="netease",op="getAccounts")
+        self.upstream=dict(ok=True,reports=True,ownerNotify=True,accounts=self.roster)
+        self.files=patch.object(web,"POLICY",self.path.with_name("policy.json"))
+        self.files.start()
+        self.addCleanup(self.files.stop)
+        self.bridge=patch.object(web,"exchange",return_value=self.upstream)
+        self.mock=self.bridge.start()
+        self.addCleanup(self.bridge.stop)
+
+    def load(self):
+        return web.periodic(self.data,self.get)
+
+    def set(self,view,index,uid,**more):
+        payload=dict(self.get,op="setAccount",key=self.keys[index],user=uid,revision=view["revision"])
+        payload.update(more)
+        return web.periodic(self.data,payload)
+
+    def test_routes_and_unassign(self):
+        initial=self.load()
+        self.assertFalse(self.path.exists())
+        self.assertEqual([r["user"] for r in initial["accounts"]],["",""])
+        view=self.set(initial,0,"2")
+        old=json.loads(self.path.read_bytes())
+        view=self.set(view,1,"3")
+        self.assertEqual([r["user"] for r in self.load()["accounts"]],["2","3"])
+        self.assertEqual(json.loads(self.path.read_bytes())["routes"][self.keys[0]],old["routes"][self.keys[0]])
+        saved=self.path.read_bytes()
+        view=self.set(view,1,"3")
+        self.assertEqual(self.path.read_bytes(),saved)
+        view=self.set(view,0,"")
+        self.assertEqual([r["user"] for r in view["accounts"]],["","3"])
+        self.assertFalse(web.POLICY.exists())
+        self.assertNotIn("春风",self.path.read_text())
+        for call in self.mock.call_args_list:
+            self.assertEqual(json.loads(call.args[0]),dict(self.get,op="getPeriodic",accounts=True))
+
+    def test_only_valid_friend(self):
+        initial=self.load()
+        for uid in ["1","9",None,3,["3"]]:
+            with self.assertRaises(web.Problem):
+                self.set(initial,0,uid)
+        for args in (dict(key="c"*24),dict(bot="5"),dict(owner="4"),dict(plugin="power"),dict(extra=True)):
+            with self.assertRaises(web.Problem):
+                self.set(initial,0,"3",**args)
+        self.assertFalse(self.path.exists())
+
+    def test_stale_accounts(self):
+        initial=self.load()
+        view=self.set(initial,0,"3")
+        with self.assertRaises(web.Problem):
+            self.set(initial,1,"4")
+        self.roster[0]=dict(self.roster[0],key="d"*24)
+        with self.assertRaises(web.Problem):
+            self.set(view,0,"4")
+        fresh=self.load()
+        self.assertFalse(fresh["accounts"][0]["user"])
+        self.assertTrue(fresh["accounts"][-1]["inactive"])
+        with self.assertRaises(web.Problem):
+            self.set(fresh,0,"4")
+        cleaned=self.set(fresh,0,"")
+        self.assertEqual(len(cleaned["accounts"]),2)
+
+    def test_lost_friend_and_bad_file(self):
+        view=self.set(self.load(),1,"4")
+        self.data["friends"].pop()
+        with self.assertRaises(web.Problem):
+            self.set(view,1,"4")
+        view=self.set(view,1,"")
+        self.assertFalse(view["accounts"][1]["user"])
+        orig=json.loads(self.path.read_bytes())
+        for invalid in (dict(orig,owner="4"),dict(orig,bot="7"),dict(orig,routes={"bad":None}),[]):
+            self.path.write_text(json.dumps(invalid))
+            raw=self.path.read_bytes()
+            with self.assertRaises(web.Problem):
+                self.load()
+            self.assertEqual(self.path.read_bytes(),raw)
+
+    def test_rejects_unsafe_or_failed_reply(self):
+        now=self.load()
+        self.roster[0]["unexpected"]=True
+        with self.assertRaises(web.Problem):
+            self.set(now,0,"3")
+        self.roster[0].pop("unexpected")
+        self.roster[0]["key"]=self.keys[1]
+        with self.assertRaises(web.Problem):
+            self.load()
+        self.mock.side_effect=TimeoutError()
+        with self.assertRaises(web.Problem):
+            self.set(now,0,"2")
+        self.assertFalse(self.path.exists())
+
+    def test_report_switch_scope(self):
+        field=controls.PAGES["netease"]
+        controls.check({"neteaseReport":False},field,"friends")
+        controls.check({"neteaseReport":False},field,"global")
+        with self.assertRaises(controls.Invalid):
+            controls.check({"neteaseReport":False},field,"groups")
+
+
 class FeatureTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -23,6 +130,23 @@ class FeatureTests(unittest.TestCase):
         book = controls.update(self.path, self.data, dict(self.base, **fields))
         self.base["revision"] = book["revision"]
         return book
+
+    def test_personal_skland_scope(self):
+        flags = ("sklandBind","sklandAuto","sklandReport")
+        for key in flags:
+            rule=controls.PAGES["skland"][key]
+            self.assertTrue(rule["default"])
+            self.assertEqual(rule["scope"],"friends")
+            with self.assertRaises(controls.Invalid):
+                self.save(scope="groups",id="4",page="skland",values={key:False})
+        self.save(page="skland",values={"sklandAuto":False})
+        local=dict(scope="friends",id="3",page="skland")
+        self.save(**local,values={"sklandAuto":True,"sklandBind":False,"sklandReport":False})
+        rule=controls.read(self.path,self.data)
+        self.assertTrue(rule["friends"]["3"]["sklandAuto"])
+        self.assertFalse(rule["friends"]["3"]["sklandBind"])
+        self.assertNotIn("3",self.save(**local,values={})["friends"])
+        self.assertFalse(controls.read(self.path,self.data)["defaults"]["sklandAuto"])
 
     def test_short_conversation_settings(self):
         fields = controls.PAGES["chat"]
@@ -267,8 +391,9 @@ class PluginGuideTests(unittest.TestCase):
         self.assertNotIn("确认部署 ", str(self.guides["admin"]))
 
     def test_matches_available_features(self):
-        self.assertIn("管理员绑定", str(self.guides["skland"]))
-        self.assertIn("当前批次", str(self.guides["netease"]))
+        self.assertIn("/9 skd 绑定 08:30", str(self.guides["skland"]))
+        self.assertIn("账号分配", str(self.guides["netease"]))
+        self.assertIn("仅机器人管理员", str(self.guides["netease"]))
         self.assertIn("好友私聊", str(self.guides["voiceTab"]))
 
 

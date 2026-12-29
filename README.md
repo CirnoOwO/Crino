@@ -1,6 +1,10 @@
 # Cirno
 
-Cirno connects directly to SnowLuma using OneBot v11 and runs Codex CLI via its app server. The QQ configuration accepts owner friend messages only by default. The Docker template also enables direct group @mentions from owners. Optionally allow direct or quoted mentions from members outside the designated maintenance group. Check-ins and electricity queries stay in private chats. Chat directly, use `/9` for help, `/9 new` for a fresh thread or `/9 stop` to interrupt a turn. The original `/a` prefix remains available.
+Cirno connects to SnowLuma through OneBot v11 and uses the Codex CLI app server for replies. By default, only the owner can chat privately. The owner can enable private chat for individual QQ friends. The Docker template also lets the owner mention the bot in groups. Member chat can be enabled outside the maintenance group.
+
+In a private chat, send `/9 help` to see the commands available to you. The owner can also use `/9` for help, `/9 new` for a fresh thread and `/9 stop` to interrupt a turn. The `/a` prefix still works.
+
+[Plugin permissions (Chinese)](extensions/README.md) are separate from chat access. In an approved group, the owner and authorized friends can send a command such as `/9 skd` with or without a bot mention. The bot sends the result privately to the requester. Skland uses individual bindings. NetEase reports go to the recipient assigned to each account. Electricity queries use the owner's binding.
 
 [Owner-only maintenance (Chinese)](maintenance/README.md) · [Docker deployment (Chinese)](deploy/README.md) · [Storage cleanup and rollback (Chinese)](maintenance/RETENTION.md) · [Cirno persona](examples/SOUL.example.md)
 

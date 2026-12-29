@@ -179,6 +179,63 @@
   .settingName{gap:4px}
   .settingScope{font-size:10px}
 }
+
+/* One private destination per active music account. */
+.ncAccounts{--nc-gap:22px;--nc-border:var(--line);overflow:hidden}
+.ncAccounts .settingCaption{flex-wrap:wrap;padding:12px 0;gap:8px}
+.ncAccounts .settingTarget{flex-wrap:wrap;gap:8px}
+.ncCount,.ncState{font-size:12px;font-weight:600;white-space:nowrap;line-height:22px;border-radius:7px;padding:0 9px}
+.ncCount{color:var(--blue);background:var(--wash,#eaf2ff)}
+.ncLead,.ncFooter,.ncBlank,.ncWarning,.ncHint{font-size:13px;line-height:1.75;color:var(--muted);overflow-wrap:anywhere}
+.ncLead,.ncFooter,.ncWarning,.ncBlank{margin:16px var(--nc-gap)}
+.ncFooter{padding:14px 0 0;border-top:1px solid var(--line)}
+.ncWarning,.ncHint{color:var(--gold,hsl(35 88% 30%));background:var(--gold-bg,#fff4dc);padding:9px 12px;border-radius:9px}
+.ncCards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(335px,100%),1fr));align-items:start;gap:16px;margin:20px var(--nc-gap)}
+.ncCard{min-width:0;border:1px solid var(--nc-border);border-radius:14px;padding:18px}
+.ncTop,.ncTitle,.ncActions{display:flex;align-items:center;gap:12px;min-width:0}
+.ncTop{justify-content:space-between}
+.ncTitle>div{min-width:0}
+.ncTitle h3{font-size:16px;font-weight:650;line-height:1.5;margin:2px 0 0;overflow-wrap:anywhere}
+.ncRole,.ncQQ{font-size:12px;color:var(--muted);line-height:1.5;display:block}
+.ncSymbol{display:grid;place-items:center;flex:none;width:43px;height:43px;border-radius:14px;color:hsl(349 65% 52%);background:#ffe9ed}
+[data-theme=dark] .ncSymbol{color:#ff91a6;background:#4b263a}
+.ncSymbol svg{width:23px;height:23px}
+.ncState.free{color:var(--muted);background:var(--raised,#edf2f9)}
+.ncState.assigned{color:var(--good,hsl(162 86% 24%));background:var(--good-bg,#dcf7eb)}
+.ncState.paused{color:var(--gold,hsl(35 88% 30%));background:var(--gold-bg,#fff4dc)}
+.ncRecipient{margin:17px 0 14px;background:var(--well,#f5f8fd);padding:13px 15px;border-radius:10px;display:grid;align-content:center;gap:3px;min-height:92px}
+.ncRecipient strong{overflow-wrap:anywhere;line-height:1.5}
+.ncEmpty{color:var(--muted);font-weight:500}
+.ncActions{justify-content:flex-end;flex-wrap:wrap;gap:8px;margin-top:14px}
+.ncActions button{font-size:13px;height:36px;padding:0 12px}
+.ncSelect{color:var(--blue);background:var(--wash,#eef5ff);border-color:var(--edge,#cddfff);font-weight:600}
+.ncSelect[aria-expanded=true]{border-color:var(--blue)}
+.ncPicker{margin-top:14px;border-top:1px solid var(--line);padding-top:14px}
+.ncPicker .search{margin:0;min-width:0}
+.ncPicker .search input{width:100%;min-width:0}
+.ncPeople{overflow-y:auto;margin-top:8px;max-height:240px;scrollbar-width:thin;overscroll-behavior:contain}
+.ncPeople button.ncPerson{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:1px 6px;width:100%;height:auto;padding:9px 10px;color:inherit;border:0;background:transparent;text-align:left;white-space:normal}
+.ncPeople button.ncPerson:hover,.ncPeople button.ncPerson:focus-visible{background:var(--wash,#eef5ff)}
+.ncPerson span,.ncPerson small{min-width:0;overflow-wrap:anywhere;grid-column:1}
+.ncPerson small{font-size:12px;color:var(--muted)}
+.ncPerson small.ncCurrent{grid-column:2;grid-row:1/3;color:var(--blue)}
+@media(max-width:650px){
+  .ncAccounts{--nc-gap:14px}
+  .ncCard{padding:13px}
+  .ncTitle,.ncTop{gap:8px}
+  .ncCards{gap:12px;margin-block:14px}
+  .ncSymbol{width:36px;height:36px;border-radius:11px}
+  .ncSymbol svg{width:20px;height:20px}
+  #featureTabs{gap:clamp(9px,4vw,20px);flex-wrap:wrap}
+}
+@media(max-width:405px){
+  .ncAccounts .settingTarget>svg{display:none}
+  .ncCount{padding-inline:5px}
+  .ncAccounts .settingCaption button{padding-inline:7px}
+  .ncCard .ncActions button{padding-inline:9px}
+  .ncTitle h3{font-size:15px}
+  .ncState{padding-inline:6px}
+}
 .vault{padding:22px;display:grid;gap:15px;grid-template-columns:minmax(0,1fr)}
 .vault h2,.vault h3,.vault p{margin:0}
 .vault h2{font-size:18px}

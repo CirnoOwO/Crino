@@ -4,13 +4,15 @@
 
 ## 日常使用
 
-管理员通过 QQ 好友私聊直接发消息，`/9` 查看指令，`/9 new` 开新会话，`/9 ls` 查看最近会话，`/9 stop` 停止当前回答。也可以用 `/a`。保持 `owner_private_only = true`。其他好友、群临时会话和机器人自己的消息均不触发回复。好友及入群申请、通用定时主动发送也停止，插件报告仍通过私聊送达。
+保持 `owner_private_only = true`。管理员可在好友私聊里直接提问，用 `/9` 查看指令，`/9 new` 开新会话，`/9 ls` 查看最近会话，`/9 stop` 停止当前回答。也可以用 `/a`。普通好友的私聊问答默认关闭，在管理台的[聊天人格](../access/README.md#聊天人格)中逐人开启。临时会话不能提问。
 
-在 `private/cirno.toml` 顶层设置 `allow_owner_group_mentions = true`，允许管理员在群里用 QQ 的 @ 功能选中机器人后提问。部署模板已开启，旧配置缺省关闭。仅引用消息、@ 全体成员或其他人均不触发。启用[维护服务](../maintenance/README.md)后，设置群管理员可手打 `@琪露诺`，并可单独开启其他群的成员 @ 聊天。部署模板默认按群、按发言人和私聊隔离对话与[人物画像](../access/README.md#群成员画像)。群内可用 `/9`、`/9 new` 和 `/9 stop`。签到和电费指令默认仅管理员好友私聊可用，另行设置插件白名单可授权好友。SnowLuma 的 `#sl` 独立响应，需在其管理页关闭状态指令。
+在 `private/cirno.toml` 顶层设置 `allow_owner_group_mentions = true`，允许管理员在群里 @ 机器人提问。部署模板已开启，旧配置缺省关闭。启用[维护服务](../maintenance/README.md)后，可为设置群之外的普通群开放成员提问。支持 QQ 提及和手打 `@琪露诺`。开启「直接回复免 @」后，直接回复机器人可以追问，引用群友仍需 @ 机器人。群聊按群和发言人隔离对话与[人物画像](../access/README.md#群成员画像)，私聊另存。
 
-如需恢复仅私聊，把 `allow_owner_group_mentions` 改为 `false`，在部署目录执行 `sudo docker compose up -d --no-deps --force-recreate cirno`。保持 `owner_private_only` 开启。
+单管理员部署中，好友可以私聊发送 [`/9 help`](../extensions/README.md#qq-指令帮助)。签到和电费的[插件白名单](../access/README.md#使用)独立于问答权限。群里用指令要先授权该群，普通成员还须是该插件的获准好友。可以直接发送 `/9 skd` 等指令，也可先 @ 机器人。结果仅私发给发起人。好友申请通知、签到任务和报告各有[功能设置](CONTROLS.md)。
 
-基础版使用 Rust、Kovi 和 Codex CLI 的 stdio app-server，沿用 SnowLuma 的 QQ 登录。新会话独立存储。此模板只启用 QQ，不包含 Telegram、文档沙箱、绘图和自主后台任务。Codex 使用只读沙箱，关闭 shell、统一命令执行和应用。不要把登录目录或私有配置提交到 Git。
+如需停用管理员群聊问答，把 `allow_owner_group_mentions` 改为 `false`，在部署目录执行 `sudo docker compose up -d --no-deps --force-recreate cirno`。如需同时停用群内插件指令，另行移除相应群授权。SnowLuma 的 `#sl` 独立响应，需在其管理页关闭状态指令。
+
+本部署使用 Rust、Kovi 和 Codex CLI 的 stdio app-server，沿用 SnowLuma 的 QQ 登录。默认只接入 QQ。聊天使用只读沙箱，关闭 shell、统一命令执行和应用。不要把登录目录或私有配置提交到 Git。
 
 ### 博客公开内容直读
 

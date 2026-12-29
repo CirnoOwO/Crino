@@ -472,7 +472,109 @@ def diary(data, body):
     return result
 
 
+def account_key(v):
+    return isinstance(v,str) and len(v)==24 and v.isascii() and all(c.isdigit() or c in "abcdef" for c in v)
+
+
+def nc_routes(path,data):
+    empty=dict(version=1,revision=0,bot=data["bot"],owner=data["owner"],routes={})
+    if not path.exists() and not path.is_symlink():
+        return empty
+    try:
+        if not path.is_file() or path.is_symlink() or path.stat().st_size>1024*1024:
+            raise ValueError
+        cfg=json.loads(path.read_bytes())
+        if (not isinstance(cfg,dict) or set(cfg)!=set(empty)
+                or any(cfg[k]!=empty[k] for k in ("bot","owner","version"))
+                or type(cfg["version"]) is not int or type(cfg["revision"]) is not int or cfg["revision"]<1
+                or not isinstance(cfg["routes"],dict)):
+            raise ValueError
+        for tag,entry in cfg["routes"].items():
+            if (not account_key(tag) or not isinstance(entry,dict) or set(entry)!={"user","since"}
+                    or type(entry["since"]) is not int or entry["since"]<=0
+                    or not isinstance(entry["user"],str) or not entry["user"].isascii()
+                    or not entry["user"].isdecimal() or entry["user"].startswith("0")
+                    or int(entry["user"])>=2**63 or entry["user"]==data["bot"]):
+                raise ValueError
+        return cfg
+    except (ValueError, OSError):
+        raise Problem(409,"无法核对原账号分配，已停止读写，请检查服务配置") from None
+
+
+def nc_accounts(data,body):
+    # Request the current roster directly. No client-supplied account names,
+    # paths or service requests, and no writes to the upstream account store.
+    if (body.get("plugin")!="netease" or body.get("owner")!=data["owner"]
+            or body.get("bot")!=data["bot"]):
+        raise Problem(409,"机器人身份已变化，请刷新")
+    fields={"bot","owner","plugin","op"}
+    save=body.get("op")=="setAccount"
+    friends={i["id"] for i in data["friends"] if i["id"]!=data["bot"]}
+    if save:
+        fields.update(("key","user","revision"))
+        key,user=body.get("key"),body.get("user")
+        if (not account_key(key) or not account_key(body.get("revision"))
+                or not isinstance(user,str) or (user and user not in friends)):
+            raise Problem(400,"请选择当前 QQ 好友或取消分配")
+    if set(body)!=fields or body.get("op") not in ("setAccount","getAccounts"):
+        raise Problem(400,"不支持的账号操作")
+    req=dict(op="getPeriodic",plugin="netease",bot=data["bot"],owner=data["owner"],accounts=True)
+    try:
+        reply=exchange(json.dumps(req).encode()+b"\n")
+    except (OSError,ValueError,Problem):
+        raise Problem(503,"暂时无法读取网易云账号，请稍后刷新。分配未修改。") from None
+    if (not isinstance(reply,dict) or reply.get("ok") is not True or not isinstance(reply.get("accounts"),list)
+            or type(reply.get("reports")) is not bool or type(reply.get("ownerNotify")) is not bool):
+        raise Problem(503,"暂时无法确认网易云账号，请稍后刷新")
+    roster=reply["accounts"]
+    active=set()
+    for item in roster:
+        if (not isinstance(item,dict) or set(item)!={"name","key","main"}
+                or type(item["main"]) is not bool or not isinstance(item["name"],str)
+                or not 0<len(item["name"])<=48 or not item["name"].isprintable()):
+            raise Problem(409,"网易云账号信息不完整，请刷新")
+        tag=item["key"]
+        if tag is not None:
+            if not account_key(tag) or tag in active:
+                raise Problem(409,"网易云账号信息不一致，请刷新")
+            active.add(tag)
+
+    def revision(book):
+        return hashlib.sha256(json.dumps([book,roster],sort_keys=True).encode()).hexdigest()[:24]
+
+    path=POLICY.with_name("netease.json")
+    with LOCK:
+        book=nc_routes(path,data)
+        routes=book["routes"]
+        if save:
+            if body["revision"]!=revision(book):
+                raise Problem(409,"账号或分配已变化，请刷新后重选")
+            if user and key not in active or not user and key not in routes:
+                raise Problem(409,"账号已失效，请刷新")
+            if user!=routes.get(key,{}).get("user"):
+                if user:
+                    routes[key]=dict(user=user,since=int(time.time()*1000))
+                else:
+                    del routes[key]
+                book["revision"]+=1
+                try:
+                    controls.write(path,book)
+                except (controls.Invalid,OSError):
+                    raise Problem(503,"保存失败，请刷新后核对原分配") from None
+        items=[]
+        for item in roster:
+            route=routes.get(item["key"])
+            items.append(dict(item,user=route["user"] if route else "",inactive=False))
+        for lost,route in routes.items():
+            if lost not in active:
+                items.append(dict(key=lost, name="原账号待核验", main=False,user=route["user"],inactive=True))
+        return dict(ok=True,revision=revision(book),accounts=items,
+                    reports=reply["reports"],ownerNotify=reply["ownerNotify"])
+
+
 def periodic(data,body):
+    if body.get("op") in ("getAccounts","setAccount"):
+        return nc_accounts(data,body)
     if body.get("bot")!=data["bot"] or body.get("owner")!=data["owner"]:
         raise Problem(409,"身份已经变化，请刷新")
     keys={"op","bot","owner","plugin"}
@@ -838,7 +940,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,data)
         if self.path=="/api/workbench":
             return self.reply(200,submit(body,ip,config,recheck))
-        data=contacts(self.path in ("/api/save","/api/features") or body.get("op")=="setPeriodic" or body.get("refresh") is True)
+        data=contacts(self.path in ("/api/save","/api/features") or body.get("op") in ("setPeriodic","setAccount") or body.get("refresh") is True)
         with LOCK:
             if recheck()!=(remember,until):
                 raise Problem(401,"请重新登录")

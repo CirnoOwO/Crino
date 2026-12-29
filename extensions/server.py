@@ -992,9 +992,63 @@ async def serve(app,reader,writer):
             writer.write(struct.pack(">I",len(data))+data)
             await writer.drain()
             return
+        if req.get("op") == "nc_read_v1":
+            import re
+            keys = req.get("keys")
+            member = req.get("member")
+            if (set(req) != {"op", "owner", "member", "id", "keys", "history"}
+                    or type(req["id"]) is not int or type(req["history"]) is not bool
+                    or not isinstance(member, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", member)
+                    or int(member) >= 2**63 or member == OWNER or not isinstance(keys, list) or not keys
+                    or not all(isinstance(k, str) and re.fullmatch(r"[a-f0-9]{24}", k) for k in keys)):
+                return
+            now = time.monotonic()
+            for marker in list(SEEN):
+                if SEEN[marker] < now:
+                    del SEEN[marker]
+            marker = ("nc_read_v1", member, req["id"])
+            if marker in SEEN:
+                await respond(reader, writer, [])
+                return
+            SEEN[marker] = now + 900
+            try:
+                records = await asyncio.wait_for(app.nc.browse(keys, req["history"]), 15)
+                parts = [{"nc_view_v1": records}]
+            except Exception:
+                parts = [{"nc_view_v1": None}]
+            await respond(reader, writer, parts)
+            return
+        if req.get("op") == "skd_v2":
+            try:
+                key, _, _ = app.sk.parse(req)
+            except (ValueError, KeyError, TypeError):
+                return
+            now = time.monotonic()
+            for pending_key in list(SEEN):
+                if SEEN[pending_key] < now:
+                    del SEEN[pending_key]
+            marker = ("skd_v2", key, req["id"])
+            if marker in SEEN:
+                await respond(reader, writer, [])
+                return
+            SEEN[marker] = now + 900
+            async def personal_reply(parts):
+                return await respond(reader, writer, parts)
+            try:
+                await asyncio.wait_for(app.sk.answer(req, personal_reply), 132)
+            except Exception:
+                print("Personal sign-in request unavailable", flush=True)
+            return
         if req.get("poll") is True:
             try:
                 parts,pending=await asyncio.wait_for(OUTBOX.get(),15)
+                # A restarted bot leaves its previous long poll open on the server.
+                # Put back an undelivered entry only before writing any bytes.
+                if reader.at_eof() or writer.is_closing():
+                    if not pending.done():
+                        OUTBOX.put_nowait((parts,pending))
+                    pending=None
+                    return
                 if pending.done():
                     return
             except asyncio.TimeoutError:
@@ -1003,6 +1057,15 @@ async def serve(app,reader,writer):
             cmd=req.get("command","")
             mid=req.get("id")
             if not isinstance(mid,int) or not isinstance(cmd,str) or len(cmd)>4096:
+                return
+            # Never serve a whole batch to an old client without a verified actor.
+            if cmd.strip().lstrip("/").strip().startswith("网易") and (
+                    set(req) != {"op", "owner", "member", "command", "id"}
+                    or req.get("op") != "nc_admin_v1" or req.get("member") != OWNER):
+                return
+            # An old bot has no authenticated member in its request. Avoid even a
+            # status read on the legacy shared channel during a two-service update.
+            if cmd.strip().lstrip("/").strip().lower().startswith(("skd", "森空岛")):
                 return
             now=time.monotonic()
             for key in list(SEEN):

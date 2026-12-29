@@ -4908,11 +4908,662 @@ pub(super) mod emoji {
     }
 }
 
+// The transport has no text field for credentials or a user-selected destination.
+// New clients reject legacy owner responses, including during a mixed-version restart.
+mod personal_sign {
+    use super::*;
+    use serde_json::json;
+
+    fn clock(word: &str) -> Option<String> {
+        let (hour, minute) = word.split_once([':', '：'])?;
+        if !(1..=2).contains(&hour.len())
+            || minute.len() != 2
+            || !hour
+                .bytes()
+                .chain(minute.bytes())
+                .all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let hour = hour.parse::<u8>().ok()?;
+        let minute = minute.parse::<u8>().ok()?;
+        (hour < 24 && minute < 60).then(|| format!("{hour:02}:{minute:02}"))
+    }
+
+    fn parse(cmd: &str, private: bool) -> Option<(&'static str, String)> {
+        let text = cmd.trim().to_ascii_lowercase();
+        let tail = text
+            .strip_prefix("skd")
+            .or_else(|| text.strip_prefix("森空岛"))?;
+        let mut fields = tail.split_whitespace();
+        let head = fields.next().unwrap_or("");
+        let value = fields.next();
+        let extra = fields.next().is_some();
+        let kind = match head {
+            "" if text == "森空岛" => "status",
+            "" | "签到" | "sign" => "sign",
+            "status" | "状态" | "记录" | "users" => "status",
+            "help" | "帮助" | "?" | "？" => "help",
+            "绑定" | "扫码" | "登录" | "bind" | "login" => "bind",
+            "换绑" | "rebind" => "replace",
+            "时间" | "定时" | "time" => "when",
+            "取消" | "cancel" => "cancel",
+            "解绑" | "logout" | "unbind" => "remove",
+            "确认解绑" => "confirm",
+            _ => "bad",
+        };
+        let mut at = String::new();
+        let mut action = kind;
+        if value.is_some() || kind == "when" {
+            match (kind, value.and_then(clock)) {
+                ("when" | "bind" | "replace", Some(t)) if !extra => at = t,
+                _ => action = "bad",
+            }
+        }
+        if !private && !matches!(action, "status" | "sign" | "help" | "bad") {
+            action = "private";
+            at.clear();
+        }
+        Some((action, at))
+    }
+
+    fn allowed_now(me: i64, owner: i64, actor: i64, group: Option<i64>, action: &str) -> bool {
+        if actor <= 0 || me <= 0 || owner <= 0 || actor == me || me == owner {
+            return false;
+        }
+        let Some(ctx) = super::super::CTX.get() else {
+            return false;
+        };
+        if !ctx.cfg.owner_private_only
+            || ctx.cfg.owner_qq.len() != 1
+            || !ctx.cfg.is_owner(owner)
+            || ctx.cfg.is_ignored_user(actor)
+        {
+            return false;
+        }
+        // Revocation must never prevent a real QQ friend from erasing their own binding.
+        let forget = group.is_none() && matches!(action, "remove" | "confirm" | "cancel");
+        if let Some((policy, live)) = plugin_access(me, owner) {
+            if forget {
+                return current_friend(&live, actor, now_unix_secs());
+            }
+            if !permits(
+                &policy["plugins"]["skland"],
+                &live,
+                actor,
+                owner,
+                group,
+                now_unix_secs(),
+            ) {
+                return false;
+            }
+        } else if actor != owner || group.is_some() {
+            return false;
+        }
+        if forget {
+            return true;
+        }
+        let prefs = features::at(me, group, actor);
+        let guest = actor != owner;
+        match action {
+            "maySign" => !guest || prefs.on("sklandAuto"),
+            "report" | "mayReport" => !guest || prefs.on("sklandReport"),
+            "joined" => {
+                prefs.on("skland")
+                    && (!guest || (prefs.on("sklandBind") && prefs.on("sklandReport")))
+            }
+            "mayBind" | "binding" | "bind" | "replace" => {
+                prefs.on("skland") && (!guest || prefs.on("sklandBind"))
+            }
+            _ => prefs.on("skland"),
+        }
+    }
+
+    fn envelope(me: i64, actor: i64, kind: &str) -> Value {
+        json!({"skd_v2":kind,"bot":me.to_string(),"member":actor.to_string()})
+    }
+
+    fn payload(
+        parts: &[Value],
+        me: i64,
+        actor: i64,
+        kind: &str,
+        qr: bool,
+    ) -> Result<Vec<Value>, ()> {
+        let (header, body) = parts.split_first().ok_or(())?;
+        if *header != envelope(me, actor, kind) {
+            return Err(());
+        }
+        if matches!(kind, "mayBind" | "maySign" | "mayReport") {
+            return if body.is_empty() { Ok(vec![]) } else { Err(()) };
+        }
+        let [first, ..] = body else {
+            return Err(());
+        };
+        let text = first["text"].as_str().ok_or(())?;
+        if *first != json!({"text":text}) || text.trim().is_empty() || text.len() > 8192 {
+            return Err(());
+        }
+        let mut result = vec![plugin_segment(first)?];
+        if body.len() > 1 {
+            if !qr || body.len() != 2 || !text.starts_with("森空岛个人绑定") {
+                return Err(());
+            }
+            let png = body[1]["image"].as_str().ok_or(())?;
+            if !png.starts_with("iVBORw0KGgo")
+                || png.len() > 512 * 1024
+                || png.len() % 4 != 0
+                || !png
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                || body[1] != json!({"image":png})
+            {
+                return Err(());
+            }
+            result.push(plugin_segment(&body[1])?);
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn handle(bot: &RuntimeBot, event: &MsgEvent, owner: i64, cmd: &str) -> bool {
+        let private = event.group_id.is_none() && !event.is_group() && event.sub_type == "friend";
+        let Some((mut action, mut at)) = parse(cmd, private) else {
+            return false;
+        };
+        let (me, uid) = (event.self_id, event.user_id);
+        if event.group_id.is_none() && !private {
+            return true;
+        }
+        let prefs = features::at(me, None, uid);
+        if uid != owner && matches!(action, "bind" | "replace") && !prefs.on("sklandBind") {
+            action = "denied";
+            at.clear();
+        }
+        if !allowed_now(me, owner, uid, event.group_id, action) {
+            return true;
+        }
+        let request = json!({"op":"skd_v2","owner":owner.to_string(),"bot":me.to_string(),
+            "member":uid.to_string(),"id":event.message_id,"private":private,"action":action,"time":at,
+            "auto":uid==owner || prefs.on("sklandAuto")});
+        let response = tokio::time::timeout(Duration::from_secs(135), receive_parts(request)).await;
+        let Ok(Ok((stream, parts))) = response else {
+            if allowed_now(me, owner, uid, event.group_id, action) {
+                let message = json!({"text":"森空岛暂时没有返回结果，请先私聊发送「/9 skd status」，不要重复提交。"});
+                if let Ok(item) = plugin_segment(&message) {
+                    send_plugin_parts(bot, uid, &[item]).await;
+                }
+            }
+            return true;
+        };
+        if parts.is_empty() {
+            let _ = acknowledge(stream, true).await;
+            return true;
+        }
+        let ok = match payload(
+            &parts,
+            me,
+            uid,
+            "reply",
+            private && matches!(action, "bind" | "replace"),
+        ) {
+            Ok(parts) if allowed_now(me, owner, uid, event.group_id, action) => {
+                send_plugin_parts(bot, uid, &parts).await
+            }
+            _ => false,
+        };
+        let _ = acknowledge(stream, ok).await;
+        true
+    }
+
+    pub(super) async fn dispatch(
+        bot: &RuntimeBot,
+        owner: i64,
+        parts: &[Value],
+    ) -> Result<bool, ()> {
+        let tag = parts.first().ok_or(())?;
+        let kind = tag["skd_v2"].as_str().ok_or(())?;
+        if !matches!(
+            kind,
+            "mayBind" | "maySign" | "mayReport" | "report" | "binding" | "joined"
+        ) {
+            return Err(());
+        }
+        let actor = tag["member"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or(())?;
+        let info = tokio::time::timeout(Duration::from_secs(4), bot.get_login_info())
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if info.retcode != 0 {
+            return Err(());
+        }
+        let me = json_i64(info.data.get("user_id")).ok_or(())?;
+        let body = payload(parts, me, actor, kind, false)?;
+        if !allowed_now(me, owner, actor, None, kind) {
+            return Ok(false);
+        }
+        if body.is_empty() {
+            return Ok(true);
+        }
+        Ok(send_plugin_parts(bot, actor, &body).await)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn commands_stay_scoped() {
+            for cmd in ["/9 skdhelp", "/9 skd help", "森空岛帮助"] {
+                assert_eq!(parse(route(cmd).unwrap(), true).unwrap().0, "help");
+            }
+            for (msg, expected) in [
+                ("skd", "sign"),
+                ("SKD STATUS", "status"),
+                ("skd绑定", "bind"),
+                ("skdlogin", "bind"),
+                ("skd 换绑", "replace"),
+                ("skd 确认解绑", "confirm"),
+                ("森空岛解绑", "remove"),
+                ("skd 取消", "cancel"),
+                ("skdlogin example", "bad"),
+                ("skd 请替别人签到", "bad"),
+                ("skd 时间 24:00", "bad"),
+                ("skd 时间 8:60", "bad"),
+                ("skd 绑定 20:00 多余", "bad"),
+                ("skd 时间", "bad"),
+            ] {
+                assert_eq!(parse(msg, true).unwrap(), (expected, String::new()));
+            }
+            for cmd in ["skd 绑定 8：30", "森空岛时间 08:30", "skd time 8:30"] {
+                assert_eq!(parse(cmd, false), Some(("private", String::new())));
+                assert_eq!(parse(cmd, true).unwrap().1, "08:30");
+            }
+            assert_eq!(route("help"), None);
+            assert_eq!(parse("网易签到", true), None);
+        }
+        #[test]
+        fn wrong_actor_never_gets_data() {
+            let status = json!({"text":"森空岛签到记录"});
+            let good = vec![envelope(1, 2, "reply"), status.clone()];
+            assert!(payload(&good, 1, 2, "reply", false).is_ok());
+            for (me, actor, kind) in [(3, 2, "reply"), (1, 3, "reply"), (1, 2, "report")] {
+                assert!(payload(&good, me, actor, kind, false).is_err());
+            }
+            assert!(payload(&[status.clone()], 1, 2, "reply", false).is_err());
+            assert!(payload(&[envelope(1, 2, "maySign"), status], 1, 2, "maySign", false).is_err());
+            let card = vec![
+                envelope(1, 2, "reply"),
+                json!({"text":"森空岛个人绑定"}),
+                json!({"image":"iVBORw0KGgo="}),
+            ];
+            assert_eq!(payload(&card, 1, 2, "reply", true).unwrap().len(), 2);
+            assert!(payload(&card, 1, 2, "reply", false).is_err());
+            for tone in [Tone::Cirno, Tone::Keine] {
+                let message =
+                    plugin_payload(2, &payload(&card, 1, 2, "reply", true).unwrap(), tone);
+                let text = message["message"][0]["data"]["text"].as_str().unwrap();
+                assert!(text.starts_with("⚙ ") && text.matches('⚙').count() == 1);
+                assert_eq!(text.contains("老师"), tone == Tone::Keine);
+                assert_eq!(message["message"][1]["type"], "image");
+            }
+        }
+    }
+}
+
+mod nc_private {
+    use super::*;
+    use serde::Deserialize;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Target {
+        user: String,
+        since: u64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Routes {
+        version: u8,
+        bot: String,
+        owner: String,
+        revision: u64,
+        routes: BTreeMap<String, Target>,
+    }
+
+    fn key_ok(s: &str) -> bool {
+        s.len() == 24
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+
+    fn validated(bytes: &[u8], me: i64, admin: i64) -> Option<Routes> {
+        let map: Routes = serde_json::from_slice(bytes).ok()?;
+        if me <= 0
+            || admin <= 0
+            || me == admin
+            || map.version != 1
+            || map.revision == 0
+            || map.bot != me.to_string()
+            || map.owner != admin.to_string()
+        {
+            return None;
+        }
+        for (k, target) in &map.routes {
+            let id = target.user.parse::<i64>().ok()?;
+            if id <= 0
+                || id == me
+                || target.user != id.to_string()
+                || target.since == 0
+                || !key_ok(k)
+            {
+                return None;
+            }
+        }
+        Some(map)
+    }
+
+    fn routes(me: i64, admin: i64) -> Option<Routes> {
+        let path = PathBuf::from(std::env::var_os("CIRNO_DECISION_SOCKET")?)
+            .parent()?
+            .join("acl/netease.json");
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            return None;
+        }
+        validated(&std::fs::read(path).ok()?, me, admin)
+    }
+
+    fn keys_for(me: i64, admin: i64, actor: i64) -> Vec<String> {
+        let Some(book) = routes(me, admin) else {
+            return vec![];
+        };
+        let uid = actor.to_string();
+        book.routes
+            .into_iter()
+            .filter_map(|(k, v)| (v.user == uid).then_some(k))
+            .collect()
+    }
+
+    pub(super) fn assigned(me: i64, admin: i64, actor: i64) -> bool {
+        !keys_for(me, admin, actor).is_empty()
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        key: String,
+        start: u64,
+        name: String,
+        when: String,
+        result: String,
+        yunbei: Option<u64>,
+        growth: Option<u64>,
+    }
+
+    impl Entry {
+        fn display(&self) -> Option<String> {
+            if !key_ok(&self.key)
+                || self.start == 0
+                || self.name.trim().is_empty()
+                || self.name.chars().count() > 48
+                || self.name.chars().any(char::is_control)
+                || self.name.contains(['⚙', '\\', '/'])
+                || self.name.to_ascii_lowercase().contains("[cq:")
+                || self.when.len() != 16
+                || !self
+                    .when
+                    .bytes()
+                    .all(|x| x.is_ascii_digit() || b"/ :".contains(&x))
+            {
+                return None;
+            }
+            let status = match self.result.as_str() {
+                "signed" => "已签到",
+                "missed" => "未签到",
+                "expired" => "登录已失效，请联系管理员处理",
+                "unknown" => "本次未能确认签到结果",
+                _ => return None,
+            };
+            let mut text = format!(
+                "网易云签到 · {}\n{}（北京时间）\n{}",
+                self.name, self.when, status
+            );
+            if self.result == "signed" {
+                if let Some(n) = self.yunbei {
+                    text.push_str(&format!(" · 云贝 +{n}"));
+                }
+                if let Some(n) = self.growth {
+                    text.push_str(&format!(" · 今日成长值 {n}"));
+                }
+            }
+            Some(text)
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Report {
+        #[serde(rename = "nc_report_v1")]
+        row: Entry,
+        owner_notify: bool,
+    }
+
+    fn recipient(map: &Routes, report: &Report) -> Option<i64> {
+        let entry = map.routes.get(&report.row.key)?;
+        if report.row.start < entry.since || (entry.user == map.owner && !report.owner_notify) {
+            return None;
+        }
+        entry.user.parse().ok()
+    }
+
+    async fn message(bot: &RuntimeBot, uid: i64, text: &str) -> bool {
+        send_plugin_parts(bot, uid, &[json!({"type":"text","data":{"text":text}})]).await
+    }
+
+    // The plugin can identify the account, never choose the destination.
+    pub(super) async fn dispatch(bot: &RuntimeBot, admin: i64, parts: &[Value]) -> Option<bool> {
+        let [item] = parts else { return None };
+        let report: Report = serde_json::from_value(item.clone()).ok()?;
+        let text = report.row.display()?;
+        let ctx = super::super::CTX.get()?;
+        if !ctx.cfg.owner_private_only || ctx.cfg.owner_qq.len() != 1 || !ctx.cfg.is_owner(admin) {
+            return None;
+        }
+        let info = tokio::time::timeout(Duration::from_secs(4), bot.get_login_info())
+            .await
+            .ok()?
+            .ok()?;
+        if info.retcode != 0 {
+            return None;
+        }
+        let me = json_i64(info.data.get("user_id"))?;
+        let uid = recipient(&routes(me, admin)?, &report)?;
+        let (_, live) = plugin_access(me, admin)?;
+        if ctx.cfg.is_ignored_user(uid)
+            || !current_friend(&live, uid, now_unix_secs())
+            || !features::at(me, None, uid).on("neteaseReport")
+        {
+            return None;
+        }
+        Some(message(bot, uid, &text).await)
+    }
+
+    pub(super) fn admin_request(event: &MsgEvent, cmd: &str) -> Value {
+        json!({"op":"nc_admin_v1","owner":event.user_id.to_string(),
+               "member":event.user_id.to_string(),"id":event.message_id,"command":cmd})
+    }
+
+    fn view(parts: &[Value], keys: &[String], history: bool) -> Option<String> {
+        let [one] = parts else {
+            return None;
+        };
+        if one.as_object()?.len() != 1 {
+            return None;
+        }
+        let rows: Vec<Entry> = serde_json::from_value(one.get("nc_view_v1")?.clone()).ok()?;
+        let mut counts = BTreeMap::new();
+        let mut lines = Vec::new();
+        for row in rows {
+            if !keys.contains(&row.key) {
+                return None;
+            }
+            let count = counts.entry(row.key.clone()).or_insert(0);
+            *count += 1;
+            if *count > if history { 3 } else { 1 } {
+                return None;
+            }
+            lines.push(row.display()?);
+        }
+        Some(if lines.is_empty() {
+            "网易云暂时没有能核对到你名下的签到记录。".to_owned()
+        } else {
+            lines.join("\n\n")
+        })
+    }
+
+    // The existing private and group ACL has already been checked. Friend
+    // queries may only read their own records. No raw command reaches NCMM.
+    pub(super) async fn query(bot: &RuntimeBot, event: &MsgEvent, admin: i64, cmd: &str) {
+        let uid = event.user_id;
+        let keys = keys_for(event.self_id, admin, uid);
+        let short = cmd
+            .strip_prefix("网易云")
+            .or_else(|| cmd.strip_prefix("网易"))
+            .unwrap_or("");
+        if short == "签到" {
+            message(
+                bot,
+                uid,
+                "网易云整批签到只能由管理员发起。你可以发送「网易记录」查询自己的结果。",
+            )
+            .await;
+            return;
+        }
+        if keys.is_empty() {
+            message(
+                bot,
+                uid,
+                "还没有分给你的网易云账号，请联系管理员在「账号分配」里设置。",
+            )
+            .await;
+            return;
+        }
+        if short == "帮助" {
+            message(bot,uid,"网易云个人指令\n网易状态 · 查最近一次签到\n网易记录 · 查看分给你的账号各自最近三次签到结果").await;
+            return;
+        }
+        if !matches!(short, "状态" | "记录") {
+            return;
+        }
+        let history = short == "记录";
+        let req = json!({"op":"nc_read_v1","owner":admin.to_string(),"member":uid.to_string(),
+                       "keys":keys,"id":event.message_id,"history":history});
+        let still_allowed = || {
+            features::get(event).on("netease")
+                && allowed_plugin(event, admin, "netease")
+                && keys == keys_for(event.self_id, admin, uid)
+        };
+        let unavailable = "网易云暂时无法核实你的签到记录，请稍后再查。";
+        let Ok(Ok((stream, parts))) =
+            tokio::time::timeout(Duration::from_secs(19), receive_parts(req)).await
+        else {
+            if still_allowed() {
+                message(bot, uid, unavailable).await;
+            }
+            return;
+        };
+        let delivered = if parts.is_empty() {
+            true
+        } else if !still_allowed() {
+            false
+        } else {
+            let text = view(&parts, &keys, history);
+            message(bot, uid, text.as_deref().unwrap_or(unavailable)).await
+        };
+        let _ = acknowledge(stream, delivered).await;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn tag(seed: char) -> String {
+            seed.to_string().repeat(24)
+        }
+        fn sample() -> Value {
+            json!({"key":tag('a'),"start":4,"name":"风铃","when":"2026/01/01 08:00",
+                   "result":"signed","yunbei":5,"growth":6})
+        }
+        fn data() -> Value {
+            json!({"version":1,"bot":"1","owner":"2","revision":1,
+                   "routes":{(tag('a')):{"user":"3","since":4},(tag('b')):{"user":"2","since":2}}})
+        }
+        #[test]
+        fn account_bound_delivery() {
+            let parse = |v: Value| validated(&serde_json::to_vec(&v).unwrap(), 1, 2);
+            let map = parse(data()).unwrap();
+            let mut report: Report =
+                serde_json::from_value(json!({"nc_report_v1":sample(),"ownerNotify":false}))
+                    .unwrap();
+            assert_eq!(recipient(&map, &report), Some(3));
+            report.row.start = 3;
+            assert!(recipient(&map, &report).is_none());
+            report.row.key = tag('b');
+            assert!(recipient(&map, &report).is_none());
+            report.owner_notify = true;
+            assert_eq!(recipient(&map, &report), Some(2));
+            report.row.key = tag('c');
+            assert!(recipient(&map, &report).is_none());
+            for field in ["bot", "owner", "revision", "version", "routes"] {
+                let mut broken = data();
+                broken[field] = Value::Null;
+                assert!(parse(broken).is_none());
+            }
+            for bad in ["1", "03", "0", "-1", "abc"] {
+                let mut broken = data();
+                broken["routes"][tag('a')]["user"] = json!(bad);
+                assert!(parse(broken).is_none());
+            }
+            assert!(
+                serde_json::from_value::<Report>(
+                    json!({"nc_report_v1":sample(),"ownerNotify":true,"user":"4"})
+                )
+                .is_err()
+            );
+        }
+        #[test]
+        fn query_accepts_only_own_rows() {
+            let input = |row: Value| json!({"nc_view_v1":[row]});
+            let mine = vec![tag('a')];
+            let answer = view(&[input(sample())], &mine, false).unwrap();
+            assert!(
+                answer.contains("风铃") && answer.contains("已签到") && answer.contains("云贝 +5")
+            );
+            let mut row = sample();
+            row["result"] = json!("expired");
+            let answer = view(&[input(row.clone())], &mine, false).unwrap();
+            assert!(answer.contains("失效") && !answer.contains("云贝"));
+            row["key"] = json!(tag('b'));
+            assert!(view(&[input(row.clone())], &mine, true).is_none());
+            assert!(view(&[json!({"nc_view_v1":[sample(),row]})], &mine, true).is_none());
+            let many = json!({"nc_view_v1":[sample(),sample()]});
+            assert!(view(&[many.clone()], &mine, false).is_none());
+            assert!(view(&[many], &mine, true).is_some());
+            let mut row = sample();
+            row["name"] = json!("[CQ:at]");
+            assert!(view(&[input(row)], &mine, true).is_none());
+            assert!(view(&[json!({"text":"untrusted"})], &mine, true).is_none());
+        }
+    }
+}
+
 // No login, binding, notification, reminder or account-management commands here.
 fn shared_kind(cmd: &str) -> Option<&'static str> {
     match cmd {
-        "skd" | "skdstatus" | "skdhelp" | "森空岛" | "森空岛签到" | "森空岛状态"
-        | "森空岛记录" | "森空岛帮助" => Some("skland"),
         "网易云签到" | "网易云状态" | "网易云帮助" | "网易云记录"
         | "网易签到" | "网易状态" | "网易帮助" | "网易记录" => Some("netease"),
         _ => {
@@ -4931,9 +5582,13 @@ fn member(list: &Value, id: i64) -> bool {
     list.as_array().is_some_and(|values| values.iter().any(|v| v.as_str()==Some(&expected)))
 }
 
+fn current_friend(live: &Value, actor: i64, now: u64) -> bool {
+    live["timestamp"].as_u64().is_some_and(|at| at <= now && now - at <= 180)
+        && member(&live["friends"], actor)
+}
+
 fn permits(rule: &Value, live: &Value, actor: i64, owner: i64, group: Option<i64>, now: u64) -> bool {
-    if live["timestamp"].as_u64().is_none_or(|at| at > now || now-at > 180)
-        || !member(&live["friends"],actor) { return false; }
+    if !current_friend(live, actor, now) { return false; }
     if let Some(gid) = group {
         if !member(&rule["groups"],gid) || !member(&live["groups"],gid) { return false; }
     }
@@ -4949,6 +5604,142 @@ fn plugin_access(me: i64, owner: i64) -> Option<(Value, Value)> {
     if policy["version"].as_u64()!=Some(1) || [&policy,&live].iter().any(|s|
         s["bot"] != me.to_string() || s["owner"] != owner.to_string()) { return None; }
     Some((policy, live))
+}
+
+fn friend_help_request(text: &str) -> bool {
+    text.trim()
+        .strip_prefix("/9")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("help"))
+}
+
+// The menu describes existing permissions. It cannot run commands or open a DM session.
+fn friend_menu(dm: bool, granted: impl Fn(&str) -> bool, on: impl Fn(&str) -> bool) -> String {
+    let mut lines = Vec::new();
+    if dm && on("chat") {
+        lines.push("聊天 · 直接发消息提问");
+    }
+    if dm && on("profiles") {
+        lines.push("个人画像 · 查看画像");
+    }
+    if dm && on("draw") {
+        lines.push(if on("edit") {
+            "绘图 · 直接描述想画的内容，或带图说明怎么改"
+        } else {
+            "绘图 · 直接描述想画的内容"
+        });
+        lines.push("绘图进度 · 取消绘图");
+    }
+    if dm && on("artBalance") {
+        lines.push("查询绘图额度");
+    }
+    if on("balance") {
+        lines.push("查询额度 · 查看自己的剩余额度和重置卡数量");
+    }
+    if on("redeem") {
+        lines.push("使用重置卡 · 重置自己的五小时用量");
+    }
+    if granted("skland") && on("skland") {
+        lines.push("森空岛 · /9 skd 签到，/9 skd status 查记录，/9 skd help 看用法");
+        if on("sklandBind") {
+            lines.push("/9 skd 绑定 08:30 · 扫码绑定，时间可改");
+        }
+    }
+    if granted("netease") && on("netease") {
+        lines.push("网易云 · 网易状态、网易记录、网易帮助");
+    }
+    if granted("power") && on("power") {
+        lines.push("用电查询 · 电费、电费详情、电费刷新、电费历史、电费月报");
+    }
+    lines.join("\n")
+}
+
+fn show_friend_help(cfg: &AppConfig, event: &MsgEvent, owner: i64) {
+    let actor = event.user_id;
+    let Some((policy, live)) = plugin_access(event.self_id, owner) else {
+        return;
+    };
+    let now = now_unix_secs();
+    if actor == event.self_id || owner == event.self_id || !current_friend(&live, actor, now) {
+        return;
+    }
+    let prefs = features::get(event);
+    let dm = memory::Scope::new(cfg, event).authentic(event);
+    let plugins = enabled();
+    let body = friend_menu(
+        dm,
+        |name| plugins && permits(&policy["plugins"][name], &live, actor, owner, None, now)
+            && (name != "netease" || nc_private::assigned(event.self_id, owner, actor)),
+        |key| prefs.on(key),
+    );
+    if body.is_empty() {
+        send_as(
+            event,
+            "咱查过啦，现在还没有给你开放的私聊指令哦。",
+            "老师查过了，你目前没有可用的私聊指令。",
+        );
+    } else {
+        let text = Tone::event(event).details(
+            "咱帮你挑好啦！这些指令可以在私聊里用哦。",
+            "老师把你在私聊中能用的指令列在下面了。",
+            &body,
+        );
+        send_notice(event, &text);
+    }
+}
+
+#[test]
+fn help_is_not_a_sign_in_alias() {
+    for text in ["/9 help", " /9  HELP ", "/9help", "/9\tHelp"] {
+        assert!(friend_help_request(text));
+        assert_eq!(route(text), None);
+        assert_eq!(
+            parse_incoming(false, false, false, text),
+            Some(Command::Help)
+        );
+        assert_eq!(parse_incoming(true, true, false, text), Some(Command::Help));
+    }
+    for text in [
+        "/9 skd help",
+        "/9skdhelp",
+        "森空岛帮助",
+        "/9",
+        "help",
+        "/9 helper",
+        "/9 help 其他",
+    ] {
+        assert!(!friend_help_request(text));
+    }
+    assert_eq!(route("/9 skd help"), Some("skd help"));
+    assert_eq!(route("/9 插件"), Some("插件"));
+    assert_eq!(parse_incoming(true, false, false, "/9 help"), None);
+}
+
+#[test]
+fn private_help_respects_grants() {
+    let no_plugins = friend_menu(false, |_| false, |_| true);
+    assert!(no_plugins.contains("查询额度") && no_plugins.contains("使用重置卡"));
+    for item in [
+        "森空岛",
+        "电费",
+        "网易",
+        "画像",
+        "绘图",
+        "/9 jobs",
+        "聊天",
+        "登录",
+    ] {
+        assert!(!no_plugins.contains(item));
+    }
+    let sk = friend_menu(false, |app| app == "skland", |key| key != "sklandBind");
+    assert!(sk.contains("/9 skd help") && !sk.contains("绑定") && !sk.contains("电费"));
+    assert!(friend_menu(true, |_| true, |_| false).is_empty());
+    let dm = friend_menu(true, |app| app != "skland", |key| key != "edit");
+    assert!(dm.contains("聊天") && dm.contains("绘图进度") && dm.contains("查看画像"));
+    assert!(dm.contains("网易状态") && dm.contains("电费") && !dm.contains("登录"));
+    assert!(!dm.contains("网易签到"));
+    assert!(!dm.contains("怎么改") && !dm.contains("skd"));
+    let profile = friend_menu(true, |_| false, |key| key == "profiles");
+    assert!(profile.contains("查看画像") && !profile.contains("聊天"));
 }
 
 fn allowed_plugin(event: &MsgEvent, owner: i64, kind: &str) -> bool {
@@ -5012,15 +5803,29 @@ pub async fn shared_plugin(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent) 
         }
     } else if event.is_group() || event.sub_type!="friend" || raw["message_type"]!="private"
         || !raw["group_id"].is_null() { return false; }
-    else if let Some(rest) = public_body(text) {
-        text=rest;
-    } else if quoted && !at { return false; }
+    else {
+        let named = public_body(text);
+        if let Some(rest) = named { text = rest; }
+        if sender != owner && friend_help_request(text) {
+            show_friend_help(cfg, event, owner);
+            return true;
+        }
+        if quoted && !at && named.is_none() { return false; }
+    }
     let Some(cmd) = route(text) else { return false; };
+    if personal_sign::handle(bot,event,owner,cmd).await { return true; }
     let Some(kind) = shared_kind(cmd) else { return true; };
     if !features::get(event).on(kind) || !allowed_plugin(event,owner,kind) { return true; }
-    let request = serde_json::json!({"owner":owner.to_string(),"id":event.message_id,"command":cmd});
-    // The backend operates on the owner's existing binding. Never send a result
-    // (including transport failures) back through the originating group event.
+    let request = if kind == "netease" {
+        if sender != owner {
+            nc_private::query(bot,event,owner,cmd).await;
+            return true;
+        }
+        nc_private::admin_request(event,cmd)
+    } else {
+        serde_json::json!({"owner":owner.to_string(),"id":event.message_id,"command":cmd})
+    };
+    // Never send a plugin result back through the originating group event.
     let result = tokio::time::timeout(Duration::from_secs(170),exchange(bot,sender,request)).await;
     if !matches!(result,Ok(Ok(()))) {
         eprintln!("[plugins] private delivery unconfirmed");
@@ -5075,7 +5880,13 @@ fn plugin_payload(uid: i64, segments: &[Value], tone: Tone) -> Value {
         for part in parts {
             if part["type"] != "text" { continue; }
             let Some(text) = part["data"]["text"].as_str() else { continue };
-            let notice = if text == POWER_WARNING {
+            let notice = if text.starts_with("森空岛个人绑定") {
+                tone.details("咱给你备好专属的码啦，只能自己扫哦！", "老师提醒你，请先看清授权说明，只扫描本人申请的码。", text)
+            } else if text.starts_with("还没有绑定你的森空岛") {
+                tone.details("咱还没见到你的签到本呢！", "老师查过了，你还没有绑定。", text)
+            } else if text.starts_with("森空岛已绑定到你本人") {
+                tone.details("嘿嘿，你的签到本咱收好啦！", "老师已经为你单独登记好了。", text)
+            } else if text == POWER_WARNING {
                 tone.line(POWER_WARNING, "寝室电费不足10元了，老师提醒你及时缴费，别耽误用电。")
             } else {
                 tone.report(text)
@@ -5152,6 +5963,17 @@ fn power_message(parts: &[Value]) -> Result<[Value; 2], ()> {
 
 async fn poll_report(bot: &Arc<RuntimeBot>, owner: i64, request: Value) -> Result<(), ()> {
     let (stream, parts) = receive_parts(request).await?;
+    if parts.first().is_some_and(|v| v.get("nc_report_v1").is_some()) {
+        let delivered=nc_private::dispatch(bot,owner,&parts).await.unwrap_or(false);
+        let _=acknowledge(stream,delivered).await;
+        return Ok(());
+    }
+    if parts.first().is_some_and(|v|v.get("skd_v2").is_some()) {
+        let ok=personal_sign::dispatch(bot,owner,&parts).await.unwrap_or(false);
+        // A timely refusal is a normal answer to an authorization check.
+        let _=acknowledge(stream,ok).await;
+        return Ok(());
+    }
     if !parts.first().is_some_and(|item| item.get("power_low_v1").is_some()) {
         return deliver_parts(bot, owner, stream, parts).await;
     }
@@ -5205,22 +6027,26 @@ pub(super) async fn periodic(req: &Value) -> Option<Value> {
     buf.push(b'\n');
     stream.write_all(&buf).await.ok()?;
     let n = stream.read_u32().await.ok()? as usize;
-    if n == 0 || n > 4096 { return None; }
+    let max_bytes = if req["plugin"] == "netease" && req["accounts"] == true { 256 * 1024 } else { 4096 };
+    if n == 0 || n > max_bytes { return None; }
     buf.resize(n,0);
     stream.read_exact(&mut buf).await.ok()?;
     serde_json::from_slice(&buf).ok()
 }
 
 pub async fn command(bot: &RuntimeBot, event: &MsgEvent, cmd: &str) {
+    if personal_sign::handle(bot,event,event.user_id,cmd).await {return;}
     let prefs = features::get(event);
     let text = cmd.to_ascii_lowercase();
-    if (text.starts_with("skd") || text.starts_with("森空岛")) && !prefs.on("skland")
-        || text.starts_with("网易") && !prefs.on("netease")
+    if text.starts_with("网易") && !prefs.on("netease")
         || (text.starts_with("电费") || text.starts_with("electricity")) && !prefs.on("power") {
         return;
     }
-    let request = serde_json::json!({"owner":event.user_id.to_string(),
-        "id":event.message_id,"command":cmd});
+    let request = if text.starts_with("网易") {
+        nc_private::admin_request(event,cmd)
+    } else {
+        serde_json::json!({"owner":event.user_id.to_string(),"id":event.message_id,"command":cmd})
+    };
     let result = tokio::time::timeout(Duration::from_secs(170),
         exchange(bot,event.user_id,request)).await;
     if !matches!(result,Ok(Ok(()))) {

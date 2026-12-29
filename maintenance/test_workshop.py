@@ -1,4 +1,5 @@
 """Synthetic maintenance events and an actual disposable Git remote. Never uses the live feed."""
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -406,7 +407,85 @@ class Delivery(unittest.TestCase):
         self.assertIn("已写入", c.command(c.read(c.STATE), "/维护 同步", print))
         self.ask.assert_not_called()
         self.assertEqual({p:fingerprint(p) for p in before}, before)
-        self.assertEqual(set(self.folder.iterdir()), {old, latest})
+        self.assertEqual(set(self.folder.iterdir()), {old, latest, self.marker(latest)})
+        self.assertEqual(self.marker(latest).read_bytes(), b"maintenance")
+
+    @staticmethod
+    def marker(path):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return path.with_suffix("."+digest+".kind")
+
+    def classify(self, writer, reviewer, expected):
+        self.ask.side_effect=[dict(COPY,kind=writer),dict(OK,kind=reviewer)]
+        self.assertIn("已写入工房", c.publish_active())
+        self.assertEqual(self.ask.call_count, 2)
+        note, = self.files()
+        self.assertEqual(set(c.read(note)), {"date","label","text"})
+        marker = self.marker(note)
+        self.assertEqual(marker.read_text(), expected)
+        self.assertEqual(marker.stat().st_mode & 0o077, 0)
+        for call in self.ask.call_args_list:
+            schema = call.kwargs["output"]
+            self.assertIn("kind", schema["required"])
+            self.assertCountEqual(schema["properties"]["kind"]["enum"], w.KINDS)
+            self.assertFalse(schema["additionalProperties"])
+            self.assertIn("工作", call.args[0])
+        second = self.ask.call_args_list[1]
+        self.assertTrue(second.kwargs["privacy_review"])
+        self.assertIn(w.encoded(COPY), second.args[0])
+        self.assertNotIn('"kind"', second.args[0])
+        before = marker.stat()
+        self.assertEqual(w.produce(c.read(c.STATE)["publication"]), "posted")
+        self.assertEqual((marker.stat().st_ino,marker.stat().st_mtime_ns),(before.st_ino,before.st_mtime_ns))
+        self.assertEqual(self.ask.call_count,2)
+
+    def test_two_votes_promote(self):
+        self.classify("milestone","milestone","milestone")
+
+    def test_writer_alone_cannot_promote(self):
+        self.classify("milestone","maintenance","maintenance")
+
+    def test_reviewer_alone_cannot_promote(self):
+        self.classify("maintenance","milestone","maintenance")
+
+    def test_rewrite_uses_fresh_votes(self):
+        self.ask.side_effect=[dict(COPY,kind="milestone"),dict(OK,privacy="private",kind="milestone"),
+                              dict(COPY,kind="maintenance"),dict(OK,kind="milestone")]
+        self.assertIn("已写入工房", c.publish_active())
+        self.assertEqual(self.ask.call_count,4)
+        self.assertEqual(self.marker(self.files()[0]).read_bytes(),b"maintenance")
+        self.assertEqual(len(list(self.folder.iterdir())),2)
+
+    def test_writer_extra_field_rejected(self):
+        self.ask.side_effect=[dict(COPY,kind="milestone",extra="unexpected")]
+        self.assertNotIn("已写入工房",c.publish_active())
+        self.assertEqual(self.ask.call_count,1)
+        self.assertFalse(list(self.folder.iterdir()))
+
+    def test_refuse_unknown_kind(self):
+        self.ask.side_effect=[dict(COPY,kind="milestone"),dict(OK,kind="unexpected")]
+        self.assertIn("未通过审核格式检查",c.publish_active())
+        self.assertFalse(list(self.folder.iterdir()))
+
+    def test_marker_retry_and_conflict(self):
+        event=dict(date=self.state["publication"]["note"]["date"], **COPY)
+        path=self.folder/(self.start+".json")
+        with patch.object(w,"install_once",side_effect=[None,OSError("stop")]) as save:
+            self.assertRaises(OSError,w.write_once,self.folder,self.start,event,"milestone")
+        self.assertFalse(path.exists())
+        marker,value=save.call_args_list[0].args
+        self.assertEqual(value,b"milestone")
+        marker.symlink_to(self.cfg)
+        self.assertRaises(FileExistsError,w.write_once,self.folder,self.start,event)
+        marker.unlink()
+        marker.write_bytes(value)
+        self.assertRaises(FileExistsError,w.write_once,self.folder,self.start,event,"maintenance")
+        self.assertFalse(path.exists())
+        w.write_once(self.folder,self.start,event,"milestone")
+        self.assertEqual(c.read(path),event)
+        self.assertEqual(self.marker(path),marker)
+        self.assertEqual(set(self.folder.iterdir()),{path,marker})
+        self.assertRaises(ValueError,w.write_once,self.folder,self.start,event,"other")
 
     def test_validating_existing_file_never_overwrites(self):
         self.visible.return_value=False

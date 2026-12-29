@@ -11,7 +11,7 @@ LOOPBACK = ipaddress.IPv4Address(socket.INADDR_LOOPBACK)
 LOCAL = str(LOOPBACK)
 OTHER = str(LOOPBACK + 1)
 ANY = str(ipaddress.IPv4Address(socket.INADDR_ANY))
-BROADCAST = str(ipaddress.IPv4Address(socket.INADDR_BROADCAST))
+BROADCAST = str(ipaddress.IPv4Network((socket.INADDR_ANY, 0)).broadcast_address)
 
 
 def settings(**extra):

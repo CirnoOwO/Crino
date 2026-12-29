@@ -26,7 +26,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def mock_model():
+def mock_model(speech=False):
     """Check real turn/start attachments, not just the human-readable prompt."""
     for line in sys.stdin:
         msg = json.loads(line)
@@ -59,7 +59,11 @@ def mock_model():
                 "on" if "web_search='live'" in sys.argv else "none")
             (ROOT / "search.txt").write_text(mode)
             kind = "motion" if "动图共" in text else "still" if "附件 1" in text else "missing"
-            (ROOT / "turn.json").write_text(json.dumps([kind, hashes, paths]))
+            if not speech:
+                (ROOT / "turn.json").write_text(json.dumps([kind, hashes, paths]))
+            answer="大妖精，你快看！" if speech else "识图验证完成"
+            if speech and (ROOT / "speech-reply.txt").is_file():
+                answer=(ROOT / "speech-reply.txt").read_text()
             if (ROOT/"silent-turn").exists():
                 continue  # Accept the turn but deliberately send no more events.
             if (ROOT/"with-usage").exists():
@@ -69,7 +73,7 @@ def mock_model():
                 print(json.dumps(dict(jsonrpc="2.0",method="thread/tokenUsage/updated",
                                       params=params)), flush=True)
             for method, params in [
-                ("item/agentMessage/delta", dict(itemId="m1", delta="识图验证完成")),
+                ("item/agentMessage/delta", dict(itemId="m1", delta=answer)),
                 ("turn/completed", dict(turn=dict(id="t1", status="completed"))),
             ]:
                 if method == "item/agentMessage/delta" and (ROOT/"split-check").exists():
@@ -746,7 +750,9 @@ async def chat():
 
 
 if __name__=="__main__":
-    if sys.argv[1]=="model":
+    if sys.argv[1]=="speech-model":
+        mock_model(speech=True)
+    elif sys.argv[1]=="model":
         mock_model()
     elif sys.argv[1]=="decoder":
         asyncio.run(decoder())

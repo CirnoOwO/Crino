@@ -1587,7 +1587,7 @@ pub(crate) mod usage {
                         || r.uid.is_some_and(|id| id <= 0)
                         || r.gid.is_some_and(|id| id <= 0)
                         || clean_label(&r.model) != r.model || clean_label(&r.effort) != r.effort
-                        || !matches!(r.kind.as_str(), "chat" | "draw" | "intent" | "profile"
+                        || !matches!(r.kind.as_str(), "chat" | "draw" | "intent" | "profile" | "diary"
                             | "privacy" | "research" | "maintenance" | "stickerPick" | "archive")
                             && !(r.kind == "sticker" && r.uid == Some(admin))
                         || r.value

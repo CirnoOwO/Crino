@@ -191,7 +191,7 @@ let period="24h", grouping="kinds", series=null, meterTimer, meterSeq=0;
 const fmtNum=n=>n.toLocaleString("zh-CN");
 const ratio=v=>v.input?(v.cached/v.input*100).toFixed(1)+"%":"—";
 const times={ "1h":"最近 1 小时","24h":"最近 24 小时","7d":"最近 7 天","30d":"最近 30 天" };
-const tasks={chat:"自然聊天",profile:"画像总结",draw:"绘图",intent:"意图判断",maintenance:"维护修改",research:"资料检索",privacy:"隐私复核"};
+const tasks={chat:"自然聊天",diary:"日记与小结",profile:"画像总结",draw:"绘图",intent:"意图判断",maintenance:"维护修改",research:"资料检索",privacy:"隐私复核"};
 const scopesLegend={all:"全部来源",system:"系统任务",private:"私聊",other:"已退出群聊"};
 const dims={kinds:"功能",models:"模型与推理档位",groups:"群聊或来源",members:"成员"};
 tasks.sticker="表情取名";
@@ -1434,6 +1434,9 @@ function stopVoices(){
 }
 function clearVoices(){
   stopVoices();
+  if($("speechDialog").open) $("speechDialog").close();
+  $("speechGroup").textContent="";
+  $("speechForm").reset();
   voiceData=null;
   voiceScope="groups";
   $("voiceRows").replaceChildren();
@@ -1455,11 +1458,48 @@ function chooseVoice(item,entry,role,dm){
     }finally{await loadVoices();}
   });
 }
+function speechSummary(s){
+  if(!s.automatic) return "自动关闭";
+  return "自动 "+s.probability+"% · "+(s.cooldown?s.cooldown+" 分钟":"无冷却");
+}
+function chooseSpeech(item,entry){
+  const payload={op:"setSpeech",scope:"groups",id:item.id,bot:directory.bot,owner:directory.owner,
+    revision:voiceData.revision};
+  const form=$("speechForm"),dialog=$("speechDialog"),s=entry.speech;
+  $("speechGroup").textContent=label(item)+" · "+item.id;
+  $("speechRole").hidden=entry.role!=="keine";
+  $("speechManual").checked=s.manual;
+  $("speechAuto").checked=s.automatic;
+  $("speechProbability").value=s.probability;
+  $("speechCooldown").value=s.cooldown;
+  const read=()=>({manual:$("speechManual").checked,automatic:$("speechAuto").checked,
+    probability:$("speechProbability").valueAsNumber,cooldown:$("speechCooldown").valueAsNumber});
+  form.oninput=()=>{
+    const next=read();
+    $("speechPreview").textContent=form.matches(":invalid")?"请输入范围内的整数":
+      (next.manual?"手动向全群开放":"手动仅你可用")+" · "+speechSummary(next);
+  };
+  form.oninput();
+  form.onsubmit=e=>{
+    e.preventDefault();
+    if(busy || !form.reportValidity()) return;
+    payload.settings=read();
+    dialog.close();
+    run(async()=>{
+      stopVoices();
+      try{notify((await request("voices",payload)).message);}
+      finally{await loadVoices();}
+    });
+  };
+  dialog.showModal();
+}
+$("speechCancel").onclick=()=>$("speechDialog").close();
 function showVoices(){
   const group=voiceScope==="groups",rows=$("voiceRows"),search=$("voiceQuery");
   $("voiceGroups").setAttribute("aria-pressed",String(group));
   $("voiceFriends").setAttribute("aria-pressed",String(!group));
   search.placeholder=group?"搜索群号或群名":"好友昵称、备注或 QQ 号";
+  $("speechGuide").hidden=!group;
   $("voiceHelp").textContent=group?
     "群内仅机器人管理员可 @ 机器人发送「切换人格」，也可以指定「切换人格 慧音」或「切换人格 琪露诺」。":
     "好友私聊问答默认关闭。选择人格不会开放私聊。开通后与群聊共用原额度，群聊仍使用本群人格。";
@@ -1489,6 +1529,18 @@ function showVoices(){
       picker.append(btn);
     }
     row.append(picker);
+    if(group && typeof entry.speech?.manual==="boolean"){
+      const s=entry.speech,info=node("div","speechBadges");
+      info.append(node("span",s.manual?"on":"",s.manual?"手动全群":"手动仅你"),
+        node("span",s.automatic&&s.probability&&entry.role==="cirno"?"on":"",
+          speechSummary(s)+(s.automatic&&entry.role==="keine"?" · 暂停":"")));
+      who.append(info);
+      const edit=node("button","speechEdit","语音设置");
+      edit.setAttribute("aria-label",label(item)+" 语音设置");
+      edit.setAttribute("aria-haspopup","dialog");
+      edit.onclick=()=>chooseSpeech(item,entry);
+      row.append(edit);
+    }
     if(!group){
       if(owner) row.append(node("small","voiceOwner","管理员 · 已开放"));
       else{
@@ -1571,6 +1623,7 @@ function clearStream(){
   openArea(false);
 }
 function reset() {
+  DiaryDesk.close();
   ControlDesk.clear();
   clearVoices();
   clearStickers();
@@ -1707,6 +1760,8 @@ function panel(scope) {
 }
 function render() {
   const detail=ControlDesk.render();
+  const notebook=detail && active==="diary";
+  if(notebook) DiaryDesk.open(); else DiaryDesk.close();
   const voices=detail && active==="voiceTab", profiles=detail && active==="portraits";
   const metering=detail && active==="usage", gallery=detail && active==="stickersTab";
   const readOnly=!detail || !plugins[active];
@@ -1714,7 +1769,7 @@ function render() {
   if(!voices) clearVoices();
   $("portrait").hidden=!profiles;
   $("stickers").hidden=!gallery;
-  $("refresh").lastChild.textContent=gallery?"刷新表情":"刷新名单";
+  $("refresh").lastChild.textContent=notebook?"刷新日记":gallery?"刷新表情":"刷新名单";
   if(!gallery) stickerEpoch++;
   $("meter").hidden=!metering;
   $("lists").hidden=$("save").hidden=$("notice").parentElement.hidden=readOnly;
@@ -1756,7 +1811,7 @@ function ask(title,details,action,fn) {
   $("confirm").showModal();
 }
 function discard(fn) {
-  if(changes().length || ControlDesk.dirty()) ask("放弃未保存的更改？","未保存的设置和名单将恢复到上次保存的状态。","放弃更改",fn);
+  if(changes().length || ControlDesk.dirty() || DiaryDesk.dirty()) ask("放弃未保存的更改？","未保存的设置和名单将恢复到上次保存的状态。","放弃更改",fn);
   else run(fn);
 }
 $("cancel").onclick=()=>$("confirm").close();
@@ -1768,7 +1823,7 @@ $("signin").onsubmit=event=>{
     load(await request("data"));
   });
 };
-$("refresh").onclick=()=>active==="stickersTab" && !$("stickers").hidden?loadStickers():discard(async()=>{load(await request("data",{refresh:true})); notify("通讯录已刷新");});
+$("refresh").onclick=()=>active==="diary" && !$("diaryPanel").hidden?DiaryDesk.refresh():active==="stickersTab" && !$("stickers").hidden?loadStickers():discard(async()=>{load(await request("data",{refresh:true})); notify("通讯录已刷新");});
 $("logout").onclick=()=>discard(async()=>{await request("logout"); reset();});
 $("undo").onclick=()=>discard(()=>{draft=structuredClone(policy.plugins); render();});
 $("save").onclick=()=>{
@@ -1790,7 +1845,7 @@ $("save").onclick=()=>{
   });
 };
 window.addEventListener("beforeunload",event=>{
-  if(changes().length || ControlDesk.dirty()) {event.preventDefault();event.returnValue="";}
+  if(changes().length || ControlDesk.dirty() || DiaryDesk.dirty()) {event.preventDefault();event.returnValue="";}
 });
 window.addEventListener("pageshow",event=>{if(event.persisted) location.reload();});
 run(async()=>load(await request("data")));

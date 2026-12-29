@@ -22,6 +22,9 @@ async def run():
         assert "--live-model" in sys.argv and "--plugins" not in sys.argv
         os.environ["CIRNO_QQ_MEMORY"]="1"
     peers, replies = set(), asyncio.Queue()
+    if "--speech" in sys.argv:
+        assert "--dialogue" in sys.argv and os.environ["CIRNO_PLUGIN_SOCKET"] == "/ipc/test.sock"
+        os.environ["CIRNO_QQ_MEMORY"]="1"
     lookups = []
     history_calls = []
     history = []
@@ -64,6 +67,13 @@ async def run():
                         if mid==524: data["group_id"]+=1
                     if mid==525:
                         data["message"].insert(0,dict(type="reply",data=dict(id="520")))
+                    if "--speech" in sys.argv:
+                        phrases = {526: "三回も飛ぶよ！", 527: "こんにちは 안녕", 528: "Bonjour le monde",
+                                   529: "I love ice cream!", 530: "Hello, チルノ！", 531: "パスワード"}
+                        if mid in phrases:
+                            data["message"][0]["data"]["text"] = phrases[mid]
+                            if mid in (526,527,528):
+                                data["sender"]["user_id"] = BOT
                 if action == "get_login_info":
                     data = {"nickname": "Cirno", "user_id": BOT}
                 if action == "set_input_status" and args.get("user_id") == OWNER:
@@ -119,6 +129,10 @@ async def run():
         if "--mentions" in sys.argv and "allow_owner_group_mentions" not in config:
             config = "allow_owner_group_mentions = true\n" + config
         mentions = "allow_owner_group_mentions = true" in config
+        if "--speech" in sys.argv:
+            config=config.replace('bin = "/usr/local/bin/codex"', 'bin = "/usr/bin/python3"')
+            config=config.replace('args = ["app-server"', 'args = ["/check.py","speech-model"')
+            assert '"/check.py"' in config and Path("/check.py").exists()
         config, count = re.subn(r"(?m)^owner_qq = .*?$", f"owner_qq = [{OWNER}]", config)
         assert count == 1
         Path("cirno.toml").write_text(config)
@@ -142,7 +156,7 @@ access_token="dummy"
             async def decide(reader, writer):
                 key = (await reader.readline()).decode().strip()
                 decisions.append(key)
-                if "--cache-bench" in sys.argv or "--memory" in sys.argv:
+                if "--cache-bench" in sys.argv or "--memory" in sys.argv or "--speech" in sys.argv:
                     writer.write(b"C")
                 elif "--drawing" in sys.argv and key.endswith((" 41", " 42")):
                     writer.write(b"0" if "--art-ordinary" in sys.argv else b"D")
@@ -197,6 +211,134 @@ access_token="dummy"
                 print("OneBot sockets",len(peers),flush=True)
                 assert peers
                 await asyncio.sleep(.6)
+                if "--speech" in sys.argv:
+                    import base64
+                    room=CHAT_GROUP
+                    Path("presence").mkdir(exist_ok=True)
+                    async def rpc(**changes):
+                        identity=dict(bot=str(BOT),owner=str(OWNER))
+                        Path("presence/ids.json").write_text(json.dumps(dict(**identity,
+                            groups=[str(room),str(room-1)],friends=[str(OWNER)],timestamp=int(time.time()))))
+                        req=dict(op="voices",**identity)
+                        if changes:
+                            req.update(op="setSpeech",scope="groups",id=str(room),**changes)
+                        r,w=await asyncio.open_unix_connection("state/profile-ipc/admin.sock")
+                        w.write(json.dumps(req).encode()+b"\n")
+                        await w.drain()
+                        resp=json.loads(await asyncio.wait_for(r.read(),5))
+                        w.close()
+                        return resp
+                    async def ask(mid,user=OWNER,ref=520,at=None,gid=room):
+                        await send(mid,"转语音",user,"group","normal",mention=at,quote=ref,gid=gid)
+                    async def record(label=None):
+                        action,args=await asyncio.wait_for(replies.get(),40)
+                        assert action=="send_group_msg" and args["group_id"]==room,action
+                        part,=args["message"]
+                        assert part["type"]=="record",str(part)[:100]
+                        file=part["data"]["file"]
+                        assert file.startswith("base64://")
+                        buf=base64.b64decode(file[9:],validate=True)
+                        assert buf.startswith(b"\x02#!SILK_V3") and len(buf)>100
+                        if label:
+                            (Path("/test-media")/(label+".silk")).write_bytes(buf)
+                        print("SILK bytes",len(buf),flush=True)
+                    initial=await rpc()
+                    def prefs(manual,automatic,probability=10,cooldown=10):
+                        return dict(manual=manual,automatic=automatic,probability=probability,cooldown=cooldown)
+                    assert initial["groups"][str(room)]["speech"]==prefs(False,False)
+                    await ask(701,OWNER+1)
+                    await ask(702,ref=505)
+                    await ask(703,ref=505,at=OWNER+3)
+                    await ask(704,ref=False,at=BOT)
+                    for ref in (522,523,524):
+                        await ask(200+ref,ref=ref)
+                    await asyncio.sleep(.8)
+                    assert replies.empty()
+                    await ask(705)
+                    await record()
+                    await asyncio.sleep(5.1)
+                    await ask(705)
+                    await asyncio.sleep(.3)
+                    assert replies.empty()
+                    await ask(706,ref=505,at=(BOT,OWNER+3))
+                    await record()
+                    rev=initial["revision"]
+                    assert (await rpc(settings=prefs(True,False),revision=rev))["ok"]
+                    assert not (await rpc(settings=prefs(False,True),revision=rev)).get("ok")
+                    opened=await rpc()
+                    assert opened["groups"][str(room)]["speech"]==prefs(True,False)
+                    assert opened["groups"][str(room-1)]["speech"]==prefs(False,False)
+                    await ask(707,OWNER+1)
+                    await record()
+                    assert not decisions
+                    async def chat(mid, gid, actor, expect_audio, line="大妖精，你快看！", label=None):
+                        Path("/test-media/speech-reply.txt").write_text(line)
+                        await send(mid,"晚上好呀",actor,"group","normal",gid=gid)
+                        answer=await group_reply(20,gid)
+                        assert line in answer,answer[:80]
+                        if expect_audio:
+                            await record(label)
+                        await asyncio.sleep(1.1)
+                        assert replies.empty()
+                    def hits(gid):
+                        return (i for i in range(800,1000)
+                                if ((gid ^ i)*0x9e3779b9 & 0xffffffff)<0xffffffff//10)
+                    eligible=hits(room)
+                    await chat(next(hits(room-1)),room-1,OWNER,False)
+                    await chat(next(eligible),room,OWNER+1,False)
+                    async def update(settings):
+                        v=(await rpc())["revision"]
+                        assert (await rpc(settings=settings,revision=v))["ok"]
+                        groups=(await rpc())["groups"]
+                        assert groups[str(room)]["speech"]==settings
+                        assert groups[str(room-1)]["speech"]==prefs(False,False)
+                    await update(prefs(False,True,100,12))
+                    await ask(709,OWNER+2)
+                    await asyncio.sleep(.7)
+                    assert replies.empty()
+                    # A filtered Latin utterance must not start a 12-minute cooldown.
+                    await chat(1199,room,OWNER+2,False,"Bonjour le monde")
+                    await chat(1201,room,OWNER+1,True)
+                    await chat(1202,room,OWNER+2,False)
+                    await update(prefs(False,True,0,0))
+                    await chat(next(eligible),room,OWNER+3,False)
+                    await update(prefs(True,True,100,0))
+                    await chat(1203,room,OWNER+4,True)
+                    await ask(710,OWNER+5)
+                    await record()
+                    # Skips never occupy the next manual slot. Only the verified
+                    # bot quote may omit the mention.
+                    await ask(711,OWNER+6,ref=527)
+                    await ask(712,OWNER+6,ref=528)
+                    await asyncio.sleep(.8)
+                    assert replies.empty()
+                    await ask(713,OWNER+6,ref=526)
+                    await record("manual-ja")
+                    await ask(714,OWNER+7,ref=529)
+                    await asyncio.sleep(.4)
+                    assert replies.empty()
+                    await ask(715,OWNER+7,ref=529,at=BOT)
+                    await record("manual-en")
+                    await ask(716,OWNER+8,ref=530,at=BOT)
+                    await record("manual-mixed")
+                    await ask(717,OWNER+9,ref=531,at=BOT)
+                    assert (await group_reply(8,room)).startswith("⚙ ")
+                    await chat(1204,room,OWNER+1,False,"こんにちは 안녕")
+                    await chat(1205,room,OWNER+2,False,"Bonjour le monde")
+                    await chat(1206,room,OWNER+3,True,"チルノは最強だよ！","auto-ja")
+                    await chat(1207,room,OWNER+4,True,"Hello, world!","auto-en")
+                    await chat(1208,room,OWNER+5,True,"AIと遊ぼう！","auto-mixed")
+                    await update(prefs(True,True,100,10))
+                    await chat(1209,room,OWNER+6,False,"Good morning!")
+                    print("PASS multilingual quote, automatic replies, unsupported languages and safety",flush=True)
+                    print("PASS text before audio, cooldown across members, unselected owner text only",flush=True)
+                    await update(prefs(False,False))
+                    await ask(708,OWNER+2,ref=505,at=BOT)
+                    await asyncio.sleep(.8)
+                    assert replies.empty()
+                    print("PASS independent switches, probability endpoints and instant cooldown change",flush=True)
+                    print("PASS quote speech, verified sender, group switch, revision, deduplication",flush=True)
+                    return
                 if "--retired-notes" in sys.argv:
                     room=json.loads(Path("mentions.json").read_text())["group"]-1
                     root=Path("state/qq-memory")/str(BOT)/f"group-{room}"

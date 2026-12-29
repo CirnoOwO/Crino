@@ -593,6 +593,39 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 .voiceTools,.voiceRow{display:flex;align-items:center;gap:14px}
 .voiceTools .search{margin:0 0 0 auto;width:300px;min-width:0}
 #voiceHelp{margin:16px 0 4px}
+#speechGuide{margin:14px 0;padding:14px 16px;background:#f0f6ff;border-radius:12px;line-height:1.65;font-size:13px;color:#38577b}
+#speechGuide p{margin:4px 0}
+#speechGuide small{font-size:12px;color:#506680}
+.speechBadges{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+.speechBadges span{background:#f1f4f8;color:#526581;font-size:12px;padding:2px 7px;border-radius:6px}
+.speechBadges .on{background:#e6f9f3;color:#0e7160}
+.speechEdit{color:var(--blue);font-size:13px;white-space:nowrap;height:36px;padding:0 12px}
+#speechDialog{padding:0;width:min(460px,94%);max-height:92dvh}
+#speechForm{width:100%;box-shadow:none;border:0;padding:clamp(16px,4vw,26px)}
+#speechForm h2{font-size:19px}
+#speechGroup{font-size:13px;color:var(--muted);margin:2px 0 14px;overflow-wrap:anywhere}
+#speechForm small{display:block;line-height:1.6;font-weight:400;font-size:12px;color:#506680}
+#speechForm .speechToggle{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0;padding:14px 0;border-top:1px solid var(--line);cursor:pointer}
+.speechToggle input{appearance:none;flex:none;width:40px;height:24px;padding:0;margin:0;border:0;border-radius:16px;background:radial-gradient(circle at 12px,white 8px,transparent 9px),#91a0b6;cursor:pointer}
+.speechToggle input:checked{background:radial-gradient(circle at 28px,white 8px,transparent 9px),var(--blue)}
+.speechNumbers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:0 0 9px}
+.speechNumbers label{font-size:13px;margin-top:4px}
+.speechNumbers input{font-size:16px;min-width:0;padding:8px 10px}
+#speechPreview,#speechRole{font-size:13px;border-radius:8px;background:#f0f6ff;color:#285096;padding:10px 12px;margin:14px 0 18px}
+#speechRole{margin-top:0;background:#fff6dd;color:#865c16}
+[data-theme=dark] #speechGuide,[data-theme=dark] #speechPreview{background:var(--wash);color:var(--soft)}
+[data-theme=dark] #speechGuide small,[data-theme=dark] #speechForm small{color:var(--muted)}
+[data-theme=dark] .speechBadges span{background:var(--raised);color:var(--muted)}
+[data-theme=dark] .speechBadges .on{background:var(--good-bg);color:var(--good)}
+[data-theme=dark] #speechRole{background:var(--gold-bg);color:var(--gold)}
+@media(max-width:460px){
+  .voiceRow:has(.speechEdit){grid-template-columns:minmax(0,1fr) auto}
+  .voiceRow:has(.speechEdit) .voiceWho{grid-column:1/-1}
+  .voiceRow:has(.speechEdit) .voiceChoice{grid-column:1/2}
+  .voiceRow:has(.speechEdit) .voiceChoice button{padding:0 3px;gap:3px}
+  .voiceRow:has(.speechEdit) .voiceChoice svg{display:none}
+  .speechEdit{grid-area:2/2;padding:0 8px}
+}
 #voiceStatus,.voiceWho small,.voiceOwner{color:var(--muted);font-size:12px}
 #voiceStatus{margin:0 0 14px}
 #voiceRows{max-height:65vh;overflow:auto}

@@ -9,11 +9,14 @@
   <link rel="stylesheet" href="/ui.css">
   <link rel="stylesheet" href="/controls.css">
   <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/diary.css">
   <script src="/controls.js" defer></script>
+  <script src="/diary.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
 <svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
+  <symbol id="notebookIcon" viewBox="0 0 24 24"><path d="M5 4a2 2 0 0 1 2-2h12v20H7a2 2 0 0 1-2-2zM5 19a2 2 0 0 1 2-2h12M3 7h4M3 12h4m4-10v9l2-2 2 2V2" stroke-linejoin="round" stroke-linecap="round"/></symbol>
   <symbol id="snow" viewBox="0 0 24 24"><path d="M12 1v22M2.5 6.5l19 11m-19 0 19-11M9 3l3 3 3-3M9 21l3-3 3 3M3 10l4-1-1-4m12 14-1-4 4-1M6 19l1-4-4-1m18-4-4-1 1-4"/></symbol>
   <symbol id="leaf" viewBox="0 0 24 24"><path d="M4 16C2 6 11 6 20 3c0 11-1 19-12 16M3 21 15 10"/></symbol>
   <symbol id="music" viewBox="0 0 24 24"><path d="M9 17V6l11-3v12M9 10l11-3"/><ellipse cx="6" cy="17.5" rx="3" ry="2.5"/><ellipse cx="17" cy="15" rx="3" ry="2.5"/></symbol>
@@ -95,6 +98,7 @@
     </details>
     <div id="featureTabs" role="group" aria-label="功能与设置"></div>
     <section id="featurePanel" aria-label="功能设置"></section>
+    <section id="diaryPanel" aria-label="琪露诺的私藏本" hidden></section>
     <section id="periodicPanel" aria-label="自动任务与报告" hidden></section>
     <div class="explain"><svg><use href="#shield"/></svg><div><strong>群聊需同时满足两项条件</strong><span>所在群已勾选，且发言人是已勾选好友或管理员。结果仅私发给发言人。</span>
     <div id="example"></div></div></div>
@@ -124,6 +128,10 @@
           <button id="voiceRefresh"><svg><use href="#refreshIcon"/></svg>刷新设置</button>
         </div>
         <p id="voiceHelp"></p>
+        <div id="speechGuide"><strong>群聊语音</strong>
+          <p>在各群的「语音设置」中分别管理手动转语音和自动语音。引用群友时，@琪露诺 并发送「转语音」。引用机器人的回复时，直接发送「转语音」即可。</p>
+          <small>手动转换每条限 80 字，每人间隔 5 秒。自动语音只用于琪露诺的简短闲聊。管理员专用群和忽略名单限制仍然生效。</small>
+        </div>
         <p id="voiceStatus" role="status"></p>
         <div id="voiceRows"></div>
       </div>
@@ -265,6 +273,31 @@
     </section>
   </main>
 </div>
+<dialog id="speechDialog" aria-labelledby="speechTitle" aria-describedby="speechGroup">
+  <form id="speechForm" autocomplete="off">
+    <h2 id="speechTitle">群聊语音设置</h2>
+    <p id="speechGroup"></p>
+    <label class="speechToggle">
+      <span><strong>手动转语音</strong><small>向群成员开放引用转语音。关闭后仅你可用。</small></span>
+      <input type="checkbox" id="speechManual" role="switch" aria-label="手动转语音">
+    </label>
+    <label class="speechToggle">
+      <span><strong>自动语音</strong><small>琪露诺先发文字，再按概率补发同一句语音。</small></span>
+      <input type="checkbox" id="speechAuto" role="switch" aria-label="自动语音">
+    </label>
+    <p id="speechRole" hidden>本群正在使用慧音，切回琪露诺后自动语音才会生效。</p>
+    <div class="speechNumbers">
+      <label>触发概率（%）<input id="speechProbability" required type="number" min="0" max="100" step="1" inputmode="numeric"></label>
+      <label>冷却（分钟）<input id="speechCooldown" required type="number" min="0" max="1440" step="1" inputmode="numeric"></label>
+    </div>
+    <small>概率 0–100%，默认 10%。冷却 0–1440 分钟，默认 10 分钟，本群共用。填 0 分钟可取消冷却。</small>
+    <p id="speechPreview" aria-live="polite"></p>
+    <div class="actions">
+      <button id="speechCancel" type="button">取消</button>
+      <button class="primary" id="speechSave" type="submit">保存本群设置</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="stickerDialog" aria-labelledby="stickerTitle">
   <form id="stickerForm">
     <h2 id="stickerTitle">编辑表情</h2>

@@ -171,6 +171,25 @@ class Access(unittest.TestCase):
                 web.profiles(self.data,body)
             self.assertEqual(stale.exception.status,409)
 
+    def test_speech_edit(self):
+        settings=dict(manual=True,automatic=False,probability=0,cooldown=1440)
+        edit=dict(op="setSpeech",scope="groups",id="4",bot="1",owner="2",settings=settings,revision=0)
+        with patch.object(web,"exchange",return_value=dict(ok=True,message="已更新")) as send:
+            for bad in [dict(bot="2"),dict(owner="3"),dict(enabled=1),dict(id="3"),dict(scope="friends"),
+                        dict(extra=1),dict(revision=True),dict(revision=-1)]:
+                with self.assertRaises(web.Problem):
+                    web.voices(self.data,edit|bad)
+            for invalid in [None,{},dict(manual=True),settings|dict(manual=1),settings|dict(automatic=0),
+                            settings|dict(extra=True),settings|dict(probability=101),settings|dict(probability=-1),
+                            settings|dict(probability=0.5),settings|dict(probability=True),settings|dict(cooldown=1441),
+                            settings|dict(cooldown=-1),settings|dict(cooldown=False),settings|dict(cooldown="10")]:
+                with self.assertRaises(web.Problem):
+                    web.voices(self.data,edit|dict(settings=invalid))
+            send.assert_not_called()
+            for row in [edit,dict(edit,settings=dict(manual=False,automatic=True,probability=100,cooldown=0))]:
+                self.assertTrue(web.voices(self.data,row)["ok"])
+                self.assertEqual(web.json.loads(send.call_args.args[0]),row)
+
     def test_persona_edit(self):
         edit=dict(op="setVoice",scope="friends",id="3",bot="1",owner="2",role="keine",dm=True,revision=0)
         with patch.object(web,"exchange",return_value=dict(ok=True,message="顶号")) as send:

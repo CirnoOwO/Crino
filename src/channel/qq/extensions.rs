@@ -2,6 +2,362 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+/// Quote-to-speech is a terminal command. No model, history expansion or free-form target.
+pub(super) mod speech {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
+
+    fn words(event: &MsgEvent) -> String {
+        event.message.iter().filter(|s| s.kind == "text")
+            .filter_map(|s| s.data["text"].as_str()).collect()
+    }
+
+    pub(in crate::channel::qq) fn command(event: &MsgEvent) -> bool {
+        let text = words(event);
+        text.trim() == "转语音" || public_body(&text).is_some_and(|v| v.trim() == "转语音")
+    }
+
+    fn valid_request(parts: &[Value], me: i64, author: i64, typed: bool) -> bool {
+        let (mut replies, mut bot, mut peer) = (0, 0, 0);
+        for part in parts {
+            match part["type"].as_str() {
+                Some("reply") => replies += 1,
+                Some("text") => (),
+                Some("at") => match json_i64(part["data"].get("qq")) {
+                    Some(id) if id == me => bot += 1,
+                    Some(id) if id == author => peer += 1,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        replies == 1 && bot <= 1 && peer <= 1 && (author == me || bot == 1 || typed)
+    }
+
+    fn spoken_letter(c: char) -> bool {
+        c.is_ascii_alphabetic() || matches!(c, '一'..='鿿' | '々' | '〇' | '〆'
+            | 'ぁ'..='ゖ' | 'ゝ' | 'ゞ' | 'ァ'..='ヺ' | 'ヽ' | 'ヾ' | 'ｦ'..='ﾟ'
+            | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
+    }
+
+    fn supported_script(text: &str) -> bool {
+        // The plugin checks the language of Latin text before rendering.
+        text.chars().all(|ch| !ch.is_alphabetic() || spoken_letter(ch) || ch == 'ー')
+    }
+
+    fn protected_text(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        text.chars().filter(|c| c.is_numeric()).count() >= 6
+            || ["密码","令牌","验证码","密钥","口令","确认部署","授权码","cookie","token","secret",
+                "password","bearer","sk-","http:","https:","[cq:","www.","@","＠",
+                "パスワード","暗証番号","認証コード","秘密鍵","アクセストークン","ワンタイム",
+                "api key","verification code","passcode","otp code"]
+                .iter().any(|s| lower.contains(s))
+    }
+
+    fn readable(data: &Value) -> Option<String> {
+        let mut text = String::new();
+        for part in data["message"].as_array()? {
+            match part["type"].as_str()? {
+                "text" => text.push_str(part["data"]["text"].as_str()?),
+                "reply" | "at" | "face" => (),
+                _ => return None,
+            }
+        }
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() || text.chars().count() > 80 || text.starts_with('/')
+            || protected_text(&text) || route(&text).is_some() { return None; }
+        Some(text)
+    }
+
+    enum SpeechResult {
+        Audio(String),
+        Skip,
+    }
+
+    async fn synthesize(text: String) -> Option<SpeechResult> {
+        let path = std::env::var_os("CIRNO_PLUGIN_SOCKET")?;
+        let mut stream = UnixStream::connect(path).await.ok()?;
+        let mut request = serde_json::to_vec(&json!({"speech_v1":text})).ok()?;
+        request.push(b'\n');
+        stream.write_all(&request).await.ok()?;
+        let n = stream.read_u32().await.ok()? as usize;
+        if n == 0 { return Some(SpeechResult::Skip); }
+        if !(12..=256*1024).contains(&n) { return None; }
+        let mut data = vec![0; n];
+        stream.read_exact(&mut data).await.ok()?;
+        data.starts_with(b"\x02#!SILK_V3").then(|| SpeechResult::Audio(STANDARD.encode(data)))
+    }
+
+    #[derive(Default)]
+    struct Gate {
+        seen: HashMap<RecallKey, Instant>,
+        users: HashMap<i64, Instant>,
+    }
+    impl Gate {
+        fn admit(&mut self, key: RecallKey, user: i64, now: Instant) -> bool {
+            self.seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(300));
+            self.users.retain(|_, at| now.duration_since(*at) < Duration::from_secs(5));
+            if self.seen.insert(key, now).is_some() || self.users.contains_key(&user) { return false; }
+            self.users.insert(user, now);
+            true
+        }
+    }
+
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+    fn casual(prompt: &str, reply: &str) -> bool {
+        let blocked = ["代码","命令","讲题","作业","答案","解题","解析","解答","推导","证明",
+            "解释","步骤","怎么做","怎么算","为什么","密码","验证码","令牌","密钥","口令","授权",
+            "链接","语音","文字回复","打字","静音","朗读","额度","报错","失败","部署","维护",
+            "読み上げ","音声","解説","宿題","解き方","証明","コマンド","エラー","テキストだけ",
+            "text only","no voice","do not read","don't read","homework","explain","solve for"];
+        let prompt_lc = prompt.to_ascii_lowercase();
+        let reply_lc = reply.to_ascii_lowercase();
+        (2..=24).contains(&reply.chars().count())
+            && reply.chars().filter(|&ch| spoken_letter(ch)).count() >= 2
+            && reply.chars().all(|ch| spoken_letter(ch) || ch.is_ascii_digit()
+                || " ー〜，、。！？!?…~～⑨,.'’-".contains(ch))
+            && !reply.trim_end_matches('.').contains('.')
+            && !protected_text(reply) && !protected_text(prompt)
+            && !prompt.contains(['\n','\r','\x60','\\','=','/','$'])
+            && !blocked.iter().any(|k| prompt_lc.contains(k) || reply_lc.contains(k))
+            && route(reply).is_none()
+    }
+
+    // Spread sequential message IDs across buckets. Replays get the same decision.
+    fn sampled(gid: i64, mid: i32, probability: u8) -> bool {
+        let draw = (gid as u32 ^ mid as u32).wrapping_mul(0x9e37_79b9);
+        u64::from(draw) * 100 < (u64::from(probability) << 32)
+    }
+
+    #[derive(Default)]
+    struct GroupPause(HashMap<i64, Instant>);
+    impl GroupPause {
+        fn reserve(&mut self, group: i64, now: Instant, minutes: u16) -> bool {
+            // Keep the last reservation so changes also apply to a running cooldown.
+            self.0.retain(|_, at| now.duration_since(*at) < Duration::from_secs(24*60*60));
+            let delay = Duration::from_secs(u64::from(minutes)*60);
+            if self.0.get(&group).is_some_and(|at| now.duration_since(*at) < delay) { return false; }
+            self.0.insert(group, now);
+            true
+        }
+
+        fn skip(&mut self, group: i64, now: Instant, previous: Option<Instant>) {
+            // Never release a concurrent, newer turn's reservation.
+            if self.0.get(&group) != Some(&now) { return; }
+            self.0.remove(&group);
+            if let Some(at) = previous { self.0.insert(group, at); }
+        }
+    }
+
+    /// True means this turn already submitted its text. Do not resend on timeout.
+    pub(in crate::channel::qq) async fn occasional(
+        cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent, prompt: &str, reply: &str,
+        quote: Option<i32>, cancel: &mut watch::Receiver<bool>, receipt: Option<&mut bool>,
+    ) -> bool {
+        static PAUSE: OnceLock<StdMutex<GroupPause>> = OnceLock::new();
+        let Some(gid) = event.group_id else { return false };
+        let spoken = reply.strip_prefix(notices::MARK).unwrap_or(reply);
+        if !casual(prompt, spoken) || is_cancelled(cancel)
+            || std::env::var_os("CIRNO_PLUGIN_SOCKET").is_none() { return false; }
+        let Some(settings) = memory::automatic_speech(cfg, event) else { return false; };
+        if !sampled(gid, event.message_id, settings.probability) { return false; }
+        let mut msg = Message::new();
+        msg.push_text(reply);
+        if should_fold_group_reply(&[&msg], cfg.group_forward_threshold(gid)) { return false; }
+        if let Some(id) = quote { msg = prepend_reply_segment(msg, id); }
+        let pause = PAUSE.get_or_init(Default::default);
+        let now = Instant::now();
+        let previous = {
+            let Ok(mut p) = pause.lock() else { return false };
+            let last = p.0.get(&gid).copied();
+            if !p.reserve(gid, now, settings.cooldown) { return false; }
+            last
+        };
+        let params = json!({"group_id":gid,"message":message_to_onebot_segments(&msg)});
+        let first = tokio::time::timeout(Duration::from_secs(10),
+            bot.send_api_return("send_group_msg", params)).await;
+        if !matches!(first, Ok(Ok(ref r)) if r.retcode == 0) || is_cancelled(cancel) {
+            return true;
+        }
+        if let Some(ack)=receipt{*ack=true;}
+        let Ok(permit) = SLOT.try_acquire() else { return true };
+        let audio = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel) => return true,
+            v = tokio::time::timeout(Duration::from_secs(5), synthesize(spoken.to_owned())) => v,
+        };
+        drop(permit);
+        if matches!(audio, Ok(Some(SpeechResult::Skip))) && let Ok(mut p) = pause.lock() {
+            p.skip(gid, now, previous);
+        }
+        if let Ok(Some(SpeechResult::Audio(encoded))) = audio
+            && !is_cancelled(cancel)
+            && memory::automatic_speech(cfg, event).is_some_and(|current|
+                current.cooldown == settings.cooldown && sampled(gid, event.message_id, current.probability))
+        {
+            send_record(bot, event, encoded).await;
+        }
+        true
+    }
+
+    pub(in crate::channel::qq) async fn handle(
+        ctx: &AppCtx, bot: &RuntimeBot, event: &MsgEvent, id: i32, existing: Option<&QuotedMessage>,
+    ) {
+        static GATE: OnceLock<StdMutex<Gate>> = OnceLock::new();
+        let fetched;
+        let quote = if let Some(q) = existing { q } else {
+            let peer = event.group_id.is_none().then_some((event.user_id, event.self_id));
+            let Some(q) = fetch_quoted_message(bot, id, event.group_id, peer).await else { return };
+            fetched = q;
+            &fetched
+        };
+        let (Some(data), Some(author), Some(parts)) = (quote.raw_data.as_ref(), quote.sender_id,
+            event.original_json["message"].as_array()) else { return };
+        let text = words(event);
+        let typed = text.trim_start().strip_prefix(['@','＠'])
+            .and_then(|v| named_body(v, "琪露诺")).is_some_and(|v| v.trim() == "转语音");
+        if !valid_request(parts, event.self_id, author, typed) || ctx.cfg.is_ignored_user(author)
+            || data.get("self_id").is_some_and(|v| json_i64(Some(v)) != Some(event.self_id))
+            || quote.msg_id != Some(id) { return; }
+        let key = recall_key_from_msg(event);
+        let input = readable(data);
+        if input.as_deref().is_some_and(|v| !supported_script(v)) { return; }
+        let now = Instant::now();
+        let gate = GATE.get_or_init(Default::default);
+        if !gate.lock().unwrap_or_else(|e| e.into_inner()).admit(key, event.user_id, now) { return; }
+        let Some(input) = input else {
+            send_as(event, "咱只能读 80 字以内的普通文本哦！请引用不含链接、长号码或敏感信息的内容。",
+                    "请引用 80 字以内的普通文本，老师无法朗读含链接、长号码或敏感信息的内容。");
+            return;
+        };
+        let Ok(_permit) = SLOT.try_acquire() else {
+            send_as(event, "咱还在忙上一条语音呢，稍后再试吧！",
+                    "老师还在处理上一条语音，请稍后再试。");
+            return;
+        };
+        let result = tokio::time::timeout(Duration::from_secs(35), synthesize(input)).await;
+        drop(_permit);
+        if matches!(result, Ok(Some(SpeechResult::Skip))) {
+            let mut gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+            if gate.users.get(&event.user_id) == Some(&now) { gate.users.remove(&event.user_id); }
+            return;
+        }
+        let recalled = {
+            let inner = ctx.recalls.inner.lock().unwrap_or_else(|e| e.into_inner());
+            [key, RecallKey { message_id: i64::from(id), ..key }].iter()
+                .any(|k| inner.recently_recalled.contains_key(k))
+        };
+        if recalled || !memory::manual_speech(&ctx.cfg, event) { return; }
+        let Ok(Some(SpeechResult::Audio(encoded))) = result else {
+            send_as(event, "呜哇，咱没能读出这句。换句短点的中文、日语或英语试试吧！",
+                    "老师没能朗读这句话，请换一句短些的中文、日语或英语试试。");
+            return;
+        };
+        send_record(bot, event, encoded).await;
+    }
+
+    async fn send_record(bot: &RuntimeBot, event: &MsgEvent, encoded: String) {
+        // A single record (no reply segment) is required for QQ's voice player.
+        let mut params = json!({"message":[{"type":"record","data":{"file":format!("base64://{encoded}")}}]});
+        let action = if let Some(gid) = event.group_id {
+            params["group_id"] = gid.into();
+            "send_group_msg"
+        } else {
+            params["user_id"] = event.user_id.into();
+            "send_private_msg"
+        };
+        match tokio::time::timeout(Duration::from_secs(20), bot.send_api_return(action,params)).await {
+            Ok(Ok(resp)) if resp.retcode == 0 => eprintln!("[speech] record accepted"),
+            _ => eprintln!("[speech] record delivery not confirmed"),
+        }
+    }
+
+    #[test]
+    fn speech_languages_and_protection() {
+        for s in ["きょうもげんきだよ！", "もう4回だよ！", "ﾊﾛｰ！", "Hello World!", "AIと遊ぼう！",
+                  "Good morning, チルノ！", "一起吃ice cream吧！", "Let's go!", "Ｈｅｌｌｏ！"] {
+            assert!(supported_script(s) && casual("早呀", s), "{s}");
+        }
+        for s in ["こんにちは 안녕", "Café", "Привет", "สวัสดี", "你好 مرحبا"] {
+            assert!(!supported_script(s));
+            assert!(!casual("早呀", s));
+        }
+        for s in ["www.example.invalid", "https:", "パスワードだよ", "暗証番号", "認証コード",
+                  "API key", "Verification Code", "hello＠example", "0".repeat(6).as_str()] {
+            assert!(protected_text(s));
+            assert!(!casual("早呀", s));
+        }
+        assert!(!casual("Please use text only", "OK!"));
+        assert!(!casual("宿題の解説", "はい！"));
+    }
+
+    #[test]
+    fn speech_skip_keeps_other_turns() {
+        let mut pause = GroupPause::default();
+        let t = Instant::now();
+        let later = t + Duration::from_secs(5);
+        assert!(pause.reserve(1, t, 10));
+        pause.skip(1, t, None);
+        assert!(pause.reserve(1, later, 10));
+        pause.skip(1, t, None);
+        assert_eq!(pause.0.get(&1), Some(&later));
+        pause.skip(1, later, Some(t));
+        assert_eq!(pause.0.get(&1), Some(&t));
+    }
+
+    #[test]
+    fn casual_group_limits() {
+        assert!(casual("晚上好", "晚上好呀，咱可是最强的！⑨"));
+        for s in ["去看 example.org", "验证码", "x=1", "好\n呀", "一".repeat(25).as_str()] {
+            assert!(!casual("你好", s));
+        }
+        assert!(!casual("请只用文字回复", "好呀！"));
+        assert!(!casual("这题怎么算", "我会呀！"));
+        for p in [0, 1, 10, 47, 99, 100] {
+            let count = (1..=1000).filter(|&id| sampled(3,id,p)).count();
+            assert!(count.abs_diff(usize::from(p)*10) <= 5);
+        }
+        assert!(!sampled(3,3,0));
+        assert!(sampled(3,3,100));
+        let mut pause = GroupPause::default();
+        let t = Instant::now();
+        assert!(pause.reserve(1, t, 10));
+        assert!(pause.reserve(2, t, 1));
+        assert!(pause.reserve(2, t + Duration::from_secs(60), 1));
+        assert!(!pause.reserve(1, t + Duration::from_secs(599), 10));
+        assert!(pause.reserve(1, t + Duration::from_secs(600), 10));
+        assert!(!pause.reserve(1, t + Duration::from_secs(601), 1440));
+        assert!(pause.reserve(1, t + Duration::from_secs(601), 0));
+    }
+
+    #[test]
+    fn quote_rules() {
+        let at = |id: i64| {
+            let mut part = json!({"type":"at","data":{}});
+            part["data"]["qq"] = id.to_string().into();
+            part
+        };
+        let (peer, me) = (at(2), at(1));
+        let reply = json!({"type":"reply","data":{"id":"3"}});
+        assert!(valid_request(&[reply.clone()],1,1,false));
+        assert!(!valid_request(&[reply.clone()],1,2,false));
+        assert!(valid_request(&[reply.clone()],1,2,true));
+        assert!(valid_request(&[reply.clone(),peer.clone(),me.clone()],1,2,false));
+        assert!(!valid_request(&[reply.clone(),peer.clone(),me.clone()],1,4,false));
+        assert!(!valid_request(&[reply.clone(),reply.clone(),me.clone()],1,2,false));
+        assert!(!valid_request(&[me],1,2,false));
+        let text = |s: &str| json!({"type":"text","data":{"text":s}});
+        let msg = |s: &str| json!({"message":[reply,peer,text(s)]});
+        assert_eq!(readable(&msg("你好")).unwrap(), "你好");
+        assert!(readable(&msg("验证码")).is_none());
+        assert!(readable(&msg(&"冰".repeat(81))).is_none());
+        assert!(readable(&json!({"message":[{"type":"record"}]})).is_none());
+    }
+}
+
 pub fn route(raw: &str) -> Option<&str> {
     let input = raw.trim();
     let input = input.strip_prefix("/9").or_else(|| input.strip_prefix("/a ")).unwrap_or(input);
@@ -1723,6 +2079,12 @@ pub(super) mod drawing {
             if !o.send(bot, image).await {
                 o.line(bot, "图画好了，可是没能确认发出去……稍后再试试吧！").await;
                 return;
+            }
+            if !o.teacher {
+                use crate::channel::qq::diary::{self, Moment};
+                let event = if o.picture.is_some() {Moment::Editing}
+                    else if ids.len() > 1 {Moment::Together} else {Moment::Drawing};
+                diary::record(crate::channel::qq::features::at(o.me,o.room,o.uid).on("diaryMoments"),event);
             }
             if let Some(p) = permit {
                 match p.charge_for(now_unix_secs(), o.tone()) {

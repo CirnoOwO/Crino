@@ -15,7 +15,7 @@ sudo docker compose up -d --wait --wait-timeout 180
 | snowluma | QQ 登录、OneBot，使用原来的三个外部网络和两个外部卷 |
 | qq-web | 原有 QQ 管理页局域网转发，保留绑定地址和来源限制 |
 | cirno | Rust 主程序、聊天、记忆、额度和内置插件 |
-| plugins | Python 插件进程、签到、报告及电费查询 |
+| plugins | Python 插件进程、离线语音、签到、报告及电费查询 |
 | emoji | 表情目录读写接口 |
 | directory | 好友、群和身份列表 |
 | web | 局域网 HTTPS 管理台 |
@@ -27,6 +27,21 @@ sudo docker compose up -d --wait --wait-timeout 180
 - 部署账户须能读取两个文件，并能在面板的 cirno 项目目录中原子替换清单。目录权限为 700，文件权限为 600。无需授予对面板数据库或其他项目的访问权限。
 - 接入现有项目时先确认没有待部署候选、正在执行的维护或未完成的回滚。将面板里指向部署目录的挂载改为原机绝对路径，核对两边解析出的服务、卷和网络完全一致，再将部署目录中的两个入口替换为链接。重载宿主机维护服务后检查监听器重连。重新连接或恢复链接时也要重载维护服务，控制器在启动时解析清单实际位置。
 - 控制器只更新主程序镜像和受管插件的两个只读挂载。插件发布目录仍位于部署账户的 `~/cirno/maintenance/releases` 下。更新失败时，回滚也写回面板文件。若发现链接被替换为普通文件，先比较两边的改动再恢复链接，不要用模板覆盖生产配置。
+
+## 离线语音镜像
+
+语音依赖安装在原有 plugins 服务的派生镜像。基础镜像使用 Python 3.12、NumPy 和提供 pysilk 的 silk-python 0.2.8。构建前在同架构的临时容器里准备 wheels，pyworld 需要本机构建工具。用干净的构建目录，仅放入 `deploy/Speech.Dockerfile`、`extensions/cirno_speech.py` 和 `wheels/`，避免发送配置文件或运行数据。
+
+```sh
+python3 -m pip wheel --no-deps -w wheels pyopenjtalk-plus==0.4.1.post11 pypinyin==0.56.0 sudachipy==0.7.0 sudachidict_core==20261015 pyworld==0.3.5 setuptools==80.9.0 alkana==0.0.3 py3langid==0.4.0
+sudo docker build --network none -f Speech.Dockerfile --build-arg PLUGIN_BASE="${CIRNO_PLUGIN_IMAGE:?}" -t local/cirno-plugins:speech-v4 .
+```
+
+从已有 V3 镜像升级时，只需准备两个新增依赖 alkana、py3langid 的 wheel，并核实基础环境已有 NumPy 2 或更高版本。构建目录不含运行数据。保留 emoji 的原始镜像。首次接入语音时一起更新管理台静态文件及 web.py。V4 需要配套更新主程序、plugins 镜像和插件只读源码挂载。语音协议沿用 speech_v1，长度零专指主动跳过，断开连接仍为失败。升级前备份生效清单并记录原镜像及挂载，回滚时成套恢复。不要将线上套接字挂到测试容器。
+
+用 `deploy/test_speech.py --articulation` 验证连读、相邻元音、叠字和 SILK 解码。中文对易粘连的元音使用 5 毫秒交叉淡化。用 `deploy/test_speech.py --languages` 验证日语、英语词典、混读、其他语种整条跳过及四段 SILK 试听。测试容器使用与生产相同的合成代码，勿用本地模块遮盖镜像中的语音包。
+
+性能测试在隔离容器里运行 `deploy/test_speech.py`，将空白可写目录挂载为 `/ipc`，输出首句和连续合成耗时、解码时长、占用及试听文件。联调时将插件的运行源码只读挂载为 `/runtime`，运行同一脚本并加 `--serve`。另一个主程序测试容器共享这个临时目录，分别挂载为 `/ipc` 和 `/test-media`。将模拟模型脚本 `deploy/test_quote_media.py` 只读挂载到 `/check.py`，设置 `CIRNO_PLUGIN_SOCKET=/ipc/test.sock`，运行 `deploy/smoke.py --mentions --dialogue --speech`。两个测试容器均禁用外部网络，完成后在临时目录创建 `stop` 文件结束测试服务。
 
 ## 新增或更新插件
 

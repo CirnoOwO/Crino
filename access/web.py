@@ -24,6 +24,8 @@ SESSIONS={}
 ATTEMPTS={}
 ASSETS={"/controls.js":("controls.js","text/javascript"),"/controls.css":("controls.css","text/css"),"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/ui.css":("ui.css","text/css")}
 ASSETS.update({"/theme.js":("theme.js","text/javascript"),"/theme.css":("theme.css","text/css")})
+ASSETS.update({"/diary.js":("diary.js","text/javascript"),"/diary.css":("diary.css","text/css"),
+               "/diary.svg":("diary.svg","image/svg+xml")})
 
 
 class Problem(Exception):
@@ -429,6 +431,47 @@ def exchange(packet):
     return response
 
 
+def diary(data, body):
+    # The bot resolves the stored edition. The browser never supplies text to publish.
+    if body.get("bot") != data["bot"] or body.get("owner") != data["owner"]:
+        raise Problem(409, "登录身份已变化，请刷新")
+    action = body.get("action")
+    keys = {"bot", "owner", "action"}
+    if action == "view":
+        if "day" in body:
+            keys.add("day")
+    elif action in ("publicPreview", "makePublic", "checkPublic", "withdraw", "reflect"):
+        keys.update(("day", "rev", "version"))
+        version = body.get("version")
+        if type(version) is not int or not 0 < version < 2**32:
+            raise Problem(400, "稿次无效，请重新预览")
+        if action == "makePublic":
+            keys.add("preview")
+            ticket = body.get("preview")
+            if not isinstance(ticket, str) or len(ticket) != 48 or any(ch not in "0123456789abcdef" for ch in ticket):
+                raise Problem(400, "请重新预览当前稿件")
+        if action == "reflect":
+            keys.add("question")
+            question = body.get("question")
+            if (not isinstance(question, str) or not question.strip() or len(question) > 180
+                    or not question.isprintable()):
+                raise Problem(400, "请用一句简短的问题追问当天的事")
+    elif action in ("write", "retry", "keep"):
+        keys.update(("day", "rev"))
+    else:
+        raise Problem(400, "不支持的日记操作")
+    if set(body) != keys or any(type(body[k]) is not int or not 0 <= body[k] < 2**53
+                               for k in ("day","rev") if k in keys):
+        raise Problem(400, "日期或稿次无效，请刷新")
+    packet = json.dumps(dict(body,op="diary"),ensure_ascii=False).encode()+b"\n"
+    if len(packet) >= 4096:
+        raise Problem(400, "这页内容太长")
+    result = exchange(packet)
+    if result.get("ok") is not True:
+        raise Problem(503, "日记本暂时打不开")
+    return result
+
+
 def account_key(v):
     return isinstance(v,str) and len(v)==24 and v.isascii() and all(c.isdigit() or c in "abcdef" for c in v)
 
@@ -557,8 +600,20 @@ def voices(data,body):
     if body.get("bot")!=data["bot"] or body.get("owner")!=data["owner"]:
         raise Problem(409,"登录身份已变化，请刷新名单")
     fields={"op","bot","owner"}
-    edit=body.get("op")=="setVoice"
-    if edit:
+    edit=body.get("op") in ("setVoice","setSpeech")
+    if body.get("op")=="setSpeech":
+        fields.update(("scope","id","settings","revision"))
+        if (body.get("scope")!="groups" or not isinstance(body.get("id"),str)
+                or body["id"] not in {x["id"] for x in data["groups"]}):
+            raise Problem(403,"只能为当前群聊设置转语音")
+        s=body.get("settings")
+        if (type(body.get("revision")) is not int or not 0<=body["revision"]<2**53
+                or not isinstance(s,dict) or set(s)!={"manual","automatic","probability","cooldown"}
+                or type(s["manual"]) is not bool or type(s["automatic"]) is not bool
+                or type(s["probability"]) is not int or not 0<=s["probability"]<=100
+                or type(s["cooldown"]) is not int or not 0<=s["cooldown"]<=1440):
+            raise Problem(400,"请核对语音设置，概率为 0–100%，冷却为 0–1440 分钟，均须填写整数")
+    elif edit:
         fields.update(("scope","id","role","dm","revision"))
         scope=body.get("scope")
         target=body.get("id")
@@ -570,7 +625,7 @@ def voices(data,body):
                 or body["dm"] and (scope!="friends" or target==data["owner"])
                 or type(body.get("revision")) is not int or not 0<=body["revision"]<2**53):
             raise Problem(400,"请核对人格与私聊问答设置")
-    if set(body)!=fields or body["op"] not in ("voices","setVoice"):
+    if set(body)!=fields or body["op"] not in ("voices","setVoice","setSpeech"):
         raise Problem(400,"人格设置格式不正确")
     try:
         reply=exchange(json.dumps(body).encode()+b"\n")
@@ -839,7 +894,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=="GET" and self.path in ASSETS:
             file,mime=ASSETS[self.path]
             return self.reply(200,(ROOT/file).read_bytes(),mime)
-        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/voices","/api/usage","/api/quota","/api/maintenance","/api/workbench","/api/emoji","/api/emoji-upload","/api/features","/api/periodic"):
+        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/voices","/api/usage","/api/quota","/api/maintenance","/api/workbench","/api/emoji","/api/emoji-upload","/api/features","/api/periodic","/api/diary"):
             raise Problem(404,"页面不存在")
         if (self.headers.get("Origin")!="https://"+self.server.authority or
             self.headers.get("X-Cirno")!="1" or self.headers.get_content_type()!="application/json"):
@@ -908,7 +963,9 @@ class Handler(BaseHTTPRequestHandler):
                 except controls.Invalid as exc:
                     raise Problem(exc.status,str(exc))
                 return self.reply(200,result)
-        if self.path=="/api/periodic":
+        if self.path=="/api/diary":
+            result=diary(data,body)
+        elif self.path=="/api/periodic":
             result=periodic(data,body)
         elif self.path=="/api/profiles":
             if body.get("op")=="archive":

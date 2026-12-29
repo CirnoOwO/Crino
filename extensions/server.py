@@ -896,6 +896,35 @@ async def send_media(reader, writer, frames=24):
 
 
 PREVIEW_SLOT = asyncio.Semaphore(1)
+SPEECH_SLOT = asyncio.Lock()
+
+
+async def send_speech(text, writer):
+    # Keep model loading and DSP off the sign-in and reports event loop.
+    # Only the local plugin socket can reach this operation. It has no QQ target.
+    if SPEECH_SLOT.locked() or not isinstance(text, str) or not 0 < len(text) <= 80:
+        return
+    async with SPEECH_SLOT:
+        try:
+            def render():
+                from cirno_speech import NotForSpeech, synthesize
+                try:
+                    return synthesize(text)
+                except NotForSpeech:
+                    return None
+            audio = await asyncio.to_thread(render)
+        except Exception as exc:
+            print("speech error", type(exc).__name__, flush=True)
+            return
+        # Zero length is a deliberate skip, distinct from a broken connection.
+        if audio is None:
+            writer.write(struct.pack(">I", 0))
+            await asyncio.wait_for(writer.drain(), 3)
+            return
+        if not 12 <= len(audio) <= 256 * 1024:
+            return
+        writer.write(struct.pack(">I", len(audio)) + audio)
+        await asyncio.wait_for(writer.drain(), 3)
 
 
 async def send_preview(reader, writer, frames=12):
@@ -965,6 +994,9 @@ async def serve(app,reader,writer):
                     await asyncio.wait_for(writer.drain(), 2)
             return
         req=json.loads(line)
+        if isinstance(req, dict) and set(req) == {"speech_v1"}:
+            await send_speech(req["speech_v1"], writer)
+            return
         if req.get("owner")!=OWNER:
             return
         if req.get("op") in ("getPeriodic","setPeriodic"):

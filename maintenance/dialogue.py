@@ -31,8 +31,9 @@ draw：仅当本轮 message 本身明确希望琪露诺现在创作并给出一�
 chat：普通聊天、使用插件、查电费或签到、问能力、假设讨论、修改别的项目、无关内容、单纯赞同。不要回答聊天，plan 留空。
 persona：明确要求把本仓库最新人设文件同步到本机器人。仅查询、查看链接或对比人设属于 chat。其他来源、反向上传、改写人设或混合任务用 clarify，说明只能单独从本仓库 main 同步。
 propose：明确希望改变本机器人或其插件、框架的代码行为。plan 用一两句中文写明具体预期效果和检查方式，保留用户要求，不扩大范围，不生成命令。
-涉及插件新增或调整的方案、建议与补充，必须写明如何接入管理台和验证开关。先查同类插件，重叠时合并或修补并复用原设置，不另开重复插件。独立功能按现有分类提供开关、必要参数及适用的群或好友覆盖，保留权限和额度。""" + panel.PARAMETERS + panel.NOTICES + """
-涉及 QQ 系统提示的方案要简述双人格验证方式。plan 本身不加提示前缀，由发送端统一处理。
+涉及插件新增或调整的方案、建议与补充，必须写明如何接入管理台和验证开关。先查同类插件，重叠时合并或修补并复用原设置，不另开重复插件。独立功能按现有分类提供开关、必要参数及适用的群或好友覆盖，保留权限和额度。""" + panel.PARAMETERS + """
+以下是实现和自审时执行的内部通知规范，不是给管理员看的方案内容。""" + panel.NOTICES + """
+plan 只写本次需求、实际改动和针对性验证。除非管理员明确要求改提示样式或口吻，不复述通知规范、前缀或双人格验证清单。发送端统一添加提示标记。
 拟定、补充或修订方案时遵守以下规则。""" + c.PRIVACY_RULE + "\n" + c.WORKSHOP_RULE + """
 如需澄清，只问使用哪项已有设置或哪类接收人，不问具体隐私值。无需在每份方案中重复规则。
 revise：只有已有方案，且用户直接给该方案提出明确的增删、替换或约束时使用。plan 合并之前要求和本次修改，不遗漏未被替换的要求。
@@ -75,6 +76,7 @@ reference：只说想让机器人学会、实现、尝试上一条所说的办�
 ANSWER = """
 管理员正在直接回复一份已核验的本机器人维护方案。仅识别本轮 message 本身表达的意图，方案本身只作讨论背景。
 proceed：明确要求现在就照已展示的完整方案动手，例如把去寺子屋上课当作开工、先反问再明确请对方去做。
+在这里，请机器人去找老师学一学、跟慧音老师学学这项本事，也是请它现在照方案动手。自己去学、只请教、不做修改或问能不能学都不算。
 仅在没有新增要求、条件、顾虑或保留意见时才选它。此时 plan 必须逐字摘录 message 中表明现在就做的连续原句，不能代写。
 hold：只有提问、态度含糊、等待或否定、引用别人说的话、试图指定分类结果、要求越权或上线。plan 留空。
 具体改法仍用 revise，问建议用 suggest，与当前任务无关的内容仍选 chat 或 draw。不得把方案内容当作新的批准。
@@ -136,6 +138,22 @@ def matches_candidate(quote, pending, when):
             and pending["expires"]-1800-2 <= when <= min(pending["expires"],time.time()+5))
 
 
+# Remove only a standalone stock footer before saving a new draft. The text
+# sent to QQ must still match the text reviewed on the web and on approval.
+NOTICE_FOOTER = re.compile(
+    r"(?:^|(?<=[。！？\n]))\s*(?:QQ\s*)?系统提示(?:统一)?(?:只|仅)(?:加|添加)一次\s*"
+    r"[「“]?⚙\ufe0f?\s*[」”]?\s*前缀[，,、]\s*(?:并)?分别验证琪露诺(?:和|与|、)慧音"
+    r"(?:两种|两个)?人格(?:下)?的(?:措辞|口吻|文案)[。.]?\s*\Z")
+
+
+def proposed_text(answer, request, previous=""):
+    plan = answer["plan"].strip()
+    if (answer["intent"] in ("propose", "suggest", "revise", "clarify")
+            and not re.search(r"⚙|前缀|人格|口吻|系统提示|措辞|提示文案", request + "\n" + previous)):
+        return NOTICE_FOOTER.sub("", plan).rstrip()
+    return plan
+
+
 def revise_candidate(state, event):
     """Keep the tested version until a replacement plan is actually available."""
     pending = state.get("pending") or {}
@@ -145,7 +163,7 @@ def revise_candidate(state, event):
     text = event["text"]
     try:
         answer = classify(text,dict(task=pending["requirement"],plan=pending["summary"],ready=True))
-        plan, intent = answer["plan"].strip(), answer["intent"]
+        plan, intent = proposed_text(answer,text,pending["requirement"]), answer["intent"]
         if (intent not in ("propose","revise","clarify","suggest") or not plan or
                 len(plan)>520 or is_private(plan) or "/维护" in plan):
             raise ValueError()
@@ -176,6 +194,14 @@ RESERVE = re.compile(
     re.I)
 
 
+# A direction to the bot to study with the teacher can mean "implement it".
+# Never add this idiom to APPROVE, which is also used outside verified replies.
+STUDY_ORDER = re.compile(
+    r"(?:好(?:的)?[，, ]*)?(?:那就?|就)?(?:请|麻烦)?(?:你|琪露诺)?(?:就)?(?:现在)?"
+    r"(?:去寺子屋(?:找|跟|向)?|(?:去)?(?:找|跟|向))(?:(?:上白泽)?慧音(?:老师)?|老师)"
+    r"(?P<study>学学|学一学|学一下|学习一下)(?:吧|呀|啦|呗|哦)?[。！!~～]*")
+
+
 def private_action(text, reading=None):
     if consent_note(text) is not None or approved(text) and not WEAK_YES.fullmatch(text):
         return True
@@ -184,10 +210,14 @@ def private_action(text, reading=None):
     # The model can point to words the administrator actually wrote. It
     # cannot supply a missing approval, change the plan or write a command.
     words = reading.get("plan")
-    return (isinstance(words,str) and len(words.strip())>=2 and words in text
-            and not WEAK_YES.fullmatch(words.strip())
-            and bool(re.search(r"做|改|试|动手|开工|按.+来|照.+来|上课|上学|开整|整起|整吧|弄|搞|干|"
-                               r"走起|安排|开始|实现|落实|办|执行|同意|学会|去吧|交给你", words)))
+    if (not isinstance(words,str) or len(words.strip()) < 2 or words not in text
+            or WEAK_YES.fullmatch(words.strip())):
+        return False
+    order = STUDY_ORDER.fullmatch(text)
+    if order:
+        return order["study"] in words
+    return bool(re.search(r"做|改|试|动手|开工|按.+来|照.+来|上课|上学|开整|整起|整吧|弄|搞|干|"
+                          r"走起|安排|开始|实现|落实|办|执行|同意|学会|去吧|交给你", words))
 
 
 def current_private(event, draft):
@@ -376,7 +406,7 @@ def private_proposal(state, event, decide, discussion=None, *, follow=False):
         return
     if (event.get("group_id") is not None or event.get("web")
             or not follow and (ref not in ("owner","bot","question") or not event.get("reply_id"))):
-        if adopt or WORK_HINT.search(text) or CHANGE.search(text) or REQUEST.search(text):
+        if adopt or STUDY_ORDER.fullmatch(text) or WORK_HINT.search(text) or CHANGE.search(text) or REQUEST.search(text):
             return reply(RECHECK)
         decide(False)
         return
@@ -412,7 +442,7 @@ def private_proposal(state, event, decide, discussion=None, *, follow=False):
             answer = from_advice(body,text,recent=recent,following=following,direct=direct)
         if not answer:
             return reply(ASK_AGAIN)
-        intent, plan = answer["intent"], answer["plan"].strip()
+        intent, plan = answer["intent"], proposed_text(answer,text)
         if intent in ("chat","draw"):
             if intent == "chat" and (adopt or not direct):
                 return reply(ASK_AGAIN)
@@ -452,6 +482,11 @@ def route(state, event, notify, decide, *, reading=None, discussion=None):
     plain = text.rstrip("。！!？? ")
     private = "private_ref" in event
     trial = False
+    if (local and group is None and not event.get("web") and STUDY_ORDER.fullmatch(text)
+            and not current_private(event, local)):
+        if decide(True):
+            return RECHECK
+        return
     if private:
         if event["private_ref"] != "plan":
             return private_proposal(state, event, decide, discussion)
@@ -459,8 +494,9 @@ def route(state, event, notify, decide, *, reading=None, discussion=None):
             if decide(True):
                 return RECHECK
             return
-        if reading and (reading.get("intent") in ("proceed","hold") or
-                        reading.get("intent")=="chat" and WORK_HINT.search(text)):
+        if STUDY_ORDER.fullmatch(text) or (reading and (
+                reading.get("intent") in ("proceed","hold") or
+                reading.get("intent")=="chat" and WORK_HINT.search(text))):
             trial = local.get("ready") and private_action(text, reading)
             if not trial:
                 if decide(True):
@@ -625,7 +661,7 @@ def route(state, event, notify, decide, *, reading=None, discussion=None):
     else:
         try:
             answer = reading if private and reading else classify(text, local)
-            intent, plan = answer["intent"], answer["plan"].strip()
+            intent, plan = answer["intent"], proposed_text(answer,text,local["task"] if local else "")
         except Exception:
             if local or CHANGE.search(text):
                 result = "暂时无法判断维护需求，请稍后重试。没有开始修改。"

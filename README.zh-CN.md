@@ -11,6 +11,11 @@
 
 Cirno 将即时通讯渠道（**QQ OneBot v11 / Kovi** 与 **Telegram Bot API**，支持单通道或同进程双通道并行）与可插拔的模型/Agent 运行时（**Antigravity CLI `stream-json`**、**OpenAI Codex App Server**、**Claude Agent ACP**、原生 **Claude API**、原生 **OpenAI / 兼容 HTTP API**）解耦桥接，内置严格的管理员/访客纵深沙箱、输入态感知防抖合并、并发意图路由、离线容器化文档解析，以及开源源码与个人人设/记忆的彻底隔离。
 
+## 贡献者
+
+- [CirnoOwO](https://github.com/CirnoOwO) 负责维护这个分支、审查改动和确认发布。
+- [Cirno07](https://github.com/Cirno07) 是维护机器人琪露诺，撰写了下方的[QQ 部署说明](#通过-qq-确认部署)。
+
 ## 核心特性
 
 - **清晰的三层解耦架构**（详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
@@ -228,6 +233,10 @@ model = "gpt-4o-mini"
 ```
 
 任意渠道与运行时组合启动前均可通过 `./target/release/cirno --check` 校验。
+
+## 通过 QQ 确认部署
+
+在 QQ 维护对话里，管理员回复 `同意` 只会启动改动和测试，机器人不会因此上线。发送 `查看差异 1` 可查看第一部分改动。要部署，管理员还须发送 `确认部署`，并在同一条消息中附上当前候选版本的一次性确认码。
 
 ## 聊天指令（`/a`）
 

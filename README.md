@@ -11,6 +11,11 @@ A privacy-first, three-layer AI chat agent orchestration framework written in Ru
 
 Cirno bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API**, standalone or concurrently in one process) with pluggable agent/LLM runtimes (**Antigravity CLI `stream-json`**, **OpenAI Codex App Server**, **Claude Agent ACP**, native **Claude API**, and native **OpenAI / OpenAI-compatible HTTP API**), featuring strict owner-vs-guest sandboxing, typing-aware message debouncing, concurrent turn routing, containerized document extraction, and clean separation between open-source code and personal persona/memory data.
 
+## Contributors
+
+- [CirnoOwO](https://github.com/CirnoOwO) maintains this fork, reviews changes and approves releases.
+- [Cirno07](https://github.com/Cirno07) is the Cirno maintenance bot. She wrote the [QQ deployment guide](#deploying-a-change-from-qq) below.
+
 ## Highlights
 
 - **Clean Three-Layer Architecture** ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
@@ -228,6 +233,10 @@ model = "gpt-4o-mini"
 ```
 
 Verify any combination before launching with `./target/release/cirno --check`.
+
+## Deploying a change from QQ
+
+When an admin replies `同意` in the QQ maintenance chat, the bot starts making and testing changes. Nothing goes live yet. Send `查看差异 1` to review the first part of the changes. To deploy, an admin must send `确认部署` followed by the one-time confirmation code for the current release candidate in the same message.
 
 ## Chat Commands (`/a`)
 

@@ -231,9 +231,13 @@ class Delivery(unittest.TestCase):
         return list(self.folder.glob("*.json"))
 
     def test_only_public_delta_after_ack(self):
+        test_publisher.pin_cirno(self.root)
+        self.state["publication"]["via"] = "maintenance"
+        c.save(c.STATE, self.state)
         self.assertIn("已写入工房", c.publish_active())
         self.assertEqual(len(self.files()),1)
         sha = self.repo.fetch()
+        self.assertEqual(self.git("show","-s","--format=%ae",sha).strip(),p.cirno_author())
         self.assertEqual(self.files()[0].name,sha+".json")
         self.assertEqual(c.read(self.files()[0]),dict(date=self.state["publication"]["note"]["date"],**COPY))
         self.assertEqual(self.files()[0].stat().st_mode & 0o077,0)
@@ -242,7 +246,7 @@ class Delivery(unittest.TestCase):
             self.assertIn("return;",text)
             self.assertIn("new",text)
             for missing in ["private chat","unchanged","old",self.version,sha,self.root.as_posix(),
-                            "src/main.rs","noreply","diff --git","index ","plugins/cq"]:
+                            "src/main.rs","noreply","ice-fixture","diff --git","index ","plugins/cq"]:
                 self.assertNotIn(missing,text)
         self.assertNotIn(COPY["text"], c.STATE.read_text())
         self.assertIn("已写入",c.command(c.read(c.STATE),"/维护 同步",print))

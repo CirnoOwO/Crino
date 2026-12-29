@@ -292,6 +292,13 @@ class Privacy(unittest.TestCase):
         self.assertRaises(p.Blocked,p.plan,old,old,{name:"secret = 'x'\n"},[])
 
 
+def pin_cirno(root, **update):
+    binding = root / "cirno-github.json"
+    c.save(binding, {"login": "ice-fixture", "id": 9, **update})
+    binding.chmod(0o600)
+    return binding
+
+
 class Sync(unittest.TestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
@@ -353,6 +360,103 @@ class Sync(unittest.TestCase):
         files=p.plan(self.old,self.new,self.old,[])
         reverted=self.repo.publish(files)
         self.assertEqual(self.git("diff",self.start,reverted),"")
+
+    def test_maintenance_credit_survives_retry_and_preserves_transport(self):
+        pin_cirno(self.root)
+        original = self.repo.env.copy()
+        self.state["publication"].update(via="maintenance", base="initial")
+        c.save(c.STATE, self.state)
+        with patch.object(self.repo, "push", side_effect=p.Blocked("offline")):
+            self.assertIn("未确认", c.publish_active())
+        self.assertEqual(self.repo.fetch(), self.start)
+        self.assertIn("已同步", c.command(c.read(c.STATE), "/维护 同步", print))
+        head = self.repo.fetch()
+        self.assertEqual(self.git("show", "-s", "--format=%an%n%ae", head).splitlines(),
+                         ["Cirno", "9+ice-fixture@users.noreply.github.com"])
+        self.assertEqual(self.git("show", "-s", "--format=%cn%n%ce", head),
+                         self.git("show", "-s", "--format=%cn%n%ce", self.start))
+        self.assertNotIn("Co-authored-by", self.git("show", "-s", "--format=%B", head))
+        self.assertEqual(self.repo.env, original)
+        self.assertEqual(p.publish(self.state), head[:12])
+        self.assertEqual(self.repo.fetch(), head)
+        self.assertEqual(self.git("rev-parse", head+"^").strip(), self.start)
+
+    def test_manual_credit_is_explicit_and_per_commit(self):
+        change = {"src/main.rs": (self.old["src/main.rs"], self.new["src/main.rs"])}
+        self.assertRaises(p.Blocked, self.repo.publish, change, coauthor=True)
+        pin_cirno(self.root)
+        self.assertRaises(p.Blocked, self.repo.publish, change, maintenance=True)
+        self.assertRaises(p.Blocked, self.repo.publish, change, coauthor="yes")
+        head = self.repo.publish(change, coauthor=True)
+        self.assertEqual(self.git("show", "-s", "--format=%(trailers:key=Co-authored-by)", head).strip(),
+                         "Co-authored-by: Cirno <9+ice-fixture@users.noreply.github.com>")
+        self.assertEqual(self.repo.publish(change, coauthor=True), head)
+        other = self.repo.publish({"src/main.rs": tuple(reversed(change["src/main.rs"]))})
+        self.assertNotIn("Co-authored-by", self.git("show", "-s", "--format=%B", other))
+        for rev in (head, other):
+            self.assertEqual(self.git("show", "-s", "--format=%an%n%ae%n%cn%n%ce", rev),
+                             self.git("show", "-s", "--format=%an%n%ae%n%cn%n%ce", self.start))
+
+    def test_no_retroactive_credit_or_message_injection(self):
+        pin_cirno(self.root)
+        self.state["publication"]["summary"] = "via=maintenance"
+        c.save(c.STATE, self.state)
+        self.assertIn("已同步", c.publish_active())
+        self.assertEqual(self.git("show", "-s", "--format=%ae", self.repo.fetch()),
+                         self.git("show", "-s", "--format=%ae", self.start))
+
+    def test_new_maintenance_without_binding_keeps_project_author(self):
+        self.state["publication"].update(via="maintenance", base="initial")
+        c.save(c.STATE, self.state)
+        self.assertIn("已同步", c.publish_active())
+        self.assertEqual(self.git("show", "-s", "--format=%an%n%ae", self.repo.fetch()),
+                         self.git("show", "-s", "--format=%an%n%ae", self.start))
+
+    def test_invalid_pin_only_blocks_attributed_commit(self):
+        self.state["publication"].update(via="maintenance", base="initial")
+        c.save(c.STATE, self.state)
+        pin_cirno(self.root, login="bad/fixture")
+        msg = c.publish_active()
+        self.assertIn("署名配置", msg)
+        self.assertNotIn("bad/fixture", msg)
+        self.assertFalse(c.read(c.STATE)["publication"]["done"])
+        self.assertEqual(self.start, self.repo.fetch())
+        pin_cirno(self.root)
+        self.assertIn("已同步", c.publish_active())
+        self.assertEqual(self.git("show", "-s", "--format=%ae", self.repo.fetch()).strip(),
+                         p.cirno_author())
+
+    def test_binding_rejects_unsafe_data_and_paths(self):
+        for kw in ({"id":True},{"id":0},{"id":"9"},{"login":"a--b"},{"login":"-ice"},
+                   {"login":"ice-"},{"login":"x"*40},{"login":"ice\nTrailer: example"},
+                   {"login":"ice@"},{"login":"雪"},{"email":"extra"}):
+            pin_cirno(self.root, **kw)
+            self.assertRaises(p.Blocked, p.cirno_author)
+        path = pin_cirno(self.root)
+        path.chmod(0o640)
+        self.assertRaises(p.Blocked, p.cirno_author)
+        path.chmod(0o600)
+        private = self.root / "other"
+        path.replace(private)
+        path.symlink_to(private)
+        self.assertRaises(p.Blocked, p.cirno_author)
+        path.unlink()
+        path.hardlink_to(private)
+        self.assertRaises(p.Blocked, p.cirno_author)
+        path.unlink()
+        path.write_text("{")
+        path.chmod(0o600)
+        self.assertRaises(p.Blocked, p.cirno_author)
+        self.assertEqual(self.repo.fetch(), self.start)
+
+    def test_changed_binding_stops_publication(self):
+        pin_cirno(self.root)
+        files = {"src/main.rs": (self.old["src/main.rs"], self.new["src/main.rs"])}
+        def changed(*_):
+            pin_cirno(self.root, id=8)
+        with self.assertRaisesRegex(p.Blocked, "已变化"):
+            self.repo.publish(files, coauthor=True, before_push=changed)
+        self.assertEqual(self.start, self.repo.fetch())
 
     def test_conflict(self):
         newer=self.repo.publish({"src/main.rs":(self.old["src/main.rs"],"independent change\n")})
@@ -431,6 +535,7 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.start,self.repo.fetch())
 
     def test_failed_and_successful_deployment(self):
+        pin_cirno(self.root)
         c.COMPOSE.write_text("fixture")
         pending=dict(id=self.version,expires=time.time()+600,hash=c.digest(self.new),image="test",
                      image_id="checked",production="unchanged",rust=True,plugin=True)
@@ -447,6 +552,9 @@ class Sync(unittest.TestCase):
                 c.deploy(state)
                 self.assertFalse(c.JOURNAL.exists())
                 self.assertTrue(c.read(c.STATE)["publication"]["done"])
+                self.assertEqual(c.read(c.STATE)["publication"]["via"], "maintenance")
+                self.assertEqual(self.git("show", "-s", "--format=%ae", self.repo.fetch()).strip(),
+                                 p.cirno_author())
                 self.assertNotEqual(self.start,self.repo.fetch())
 
 

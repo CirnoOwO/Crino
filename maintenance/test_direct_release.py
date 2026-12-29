@@ -109,6 +109,22 @@ class Local(unittest.TestCase):
         self.assertEqual(f.ask.call_count,2)
         self.assertEqual(len(f.files()),1)
 
+    def test_direct_credit_never_enters_workshop_prompts(self):
+        from test_publisher import pin_cirno
+        f = self.fx
+        pin_cirno(f.root)
+        self.web.write_text(self.newer)
+        head = f.repo.publish(self.files, coauthor=True)
+        self.confirm(head)
+        direct.startup()
+        self.assertIn("已写入工房", c.publish_active())
+        self.assertEqual(f.files(), [f.folder / (head + ".json")])
+        self.assertIn("Co-authored-by: Cirno", f.git("show", "-s", "--format=%B", head))
+        self.assertTrue(f.prompts)
+        for text in f.prompts:
+            for item in ("Co-authored-by", "noreply", "ice-fixture"):
+                self.assertNotIn(item, text)
+
     def test_web_only_and_no_second_git(self):
         f = self.fx
         self.publish()

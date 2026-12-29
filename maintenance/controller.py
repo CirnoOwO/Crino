@@ -1127,7 +1127,7 @@ def deploy(state):
             install_catalog(change["entries"])
         save(STATE, dict(active=pending["id"], seen=state["seen"],
                          publication=dict(version=pending["id"], hash=pending["hash"], done=False,
-                                          message="GitHub 等待同步", base=state["active"],
+                                          message="GitHub 等待同步", base=state["active"], via="maintenance",
                                           **workshop_ticket(state["active"])),
                          status="部署成功，健康检查通过，版本 "+pending["id"]))
         JOURNAL.unlink()

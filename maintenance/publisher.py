@@ -1,9 +1,12 @@
 """Publish reviewed code only, using a private bare repository and a fixed remote."""
 import difflib
 import fcntl
+import json
+import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import tempfile
 import tomllib
@@ -217,6 +220,33 @@ def destination():
     return url
 
 
+def cirno_author():
+    """The operator pins a public GitHub identity here. No login or token is needed."""
+    path = ROOT / "cirno-github.json"
+    invalid = "请检查服务器上的 GitHub 署名配置"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Blocked(invalid) from None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                    and info.st_size <= 512, invalid)
+            account = json.loads(handle.read(513))
+    except (OSError, ValueError):
+        raise Blocked(invalid) from None
+    require(isinstance(account, dict) and set(account) == {"id", "login"}, invalid)
+    number, login = account["id"], account["login"]
+    require(type(number) is int and 0 < number < 2**63
+            and isinstance(login, str) and len(login) <= 39
+            and re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", login), invalid)
+    return f"{number}+{login}@users.noreply.github.com"
+
+
 class Repository:
     def __init__(self, index):
         self.managed = False
@@ -231,9 +261,15 @@ class Repository:
                             "-oUserKnownHostsFile="+str(ROOT/"known_hosts"),"-oConnectTimeout=10",
                             "-i",str(ROOT/"id_ed25519")]))
 
-    def git(self, *args, data=b""):
+    def git(self, *args, data=b"", author=None):
+        # Change only this one commit's author. Never mutate the committer,
+        # global Git configuration, SSH identity or a subsequent operation.
+        env = self.env
+        if author is not None:
+            require(args[0] == "commit-tree" and author == cirno_author(), "GitHub 署名配置已变化")
+            env = dict(env, GIT_AUTHOR_NAME="Cirno", GIT_AUTHOR_EMAIL=author)
         result = subprocess.run(["git","-c","core.hooksPath=/dev/null","-c","push.followTags=false",*args],
-            cwd=ROOT/"git", env=self.env, input=data, capture_output=True, timeout=60)
+            cwd=ROOT/"git", env=env, input=data, capture_output=True, timeout=60)
         require(result.returncode == 0, "Git 操作失败，请检查连接、权限和远端分支")
         return result.stdout.decode("utf8")
 
@@ -254,7 +290,12 @@ class Repository:
         head = self.git("ls-remote","--exit-code",self.remote,REF).split()
         require(head == [commit, REF], "远端写入结果待核对")
 
-    def publish(self, files, *, before_push=None):
+    def publish(self, files, *, before_push=None, maintenance=False, coauthor=False):
+        require(type(maintenance) is bool and type(coauthor) is bool
+                and (not maintenance or self.managed) and (not coauthor or not self.managed),
+                "请核对本次提交的署名来源")
+        author = cirno_author() if maintenance or coauthor else None
+        require(not coauthor or author, "请先配置 GitHub 共同署名")
         parent = self.fetch()
         self.git("read-tree",parent)
         changed = []
@@ -280,10 +321,15 @@ class Repository:
         tree = self.git("write-tree").strip()
         paths = self.git("diff-tree","--no-commit-id","--no-renames","-r","--name-only",parent,tree).splitlines()
         require(sorted(paths)==sorted(changed))
-        commit = self.git("commit-tree",tree,"-p",parent,"-m",
-                          "feat: sync reviewed and deployed Cirno code").strip()
+        message = "feat: sync reviewed and deployed Cirno code"
+        if coauthor:
+            message += f"\n\nCo-authored-by: Cirno <{author}>"
+        commit = self.git("commit-tree",tree,"-p",parent,"-m",message,
+                          author=author if maintenance else None).strip()
         if before_push:
             before_push(parent, commit)
+        if maintenance or coauthor:
+            require(author == cirno_author(), "推送前 GitHub 署名配置已变化")
         self.push(commit)
         return commit
 
@@ -343,7 +389,8 @@ def publish(state):
         repo = Repository(Path(tmp)/"index")
         repo.managed = True
         try:
-            head = repo.publish(files, before_push=record)
+            head = repo.publish(files, before_push=record,
+                                maintenance=state["publication"].get("via") == "maintenance")
         finally:
             repo.managed = False
         c.save(ROOT/"cursor.json",dict(cursor,version=state["active"],

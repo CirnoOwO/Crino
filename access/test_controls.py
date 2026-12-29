@@ -207,6 +207,22 @@ class FeatureTests(unittest.TestCase):
         self.assertNotIn("global",book["epochs"])
         self.assertEqual(book,controls.read(self.path,self.data))
 
+    def test_quiz_scope_and_inheritance(self):
+        self.assertIs(controls.PAGES["search"]["webQuiz"]["default"], False)
+        self.save(page="search", values=dict(search=True, webQuiz=True))
+        self.save(page="search", scope="friends", id="4", values=dict(webQuiz=False))
+        self.save(page="search", scope="groups", id="4", values=dict(search=False))
+        saved = controls.read(self.path, self.data)
+        self.assertEqual(saved["defaults"], dict(search=True, webQuiz=True))
+        self.assertEqual(saved["groups"]["4"], dict(search=False))
+        self.assertEqual(saved["friends"]["4"], dict(webQuiz=False))
+        with self.assertRaises(controls.Invalid):
+            self.save(page="search", values=dict(webQuiz=1))
+        self.save(page="search", scope="friends", id="4")
+        saved = controls.read(self.path, self.data)
+        self.assertNotIn("4", saved["friends"])
+        self.assertEqual(saved["defaults"]["webQuiz"], True)
+
     def test_blog_read_scope(self):
         self.assertIs(controls.PAGES["search"]["blogDirect"]["default"], True)
         self.save(page="search", values=dict(search=True, blogDirect=False))

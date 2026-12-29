@@ -196,6 +196,7 @@ const scopesLegend={all:"全部来源",system:"系统任务",private:"私聊",ot
 const dims={kinds:"功能",models:"模型与推理档位",groups:"群聊或来源",members:"成员"};
 tasks.sticker="表情取名";
 tasks.stickerPick="表情挑选";
+tasks.webQuiz="网页答题";
 tasks.archive="长期记忆整理";
 const shortDate=(time,mode="both")=>{
   const d=new Date(time*1000);

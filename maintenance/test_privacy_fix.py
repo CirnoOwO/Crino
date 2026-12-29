@@ -249,11 +249,77 @@ class DiffRetries(unittest.TestCase):
                     patch.object(c,"verify") as verify,patch.object(c,"deploy") as deploy, \
                     self.assertRaisesRegex(c.Stalled,why) as error:
                 c.generate({RS:"old"},"调整已有功能",work=work)
-            self.assertEqual(ask.call_count,c.NO_PROGRESS+1)
-            self.assertEqual(work.replans,2)
+            if why == "未通过隐私预检":
+                self.assertEqual(ask.call_count, 4)
+                self.assertIsInstance(error.exception, c.PrivacyStalled)
+                self.assertEqual(work.replans, 0)
+            else:
+                self.assertEqual(ask.call_count,c.NO_PROGRESS+1)
+                self.assertEqual(work.replans,2)
             self.assertNotIn(ALIAS,str(ask.call_args_list)+str(error.exception))
             verify.assert_not_called()
             deploy.assert_not_called()
+
+    def test_resume_privacy_count(self):
+        source = {RS:"old\nsecond\n"}
+        work = c.Work()
+        work.collect({RS:["old\n"]}, [dict(file=RS, first=1, last=1)])
+        for step in (1, 2):
+            work.privacy_reject(c.privacy_mark(source, RS, step, "field"))
+        work.additions.append("补充要求")
+        snap = work.checkpoint("调整已有功能", "base", source)
+        kept = json.loads(json.dumps(snap["work"]))
+        self.assertEqual(len(kept["privacy_hits"]), 2)
+        job = c.Work(saved=kept)
+        candidate = changes(single(RS,"old",'let key = "'+ALIAS+'";'))
+        with patch.object(c,"research",return_value=""), patch.object(fix,"policy",return_value=[ALIAS]), \
+                patch.object(c,"ask",side_effect=[test_progress.read_line(2),candidate]) as ask, \
+                self.assertRaises(c.PrivacyStalled):
+            c.generate(source, "调整已有功能", work=job)
+        self.assertEqual(ask.call_count, 2)
+        self.assertIn("（2/3）", ask.call_args.args[0])
+        self.assertNotIn(ALIAS,str(ask.call_args_list)+str(job.data))
+        self.assertEqual(len(snap["work"]["privacy_hits"]),2)
+
+    def test_original_rules_still_apply(self):
+        from urllib.parse import urlunsplit
+        for value, rule in (
+                (str(10**5), "number"),
+                (urlunsplit(("https", "unit.invalid", "", "", "")), "network"),
+                ("name_" * 9, "opaque"),
+                (" = ".join(("session", "info")), "field")):
+            with self.subTest(rule=rule), self.assertRaises(p.Blocked) as err:
+                p.scan("good\n" + value, (), path=RS)
+            hit = err.exception
+            self.assertEqual((hit.path, hit.line, hit.rule), (RS, 2, rule))
+            self.assertNotIn(value, str(hit))
+        p.scan("import playwright", (), path=PY)
+
+    def test_feedback_is_closed(self):
+        m = c.privacy_mark({RS}, ALIAS, ALIAS, ALIAS, ALIAS)
+        self.assertNotIn(ALIAS, str(m))
+        self.assertNotIn(ALIAS, c.privacy_hint(m, 1))
+        old = dict(rounds=1, ranges=[], recent=[], failed="", failures=0, feedback="")
+        self.assertFalse(c.Work(saved=dict(old)).privacy_reminder())
+        extra = dict(path=ALIAS, line=True, rule=[ALIAS], reason=ALIAS, origin=ALIAS)
+        work = c.Work(saved=dict(old, privacy_hits=[extra]))
+        self.assertNotIn(ALIAS, work.privacy_reminder()+str(work.checkpoint("ok","b",{})))
+        self.assertIn("无法确认内容安全",work.privacy_reminder())
+        with self.assertRaises(c.Failure):
+            c.Work(saved=dict(old, privacy_hits=[extra]*3))
+
+    def test_mixed_rejections(self):
+        bad = changes(single(RS,"old",c.HIDDEN))
+        empty = changes(single(RS,"old","old"))
+        unsafe = changes(single(RS,"old",'let key = "'+ALIAS+'";'))
+        steps = [test_progress.read_line(1),bad,empty,unsafe,test_progress.read_line(2),bad]
+        with patch.object(c,"research",return_value=""), patch.object(fix,"policy",return_value=[ALIAS]), \
+                patch.object(c,"ask",side_effect=steps) as ask, self.assertRaises(c.PrivacyStalled):
+            c.generate({RS:"old\nsecond\n"}, "调整已有功能")
+        self.assertEqual(ask.call_count,len(steps))
+        self.assertNotIn(ALIAS,str(ask.call_args_list))
+        self.assertIn("（1/3）",ask.call_args_list[3].args[0])
+        self.assertIn("（2/3）",ask.call_args_list[-1].args[0])
 
     def test_policy_change_aborts_retry(self):
         policy=[]

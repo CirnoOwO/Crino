@@ -70,6 +70,47 @@ class Stalled(Failure):
     pass
 
 
+class PrivacyStalled(Stalled):
+    pass
+
+
+PRIVACY_LIMIT = 3
+PRIVACY_HINTS = {
+    "protected": ("受保护的内容", "避开保护行，只改可见片段。"),
+    "credential": ("疑似凭据或认证字段", "保留认证校验，只引用已有配置或变量。"),
+    "number": ("较长数字或疑似编号", "核对单位和取值来源，测试只用一两位虚构编号。"),
+    "network": ("网址、路径或联系地址", "复用已核验的公共入口，不写入私人地址。"),
+    "opaque": ("长标识符或不透明字符串", "核对命名和取值来源，不写入私有内容。"),
+    "field": ("敏感字段或取值来源不明", "确认取值来自已核验的事件或配置。"),
+    "diff": ("完整差异含疑似凭据", "核对修改边界和相邻上下文。"),
+    "unknown": ("无法确认内容安全", "核对取值来源，无法证明安全就停止。"),
+}
+
+
+def privacy_mark(sources, path=None, line=None, rule=None, origin="候选"):
+    # Coordinates must belong to a real source file. Free text never enters a checkpoint.
+    if not isinstance(origin, str) or origin not in ("候选", "原稿", "累计补丁", "差异"):
+        origin = "候选"
+    if not isinstance(path, str) or path not in sources or not EDITABLE.fullmatch(path):
+        path = None
+    if type(line) is not int or line < 1 or not (path or origin == "差异"):
+        line = None
+    if not isinstance(rule, str) or rule not in PRIVACY_HINTS:
+        rule = "unknown"
+    return dict(path=path, line=line, rule=rule, origin=origin)
+
+
+def privacy_hint(mark, count):
+    label, tip = PRIVACY_HINTS[mark["rule"]]
+    where = mark["origin"]
+    if mark["path"]:
+        where += " " + mark["path"]
+    if mark["line"]:
+        where += f" 第 {mark['line']} 行"
+    place = f"（{where}）" if mark["path"] or mark["line"] else ""
+    return f"新代码未通过隐私预检{place} · {label}（{count}/{PRIVACY_LIMIT}）。{tip}"
+
+
 class TimeUp(Exception):
     """Only a fresh, explicit extension may start another interval."""
 
@@ -108,6 +149,14 @@ class Work:
         self.stage = "核对需求和资料"
         self.data = saved or dict(rounds=0, ranges=[], recent=[], feedback="", failed="", failures=0)
         self.seen = {(p,i) for p,a,b in self.data["ranges"] for i in range(a,b)}
+        marks = self.data.pop("privacy_hits", [])
+        require(isinstance(marks, list) and len(marks) < PRIVACY_LIMIT, "隐私重试记录无效")
+        if marks:
+            known = {p for p, _ in self.seen}
+            self.data["privacy_hits"] = [
+                privacy_mark(known, m.get("path"), m.get("line"), m.get("rule"), m.get("origin"))
+                if isinstance(m, dict) else privacy_mark(known) for m in marks
+            ]
         self.stale = 0
         self.retry = ""
         self.replans = 0
@@ -195,6 +244,8 @@ class Work:
         # No output, code, rejection text, external material or deployment approval.
         keep = ("rounds", "ranges", "recent", "failures", "failed", "errors", "furthest", "privacy_repair")
         known = {key:self.data[key] for key in keep if key in self.data}
+        if self.data.get("privacy_hits"):
+            known["privacy_hits"] = [dict(m) for m in self.data["privacy_hits"]]
         task += "".join("\n管理员补充："+note for note in self.additions)
         if self.additions:
             known.update(failed="", failures=0)
@@ -256,6 +307,27 @@ class Work:
         if self is ACTIVE_JOB:
             feed.emit("add", "status", hint.split("。",1)[0])
         self.progress(False, hint)
+
+    def privacy_reject(self, mark):
+        hits = self.data.setdefault("privacy_hits", [])
+        hits.append(mark)
+        self.data["privacy_repair"] = True
+        self.retry = ""
+        note = privacy_hint(mark, len(hits))
+        if self is ACTIVE_JOB:
+            feed.emit("add", "status", note)
+        if len(hits) >= PRIVACY_LIMIT:
+            raise PrivacyStalled(note)
+        self.publish("repair")
+
+    def privacy_reminder(self):
+        hits = self.data.get("privacy_hits")
+        if not hits:
+            return ""
+        return ("\n" + privacy_hint(hits[-1], len(hits)) +
+                "未应用任何改动。请从原始源码重新核对取值来源，删除敏感示例，"
+                "业务逻辑只复用已核验的事件、已有配置或变量，重交完整修改。"
+                "不要还原或转述被拦截的内容，不得用替代值改变收件人或权限。")
 
     def window(self, sources, *, incremental=False):
         return "".join(f"\n--- {p} from {a+1} ---\n"+"".join(sources[p][a:b])
@@ -505,7 +577,7 @@ def check_edits(files, edits, *, repair=None):
             line = result[path].count("\n",0,result[path].index(old))+1
             new = repair.clean(path,result[path],old,new)
             if any(privacy_review.credential_hits(new)) or "\0" in new:
-                raise publisher.blocked_at(path,line)
+                raise publisher.blocked_at(path,line,rule="credential")
         else:
             require(not CREDENTIAL.search(new) and "\0" not in new, "检测到疑似敏感内容")
         candidate = result[path].replace(old, new, 1)
@@ -513,7 +585,7 @@ def check_edits(files, edits, *, repair=None):
         # Re-scan after every edit, including joins across the replacement boundary.
         if remaining != protected or updated != visible.replace(old, new, 1):
             if repair:
-                raise publisher.blocked_at(path,line)
+                raise publisher.blocked_at(path,line,rule="protected")
             raise ProtectedEdit(blocked)
         views[path] = updated, remaining
         result[path] = candidate
@@ -526,7 +598,7 @@ def check_edits(files, edits, *, repair=None):
         if repair:
             # Use the same closed-thread recovery as a single rejected edit.
             # Neither the match nor its surrounding lines belong in feedback.
-            raise publisher.blocked_at(None)
+            raise publisher.blocked_at(None,rule="diff")
         raise Failure("差异含疑似敏感内容")
     if not diff:
         raise RetryDiff(EMPTY_DIFF)
@@ -887,7 +959,7 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
                 msg += "\n" + EDIT_GUARDS + "\n" + panel.RULE + "\n" + DIFF_RULE + work.window(sources, incremental=True)
             else:
                 msg = prompt + work.data["feedback"] + work.window(sources)
-            response = ask(msg + "\n" + work.retry, thread=thread)
+            response = ask(msg + "\n" + work.retry + work.privacy_reminder(), thread=thread)
             work.last_read = []
         except (json.JSONDecodeError, subprocess.TimeoutExpired, Failure) as exc:
             thread.close()
@@ -922,23 +994,21 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
                 work.progress(False, "管理台检查未通过。" + str(exc) + "。请修正并重新提交完整修改。")
                 continue
             except ProtectedEdit:
-                work.progress(False,"上次修改涉及保护行，未应用任何改动。请重新给出全部修改，使用更小的可见片段，避开保护行。")
+                work.privacy_reject(privacy_mark(sources, rule="protected"))
                 continue
             except UnmatchedEdit:
                 work.progress(False,"替换位置不存在或不唯一，未应用任何改动。请逐字复制独有上下文，重新给出完整 edits。")
                 continue
             except publisher.Blocked as exc:
-                # Only the reviewed path and line number can leave the scanner.
-                hit = re.search(r"（([\w./-]+) 第 (\d+) 行",str(exc))
-                location = f"（候选 {hit[1]} 第 {hit[2]} 行）" if hit and hit[1] in sources else ""
-                work.data["privacy_repair"] = True
-                work.reject("新代码未通过隐私预检"+location+"。已丢弃整批修改。请从原始源码重新核对取值来源，"
-                            "删除敏感示例，业务逻辑只复用已核验的事件、已有配置或变量，重交完整修改。"
-                            "不要还原或转述被拦截的内容，不得用替代值改变收件人或权限。")
+                work.privacy_reject(privacy_mark(
+                    sources, getattr(exc, "path", None), getattr(exc, "line", None),
+                    getattr(exc, "rule", None), getattr(exc, "origin", "候选")))
                 continue
             if digest(result)==work.data["failed"]:
                 work.progress(False,"与上次测试失败的补丁相同，请按测试反馈修正。")
                 continue
+            # Reads, invalid replacements, and unrelated retries do not count as acceptance.
+            work.data.pop("privacy_hits", None)
             info="隐私预检后已重新生成代码，请核对最终差异。\n" if work.data.get("privacy_repair") else ""
             if repair.count:
                 info+=f"已在测试前脱敏 {repair.count} 处，请核对最终差异。\n"
@@ -1497,7 +1567,11 @@ def prepare(state, task, notify, *, group=None, resume=None):
             if work.cancelled:
                 raise Failure("维护已取消") from None
             if isinstance(exc, Stalled):
-                state["status"] = f"本次维护未完成，已自动调整方案后仍受阻（第 {work.data['rounds']} 轮）。{exc}。未部署，线上版本不变。"
+                if isinstance(exc, PrivacyStalled):
+                    state["status"] = (f"本次维护未完成，连续 {PRIVACY_LIMIT} 份候选未通过隐私检查，已停止生成。"
+                                       f"{exc}未部署，线上版本不变。")
+                else:
+                    state["status"] = f"本次维护未完成，已自动调整方案后仍受阻（第 {work.data['rounds']} 轮）。{exc}。未部署，线上版本不变。"
                 save(STATE,state)
                 work.publish("failed")
                 ACTIVE_JOB = None

@@ -16,10 +16,28 @@ sudo docker compose up -d --wait --wait-timeout 180
 | qq-web | 可选的 QQ 管理页局域网转发，默认不启动 |
 | cirno | Rust 主程序、聊天、记忆、额度和内置插件 |
 | plugins | Python 插件进程、离线语音、签到、报告及电费查询 |
+| quiz-browser | 断网执行网页答题，单独的套接字只供 plugins 连接 |
 | emoji | 表情目录读写接口 |
 | directory | 好友、群和身份列表 |
 | web | 局域网 HTTPS 管理台 |
 | maint-listener | 管理员维护入口，验证 QQ 身份后通过私有套接字交给宿主机 |
+
+## 独立浏览器
+
+网页答题复用 plugins 的访客读取器，只把预取的公开页面、同站脚本、样式、预载数据和下一页链接交给 quiz-browser。浏览器以普通用户在无网容器中运行，使用 Chromium 自身的沙盒。它只挂载专用套接字目录，不能挂载插件配置、机器人数据、登录目录、Docker 套接字或其他服务的 IPC。插件只读挂载该目录。每轮启动新浏览器，关闭时丢弃临时配置。
+
+在干净的源码目录构建镜像，仅发送 worker.py 和 dom.js。另从 Playwright 发布版 v1.66.0 获取 utils/docker/seccomp_profile.json，在本地独立核实文件和摘要。设置 PROFILE 为该文件位置，EXPECTED 为核验后的 SHA-256，DEPLOY 为实际 Compose 项目目录。保留旧镜像和配置以便回退。
+
+```sh
+sudo docker build -t local/cirno-quiz:1 browser/
+install -d -m 700 "$DEPLOY/browser" "$DEPLOY/browser/ipc"
+python3 browser/profile_setup.py "$PROFILE" "$EXPECTED" > "$DEPLOY/browser/sandbox.new" &&
+  mv "$DEPLOY/browser/sandbox.new" "$DEPLOY/browser/sandbox.json"
+```
+
+套接字目录须归容器里的普通用户所有。专用 seccomp 配置允许浏览器在自己的用户命名空间里切换根目录，容器所有初始能力仍全部丢弃。先在隔离环境验证 Chromium 沙盒可用，若主机不支持则保持功能关闭，不关闭沙盒。用模板比对原项目，保留原有路径和设置，在实际项目目录检查 Compose 解析结果，确认只有 plugins 增加专用只读目录、quiz-browser 新增且无端口映射。回退时先关闭答题，再用原清单、原镜像恢复相应服务，保留其他容器和所有原始数据。
+
+为限制浏览器消耗，单次快照最多请求 48 个资源，单个 2 MiB、合计 6 MiB，读取约 22 秒超时，作答每轮约 4 分钟超时。当前仅支持同站 HTTPS、UTF-8 和有限的公开分页参数，题目须有可辨认的文字和标准控件。不会对外提交表单或继续加载未预取的内容。浏览器忙、页面变化、网络请求被拦截或题型不支持时，停止并提示，避免重复答题。运行 browser/test_worker.py 时只用虚构题目和断网浏览器。
 
 ## 使用 DPanel 维护
 

@@ -4095,6 +4095,10 @@ mod features {
         pub(super) fn count(&self, key: &str, fallback: usize, min: usize) -> usize {
             self.num(key, fallback, min, usize::MAX)
         }
+        pub(super) fn web_quiz(&self) -> bool {
+            self.on("chat") && self.on("search")
+                && self.item("webQuiz").and_then(Value::as_bool) == Some(true)
+        }
         pub(super) fn proposals(&self) -> bool {
             self.on("chat") && self.on("maintenance") && self.on("groupSuggestions")
                 && self.item("githubIssues").and_then(Value::as_bool) == Some(true)
@@ -4110,6 +4114,28 @@ mod features {
             let ids = &self.values["epochs"];
             ids["global"].as_u64().unwrap_or(0).max(ids[self.scope][&self.target].as_u64().unwrap_or(0))
         }
+    }
+
+    #[test]
+    fn quiz_is_opt_in_and_scoped() {
+        let mut rules = Rules { target: "2".into(), scope: "groups", ..Rules::default() };
+        assert!(!rules.web_quiz());
+        rules.values = Arc::new(serde_json::json!({
+            "defaults": { "webQuiz":true },
+            "groups": { "2": {"webQuiz":false}, "4": {"search":false} },
+            "friends": { "3": {"chat":false} },
+        }));
+        assert!(!rules.web_quiz());
+        rules.target = "4".into();
+        assert!(!rules.web_quiz());
+        rules.scope = "friends";
+        assert!(rules.web_quiz());
+        rules.target = "3".into();
+        assert!(!rules.web_quiz());
+        rules.target = "2".into();
+        assert!(rules.web_quiz());
+        rules.blocked = true;
+        assert!(!rules.web_quiz());
     }
 
     pub(super) fn at(me: i64, group: Option<i64>, user: i64) -> Rules {
@@ -13769,6 +13795,15 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             send_as(&event, "咱就是琪露诺，才不会被一句话变走呢！聊聊那个角色倒是可以呀。",
                 "我还是慧音老师。想讨论这个角色，或者一起推敲台词，都可以。");
         }
+        return;
+    }
+    // Handle only the sender's explicit intent after QQ authentication and
+    // same-room quote lookup. No other text participates in the quiz.
+    #[cfg(unix)]
+    if ctx.cfg.owner_private_only && (!is_group || addressed) && prefs.on("chat")
+        && matches!(parsed_cmd.as_ref(), Some(Command::Ask(_)))
+        && extensions::quiz::handle(&ctx.cfg, &event, incoming.text.trim(), quoted.as_ref(), &mut cancel_rx).await
+    {
         return;
     }
     #[cfg(unix)]

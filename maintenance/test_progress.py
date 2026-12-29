@@ -365,6 +365,52 @@ class Progress(unittest.TestCase):
         self.assertEqual(c.verify.call_count,2)
         c.deploy.assert_not_called()
 
+    def test_retry_after_reads(self):
+        marker = str(2 ** 26)
+        bad = change('let block_size = ' + marker + ';')
+        bad["summary"] = "不可信摘要"
+        steps = [read_line(1), bad, read_line(2), bad, read_line(3), bad, change()]
+        with patch.object(c,"ask",side_effect=steps) as ask, patch.object(c.feed,"emit") as emit:
+            self.start()
+        self.assertEqual(ask.call_count, 6)
+        for pos in (2, 3, 4, 5):
+            message = ask.call_args_list[pos].args[0]
+            self.assertIn("候选 src/main.rs 第 1 行", message)
+            self.assertIn("受保护的内容", message)
+            self.assertIn(f"（{pos//2}/3）", message)
+            self.assertIn("不要还原", message)
+        state = c.read(c.STATE)
+        result = state["status"]
+        self.assertTrue(result.startswith("本次维护未完成"))
+        self.assertIn("连续 3 份", result)
+        self.assertIn("已停止生成", self.out[-1])
+        self.assertIn("避开保护行", self.out[-1])
+        self.assertEqual(state["active"], "base")
+        self.assertNotIn("pending", state)
+        self.assertNotIn("paused", state)
+        self.assertEqual(c.read(c.ROOT/"progress.json")["phase"], "failed")
+        notices = [x.args[-1] for x in emit.call_args_list if x.args[:2] == ("add", "status")]
+        self.assertEqual(sum("未通过隐私预检" in x for x in notices), 3)
+        for token in (marker, "不可信摘要"):
+            self.assertNotIn(token, str(ask.call_args_list)+str(state)+str(self.out)+str(emit.call_args_list))
+        c.verify.assert_not_called()
+        c.deploy.assert_not_called()
+
+    def test_privacy_after_test_error(self):
+        # A usable, independently validated candidate starts a fresh streak.
+        bad = change('let block_size = ' + str(2 ** 27) + ';')
+        (c.ROOT/"rust.log").write_text("error")
+        c.verify.side_effect=[c.Failure("步骤未通过：rust"),("img","id")]
+        steps=[read_line(1),bad,bad,change("first"),bad,change("first"),bad,change("fixed")]
+        with patch.object(c,"ask",side_effect=steps) as ask:
+            self.start()
+        self.assertEqual(ask.call_count, len(steps))
+        self.assertNotIn("未通过隐私预检",ask.call_args_list[4].args[0])
+        self.assertIn("（2/3）",ask.call_args.args[0])
+        self.assertEqual(c.verify.call_count,2)
+        self.assertIn("pending",c.read(c.STATE))
+        c.deploy.assert_not_called()
+
     def test_terminal_failure(self):
         (c.ROOT/"rust.log").write_text("error")
         c.verify.side_effect=c.Failure("步骤未通过：rust")

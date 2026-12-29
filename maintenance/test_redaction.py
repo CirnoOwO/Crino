@@ -97,7 +97,7 @@ class Redaction(unittest.TestCase):
         with patch.object(c,"research",return_value=""), patch.object(c,"ask",side_effect=steps) as ask, \
                 redirect_stdout(io.StringIO()), self.assertRaises(c.Stalled):
             c.generate({PATH:TEXT},"调整提示语")
-        self.assertEqual(ask.call_count,len(steps))
+        self.assertEqual(ask.call_count, 4)
 
     def test_qq_samples_do_not_block_safe_neighbors(self):
         text = 'let token = inner.next_token;\nold\nassert_eq!("/skd'+'login example", "demo");\n'

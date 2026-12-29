@@ -69,9 +69,11 @@ def private_literals():
     return [unicodedata.normalize("NFKC",s.strip()).casefold() for s in values if s.strip()]
 
 
-def blocked_at(path, line=None, reason="请在服务器核查源码"):
+def blocked_at(path, line=None, reason="请在服务器核查源码", *, rule="unknown"):
     location = ("（" + path + (f" 第 {line} 行" if line else "") + "）") if path else ""
-    return Blocked("隐私检查拦截"+location+"，"+reason)
+    exc = Blocked("隐私检查拦截"+location+"，"+reason)
+    exc.path, exc.line, exc.rule = path, line, rule
+    return exc
 
 
 def denied_text(normalized, denied):
@@ -84,12 +86,12 @@ def denied_text(normalized, denied):
 
 def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
          plugin_source=None, additions=None, python_facts=None):
-    def blocked(line):
+    def blocked(line, rule):
         # The maintenance editor works in source coordinates. The publication
         # report instead identifies the exact file and line proposed for Git.
         if additions is not None and path.startswith("plugins/"):
             line = additions.get(line)
-        return blocked_at(path, line)
+        return blocked_at(path, line, rule=rule)
 
     normalized = unicodedata.normalize("NFKC", text)
     # These checks always inspect the complete unmasked block and cannot be appealed.
@@ -98,7 +100,8 @@ def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
     hard = (credential or c.SOURCE_SECRET.search(normalized)
             or HARD_PRIVATE.search(normalized))
     if hard or any(unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0" for ch in text) or denied_text(normalized,denied):
-        raise blocked(first+normalized.count("\n",0,hard.start()) if hard else None)
+        rule = "credential" if credential else "protected"
+        raise blocked(first+normalized.count("\n",0,hard.start()) if hard else None, rule)
     for hit in SENSITIVE.finditer(normalized):
         line = first + normalized.count("\n",0,hit.start())
         fact = None
@@ -119,7 +122,17 @@ def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
                     # Strip only the leading '+' in the verified addition.
                     fact = python_facts.get((additions[line], start-1, stop-1))
         if not fact:
-            raise blocked(line)
+            # Classify the match only after deciding to reject it. Never return its value.
+            value = hit[0]
+            if value[:1].isdecimal():
+                rule = "number"
+            elif "://" in value or "@" in value or "/" in value:
+                rule = "network"
+            elif len(value) >= 36:
+                rule = "opaque"
+            else:
+                rule = "field"
+            raise blocked(line, rule)
         findings.append((path,line,fact))
 
 

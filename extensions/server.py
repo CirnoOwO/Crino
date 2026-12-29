@@ -121,7 +121,7 @@ def media_url(raw, domains=()):
     return u
 
 
-def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, visitor=False):
+def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, visitor=False, quiz_type=None):
     """Pin connections to checked numeric addresses and validate every hop."""
     import http.client
     import re
@@ -176,7 +176,7 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, 
             conn.request("GET", target, headers=headers)
             with conn.getresponse() as r:
                 if r.status in (301, 302, 303, 307, 308) and r.getheader("Location"):
-                    if visitor:
+                    if visitor or quiz_type:
                         raise ValueError
                     new = urljoin(raw, r.getheader("Location"))
                     if u.scheme == "https" and media_url(new, domains).scheme != "https":
@@ -203,6 +203,10 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, 
                     if len(data) != stop-start:
                         raise NoRange
                     return data
+                if quiz_type:
+                    kind = r.getheader("Content-Type", "").split(";")[0].strip().lower()
+                    if kind not in QUIZ_MIME[quiz_type]:
+                            raise ValueError
                 if visitor and r.getheader("Content-Type", "").split(";", 1)[0].strip().lower() != "text/html":
                     raise ValueError
                 if r.status != 200:
@@ -218,6 +222,226 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, 
         finally:
             conn.close()
     raise ValueError
+
+
+# Collect a visitor snapshot before starting any script. The browser gets a
+# one-way bundle. It has no way to add requests, including after a selection.
+QUIZ_SOCKET = Path("/quiz/worker.sock")
+QUIZ_SLOTS = asyncio.Semaphore(1)
+QUIZ_BYTES = 6 * 1024 * 1024
+QUIZ_MIME = {"html": ("text/html",), "js": ("text/javascript", "application/javascript"),
+             "css": ("text/css",), "json": ("application/json",)}
+
+
+def quiz_address(raw, origin=None, kind="html"):
+    import re
+    from urllib.parse import parse_qsl, unquote, urlunsplit
+    u = media_url(raw)
+    if (u.scheme != "https" or (origin and u.hostname != origin)
+            or not re.fullmatch(r"[a-z0-9.-]+", u.hostname)
+            or u.fragment or len(raw) > 2048):
+        raise ValueError
+    path = unquote(u.path, errors="strict")
+    if (any(c in path for c in ("%", "\\", "?", "#", ";", "@", ":"))
+            or any(c in (".", "..") for c in path.split("/"))
+            or any(not c.isprintable() for c in path)
+            or re.search(r"(?i)(?:^|[./_-])(?:auth|oauth|sign[-_]?in|login|logout|verify|reset|"
+                         r"purchase|payment|checkout|order|invite|delete|confirm|submit|upload|"
+                         r"send|vote|register|admin|console|account|preview|private|api)(?:[./_-]|$)", path)):
+        raise ValueError
+    if kind != "html" and not path.lower().endswith(("."+kind, ".mjs" if kind == "js" else "."+kind)):
+        raise ValueError
+    if u.query:
+        values = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
+        for key, value in values:
+            if key in ("page", "p", "step", "id") and re.fullmatch(r"[0-9]{1,4}", value):
+                continue
+            if key in ("lang", "language", "v") and re.fullmatch(r"[\w.-]{1,16}", value):
+                continue
+            raise ValueError
+    return urlunsplit((u.scheme, u.hostname, u.path or "/", u.query, ""))
+
+
+def quiz_links(html):
+    from html.parser import HTMLParser
+
+    class Links(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.links = []
+            self.anchor = None
+
+        def add(self, kind, raw):
+            if raw and len(self.links) < 48:
+                self.links.append((kind, raw))
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            rel = (a.get("rel") or "").lower().split()
+            if tag == "script":
+                self.add("js", a.get("src"))
+            if tag == "link":
+                if "stylesheet" in rel:
+                    self.add("css", a.get("href"))
+                elif "modulepreload" in rel:
+                    self.add("js", a.get("href"))
+                elif "preload" in rel and a.get("as") == "fetch":
+                    self.add("json", a.get("href"))
+                elif "next" in rel:
+                    self.add("html", a.get("href"))
+            if tag == "a" and a.get("href") and "download" not in a:
+                self.anchor = [a["href"], ""]
+
+        def handle_data(self, data):
+            if self.anchor:
+                self.anchor[1] += data[:48]
+
+        def handle_endtag(self, tag):
+            if tag == "a" and self.anchor:
+                href, label = self.anchor
+                self.anchor = None
+                if "".join(label.lower().split()) in (
+                        "下一题", "下一页", "下一步", "开始测试", "开始答题",
+                        "next", "nextpage", "nextquestion", "startquiz"):
+                    self.add("html", href)
+
+    parser = Links()
+    parser.feed(html)
+    parser.close()
+    return parser.links
+
+
+def quiz_snapshot(raw, fetch=public_get):
+    from urllib.parse import urljoin
+    first = quiz_address(raw)
+    host = media_url(first).hostname
+    start = time.monotonic()
+    remaining = QUIZ_BYTES
+    items = {}
+    seen = set()
+    todo = [("html", first)]
+    while todo and len(seen) < 48 and remaining > 0:
+        kind, url = todo.pop(0)
+        if url in seen:
+            continue
+        seen.add(url)
+        if time.monotonic() - start > 18:
+            raise TimeoutError
+        try:
+            text = fetch(url, min(remaining, 2 * 1024 * 1024), quiz_type=kind)
+            remaining -= len(text)
+            body = text.decode("utf-8-sig")
+            if kind == "html":
+                for subkind, ref in quiz_links(body):
+                    try:
+                        link = quiz_address(urljoin(url, ref), host, subkind)
+                    except ValueError:
+                        continue
+                    if link not in seen and len(todo) < 48:
+                        todo.append((subkind, link))
+            items[url] = [kind, body]
+        except (ValueError, OSError):
+            if url == first:
+                raise
+    return {"start": first, "files": items}
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--public-quiz"]:
+    # Keep DNS, slow responses and HTML parsing inside a bounded process.
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (224*MIB,)*2)
+    resource.setrlimit(resource.RLIMIT_CPU, (5, 6))
+    try:
+        url = json.loads(sys.stdin.buffer.read(24*1024))
+        data = json.dumps(quiz_snapshot(url), ensure_ascii=False, separators=(",", ":")).encode()
+        if len(data) > 2 * QUIZ_BYTES:
+            raise MediaTooLarge
+    except MediaTooLarge:
+        sys.exit(3)
+    except TimeoutError:
+        sys.exit(4)
+    except Exception:
+        sys.exit(2)
+    sys.stdout.buffer.write(data)
+    sys.exit(0)
+
+
+async def quiz_packet(raw):
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-B", __file__, "--public-quiz", env={}, cwd="/tmp",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        async with asyncio.timeout(22):
+            data, _ = await proc.communicate(json.dumps(raw).encode())
+        if proc.returncode == 3:
+            raise MediaTooLarge
+        if proc.returncode == 4:
+            raise TimeoutError
+        if proc.returncode or not (0 < len(data) <= 2 * QUIZ_BYTES):
+            raise ValueError
+        return data
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def quiz_line(reader, timeout):
+    line = await asyncio.wait_for(reader.readline(), timeout)
+    if not line or len(line) > 24 * 1024 or not line.endswith(b"\n"):
+        raise ValueError
+    return line
+
+
+async def quiz_exchange(reader, writer):
+    raw = json.loads(await quiz_line(reader, 4))
+    if not isinstance(raw, str):
+        raise ValueError
+    # Bound even stalled resolvers and responses. No later request is
+    # accepted from the renderer, only questions and applied/stop events.
+    incoming, outgoing = await asyncio.open_unix_connection(QUIZ_SOCKET)
+    try:
+        data = await quiz_packet(raw)
+        outgoing.write(struct.pack(">I", len(data)) + data)
+        await outgoing.drain()
+        while True:
+            line = await quiz_line(incoming, 22)
+            event = json.loads(line)
+            if not isinstance(event, dict) or set(event) not in ({"end"}, {"applied"}, {"questions"}):
+                raise ValueError
+            writer.write(line)
+            await writer.drain()
+            if "end" in event:
+                return
+            if "questions" in event:
+                outgoing.write(await quiz_line(reader, 48))
+                await outgoing.drain()
+    finally:
+        outgoing.close()
+
+
+async def send_quiz(reader, writer):
+    try:
+        async with asyncio.timeout(.35):
+            await QUIZ_SLOTS.acquire()
+    except TimeoutError:
+        status = "busy"
+    else:
+        try:
+            await asyncio.wait_for(quiz_exchange(reader, writer), 240)
+            return
+        except TimeoutError:
+            status = "timeout"
+        except MediaTooLarge:
+            status = "size"
+        except ValueError:
+            status = "unavailable"
+        except Exception:
+            status = "offline"
+        finally:
+            QUIZ_SLOTS.release()
+    writer.write(json.dumps({"end": status}).encode() + b"\n")
+    await writer.drain()
 
 
 # This short-lived reader has no logged-in client, no write API and no journal socket.
@@ -995,6 +1219,9 @@ async def serve(app,reader,writer):
     pending=None
     try:
         line=await asyncio.wait_for(reader.readline(),5)
+        if line == b"public-quiz-v1\n":
+            await send_quiz(reader, writer)
+            return
         if line == b"public-blog-v1\n":
             await send_blog(reader, writer)
             return

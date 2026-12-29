@@ -425,6 +425,52 @@ impl Target {
         })
     }
 }
+fn quiz_style(book: &store::Book, room: Room) -> Vec<Style> {
+    let mut styles = Vec::new();
+    if let Some(note) = book.notes.get(&room.summary_key(false))
+        && digest::valid_habits(&note.habits)
+    {
+        styles.extend_from_slice(&note.habits);
+    }
+    for (s, _) in digest::ranked_growth(book).into_iter().take(digest::COMMON_STYLES) {
+        if !styles.contains(&s) {
+            styles.push(s);
+        }
+    }
+    styles
+}
+
+#[test]
+fn only_current_and_global_styles() {
+    let mut book = store::Book::default();
+    let room = Room::Group(2);
+    let current = book.notes.entry(room.summary_key(false)).or_default();
+    current.habits = vec![Style::俏皮];
+    current.facts = vec!["不应出现在选择器里".into()];
+    book.notes.entry(Room::Group(3).summary_key(false)).or_default().habits = vec![Style::打比方];
+    book.notes.entry(room.summary_key(true)).or_default().habits = vec![Style::循序渐进];
+    book.growth.insert(Style::简短, 2);
+    book.growth.insert(Style::多举例, 1);
+    book.growth.insert(Style::俏皮, 3);
+    assert_eq!(quiz_style(&book, room), vec![Style::俏皮, Style::简短]);
+    assert_eq!(quiz_style(&book, Room::Group(3)), vec![Style::打比方, Style::俏皮, Style::简短]);
+}
+
+pub(super) async fn quiz_habits(cfg: &AppConfig, event: &MsgEvent, teacher: bool) -> Value {
+    let rules = features::get(event);
+    if teacher || !rules.on("growth") || !rules.on("archive") || !memory::enabled(cfg)
+        || !memory::Scope::new(cfg, event).authentic(event)
+    {
+        return json!([]);
+    }
+    let room = Room::for_event(event);
+    let dir = cfg.state_dir.clone();
+    let bot = event.self_id;
+    tokio::task::spawn_blocking(move || {
+        store::with(&dir, bot, |s| Ok(json!(quiz_style(&s.book, room))))
+    }).await.ok().and_then(Result::ok).unwrap_or_else(|| json!([]))
+}
+
 pub(super) async fn context(
     cfg: &AppConfig,
     event: &MsgEvent,

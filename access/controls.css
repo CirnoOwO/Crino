@@ -256,6 +256,12 @@
 .vaultCredentials{grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));margin-top:4px}
 .vaultField{display:grid;gap:6px;min-width:0;font-size:13px;font-weight:600}
 .vaultField input,.vaultBar input,.vaultBar select{border:1px solid var(--edge,#cbd8ec);background:var(--well,#fff);color:inherit;border-radius:9px;font-size:14px;padding:8px 11px;min-width:0;max-width:100%;height:40px}
+.vaultField select{width:100%;min-width:0;max-width:100%;height:40px;padding:8px 11px;border:1px solid var(--edge,#cbd8ec);border-radius:9px;background:var(--well,#fff);color:inherit;font-size:14px;text-overflow:ellipsis}
+.groupTotals{width:100%;table-layout:fixed;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+.groupTotals th,.groupTotals td{padding:10px 6px;border-bottom:1px solid var(--line);text-align:right;overflow-wrap:anywhere;white-space:normal}
+.groupTotals th:first-child{width:34%;text-align:left}
+.groupTotals thead th{font-size:12px;color:var(--muted);background:var(--hover,#f6f8fc)}
+.groupTotals tbody td:nth-child(2){color:var(--blue);font-weight:600}
 .vaultField .vaultFile{height:auto;padding:10px;font-size:13px}
 .vaultFile::file-selector-button{color:var(--blue);background:var(--wash,#eef4ff);border-radius:7px;border:0;padding:7px 12px;margin-right:12px;cursor:pointer}
 .vaultBar input{flex:1 1 170px}
@@ -349,7 +355,8 @@
   .archiveChart li{grid-template-columns:minmax(0,1fr) auto;gap:5px}
   .archiveChart progress{grid-area:2/1/3/-1}
   .archiveBlank{min-height:160px}
-  .vaultTabs{display:grid;gap:5px;grid-template-columns:repeat(3,minmax(0,1fr))}
+  .vaultTabs{display:grid;gap:5px;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .groupTotals th,.groupTotals td{padding:8px 2px;font-size:12px}
   .vaultTabs button{padding-inline:2px;font-size:13px}
 }
 @media(max-width:780px){

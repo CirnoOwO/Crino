@@ -1385,3 +1385,462 @@ fn export_by_date() {
     })
     .unwrap()
 }
+
+mod group_moves {
+    use super::*;
+    use transfer::groups::{self, Audience, Route};
+
+    fn route() -> Route {
+        Route {
+            from: 3,
+            to: 7,
+            undo: false,
+            former: true,
+        }
+    }
+    fn attempt(root: &Path, route: Route, members: &[i64], apply: Option<&Value>) -> Result<Value> {
+        store::with(root, 1, |s| {
+            let _guard = memory::group_guard()?;
+            groups::process(
+                root,
+                s,
+                route,
+                Audience {
+                    original: None,
+                    current: members.iter().copied().collect(),
+                },
+                apply.and_then(|p| p["revision"].as_str()),
+            )
+        })
+    }
+    fn run(root: &Path, r: Route) -> Value {
+        let plan = attempt(root, r, &[4], None).unwrap();
+        assert_eq!(plan["applied"], false);
+        let done = attempt(root, r, &[4], Some(&plan)).unwrap();
+        assert_eq!(done["plan"], plan["plan"]);
+        done
+    }
+    fn prof(root: &Path, g: i64, id: i64) -> PathBuf {
+        store::profile_dir(root, 1, g, true)
+            .unwrap()
+            .join(format!("profile-{id}.json"))
+    }
+    fn fixture(path: &Path, active: bool) {
+        let p = json!({"active":active,"recent":[{"mid":8,"at":1,"direct":false,"topics":[],"style":0}],
+        "facts":[],"edits":{},"cleared":0,"ai":if active{json!({"兴趣":"雪花","偏好":"私密"})}else{json!({})},
+        "updated":if active {2}else{0},"sources":if active{vec![5]}else{vec![]}});
+        if active {
+            memory::write_json(path, &p).unwrap();
+        } else {
+            let raw = memory::revert_profile(&serde_json::to_vec(&p).unwrap()).unwrap();
+            memory::write_json(path, &p).unwrap();
+            fs::write(path, raw).unwrap();
+        }
+    }
+    #[test]
+    fn source_and_roster_guards() {
+        let good = json!({"source":"group:3","target":"group:7","undo":false,"former":true});
+        assert!(groups::parse(&good, 9).is_ok());
+        assert!(groups::parse(&good, 7).is_err());
+        assert!(groups::parse(&good, 3).is_err());
+        for bad in ["group:3", "private:4", "group:0", "group:07", "group:../"] {
+            let mut b = good.clone();
+            b["target"] = bad.into();
+            assert!(groups::parse(&b, 9).is_err());
+        }
+        fn member(group: i64, uid: i64) -> Value {
+            let mut row = json!({});
+            row["group_id"] = group.into();
+            row["user_id"] = uid.into();
+            row
+        }
+        let me = member(7, 1);
+        let other = member(7, 4);
+        assert_eq!(
+            groups::members(&json!([me, other]), 7, 1).unwrap(),
+            BTreeSet::from([4])
+        );
+        for rows in [
+            json!([other]),
+            json!([me, other, other]),
+            json!([me, member(3, 4)]),
+            json!([me, {}]),
+        ] {
+            assert!(groups::members(&rows, 7, 1).is_err());
+        }
+        let temp = Temp::new();
+        fill(&temp.0);
+        let plan = store::with(&temp.0, 1, |s| {
+            groups::process(
+                &temp.0,
+                s,
+                route(),
+                Audience {
+                    original: Some(BTreeSet::from([5])),
+                    current: BTreeSet::from([4, 5]),
+                },
+                None,
+            )
+        })
+        .unwrap();
+        assert_eq!(plan["plan"]["matched"], 1);
+        assert_eq!(plan["plan"]["rows"]["add"], 1);
+        assert_eq!(plan["archived"], false);
+    }
+    #[test]
+    fn isolate_roles_and_undo() {
+        let tmp = Temp::new();
+        let path = &tmp.0;
+        fill(path);
+        let original = prof(path, 3, 4);
+        fixture(&original, true);
+        fixture(&prof(path, 3, 5), true);
+        let target = prof(path, 7, 4);
+        fixture(&target, false);
+        let previous = fs::read(&target).unwrap();
+        let saved = fs::read(&original).unwrap();
+        let r = route();
+        let preview = attempt(path, r, &[4], None).unwrap();
+        assert_eq!(preview["archived"], true);
+        assert_eq!(preview["plan"]["outside"], 1);
+        assert_eq!(preview["plan"]["candidates"], 1);
+        assert_eq!(preview["plan"]["rows"]["add"], 2);
+        for secret in [
+            "雪花",
+            "堆雪人",
+            "三角形",
+            "月饼",
+            "小雨伞",
+            "profile-",
+            "group:3",
+        ] {
+            assert!(!preview.to_string().contains(secret));
+        }
+        assert_eq!(fs::read(&target).unwrap(), previous);
+        assert!(attempt(path, r, &[4, 5], Some(&preview)).is_err());
+        let applied = run(path, r);
+        assert_eq!(applied["applied"], true);
+        assert!(attempt(path, r, &[4], Some(&preview)).is_err());
+        assert!(!prof(path, 7, 5).exists());
+        let profile: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(profile["ai"], json!({"兴趣":"雪花"}));
+        assert_eq!(profile["sources"], json!([]));
+        assert_eq!(profile["recent"].as_array().unwrap().len(), 1);
+        assert_eq!(fs::read(&original).unwrap(), saved);
+        let lane = Lane {
+            room: Room::Group(7),
+            ..group()
+        };
+        let teacher = Lane {
+            teacher: true,
+            ..lane
+        };
+        store::with(path, 1, |s| {
+            assert_eq!(s.book.growth[&Style::简短], 2);
+            assert_eq!(s.latest(lane, 10)?[0].question, "堆雪人");
+            assert_eq!(s.latest(teacher, 10)?[0].question, "三角形");
+            assert!(s.latest(Lane { sender: 5, ..lane }, 10)?.is_empty());
+            assert_eq!(s.latest(dm(), 10)?[0].question, "小雨伞");
+            assert_eq!(s.latest(group(), 10)?[0].messages, vec![1]);
+            assert!(s.latest(lane, 10)?[0].messages.is_empty());
+            assert!(s.book.tracks[&lane.key()].invalidate);
+            assert!(s.book.notes[&lane.summary_key()].pending.is_empty());
+            let data = String::from_utf8(s.receipt(3, 7)?.unwrap()).unwrap();
+            assert!(!data.contains("雪花") && !data.contains("堆雪人"));
+            Ok(())
+        })
+        .unwrap();
+        let again = attempt(path, r, &[4], None).unwrap();
+        assert_eq!(again["plan"]["profiles"]["skip"], 1);
+        assert_eq!(again["plan"]["rows"]["skip"], 2);
+        assert!(attempt(path, r, &[4], Some(&again)).is_err());
+        let undo = Route {
+            undo: true,
+            former: false,
+            ..r
+        };
+        run(path, undo);
+        assert!(attempt(path, undo, &[4], None).is_err());
+        assert_eq!(fs::read(&target).unwrap(), previous);
+        store::with(path, 1, |s| {
+            assert!(s.latest(lane, 4)?.is_empty() && s.latest(teacher, 4)?.is_empty());
+            assert!(!s.book.notes.contains_key(&lane.summary_key()));
+            assert_eq!(s.book.growth[&Style::简短], 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn former_stays_cold() {
+        let tmp = Temp::new();
+        let path = &tmp.0;
+        store::with(path, 1, |s| {
+            for t in 1..=17 {
+                s.append(migrated_row(group(), t, "旧的萤火虫"))?;
+            }
+            s.book.tracks.get_mut(&group().key()).unwrap().since = 17;
+            for t in 18..=36 {
+                s.append(sample(group(), t, "新鲜的小西瓜"))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let excluded = attempt(
+            path,
+            Route {
+                former: false,
+                ..route()
+            },
+            &[4],
+            None,
+        )
+        .unwrap();
+        assert_eq!(excluded["plan"]["former"]["add"], 0);
+        assert!(attempt(path, route(), &[4], Some(&excluded)).is_err());
+        let done = run(path, route());
+        assert_eq!(done["plan"]["rows"]["add"], 19);
+        assert_eq!(done["plan"]["former"]["add"], 17);
+        let lane = Lane {
+            room: Room::Group(7),
+            ..group()
+        };
+        let selection = transfer::Selection {
+            rows: true,
+            scopes: BTreeSet::from([lane.room.key()]),
+            ..Default::default()
+        };
+        let doc = store::with(path, 1, |s| transfer::Package::collect(s, &selection)).unwrap();
+        store::with(path, 2, |s| doc.merge(s, Some(&selection))).unwrap();
+        for bot in [1, 2] {
+            store::with(path, bot, |s| {
+                let key = lane.key();
+                assert_eq!(s.all(&key)?.len(), 36);
+                assert_eq!(s.latest(lane, 50)?.len(), 19);
+                assert_eq!(s.latest(lane, 4)?.len(), 4);
+                let carry = recovery(s, lane, 50)?.unwrap();
+                assert!(!carry.contains("萤火虫") && carry.contains("小西瓜"));
+                assert_eq!(s.book.tracks[&key].since, 17);
+                assert!(s.book.growth.is_empty());
+                Ok(())
+            })
+            .unwrap();
+            let resp = transfer::api(
+                path,
+                bot,
+                &json!({"action":"digestPlan","scopes":["group:7"]}),
+            )
+            .unwrap();
+            assert_eq!(resp["plan"]["group:7"]["ready"], 0);
+        }
+        let repeated = attempt(path, route(), &[4], None).unwrap();
+        assert_eq!(repeated["plan"]["former"]["skip"], 17);
+        assert_eq!(repeated["plan"]["rows"]["skip"], 19);
+        let undo = Route {
+            undo: true,
+            former: false,
+            ..route()
+        };
+        let back = run(path, undo);
+        assert_eq!(back["plan"]["former"]["add"], 17);
+        assert_eq!(back["plan"]["rows"]["add"], 19);
+        store::with(path, 1, |s| {
+            assert_eq!(s.all(&group().key())?.len(), 36);
+            assert!(!s.book.tracks.contains_key(&lane.key()));
+            Ok(())
+        })
+        .unwrap();
+    }
+    #[test]
+    fn stale_and_private_turns() {
+        let tmp = Temp::new();
+        let path = &tmp.0;
+        let lane = Lane {
+            room: Room::Group(7),
+            ..group()
+        };
+        store::with(path, 1, |s| {
+            s.append(sample(group(), 1, "清过的旧话"))?;
+            s.book.tracks.get_mut(&group().key()).unwrap().since = 2;
+            s.append(sample(group(), 3, "新的问答"))?;
+            s.append(sample(group(), 4, "冲突的问答"))?;
+            s.append(sample(group(), 5, "原会话撤回"))?;
+            s.append(sample(group(), 6, "目标已撤回"))?;
+            let mut prior = s.all(&group().key())?;
+            prior.push(sample(group(), 7, "这是私 密内文"));
+            s.replace(&group().key(), prior)?;
+            s.book.withdrawn.insert(sample(group(), 5, "原会话撤回").id);
+            s.book.withdrawn.insert(sample(lane, 6, "目标已撤回").id);
+            s.append(sample(lane, 4, "目标已有内容"))?;
+            s.book.notes.entry(group().summary_key()).or_default().facts =
+                vec!["话题：雪山".into()];
+            s.book.protected_notes.insert(lane.summary_key());
+            Ok(())
+        })
+        .unwrap();
+        let review = attempt(path, route(), &[4], None).unwrap();
+        assert_eq!(review["plan"]["rows"]["add"], 1);
+        assert_eq!(review["plan"]["rows"]["blocked"], 4);
+        assert_eq!(review["plan"]["former"]["add"], 0);
+        assert_eq!(review["plan"]["notes"]["blocked"], 1);
+        store::with(path, 1, |s| s.append(sample(lane, 8, "别覆盖我"))).unwrap();
+        assert!(attempt(path, route(), &[4], Some(&review)).is_err());
+        run(path, route());
+        store::with(path, 1, |s| {
+            let rows = s.all(&lane.key())?;
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].question, "新的问答");
+            assert_eq!(rows[1].question, "目标已有内容");
+            assert_eq!(rows[2].question, "别覆盖我");
+            assert!(!s.book.notes.contains_key(&lane.summary_key()));
+            Ok(())
+        })
+        .unwrap();
+    }
+    #[test]
+    fn rollback_respects_changes() {
+        let tmp = Temp::new();
+        let path = &tmp.0;
+        fill(path);
+        fixture(&prof(path, 3, 4), true);
+        let target = prof(path, 7, 4);
+        let r = route();
+        let stale = attempt(path, r, &[4], None).unwrap();
+        memory::write_json(
+            &prof(path, 7, 6).with_file_name("profile-revision.json"),
+            &1,
+        )
+        .unwrap();
+        assert!(attempt(path, r, &[4], Some(&stale)).is_err());
+        let result = run(path, r);
+        assert_eq!(result["plan"]["profiles"]["add"], 1);
+        let lane = Lane {
+            room: Room::Group(7),
+            ..group()
+        };
+        let undo = Route {
+            undo: true,
+            former: false,
+            ..r
+        };
+        let stale = attempt(path, undo, &[4], None).unwrap();
+        fixture(&target, true);
+        store::with(path, 1, |s| {
+            s.append(sample(lane, 9, "新发言"))?;
+            s.book.notes.get_mut(&lane.summary_key()).unwrap().facts = vec!["话题：滑雪".into()];
+            Ok(())
+        })
+        .unwrap();
+        assert!(attempt(path, undo, &[4], Some(&stale)).is_err());
+        let kept = run(path, undo);
+        assert_eq!(kept["plan"]["profiles"]["blocked"], 1);
+        assert_eq!(kept["plan"]["notes"]["blocked"], 1);
+        assert_eq!(kept["plan"]["habits"]["add"], 1);
+        assert!(target.exists());
+        store::with(path, 1, |s| {
+            assert_eq!(s.latest(lane, 10)?.len(), 1);
+            assert_eq!(s.latest(lane, 10)?[0].question, "新发言");
+            assert_eq!(s.book.notes[&lane.summary_key()].facts, vec!["话题：滑雪"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+    #[test]
+    fn protect_candidates_and_paths() {
+        let tmp = Temp::new();
+        let p = &tmp.0;
+        fixture(&prof(p, 3, 4), true);
+        let dest = prof(p, 7, 4);
+        let mut candidate: Value =
+            serde_json::from_slice(&fs::read(prof(p, 3, 4)).unwrap()).unwrap();
+        candidate["active"] = false.into();
+        candidate["cleared"] = 9.into();
+        memory::write_json(&dest, &candidate).unwrap();
+        let before = fs::read(&dest).unwrap();
+        let entry = attempt(p, route(), &[4], None).unwrap();
+        assert_eq!(entry["plan"]["profiles"]["blocked"], 1);
+        assert!(attempt(p, route(), &[4], Some(&entry)).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), before);
+        let folder = dest.parent().unwrap().parent().unwrap();
+        symlink(dest.parent().unwrap(), folder.join("group-8")).unwrap();
+        assert!(attempt(p, Route { to: 8, ..route() }, &[4], None).is_err());
+        symlink(&dest, prof(p, 7, 5)).unwrap();
+        fixture(&prof(p, 3, 5), true);
+        assert!(attempt(p, route(), &[4, 5], None).is_err());
+    }
+    #[test]
+    fn interrupted_group_write() {
+        let tmp = Temp::new();
+        let p = &tmp.0;
+        fill(p);
+        let dir = p.join("qq-archive-v1/1");
+        let marker = dir.join("group.pending");
+        let index = fs::read(dir.join("index.json")).unwrap();
+        let mut book: store::Book = serde_json::from_slice(&index).unwrap();
+        book.notes.entry("group:7:cirno".into()).or_default().facts = vec!["话题：堆雪人".into()];
+        fixture(&prof(p, 3, 4), true);
+        let bytes = fs::read(prof(p, 3, 4)).unwrap();
+        let pending = json!({"source":3,"target":7,"prior":store::tag(&index),
+        "profiles":{"4":{"before":null,"after":bytes}},"index":book,
+        "receipt":[1],"replaced":[]});
+        memory::write_json(&marker, &pending).unwrap();
+        store::resume_groups(p).unwrap();
+        assert_eq!(fs::read(prof(p, 7, 4)).unwrap(), bytes);
+        assert!(!marker.exists());
+        memory::write_json(&marker, &pending).unwrap();
+        store::resume_groups(p).unwrap();
+        assert!(!marker.exists());
+        store::with(p, 1, |s| {
+            assert_eq!(s.book.notes["group:7:cirno"].facts.len(), 1);
+            assert_eq!(s.receipt(3, 7)?.unwrap(), vec![1]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn existing_lane_and_old_turns() {
+        for protect in [false, true] {
+            let tmp = Temp::new();
+            let root = &tmp.0;
+            let lane = Lane {
+                room: Room::Group(7),
+                ..group()
+            };
+            store::with(root, 1, |s| {
+                s.append(migrated_row(group(), 3, "旧的蝴蝶"))?;
+                s.book.tracks.get_mut(&group().key()).unwrap().since = 3;
+                s.append(sample(group(), 5, "老群的气球"))?;
+                s.append(sample(lane, if protect { 2 } else { 7 }, "新群的金鱼"))?;
+                Ok(())
+            })
+            .unwrap();
+            let done = run(root, route());
+            assert_eq!(done["plan"]["former"]["add"], usize::from(!protect));
+            store::with(root, 1, |s| {
+                assert_eq!(s.all(&lane.key())?.len(), if protect { 2 } else { 3 });
+                let carry = recovery(s, lane, 6)?.unwrap();
+                assert!(
+                    !carry.contains("蝴蝶") && carry.contains("金鱼") && carry.contains("气球")
+                );
+                Ok(())
+            })
+            .unwrap();
+            run(
+                root,
+                Route {
+                    undo: true,
+                    former: false,
+                    ..route()
+                },
+            );
+            store::with(root, 1, |s| {
+                assert_eq!(s.all(&lane.key())?.len(), 1);
+                assert_eq!(s.book.tracks[&lane.key()].since, 0);
+                assert_eq!(s.latest(lane, 6)?[0].question, "新群的金鱼");
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}

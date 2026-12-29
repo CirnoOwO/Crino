@@ -74,6 +74,74 @@ class Archive(unittest.TestCase):
         with self.assertRaises(web.Problem):
             self.serve(action,**args)
 
+    def simulated_group(self,packet):
+        self.assertNotIn("password",packet)
+        self.assertNotIn("handle",packet)
+        self.assertEqual(packet["source"],"group:5")
+        self.assertEqual(packet["target"],"group:4")
+        applied=packet["action"]=="groupApply"
+        if applied:
+            self.assertEqual(packet["revision"],"a"*64)
+        unit=lambda n:dict(add=n,skip=0,blocked=0)
+        plan=dict(matched=1,outside=2,candidates=1,profiles=unit(1),rows=unit(2),
+                  habits=unit(1),notes=unit(1),former=unit(int(packet["former"])))
+        return dict(bot="1",archived=True,plan=plan,revision="a"*64,applied=applied)
+
+    def test_group_review(self):
+        self.call.side_effect=self.simulated_group
+        route=dict(source="group:5",target="group:4",undo=False,former=True)
+        for change in (dict(source="private:5"),dict(target="private:4"),
+                       dict(target="group:6"),dict(source="group:4"),dict(target="group:04"),
+                       dict(undo=True),dict(undo=0),dict(former="1"),dict(members=[])):
+            self.attempt("groupPlan",**dict(route,**change))
+        self.call.assert_not_called()
+        plan=self.serve("groupPlan",**route)
+        self.assertEqual(set(plan),{"handle","plan","archived"})
+        self.assertTrue(plan["archived"])
+        handle=plan["handle"]
+        self.attempt("groupApply",handle=handle)
+        self.attempt("groupApply",handle=handle,**self.missing)
+        self.attempt("groupApply",handle=handle,source="group:6",**self.auth)
+        self.attempt("digestStart",handle=handle)
+        self.assertEqual(self.call.call_count,1)
+        result=self.serve("groupApply",handle=handle,**self.auth)
+        self.assertEqual(result,dict(undo=False,plan=plan["plan"]))
+        self.attempt("groupApply",handle=handle,**self.auth)
+        self.assertEqual(self.call.call_count,2)
+
+    def test_group_session(self):
+        self.call.side_effect=self.simulated_group
+        opts=dict(source="group:5",target="group:4",undo=True,former=False)
+        def request(action,key,**fields):
+            body=dict(op="archive",action=action,owner="2",bot="1",**fields)
+            return web.archive_action(self.people,body,"client",key,self.config,lambda:None)
+        first=request("groupPlan","one",**opts)
+        self.attempt("groupApply",handle=first["handle"],**self.auth)
+        with self.assertRaises(web.Problem):
+            request("groupApply","two",handle=first["handle"],**self.auth)
+        second=request("groupPlan","one",**opts)
+        with self.assertRaises(web.Problem):
+            request("groupApply","one",handle=first["handle"],**self.auth)
+        web.ARCHIVE_BUFFERS[second["handle"]]["expires"]=0
+        with self.assertRaises(web.Problem):
+            request("groupApply","one",handle=second["handle"],**self.auth)
+        third=request("groupPlan","one",**opts)
+        self.assertTrue(request("groupApply","one",handle=third["handle"],**self.auth)["undo"])
+
+    def test_group_counts_only(self):
+        fields=dict(source="group:5",target="group:4",undo=False,former=True)
+        clean=self.simulated_group(dict(fields,action="groupPlan"))
+        for change in (dict(bot="3"),dict(archived=1),dict(members=["3"]),dict(applied=True),
+                       dict(plan=dict(clean["plan"],matched=True)),dict(plan=dict(clean["plan"],raw=[])),
+                       dict(plan=dict(clean["plan"],profiles=dict(add=1,skip=0,blocked=0,body=[])))):
+            self.call.side_effect=None
+            self.call.return_value=dict(clean,**change)
+            self.attempt("groupPlan",**fields)
+        self.assertFalse(web.ARCHIVE_BUFFERS)
+        self.call.return_value=dict(clean,plan={k:(0 if isinstance(v,int) else dict(v,add=0))
+                                               for k,v in clean["plan"].items()})
+        self.assertIsNone(self.serve("groupPlan",**fields)["handle"])
+
     def test_features_and_inheritance(self):
         file=self.path/"features.json"
         def save(revision,scope,ident,values):

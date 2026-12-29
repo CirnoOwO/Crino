@@ -400,6 +400,11 @@ pub(super) fn with<T>(
     // Serialize online writes with an explicitly requested offline migration.
     let guard = File::open(&dir).map_err(|_| IO)?;
     guard.lock().map_err(|_| IO)?;
+    if let Some(bytes) = optional_file(&dir.join(REDO))? {
+        let _lock = memory::group_guard()?;
+        let txn: GroupWrite = serde_json::from_slice(&bytes).map_err(|_|IO)?;
+        txn.finish(state, bot, &dir)?;
+    }
     let path = dir.join("index.json");
     let book = match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -432,4 +437,184 @@ pub(super) fn with<T>(
     let result = f(&mut store)?;
     store.save()?;
     Ok(result)
+}
+
+// A group copy touches two stores. A durable redo record is installed only
+// after the reviewed plan is rechecked. Its receipt contains fingerprints,
+// never the copied text. The normal export format does not include either.
+const REDO: &str = "group.pending";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Edit {
+    pub before: Option<String>,
+    pub after: Option<Vec<u8>>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupWrite {
+    source: i64,
+    target: i64,
+    profiles: BTreeMap<i64, Edit>,
+    receipt: Vec<u8>,
+    prior: Option<String>,
+    index: Book,
+    replaced: Vec<String>,
+}
+fn receipt_file(from: i64, to: i64) -> String {
+    format!("group-{from}-{to}.receipt")
+}
+pub(super) fn optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(_) => read(path).map(Some),
+        Err(_) => Err(IO),
+    }
+}
+fn fingerprint(path: &Path) -> Result<Option<String>> {
+    Ok(optional_file(path)?.as_deref().map(tag))
+}
+fn sync(dir: &Path) -> Result<()> {
+    File::open(dir).and_then(|f| f.sync_all()).map_err(|_| IO)
+}
+pub(super) fn profile_dir(state: &Path, bot: i64, g: i64, create: bool) -> Result<PathBuf> {
+    let mut path = state.canonicalize().map_err(|_| IO)?;
+    for part in ["qq-memory".into(), bot.to_string(), format!("group-{g}")] {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if create {
+                    directory(&path)?;
+                    sync(path.parent().ok_or(IO)?)?;
+                }
+            }
+            _ => return Err(IO),
+        }
+    }
+    Ok(path)
+}
+impl Store {
+    pub fn receipt(&self, from: i64, to: i64) -> Result<Option<Vec<u8>>> {
+        optional_file(&self.dir.join(receipt_file(from, to)))
+    }
+    pub fn write_group(
+        &mut self,
+        state: &Path,
+        from: i64,
+        to: i64,
+        profiles: BTreeMap<i64, Edit>,
+        receipt: Vec<u8>,
+    ) -> Result<()> {
+        let txn = GroupWrite {
+            source: from,
+            target: to,
+            profiles,
+            receipt,
+            prior: fingerprint(&self.dir.join("index.json"))?,
+            index: self.book.clone(),
+            replaced: std::mem::take(&mut self.replaced),
+        };
+        if !txn.profiles.is_empty() {
+            profile_dir(state, self.book.bot, to, true)?;
+        }
+        sync(&self.dir)?;
+        write(&self.dir, REDO, &serde_json::to_vec(&txn).map_err(|_| IO)?)?;
+        // From now on recovery owns the new pages, even on an I/O error.
+        self.added.clear();
+        self.dirty = false;
+        sync(&self.dir)?;
+        txn.finish(state, self.book.bot, &self.dir)
+    }
+}
+impl GroupWrite {
+    fn finish(self, state: &Path, bot: i64, dir: &Path) -> Result<()> {
+        if self.index.bot != bot
+            || self.index.version != 1
+            || self.source <= 0
+            || self.target <= 0
+            || self.target == self.source
+        {
+            return Err(IO);
+        }
+        let data = serde_json::to_vec(&self.index).map_err(|_| IO)?;
+        let current = fingerprint(&dir.join("index.json"))?;
+        let next = Some(tag(&data));
+        if current != self.prior && current != next {
+            return Err(IO);
+        }
+        if !self.profiles.is_empty() {
+            let folder = profile_dir(state, bot, self.target, true)?;
+            for (uid, edit) in self.profiles {
+                if uid <= 0 || uid == bot {
+                    return Err(IO);
+                }
+                let file = format!("profile-{uid}.json");
+                let path = folder.join(&file);
+                let present = fingerprint(&path)?;
+                if present == edit.after.as_deref().map(tag) {
+                    continue;
+                }
+                // A later local update always wins, including a deletion.
+                if present != edit.before {
+                    return Err(IO);
+                }
+                if let Some(bytes) = edit.after {
+                    write(&folder, &file, &bytes)?;
+                } else {
+                    fs::remove_file(&path).map_err(|_| IO)?;
+                }
+            }
+            sync(&folder)?;
+        }
+        write(dir, &receipt_file(self.source, self.target), &self.receipt)?;
+        if current != next {
+            write(dir, "index.json", &data)?;
+        }
+        sync(dir)?;
+        let keep: BTreeSet<_> = self
+            .index
+            .tracks
+            .values()
+            .flat_map(|t| t.pages.iter())
+            .collect();
+        for hash in self.replaced {
+            if !keep.contains(&hash) {
+                let path = dir.join(Store::page_name(&hash)?);
+                if let Err(e) = fs::remove_file(path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(IO);
+                }
+            }
+        }
+        fs::remove_file(dir.join(REDO)).map_err(|_| IO)?;
+        sync(dir)
+    }
+}
+pub(super) fn resume_groups(state: &Path) -> Result<()> {
+    let root = state.join("qq-archive-v1");
+    if !root.try_exists().map_err(|_| IO)? {
+        return Ok(());
+    }
+    if root.canonicalize().map_err(|_| IO)? != root {
+        return Err(IO);
+    }
+    for item in fs::read_dir(root).map_err(|_| IO)? {
+        let item = item.map_err(|_| IO)?;
+        if !item.file_type().map_err(|_| IO)?.is_dir() {
+            continue;
+        }
+        let Some(bot) = item
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|id| *id > 0)
+        else {
+            continue;
+        };
+        if item.path().join(REDO).try_exists().map_err(|_| IO)? {
+            with(state, bot, |_| Ok(()))?;
+        }
+    }
+    Ok(())
 }

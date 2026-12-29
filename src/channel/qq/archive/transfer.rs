@@ -617,7 +617,9 @@ pub(super) fn api(dir: &Path, bot: i64, req: &Value) -> Result<Value> {
         _ => Err(SELECT),
     }
 }
-pub(super) async fn serve(dir: PathBuf, admin: i64, live: PathBuf) -> io::Result<()> {
+pub(super) async fn serve(
+    dir: PathBuf, admin: i64, live: PathBuf, runtime: std::sync::Arc<super::super::RuntimeBot>,
+) -> io::Result<()> {
     let folder = dir.join("profile-ipc");
     fs::create_dir_all(&folder)?;
     if folder.canonicalize()? != folder {
@@ -645,16 +647,20 @@ pub(super) async fn serve(dir: PathBuf, admin: i64, live: PathBuf) -> io::Result
             drop(line);
             let state = dir.clone();
             let presence = live.clone();
-            let answer = tokio::task::spawn_blocking(move || {
-                let identity = fs::read(presence)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .ok_or("机器人状态未更新")?;
-                let bot = memory::console_identity(admin, &identity, &req)?;
-                api(&state, bot, &req)
-            })
-            .await
-            .ok()?;
+            let answer = if matches!(req["action"].as_str(),Some("groupPlan"|"groupApply")) {
+                groups::run(state,admin,presence,&runtime,req).await
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let identity = fs::read(presence)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .ok_or("机器人状态未更新")?;
+                    let bot = memory::console_identity(admin, &identity, &req)?;
+                    api(&state, bot, &req)
+                })
+                .await
+                .ok()?
+            };
             let response = answer
                 .unwrap_or_else(|err| json!({"error":err}))
                 .to_string();
@@ -662,5 +668,728 @@ pub(super) async fn serve(dir: PathBuf, admin: i64, live: PathBuf) -> io::Result
             stream.shutdown().await.ok()
         })
         .await;
+    }
+}
+
+// Group-to-group copies are local. No decrypted export or list of members
+// crosses the admin socket. QQ supplies the roster, never the browser.
+pub(super) mod groups {
+    use super::*;
+    use crate::channel::qq::{RuntimeBot, extensions, json_i64};
+    use store::{Edit, IO, optional_file, profile_dir};
+    const ROSTER: &str = "无法核实群成员，请刷新通讯录后重试";
+    const MISSING: &str = "没有这两个群之间可撤销的复制记录";
+    const STALE: &str = "群成员或档案有变化，请重新预览";
+    #[derive(Serialize, Clone, Copy)]
+    pub(in crate::channel::qq::archive) struct Route {
+        pub from: i64,
+        pub to: i64,
+        pub undo: bool,
+        pub former: bool,
+    }
+    type Members = BTreeSet<i64>;
+    #[derive(Serialize)]
+    pub(in crate::channel::qq::archive) struct Audience {
+        pub original: Option<Members>,
+        pub current: Members,
+    }
+    #[derive(Default, Serialize)]
+    struct PlanCounts {
+        matched: usize,
+        outside: usize,
+        profiles: Count,
+        candidates: usize,
+        notes: Count,
+        habits: Count,
+        rows: Count,
+        former: Count,
+    }
+    impl PlanCounts {
+        fn total(&self) -> usize {
+            self.profiles.add + self.notes.add + self.habits.add + self.rows.add + self.former.add
+        }
+    }
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Batch {
+        // A missing prior fingerprint means there was no candidate file.
+        profiles: BTreeMap<i64, (Option<String>, String)>,
+        notes: BTreeMap<String, String>,
+        habits: BTreeMap<String, String>,
+        rows: BTreeMap<String, BTreeMap<String, bool>>,
+        created: BTreeMap<String, u64>,
+        extended: BTreeMap<String, u64>,
+    }
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Log {
+        bot: i64,
+        source: i64,
+        target: i64,
+        batches: Vec<Batch>,
+    }
+    pub(in crate::channel::qq::archive) fn parse(req: &Value, setup: i64) -> Result<Route> {
+        let group = |k: &str| match req[k].as_str().and_then(Room::parse) {
+            Some(Room::Group(g)) if setup > 0 && g != setup => Ok(g),
+            _ => Err(SELECT),
+        };
+        let from = group("source")?;
+        let to = group("target")?;
+        let undo = req["undo"].as_bool().ok_or(SELECT)?;
+        let former = req["former"].as_bool().ok_or(SELECT)?;
+        if from == to || (undo && former) {
+            return Err(SELECT);
+        }
+        Ok(Route {
+            from,
+            to,
+            undo,
+            former,
+        })
+    }
+    pub(in crate::channel::qq::archive) fn members(
+        data: &Value,
+        group: i64,
+        bot: i64,
+    ) -> Result<Members> {
+        let mut ids = Members::new();
+        for row in data.as_array().ok_or(ROSTER)? {
+            let uid = json_i64(row.get("user_id"))
+                .filter(|u| *u > 0)
+                .ok_or(ROSTER)?;
+            if json_i64(row.get("group_id")) != Some(group) || !ids.insert(uid) {
+                return Err(ROSTER);
+            }
+        }
+        if !ids.remove(&bot) {
+            return Err(ROSTER);
+        }
+        Ok(ids)
+    }
+    async fn lookup(runtime: &RuntimeBot, action: &'static str, params: Value) -> Result<Value> {
+        let r = tokio::time::timeout(
+            Duration::from_secs(4),
+            runtime.send_api_return(action, params),
+        )
+        .await
+        .map_err(|_| ROSTER)?
+        .map_err(|_| ROSTER)?;
+        if r.retcode != 0 {
+            return Err(ROSTER);
+        }
+        Ok(r.data)
+    }
+    async fn roster(runtime: &RuntimeBot, group: i64, bot: i64, count: usize) -> Result<Members> {
+        let list = lookup(
+            runtime,
+            "get_group_member_list",
+            memory::roster_query(group),
+        )
+        .await?;
+        let set = members(&list, group, bot)?;
+        if set.len() + 1 != count {
+            return Err(ROSTER);
+        }
+        Ok(set)
+    }
+    pub(super) async fn run(
+        state: PathBuf,
+        admin: i64,
+        live: PathBuf,
+        runtime: &RuntimeBot,
+        req: Value,
+    ) -> Result<Value> {
+        let identity = || -> Result<i64> {
+            let data = fs::read(&live).map_err(|_| ROSTER)?;
+            memory::console_identity(
+                admin,
+                &serde_json::from_slice(&data).map_err(|_| ROSTER)?,
+                &req,
+            )
+        };
+        let bot = identity()?;
+        let setup = extensions::mention_policy()
+            .and_then(|x| x["group"].as_i64())
+            .ok_or(ROSTER)?;
+        let pair = parse(&req, setup)?;
+        let list = lookup(runtime, "get_group_list", json!({"no_cache":true})).await?;
+        let mut joined = BTreeMap::new();
+        for row in list.as_array().filter(|g| !g.is_empty()).ok_or(ROSTER)? {
+            let g = json_i64(row.get("group_id"))
+                .filter(|id| *id > 0)
+                .ok_or(ROSTER)?;
+            if (g == pair.from || g == pair.to)
+                && joined
+                    .insert(
+                        g,
+                        json_i64(row.get("member_count"))
+                            .filter(|n| *n > 0)
+                            .ok_or(ROSTER)? as usize,
+                    )
+                    .is_some()
+            {
+                return Err(ROSTER);
+            }
+        }
+        let to = *joined.get(&pair.to).ok_or(ROSTER)?;
+        // An archived source is allowed only when absent from the fresh list.
+        // A failed fetch of an active group must not widen the transfer.
+        let original = match joined.get(&pair.from) {
+            Some(&size) => Some(roster(runtime, pair.from, bot, size).await?),
+            None => None,
+        };
+        let current = roster(runtime, pair.to, bot, to).await?;
+        if identity()? != bot {
+            return Err(STALE);
+        }
+        tokio::task::spawn_blocking(move || {
+            let apply = if req["action"] == "groupApply" {
+                Some(req["revision"].as_str().ok_or(STALE)?)
+            } else {
+                None
+            };
+            store::with(&state, bot, |s| {
+                let _lock = memory::group_guard()?;
+                process(&state, s, pair, Audience { original, current }, apply)
+            })
+        })
+        .await
+        .map_err(|_| IO)?
+    }
+
+    fn epoch(folder: &Path) -> Result<u64> {
+        optional_file(&folder.join("profile-revision.json"))?
+            .map(|v| serde_json::from_slice(&v).map_err(|_| IO))
+            .transpose()
+            .map(|n| n.unwrap_or(0))
+    }
+    fn profile(folder: &Path, uid: i64) -> PathBuf {
+        folder.join(format!("profile-{uid}.json"))
+    }
+    fn file_members(folder: &Path) -> Result<Members> {
+        let mut ids = Members::new();
+        if folder.try_exists().map_err(|_| IO)? {
+            for file in fs::read_dir(folder).map_err(|_| IO)? {
+                let name = file.map_err(|_| IO)?.file_name();
+                if let Some(uid) = name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("profile-"))
+                    .and_then(|s| s.strip_suffix(".json"))
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|x| *x > 0)
+                {
+                    ids.insert(uid);
+                }
+            }
+        }
+        Ok(ids)
+    }
+    #[derive(Default)]
+    struct Changes {
+        plan: PlanCounts,
+        batch: Batch,
+        profiles: BTreeMap<i64, Edit>,
+        rows: BTreeMap<String, Vec<Row>>,
+        notes: BTreeMap<String, store::Summary>,
+    }
+    fn signature<T: Serialize>(at: u64, values: &T) -> Result<String> {
+        store::digest(&(at, values))
+    }
+    fn merge_field<T: Serialize + Eq>(
+        key: &str,
+        at: u64,
+        from: Vec<T>,
+        to: &mut Vec<T>,
+        protected: bool,
+        count: &mut Count,
+        hashes: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        if !from.is_empty() {
+            if protected {
+                count.blocked += 1;
+            } else if *to == from {
+                count.skip += 1;
+            } else if !to.is_empty() {
+                count.blocked += 1;
+            } else {
+                *to = from;
+                hashes.insert(key.to_owned(), signature(at, to)?);
+                count.add += 1;
+            }
+        }
+        Ok(())
+    }
+    fn undo_field<T: Serialize>(
+        key: &str,
+        at: u64,
+        to: &mut Vec<T>,
+        count: &mut Count,
+        hashes: &BTreeMap<String, String>,
+    ) -> Result<bool> {
+        if let Some(tag) = hashes.get(key) {
+            if to.is_empty() {
+                count.skip += 1;
+            } else if &signature(at, to)? != tag {
+                count.blocked += 1;
+            } else {
+                to.clear();
+                count.add += 1;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    impl Changes {
+        fn copy_profiles(&mut self, src: &Path, dst: &Path, people: &Members) -> Result<()> {
+            for &uid in people {
+                let Some(origin) = optional_file(&profile(src, uid))? else {
+                    continue;
+                };
+                let previous = optional_file(&profile(dst, uid))?;
+                match memory::project_profile(&origin, previous.as_deref())? {
+                    memory::Projected::Inactive => (),
+                    memory::Projected::Conflict => self.plan.profiles.blocked += 1,
+                    memory::Projected::Present => self.plan.profiles.skip += 1,
+                    memory::Projected::Write(bytes) => {
+                        let before = previous.as_deref().map(store::tag);
+                        if let Some(tag) = &before {
+                            // Only promote reversible candidates. Preserve all new-group samples.
+                            if &store::tag(&memory::revert_profile(&bytes)?) != tag {
+                                self.plan.profiles.blocked += 1;
+                                continue;
+                            }
+                            self.plan.candidates += 1;
+                        }
+                        self.batch
+                            .profiles
+                            .insert(uid, (before.clone(), store::tag(&bytes)));
+                        self.profiles.insert(
+                            uid,
+                            Edit {
+                                before,
+                                after: Some(bytes),
+                            },
+                        );
+                        self.plan.profiles.add += 1;
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn copy_notes(
+            &mut self,
+            s: &store::Store,
+            from: Room,
+            to: Room,
+            teacher: bool,
+            stale: bool,
+        ) -> Result<()> {
+            let a = from.summary_key(teacher);
+            let b = to.summary_key(teacher);
+            let Some(src) = s.book.notes.get(&a) else {
+                return Ok(());
+            };
+            let mut dst = s.book.notes.get(&b).cloned().unwrap_or_default();
+            let protect =
+                stale || s.book.protected_notes.contains(&a) || s.book.protected_notes.contains(&b);
+            let prior = self.plan.total();
+            if let Some(facts) = digest::saved_facts(&src.facts) {
+                if facts.is_empty() && !src.facts.is_empty() {
+                    self.plan.notes.blocked += 1;
+                }
+                merge_field(
+                    &b,
+                    dst.at,
+                    facts,
+                    &mut dst.facts,
+                    protect,
+                    &mut self.plan.notes,
+                    &mut self.batch.notes,
+                )?;
+            } else {
+                self.plan.notes.blocked += 1;
+            }
+            merge_field(
+                &b,
+                dst.at,
+                src.habits.clone(),
+                &mut dst.habits,
+                protect || teacher || !digest::valid_habits(&src.habits),
+                &mut self.plan.habits,
+                &mut self.batch.habits,
+            )?;
+            if prior != self.plan.total() {
+                self.notes.insert(b, dst);
+            }
+            Ok(())
+        }
+        fn copy_lane(
+            &mut self,
+            s: &store::Store,
+            lane: Lane,
+            to: Room,
+            former: bool,
+            stale: bool,
+        ) -> Result<()> {
+            let k = lane.key();
+            let t = &s.book.tracks[&k];
+            let dest = Lane { room: to, ..lane };
+            let key = dest.key();
+            let prior = s.book.tracks.get(&key);
+            let old = former
+                && manual::legacy_cut(s, &k, t)?
+                && !s.book.protected_notes.contains(&lane.summary_key());
+            let mut out = s.all(&key)?;
+            // An existing conversation can keep an older read barrier only
+            // when not one local row would be hidden or cross a reset.
+            let may_extend = prior.is_some_and(|p| p.since == 0)
+                && out.iter().all(|r| r.time > t.since)
+                && !s.book.protected_notes.contains(&dest.summary_key());
+            let mut seen: BTreeMap<_, _> = out.iter().map(|r| (r.time, r.id.clone())).collect();
+            let mut added = BTreeMap::new();
+            let mut boundary = 0;
+            for r in s.all(&k)? {
+                let past = r.time <= t.since;
+                let count = if past {
+                    &mut self.plan.former
+                } else {
+                    &mut self.plan.rows
+                };
+                if stale
+                    || !r.valid()
+                    || s.book.withdrawn.contains(&r.id)
+                    || (past && (!old || !r.messages.is_empty() || r.digest_use.is_some()))
+                {
+                    count.blocked += 1;
+                    continue;
+                }
+                let mut copy = Row::new(dest, r.time, vec![], r.question, r.answer)?;
+                // Even manual digestion after re-export must not count this turn twice.
+                copy.digest_use = Some(manual::Uses::default());
+                if let Some(id) = seen.get(&r.time) {
+                    if *id == copy.id {
+                        count.skip += 1;
+                    } else {
+                        count.blocked += 1;
+                    }
+                    continue;
+                }
+                if s.book.withdrawn.contains(&copy.id)
+                    || prior.is_some_and(|track| r.time <= track.since || (past && !may_extend))
+                    || (past && s.book.protected_notes.contains(&dest.summary_key()))
+                {
+                    count.blocked += 1;
+                    continue;
+                }
+                if past {
+                    boundary = t.since;
+                }
+                count.add += 1;
+                added.insert(copy.id.clone(), past);
+                seen.insert(copy.time, copy.id.clone());
+                out.push(copy);
+            }
+            if !added.is_empty() {
+                if prior.is_none() {
+                    self.batch.created.insert(key.clone(), boundary);
+                } else if boundary > 0 {
+                    self.batch.extended.insert(key.clone(), boundary);
+                }
+                self.batch.rows.insert(key.clone(), added);
+                self.rows.insert(key, out);
+            }
+            Ok(())
+        }
+        fn preview(
+            &mut self,
+            s: &store::Store,
+            route: Route,
+            audience: &Audience,
+            src: &Path,
+            dst: &Path,
+            epochs: (u64, u64),
+        ) -> Result<()> {
+            let from = Room::Group(route.from);
+            let to = Room::Group(route.to);
+            let mut people = file_members(src)?;
+            let mut lanes = Vec::new();
+            let mut stale = BTreeSet::new();
+            for (key, t) in &s.book.tracks {
+                let l = Lane::parse(key).ok_or(IO)?;
+                if l.room == from {
+                    if t.rows > 0 {
+                        people.insert(l.sender);
+                    }
+                    lanes.push(l);
+                }
+                let epoch = if l.room == from {
+                    epochs.0
+                } else if l.room == to {
+                    epochs.1
+                } else {
+                    continue;
+                };
+                if t.revision.is_some_and(|rev| rev != epoch) {
+                    stale.insert(l);
+                }
+            }
+            people.remove(&s.book.bot);
+            let size = people.len();
+            people.retain(|id| {
+                audience.current.contains(id)
+                    && audience
+                        .original
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(id))
+            });
+            self.plan.matched = people.len();
+            self.plan.outside = size - people.len();
+            self.copy_profiles(src, dst, &people)?;
+            for teacher in [false, true] {
+                self.copy_notes(
+                    s,
+                    from,
+                    to,
+                    teacher,
+                    stale.iter().any(|l| l.teacher == teacher),
+                )?;
+            }
+            for lane in lanes {
+                if people.contains(&lane.sender) {
+                    self.copy_lane(
+                        s,
+                        lane,
+                        to,
+                        route.former,
+                        stale.contains(&lane) || stale.contains(&Lane { room: to, ..lane }),
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        fn undo(&mut self, s: &store::Store, old: &Batch, to: Room, dst: &Path) -> Result<()> {
+            for (&uid, (before, after)) in &old.profiles {
+                if uid <= 0 || uid == s.book.bot {
+                    return Err(IO);
+                }
+                let Some(bytes) = optional_file(&profile(dst, uid))? else {
+                    self.plan.profiles.skip += 1;
+                    continue;
+                };
+                if store::tag(&bytes) != *after {
+                    self.plan.profiles.blocked += 1;
+                    continue;
+                }
+                let restored = if let Some(expected) = before {
+                    let b = memory::revert_profile(&bytes)?;
+                    if store::tag(&b) != *expected {
+                        return Err(IO);
+                    }
+                    self.plan.candidates += 1;
+                    Some(b)
+                } else {
+                    None
+                };
+                self.profiles.insert(
+                    uid,
+                    Edit {
+                        before: Some(after.clone()),
+                        after: restored,
+                    },
+                );
+                self.plan.profiles.add += 1;
+            }
+            for teacher in [false, true] {
+                let key = to.summary_key(teacher);
+                let mut note = s.book.notes.get(&key).cloned().unwrap_or_default();
+                let a = undo_field(
+                    &key,
+                    note.at,
+                    &mut note.facts,
+                    &mut self.plan.notes,
+                    &old.notes,
+                )?;
+                let b = undo_field(
+                    &key,
+                    note.at,
+                    &mut note.habits,
+                    &mut self.plan.habits,
+                    &old.habits,
+                )?;
+                if a || b {
+                    self.notes.insert(key, note);
+                }
+            }
+            for (key, ids) in &old.rows {
+                if Lane::parse(key).is_none_or(|l| l.room != to) {
+                    return Err(IO);
+                }
+                let mut kept = Vec::new();
+                let mut left = ids.clone();
+                let mut changed = false;
+                for r in s.all(key)? {
+                    if let Some(past) = left.remove(&r.id) {
+                        let count = if past {
+                            &mut self.plan.former
+                        } else {
+                            &mut self.plan.rows
+                        };
+                        if r.messages.is_empty()
+                            && r.intact()
+                            && r.digest_use
+                                .is_some_and(|p| !p.facts && !p.style && p.boundary == 0)
+                        {
+                            count.add += 1;
+                            changed = true;
+                            continue;
+                        }
+                        count.blocked += 1;
+                    }
+                    kept.push(r);
+                }
+                for past in left.into_values() {
+                    if past {
+                        self.plan.former.skip += 1;
+                    } else {
+                        self.plan.rows.skip += 1;
+                    }
+                }
+                if changed {
+                    self.rows.insert(key.clone(), kept);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub(in crate::channel::qq::archive) fn process(
+        state: &Path,
+        s: &mut store::Store,
+        route: Route,
+        audience: Audience,
+        apply: Option<&str>,
+    ) -> Result<Value> {
+        let bot = s.book.bot;
+        let Route { from, to, undo, .. } = route;
+        if bot <= 0 || from <= 0 || to <= 0 || to == from || audience.current.contains(&bot) {
+            return Err(SELECT);
+        }
+        let room = Room::Group(to);
+        let src = profile_dir(state, bot, from, false)?;
+        let dst = profile_dir(state, bot, to, false)?;
+        let epochs = (epoch(&src)?, epoch(&dst)?);
+        let mut log = match s.receipt(from, to)? {
+            Some(data) => serde_json::from_slice::<Log>(&data).map_err(|_| IO)?,
+            None => Log {
+                bot,
+                source: from,
+                target: to,
+                batches: vec![],
+            },
+        };
+        if (log.bot, log.source, log.target) != (bot, from, to) {
+            return Err(IO);
+        }
+        let mut edit = Changes::default();
+        if undo {
+            edit.undo(s, log.batches.last().ok_or(MISSING)?, room, &dst)?;
+        } else {
+            edit.preview(s, route, &audience, &src, &dst, epochs)?;
+        }
+        // Bind both membership and the exact affected content. Activity in
+        // unrelated chats should never invalidate this preview.
+        let scopes = [Room::Group(from), room];
+        let tracks = s
+            .book
+            .tracks
+            .iter()
+            .filter(|(k, _)| Lane::parse(k).is_some_and(|l| scopes.contains(&l.room)))
+            .collect::<Vec<_>>();
+        let notes = s
+            .book
+            .notes
+            .iter()
+            .filter(|(k, _)| Room::summary_parts(k).is_some_and(|(r, _)| scopes.contains(&r)))
+            .collect::<Vec<_>>();
+        let revision = store::digest(&(
+            route,
+            &audience,
+            epochs,
+            tracks,
+            notes,
+            &log,
+            &edit.batch,
+            &edit.plan,
+            &edit.profiles,
+        ))?;
+        let count = edit.plan.total();
+        let reply = json!({"bot":bot.to_string(),"plan":edit.plan,"revision":revision,
+            "archived":audience.original.is_none(),"applied":apply.is_some()});
+        let Some(confirmed) = apply else {
+            return Ok(reply);
+        };
+        if confirmed != revision || count == 0 {
+            return Err(STALE);
+        }
+        let (creating, extended) = if undo {
+            let back = log.batches.pop().ok_or(MISSING)?;
+            (back.created, back.extended)
+        } else {
+            let changes = (edit.batch.created.clone(), edit.batch.extended.clone());
+            log.batches.push(edit.batch);
+            changes
+        };
+        for (key, rows) in edit.rows {
+            let empty = rows.is_empty();
+            let boundary = creating.get(&key).or_else(|| extended.get(&key));
+            let keep_barrier = boundary.is_some_and(|since| rows.iter().any(|r| r.time <= *since));
+            s.replace(&key, rows)?;
+            if let Some(since) = boundary {
+                let t = s.book.tracks.get_mut(&key).ok_or(IO)?;
+                if !undo {
+                    t.since = *since;
+                    if creating.contains_key(&key) {
+                        t.revision = Some(epochs.1);
+                    }
+                } else if t.since == *since && !keep_barrier {
+                    // Leave a later reset in place. Otherwise remove just the
+                    // synthetic boundary used to keep former turns out of carry.
+                    t.since = 0;
+                    if creating.contains_key(&key)
+                        && empty
+                        && t.invalidate
+                        && t.generation == 1
+                        && t.backend.is_empty()
+                    {
+                        s.book.tracks.remove(&key);
+                    }
+                }
+            }
+        }
+        for (key, note) in edit.notes {
+            if undo
+                && note.facts.is_empty()
+                && note.habits.is_empty()
+                && note.pending.is_empty()
+                && note.at == 0
+                && note.retry == 0
+                && note.failures == 0
+                && note.manual.is_empty()
+            {
+                s.book.notes.remove(&key);
+            } else {
+                s.book.notes.insert(key, note);
+            }
+        }
+        s.invalidate_room(room);
+        s.write_group(
+            state,
+            from,
+            to,
+            edit.profiles,
+            serde_json::to_vec(&log).map_err(|_| IO)?,
+        )?;
+        Ok(reply)
     }
 }

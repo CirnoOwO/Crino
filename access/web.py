@@ -191,7 +191,9 @@ def archive_drop(handle):
 
 def archive_slot(client,direction,size,content=b""):
     def same_pool(slot):
-        return (slot["direction"]=="digest")==(direction=="digest")
+        def pool(kind):
+            return kind if kind in ("digest","group") else "file"
+        return pool(slot["direction"])==pool(direction)
     for ticket,slot in list(ARCHIVE_BUFFERS.items()):
         if (slot["client"]==client and same_pool(slot)) or slot["expires"]<=time.monotonic():
             del ARCHIVE_BUFFERS[ticket]
@@ -271,8 +273,70 @@ def archive_view(packet,scope,guard):
     return result
 
 
+def group_preview(data,client,packet,body,guard):
+    source,target=body["source"],body["target"]
+    if (not all(archive_scope(s) and s.startswith("group:") for s in (source,target))
+        or source==target or not any("group:"+g["id"]==target for g in data["groups"])
+        or type(body["undo"]) is not bool or type(body["former"]) is not bool
+        or (body["undo"] and body["former"])):
+        raise Problem(400,"请选择不同的来源群和当前目标群")
+    selection=dict(source=source,target=target,undo=body["undo"],former=body["former"])
+    result=archive_exchange(dict(packet,**selection))
+    guard()
+    total=verify_group_result(packet,result,False)
+    handle=None
+    if total:
+        handle=archive_slot(client,"group",total)["handle"]
+        ARCHIVE_BUFFERS[handle]["review"]=dict(selection=selection,result=result)
+    return dict(handle=handle,plan=result["plan"],archived=result["archived"])
+
+
+def verify_group_result(packet,result,applied):
+    # Counts only. Never forward rosters, fingerprints or message contents.
+    bad=Problem(409,"无法核对群档案数量，请刷新后检查")
+    if (not isinstance(result,dict) or set(result)!={"bot","archived","applied","plan","revision"}
+        or result["bot"]!=packet["bot"] or type(result["archived"]) is not bool
+        or result["applied"] is not applied or not isinstance(result["revision"],str)
+        or not re.fullmatch("[0-9a-f]{64}",result["revision"])):
+        raise bad
+    plan=result["plan"]
+    fields={"profiles","notes","habits","rows","former"}
+    meta={"matched","outside","candidates"}
+    if not isinstance(plan,dict) or set(plan)!=fields|meta:
+        raise bad
+    def count(n):
+        return type(n) is int and 0<=n<2**53
+    for k in fields:
+        item=plan[k]
+        if (not isinstance(item,dict) or set(item)!={"add","skip","blocked"}
+            or not all(count(n) for n in item.values())):
+            raise bad
+    if (not all(count(plan[k]) for k in meta)
+        or plan["candidates"]>plan["profiles"]["add"]):
+        raise bad
+    return sum(plan[k]["add"] for k in fields)
+
+
+def apply_group(data,packet,handle,slot,guard):
+    if slot["direction"]!="group" or not slot["review"] or not slot["size"]:
+        raise Problem(409,"请重新预览跨群复制")
+    approved=slot["review"]["selection"]
+    expected=slot["review"]["result"]
+    if not any("group:"+g["id"]==approved["target"] for g in data["groups"]):
+        raise Problem(409,"目标群已变化，请刷新通讯录")
+    guard()
+    del ARCHIVE_BUFFERS[handle]
+    result=archive_exchange(dict(packet,**approved,revision=expected["revision"]))
+    guard()
+    verify_group_result(packet,result,True)
+    if result!=dict(expected,applied=True):
+        raise Problem(409,"请刷新档案后核对本次操作")
+    return dict(plan=result["plan"],undo=approved["undo"])
+
+
 def archive_action(data,body,ip,key,config,guard):
     fields={"list":set(),"view":{"scope"},"export":{"password","passphrase","selection"},
+            "groupPlan":{"source","target","undo","former"},"groupApply":{"handle","password"},
             "digestPlan":{"scopes"},"digestStart":{"handle"},
             "begin":{"password","size"},"upload":{"handle","offset","part"},
             "download":{"handle","offset"},"discard":{"handle"},
@@ -319,6 +383,8 @@ def archive_action(data,body,ip,key,config,guard):
             return archive_exchange(packet)
         if action=="view":
             return archive_view(packet,body["scope"],guard)
+        if action=="groupPlan":
+            return group_preview(data,client,packet,body,guard)
         if action=="digestPlan":
             return digest_plan(client,packet,body["scopes"],guard,body.get("migratedOnly",False))
         if action=="export":
@@ -335,12 +401,16 @@ def archive_action(data,body,ip,key,config,guard):
         handle=body.get("handle")
         slot=ARCHIVE_BUFFERS.get(handle) if isinstance(handle,str) else None
         if not slot or slot["client"]!=client or slot["expires"]<=time.monotonic():
+            if action=="groupApply":
+                raise Problem(409,"跨群预览已失效，请重新预览")
             if action=="digestStart":
                 raise Problem(409,"整理预览已失效，请重新预览")
             raise Problem(409,"临时档案已失效，请重新选择文件")
         if action=="discard":
             del ARCHIVE_BUFFERS[handle]
             return dict(ok=True)
+        if action=="groupApply":
+            return apply_group(data,packet,handle,slot,guard)
         if action=="digestStart":
             if slot["direction"]!="digest" or not slot["review"] or not slot["size"]:
                 raise Problem(409,"没有可提交的整理记录，请重新预览")

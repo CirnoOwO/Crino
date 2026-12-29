@@ -186,7 +186,7 @@ fn private_mark(text: &str) -> bool {
     text.contains('私') && text.split_whitespace().collect::<String>().contains(PRIVATE_MARK)
 }
 
-fn safe(text: &str) -> bool {
+pub(super) fn safe(text: &str) -> bool {
     use crate::runtime::continuity;
     if text.is_empty() || text.len()>64*1024 || text.trim()!=text
         || text.chars().any(|c| matches!(c, '\u{202a}'..='\u{202f}'|'\u{2060}'..='\u{206f}'|'\u{200b}'..='\u{200f}'|'\u{00ad}'))
@@ -589,10 +589,13 @@ impl Context {
         }
     }
 }
-pub(super) fn start(dir: PathBuf, admin: i64, live: PathBuf) {
+pub(super) fn start(dir: PathBuf, admin: i64, live: PathBuf, runtime: std::sync::Arc<super::RuntimeBot>) {
+    if store::resume_groups(&dir).is_err() {
+        eprintln!("[archive] group recovery incomplete");
+    }
     tokio::spawn(digest::scheduler(dir.clone(), admin, live.clone()));
     tokio::spawn(async move {
-        if transfer::serve(dir, admin, live).await.is_err() {
+        if transfer::serve(dir, admin, live, runtime).await.is_err() {
             eprintln!("[archive] management socket unavailable")
         }
     });

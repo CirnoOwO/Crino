@@ -42,6 +42,7 @@ const ControlDesk = (() => {
       ["引用追问","开启免 @ 后，直接回复机器人即可。引用群友时仍要 @ 机器人。开头 @ 其他人会被视为找对方。","能再举个例子吗？"],
       ["对话档案","进入「查看档案」看琪露诺的成长档案。选择群聊或私聊，按人格查看长期记忆摘要和会话表达习惯。查看时不展示问答原文。"],
       ["手动整理","点击「手动整理」，选当前、多个或全部会话。先预览数量，确认后才会用现有模型整理，包括符合条件的迁移问答。已整理的内容不会重复累计。"],
+      ["跨群复制","在「对话档案」里选来源群和目标群。退群后也可选「本地留档」。先预览匹配数量，再用管理台密码确认。已有内容优先，选同一对群可预览撤销。"],
       ["档案迁移","可按群或私聊导出和导入，需再次验证密码。更换机器人 QQ 需确认重新绑定，成员 QQ 不变。长期整理开关、频率和恢复轮数在功能设置中管理。"],
       ["好友私聊","在「聊天人格 → 人格与权限」为好友单独开启私聊问答。私聊发送帮助指令，可查看自己有权限的功能。","/9 help"],
       ["管理会话","管理员私聊可新建、停止、查状态和列出会话。管理员在群里先 @ 机器人，也能新建或停止会话。","/9 new","/9 stop","/9 status","/9 ls"],
@@ -306,7 +307,7 @@ const ControlDesk = (() => {
       const term=$("findFeature").value.trim().toLowerCase();
       const byField=term && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term))
         && Object.values(catalog?.[key] || {}).some(field=>field.title.toLowerCase().includes(term));
-      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案","查看档案","成长档案","长期记忆","表达习惯","摘要","手动整理","整理档案"].includes(term)?"archive":
+      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案","查看档案","成长档案","长期记忆","表达习惯","摘要","手动整理","整理档案","跨群","跨群复制","群迁移"].includes(term)?"archive":
         key==="netease" && term && "账号分配".includes(term)?"accounts":
         advanced || (!byField && !!pages[active][3] && !tasks[active]);
       scope="global"; target=search="";
@@ -800,6 +801,112 @@ const ControlDesk = (() => {
       field.append(node("span","",label),input);
       return {field,input};
     }
+    let pair={source:"",target:"",former:false};
+    // Use room keys for selection. Previews hold aggregate counts and a
+    // short-lived handle. Membership and content never come to the browser.
+    function groupDesk(){
+      const kinds=[["notes","长期摘要","份"],["habits","表达习惯","份"],["profiles","人物画像","份"],
+                   ["rows","可接续问答","轮"],["former","只归档问答","轮"]];
+      const groups=new Map(directory.groups.map(g=>["group:"+g.id,g.name+" · "+g.id]));
+      const origins=new Map(groups);
+      for(const key of Object.keys(snapshot.plan.scopes)){
+        if(key.startsWith("group:")&&!origins.has(key))origins.set(key,"本地留档 · "+key.slice(6));
+      }
+      function picker(title,data){
+        const field=node("label","vaultField"), list=node("select");
+        list.add(new Option("请选择"+title,""));
+        for(const [key,text] of data)list.add(new Option(text,key));
+        field.append(node("span","",title),list);
+        return {field,list};
+      }
+      const from=picker("来源群",origins), to=picker("目标群",groups);
+      if(origins.has(pair.source))from.list.value=pair.source;
+      if(groups.has(pair.target))to.list.value=pair.target;
+      const fields=node("div","vaultCredentials"), former=choice("同时复制只归档的旧问答，继续只归档",pair.former);
+      fields.append(from.field,to.field);
+      const about=node("div","vaultAddress");
+      about.append(node("strong","","给新群接上记忆，原群保留"),
+        node("p","","群摘要和表达习惯供目标群参考。画像只补缺，安全问答仍按成员和人格隔离。私聊、权限、额度和全局成长不变。"),
+        node("p","","已退群也可选本地留档。只匹配在来源群留有记录、现在仍在目标群的成员。"));
+      const hint=node("p","scopeHint"), bar=node("div","vaultFoot");
+      const review=undo=>execute(async()=>{
+        const selected={source:from.list.value,target:to.list.value,former:!undo&&former.box.checked,undo};
+        if(!selected.source||!selected.target||selected.source===selected.target)return;
+        pair={...selected};
+        message("正在核对群成员和本地档案…");
+        const res=await rpc("groupPlan",selected);
+        if(!live())return;
+        transfer=res.handle?{handle:res.handle}:null;
+        message("");
+        showPlan(selected,res);
+      });
+      const start=button("预览复制",()=>review(false),"primary");
+      const undoBtn=button("预览撤销上次复制",()=>review(true));
+      bar.append(undoBtn,start);
+      function sync(){
+        const same=from.list.value&&from.list.value===to.list.value;
+        start.disabled=undoBtn.disabled=Boolean(same||!from.list.value||!to.list.value);
+        hint.textContent=same?"请选择两个不同的群。":"仅限普通群。预览只显示数量，执行前需验证管理台密码。";
+        hint.classList.toggle("featureWarning",Boolean(same));
+      }
+      from.list.onchange=to.list.onchange=sync;
+      sync();
+      content.replaceChildren(about,fields,former.item,hint,bar);
+      function showPlan(selected,res){
+        const {plan,archived,handle}=res,{source,target,undo}=selected;
+        const action=undo?"撤销":"复制", header=node("div","vaultAddress");
+        const back=()=>{discard();message("");draw();};
+        header.append(node("strong","",origins.get(source)+" → "+groups.get(target)),
+          node("p","",undo?"撤销这两个群间最近一批复制。新群后来修改的内容和新增聊天会保留。":
+            (archived?"原群已离开，按本地档案匹配新群实时成员。":"已核对两群实时成员。")+
+            " 匹配 "+counts(plan.matched)+" 人，未匹配 "+counts(plan.outside)+" 人。"));
+        const table=node("table","groupTotals"), row=node("tr");
+        const thead=node("thead"), tbody=node("tbody");
+        for(const text of ["档案类型","可"+action,undo?"已移除":"已有","跳过"])row.append(node("th","",text));
+        thead.append(row);
+        for(const [name,label,unit] of kinds){
+          const tr=node("tr"), c=plan[name];
+          const title=node("th","",label);
+          title.scope="row";tr.append(title);
+          for(const v of ["add","skip","blocked"])tr.append(node("td","",counts(c[v])+(v==="add"?" "+unit:"")));
+          tbody.append(tr);
+        }
+        table.append(thead,tbody);
+        const why=node("p","scopeHint",undo?"只移除仍与复制时一致的内容。":
+          "已有内容不覆盖。冲突、受保护或未选的记录会跳过。只归档的旧问答不进入聊天，也不参与整理。");
+        if(plan.candidates)why.append(" 其中 "+counts(plan.candidates)+" 份画像"+(undo?"将还原为原有发言记录。":"保留了新群原有的发言计数。"));
+        const foot=node("div","vaultFoot");
+        foot.append(button("返回选群",back));
+        content.replaceChildren(header,table,why);
+        if(!handle){
+          content.append(node("p","scopeHint","没有可以"+action+"的记录。"),foot);
+          return;
+        }
+        const check=choice(undo?"确认撤销本批复制，保留后续变动":"确认复制到目标群，群摘要可供该群成员参考",false);
+        const auth=password("管理台密码 · 本次预览 10 分钟内有效","groupAdmin");
+        const submit=button("确认"+action,()=>execute(async()=>{
+          if(!check.box.checked||!auth.input.value)return;
+          const {value:password}=auth.input;auth.input.value="";submit.disabled=true;
+          message("正在重新核对并"+action+"，请勿重复操作…");
+          let result;
+          try{ result=await rpc("groupApply",{handle,password}); }
+          catch(err){if(live()){discard();draw();}throw err;}
+          if(!live())return;
+          transfer=null;
+          const done=kinds.map(([name,label,unit])=>label+" "+counts(result.plan[name].add)+" "+unit).join(" · ");
+          const receipt=node("div","vaultAddress");
+          receipt.append(node("strong","","已"+action+" · "+groups.get(target)),node("p","",done),
+            node("p","","原群档案保留。本次未发送消息，也未调用模型。"));
+          content.replaceChildren(receipt,button("返回选群",back));
+          message("");
+          try{await refresh();}catch{message("操作已完成，统计暂未刷新。请刷新档案核对。",true);}
+        }),"primary");
+        submit.disabled=true;
+        check.box.onchange=auth.input.oninput=()=>{submit.disabled=!check.box.checked||!auth.input.value;};
+        foot.append(submit);
+        content.append(check.item,auth.field,foot);
+      }
+    }
     function arrange(){
       const keys=Object.keys(snapshot.plan.scopes).filter(k=>snapshot.plan.scopes[k].rows.add);
       const roomName=k=>(k.startsWith("group:")?"群聊":"私聊")+" · "+(places.get(k)||"未在当前名册")+" · "+k.split(":")[1];
@@ -1064,12 +1171,13 @@ const ControlDesk = (() => {
       queue.hidden=true;
       const importing=mode==="import";
       const desc=importing?"先校验文件并预览。只补齐缺失记录，保留现有内容。":"选择内容后下载加密文件。到新管理台导入即可，换模型登录无需搬走档案。";
-      const buttons=[["view","查看档案"],["export","导出档案"],["import","导入档案"]].map(([v,label])=>{
+      const buttons=[["view","查看档案"],["export","导出档案"],["import","导入档案"],["group","跨群复制"]].map(([v,label])=>{
         const el=button(label,()=>{if(mode!==v)switchTo(v);else if(pick){discard();message("");draw();}});
         el.setAttribute("aria-pressed",mode===v);
         return el;
       });
       tabs.replaceChildren(...buttons);
+      if(mode==="group"){groupDesk();return;}
       if(mode==="view"){
         content.replaceChildren();
         if(pick){arrange();return;}

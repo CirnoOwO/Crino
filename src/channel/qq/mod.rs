@@ -11240,6 +11240,75 @@ mod memory {
         }
     }
 
+    // The archive holds its own lock first. No profile writer acquires it in reverse.
+    #[cfg(unix)]
+    pub(super) fn group_guard() -> Result<std::sync::MutexGuard<'static, ()>> {
+        LOCK.lock().map_err(|_| UNAVAILABLE)
+    }
+
+    #[cfg(unix)]
+    pub(super) enum Projected {
+        Inactive,
+        Conflict,
+        Present,
+        Write(Vec<u8>),
+    }
+
+    // Project only the effective, validated public fields. Never copy message
+    // identifiers, model samples, activity counters or administrative locks.
+    #[cfg(unix)]
+    pub(super) fn project_profile(from: &[u8], to: Option<&[u8]>) -> Result<Projected> {
+        let origin: Profile = serde_json::from_slice(from).map_err(|_| UNAVAILABLE)?;
+        if !origin.active {
+            return Ok(Projected::Inactive);
+        }
+        let mut fields = origin.fields();
+        fields.retain(|_, v| model_value(v) && super::archive::safe(v));
+        if fields.is_empty() {
+            return Ok(Projected::Inactive);
+        }
+        let mut current = match to {
+            Some(b) => serde_json::from_slice::<Profile>(b).map_err(|_| UNAVAILABLE)?,
+            None => Profile::default(),
+        };
+        if current.active && current.fields() == fields {
+            return Ok(Projected::Present);
+        }
+        if current.active || current.cleared != 0 || current.updated != 0
+            || !current.edits.is_empty() || !current.facts.is_empty()
+            || !current.ai.is_empty() || !current.sources.is_empty()
+        {
+            return Ok(Projected::Conflict);
+        }
+        // An unbuilt candidate may already have local activity. Retain it.
+        current.active = true;
+        current.updated = if origin.updated > 0 { origin.updated } else {
+            origin.recent.last().map_or(1, |s| s.at.max(1))
+        };
+        current.ai = fields;
+        let mut data = serde_json::to_vec(&current).map_err(|_| UNAVAILABLE)?;
+        data.push(b'\n');
+        Ok(Projected::Write(data))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn revert_profile(bytes: &[u8]) -> Result<Vec<u8>> {
+        let mut profile: Profile = serde_json::from_slice(bytes).map_err(|_| UNAVAILABLE)?;
+        profile.active = false;
+        profile.updated = 0;
+        profile.ai.clear();
+        let mut data = serde_json::to_vec(&profile).map_err(|_| UNAVAILABLE)?;
+        data.push(b'\n');
+        Ok(data)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn roster_query(group: i64) -> Value {
+        let mut args = serde_json::json!({"no_cache":true});
+        args["group_id"] = group.into();
+        args
+    }
+
     fn revision_of(p: &Profile) -> String {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -11606,8 +11675,7 @@ mod memory {
     async fn profile_names(bot: &RuntimeBot, group: i64, answer: &mut Value) {
         let Some(rows) = answer.get_mut("rows").and_then(Value::as_array_mut) else { return };
         if rows.is_empty() { return; }
-        let mut args = serde_json::json!({"no_cache":true});
-        args["group_id"] = group.into();
+        let args = roster_query(group);
         if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3),
             bot.send_api_return("get_group_member_list", args)).await
             && resp.retcode == 0 && let Some(members) = resp.data.as_array()
@@ -12183,7 +12251,7 @@ mod memory {
                     .join("ids.json");
                 let dir = cfg.state_dir.clone();
                 let admin = *cfg.owner_qq.iter().next().expect("single owner");
-                super::archive::start(dir.clone(),admin,live.clone());
+                super::archive::start(dir.clone(),admin,live.clone(),bot.clone());
                 tokio::spawn(async move {
                     if serve_profiles(dir, admin, live, bot).await.is_err() {
                         eprintln!("[profile] admin socket unavailable");

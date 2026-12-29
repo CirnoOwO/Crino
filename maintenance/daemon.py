@@ -277,6 +277,11 @@ def main():
                     direct_release.poll(pool,running)
                 except Exception as exc:
                     print("Workshop receipt check unavailable",type(exc).__name__,flush=True)
+                try:
+                    import retention
+                    retention.poll(pool, running)
+                except Exception as exc:
+                    print("Cirno retention deferred", type(exc).__name__, flush=True)
 
         threading.Thread(target=watch_publication,daemon=True).start()
         while True:

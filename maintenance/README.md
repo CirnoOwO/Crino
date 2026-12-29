@@ -1,5 +1,7 @@
 # Cirno 管理员维护
 
+[维护指令](#兼容指令) · [部署后同步 GitHub](#部署后同步-github) · [存储清理与回滚](RETENTION.md) · [安装与检查](#安装与检查)
+
 默认只接受唯一管理员的 QQ 好友私聊纯文本。可选开通一个维护群。临时会话、转发、过期事件和机器人自己的消息不进入维护流程。不要把账号、令牌或密码写入需求。普通私聊仍是只读会话。
 
 监听器是 [统一 Compose](../deploy/STACK.md) 的 maint-listener 服务。宿主机控制器只监听私有 Unix 套接字，控制目录 maintenance/control 须由部署账户创建，权限 700，仅监听器可挂载。不要将它放进 route 目录。
@@ -223,13 +225,23 @@ QQ 和网页维护共用同一套检查。仅允许在测试前清理本次提�
 
 ## 服务器维护
 
-### 自动保留回滚镜像
+### 存储清理与回滚
+
+[默认保留规则](RETENTION.md#默认保留规则) · [只读预演](RETENTION.md#只读预演) · [回归测试](RETENTION.md#回归测试) · [升级与回退](RETENTION.md#升级与回退)
+
+#### 自动保留回滚镜像
 
 机器人部署成功且回滚记录已解除后，控制器将当前镜像及最近两个不同的稳定镜像写入 `maintenance/image-history.json` 的 `stable` 列表，按成功部署顺序从新到旧排列。只更新插件时复用当前镜像，人设更新不轮换镜像。候选构建、取消和失败回滚均不会挤占名额。
 
-只有移出保留列表且完整 ID 与标签仍然匹配的旧版本才进入 `retired` 队列。删除前会核对所有容器、项目配置和运行版本。缺少回滚镜像、有待确认任务、正在恢复或记录异常时跳过清理。仍在使用的旧镜像或删除失败的记录会留待后续成功部署重试。日志中可搜索 `Cirno image`。首次安装未提供历史记录时，从当前和上一版开始积累，不按构建时间猜测。
+只有移出保留列表且完整 ID 与标签仍然匹配的旧版本才进入 `retired` 队列。删除前会核对所有容器、项目配置和运行版本。缺少回滚镜像、有待确认任务、正在恢复或记录异常时跳过清理。仍在使用或删除失败的旧镜像会留待后续部署或空闲检查时重试。日志中可搜索 `Cirno image`。首次安装未提供历史记录时，从当前和上一版开始积累，不按构建时间猜测。
 
-清理不影响其他项目、未登记的测试镜像、更新工具链、演练镜像、源码和数据卷。手工恢复时要同时核对旧版本对应的插件目录和配置。
+镜像轮换不影响其他项目、未登记的测试镜像、更新工具链、演练镜像、源码和数据卷。手工恢复时要同时核对旧版本对应的插件目录和配置。
+
+#### 空闲清理
+
+维护服务在启动后首次空闲时检查旧源码快照、候选镜像、临时目录和 Rust 编译缓存。部署版本或手记标识变化后，以及每天北京时间 04:00 后，服务会在下一个空闲窗口再次检查。构建、暂停、待确认、回滚或发布未完成时推迟清理。
+
+运行、挂载、发布和恢复仍需的版本会额外保留。编译期间可以超过缓存清理阈值。安装时一并复制 `retention.py`，首次启动前先做只读预演，核对预计回收的目录和镜像。排查时可在日志中搜索 `Cirno retention`。
 
 ### 安装与检查
 
@@ -239,7 +251,7 @@ Linux 环境需要 Python 3.11、systemd、Docker Compose、既有 Codex 登录�
 
 ```sh
 cd ~/cirno/maintenance/trusted
-python3 -B -m unittest -v test_dialogue test_maintenance test_publisher test_privacy_fix test_overlay test_workshop test_direct_release test_persona test_redaction test_progress test_deployment test_stack test_image_retention
+python3 -B -m unittest -v test_dialogue test_maintenance test_publisher test_privacy_fix test_overlay test_workshop test_direct_release test_persona test_redaction test_progress test_deployment test_stack test_image_retention test_housekeeping
 systemctl status cirno-maint.service
 sudo docker exec cirno python3 /app/probe.py
 sudo docker exec cirno-plugins python3 /runtime/health.py

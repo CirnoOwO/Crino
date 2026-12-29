@@ -796,6 +796,15 @@ def offline_plugins(tree):
             'runpy.run_path("/test.py", run_name="__main__")', log="plugins")
 
 
+def track_candidate(version, image=None, expires=None, committed=False):
+    # Cleanup bookkeeping must never change the outcome of a build or deploy.
+    try:
+        import retention
+        retention.record(version, image, expires, committed)
+    except Exception as exc:
+        print("Cirno candidate tracking deferred", type(exc).__name__, flush=True)
+
+
 def build(tree):
     # Only offline candidate containers get the untrusted source. Never mount production data.
     container("build", *OFFLINE, "--memory", "4g", "-e", "CARGO_HOME=/cache",
@@ -812,6 +821,7 @@ def build(tree):
         tag = "local/cirno:maint-" + tree.name
         run("build", "--network", "none", "-t", tag, "-f", HERE/"Extensions.Dockerfile", temp,
             timeout=150, log="image")
+    track_candidate(tree.name, tag)
     return tag
 
 
@@ -1140,6 +1150,7 @@ def deploy(state):
         recover()
         return
     # Journal removal commits the deployment. No publication path before this point.
+    track_candidate(pending["id"], committed=True)
     try:
         retain_images(pending, old_image)
     except Exception as exc:
@@ -1254,6 +1265,7 @@ def prepare(state, task, notify, *, group=None, resume=None):
                     if work.additions:
                         continue
                     tree.rename(RELEASES/tag)
+                    track_candidate(tag, expires=int(time.time()) + 1801)
                     state.update(status="测试通过，等待确认",pending=dict(id=tag,rust=rust,plugin=plugin,
                         group_id=group,summary=summary,diff=diff,changed=changed,production=baseline,
                         requirement=task,
@@ -1312,13 +1324,18 @@ def describe(state):
             + f"\n部署成功后将自动尝试同步 GitHub，请核对差异和隐私。确认剩余 {max(0,int((p['expires']-time.time()+59)//60))} 分钟，{mention}单独发送\n确认部署 {p['code']}")
 
 
-def command(state, text, notify, *, group=None):
+def expire_pending(state):
     pending = state.get("pending")
     if pending and pending["expires"] < time.time():
         state.pop("pending")
         state["status"] = "候选已过期，未部署"
         save(STATE, state)
         pending = None
+    return pending
+
+
+def command(state, text, notify, *, group=None):
+    pending = expire_pending(state)
     if pending and pending.get("group_id") != group:
         return "其他会话有待确认任务，请在原会话中处理。"
     if state.get("draft") and state["draft"]["expires"] <= time.time():

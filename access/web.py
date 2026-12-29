@@ -24,8 +24,6 @@ SESSIONS={}
 ATTEMPTS={}
 ASSETS={"/controls.js":("controls.js","text/javascript"),"/controls.css":("controls.css","text/css"),"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/ui.css":("ui.css","text/css")}
 ASSETS.update({"/theme.js":("theme.js","text/javascript"),"/theme.css":("theme.css","text/css")})
-ASSETS.update({"/diary.js":("diary.js","text/javascript"),"/diary.css":("diary.css","text/css"),
-               "/diary.svg":("diary.svg","image/svg+xml")})
 
 
 class Problem(Exception):
@@ -429,47 +427,6 @@ def exchange(packet):
     if "error" in response:
         raise Problem(409,str(response["error"]))
     return response
-
-
-def diary(data, body):
-    # The bot resolves the stored edition. The browser never supplies text to publish.
-    if body.get("bot") != data["bot"] or body.get("owner") != data["owner"]:
-        raise Problem(409, "登录身份已变化，请刷新")
-    action = body.get("action")
-    keys = {"bot", "owner", "action"}
-    if action == "view":
-        if "day" in body:
-            keys.add("day")
-    elif action in ("publicPreview", "makePublic", "checkPublic", "withdraw", "reflect"):
-        keys.update(("day", "rev", "version"))
-        version = body.get("version")
-        if type(version) is not int or not 0 < version < 2**32:
-            raise Problem(400, "稿次无效，请重新预览")
-        if action == "makePublic":
-            keys.add("preview")
-            ticket = body.get("preview")
-            if not isinstance(ticket, str) or len(ticket) != 48 or any(ch not in "0123456789abcdef" for ch in ticket):
-                raise Problem(400, "请重新预览当前稿件")
-        if action == "reflect":
-            keys.add("question")
-            question = body.get("question")
-            if (not isinstance(question, str) or not question.strip() or len(question) > 180
-                    or not question.isprintable()):
-                raise Problem(400, "请用一句简短的问题追问当天的事")
-    elif action in ("write", "retry", "keep"):
-        keys.update(("day", "rev"))
-    else:
-        raise Problem(400, "不支持的日记操作")
-    if set(body) != keys or any(type(body[k]) is not int or not 0 <= body[k] < 2**53
-                               for k in ("day","rev") if k in keys):
-        raise Problem(400, "日期或稿次无效，请刷新")
-    packet = json.dumps(dict(body,op="diary"),ensure_ascii=False).encode()+b"\n"
-    if len(packet) >= 4096:
-        raise Problem(400, "这页内容太长")
-    result = exchange(packet)
-    if result.get("ok") is not True:
-        raise Problem(503, "日记本暂时打不开")
-    return result
 
 
 def account_key(v):
@@ -882,7 +839,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command=="GET" and self.path in ASSETS:
             file,mime=ASSETS[self.path]
             return self.reply(200,(ROOT/file).read_bytes(),mime)
-        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/voices","/api/usage","/api/quota","/api/maintenance","/api/workbench","/api/emoji","/api/emoji-upload","/api/features","/api/periodic","/api/diary"):
+        if self.command!="POST" or self.path not in ("/api/login","/api/logout","/api/data","/api/save","/api/profiles","/api/voices","/api/usage","/api/quota","/api/maintenance","/api/workbench","/api/emoji","/api/emoji-upload","/api/features","/api/periodic"):
             raise Problem(404,"页面不存在")
         if (self.headers.get("Origin")!="https://"+self.server.authority or
             self.headers.get("X-Cirno")!="1" or self.headers.get_content_type()!="application/json"):
@@ -951,9 +908,7 @@ class Handler(BaseHTTPRequestHandler):
                 except controls.Invalid as exc:
                     raise Problem(exc.status,str(exc))
                 return self.reply(200,result)
-        if self.path=="/api/diary":
-            result=diary(data,body)
-        elif self.path=="/api/periodic":
+        if self.path=="/api/periodic":
             result=periodic(data,body)
         elif self.path=="/api/profiles":
             if body.get("op")=="archive":

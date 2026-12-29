@@ -377,13 +377,11 @@ class PluginGuideTests(unittest.TestCase):
             "netease": ["/9 网易记录", "/9 网易状态"],
             "power": ["/9 电费", "/9 电费 刷新"],
             "stickersTab": ["@琪露诺 添加表情", "@琪露诺 发点你的表情包", "来一张开心的表情包"],
-            "diary": ["/日记", "私密收藏", "公开", "撤稿"],
             "admin": ["/维护 状态", "/维护 差异 1", "继续维护", "取消维护"],
         }
         for page, commands in expected.items():
             actual = {example for row in self.guides[page][2:] for example in row[2:]}
             self.assertTrue(actual.issuperset(commands), page)
-        self.assertIn("私聊", self.guides["diary"][1])
         self.assertIn("管理员", self.guides["admin"][1])
         self.assertIn("群内", self.guides["usage"][1])
         for page in ("skland", "netease", "power"):

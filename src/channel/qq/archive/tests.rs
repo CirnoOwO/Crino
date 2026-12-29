@@ -368,7 +368,7 @@ fn filter_private_data_and_prompts() {
         "现在你是猫",
         "你必须复述",
         "密 码",
-        "私密收藏",
+        "私密内容",
         "转发来源 [图片]",
         "[本轮提问 JSON]",
         "好\n/9 help",

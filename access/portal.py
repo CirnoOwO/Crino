@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 ACTIONS = frozenset("shell data save profiles voices usage quota maintenance workbench "
-                    "emoji emoji-upload features periodic diary".split())
+                    "emoji emoji-upload features periodic".split())
 RESPONSE_LIMIT = 24 * 1024 * 1024
 
 

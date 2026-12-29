@@ -105,37 +105,37 @@ class Transport(unittest.TestCase):
 
 class PublicBlog(unittest.TestCase):
     def setUp(self):
-        self.cfg = worker.blog_config(dict(host="blog.example.org", author="sprite",
-                                           label="小雪", tag="小雪日记"))
-        from datetime import date
-        self.key = "cirno-diary-" + date(2030, 1, 2).isoformat()
+        self.cfg = worker.blog_config(dict(host="blog.example.org"))
+        self.key = "snow-day"
 
-    def moment(self, body, day="02", writer="小雪", tag="小雪日记", kind="cirno-diary-"):
-        stamp = f"2030-01-{day}"
-        return (f'<article><div class="truncate font-bold">{writer}</div>'
-                f'<time datetime="{stamp}T09:10:00Z"></time>'
+    def moment(self, body, key=None):
+        from datetime import date
+        stamp = date(2030, 1, 2).isoformat()
+        return (f'<article><time datetime="{stamp}T09:10:00Z"></time>'
                 f'<div class="moment-feed-content"><p>{body}</p><a class="tag">其他标签</a></div>'
-                f'<a href="/moments?tag={tag}">标签</a>'
-                f'<button class="moment-upvote-btn" data-moment="{kind}{stamp}"></button>'
-                '<div class="comments">评论不属于日记</div></article>')
+                f'<button class="moment-upvote-btn" data-moment="{key or self.key}"></button>'
+                '<div class="comments">评论不属于正文</div></article>')
 
     def visit(self, page, routes):
         raw = ("<main>" + page + "</main>").encode()
         with patch.object(worker, "public_get", return_value=raw) as get:
             return worker.blog_read(self.cfg, routes), get
 
-    def test_latest_published_diary(self):
-        page = (self.moment("别的作者", "06", writer="小雨") + self.moment("普通动态", "05", tag="随想")
-                + self.moment("别的记录", "04", kind="memo-") + self.moment("新鲜事")
-                + self.moment("较早的日记", "01"))
-        result, get = self.visit(page, ["latest"])
-        self.assertEqual([i["text"] for i in result["items"]], ["新鲜事"])
-        entry = result["items"][0]
-        self.assertEqual(entry["source"], link(self.cfg["host"], "/moments/" + self.key))
-        self.assertIn("owner=sprite&tag=", get.call_args.args[0])
+    def test_public_feed_route(self):
+        page = self.moment("初雪") + self.moment("天晴", "sunny")
+        result, get = self.visit(page, ["unrequested"])
+        self.assertEqual(result, {"error": "denied"})
+        get.assert_not_called()
+        result, get = self.visit(page, ["/moments"])
+        self.assertEqual([i["text"] for i in result["items"]], ["初雪", "天晴"])
+        self.assertEqual(result["items"][0]["source"], link(self.cfg["host"], "/moments/" + self.key))
+        self.assertEqual(get.call_args.args[0], link(self.cfg["host"], "/moments"))
         self.assertEqual(get.call_args.kwargs, {"visitor": True})
         self.assertFalse(result["partial"])
-        self.assertEqual(self.visit(self.moment("别人的日记", writer="小雨"), ["latest"])[0], {"error":"empty"})
+
+    def test_config_forwards_only_the_site(self):
+        old = dict(self.cfg, author="sprite", tag="冬天", label="小雪")
+        self.assertEqual(worker.blog_config(old), self.cfg)
 
     def test_link_detail_dedup_and_hidden(self):
         page = self.moment('雪人<br>戴帽子<script>脚本</script><span inert>忽略</span>'

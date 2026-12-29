@@ -385,7 +385,7 @@ mod tests {
             r#"{"type":"PLANNER_RESPONSE","content":"Waiting for background check."}"#,
             r#"{"type":"SYSTEM_MESSAGE","content":"Task finished"}"#,
             r#"{"type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"write_file"}]}"#,
-            r#"{"type":"GENERIC","content":"Updated diary."}"#,
+            r#"{"type":"GENERIC","content":"Updated document."}"#,
             r#"{"type":"PLANNER_RESPONSE","content":"[[noreply]]"}"#,
         ]
         .join("\n");

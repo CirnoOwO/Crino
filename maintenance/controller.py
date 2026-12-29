@@ -54,6 +54,10 @@ class ProtectedEdit(Failure):
     pass
 
 
+class RetryDiff(Failure):
+    """A fixed, safe explanation of why the next attempt must start over."""
+
+
 class UnmatchedEdit(Failure):
     pass
 
@@ -66,6 +70,14 @@ class Stalled(Failure):
     pass
 
 
+class TimeUp(Exception):
+    """Only a fresh, explicit extension may start another interval."""
+
+
+INTERVAL = 60 * 60
+REMINDER = 5 * 60
+
+
 # The listener and its single worker share this small, non-secret progress view.
 # Only the worker writes state.json or commits a tested candidate.
 JOB_LOCK = threading.RLock()
@@ -76,6 +88,14 @@ REPLAN_EVERY = 3
 NO_PROGRESS = REPLAN_EVERY * 3
 READ_SIZE = 50_000
 WINDOW_SIZE = 160_000
+MAX_EDITS = 36
+MAX_DIFF = 30_000
+DIFF_RULE = (f"每次最多 {MAX_EDITS} 处替换。完整统一差异含增删行、文件头和上下文共不超过 {MAX_DIFF:,} 字符。"
+             "复用现有实现，避免无关重排，保留全部需求、权限检查和测试。")
+EMPTY_DIFF = ("本轮差异为空。未应用任何改动。请从原始源码重新核对目标，给出完整的有效修改。"
+              "可以先读取需要的源码。若已满足需求或无法安全完成，不要为制造差异而改动。")
+SMALLER_DIFF = ("已丢弃整批修改。请根据原始源码精简后重交完整 edits。"
+                "只修改必要片段，不要截断、压缩成难读代码、分批提交或删减功能和测试。")
 
 
 class Work:
@@ -92,6 +112,96 @@ class Work:
         self.retry = ""
         self.replans = 0
         self.last_read = []
+        self.worker = threading.get_ident()
+        self.deadline = self.timer = self.notice = self.expiry = None
+        self.intervals = 0
+
+    def start_clock(self, notify, resume):
+        with JOB_LOCK:
+            self.notify = notify
+            self.intervals = (resume or {}).get("intervals", 0) + 1
+            self.deadline = time.monotonic() + INTERVAL
+            self.schedule()
+
+    def remaining(self):
+        return self.deadline - time.monotonic()
+
+    def schedule(self):
+        # Use a monotonic deadline for authorization. Wall time is for display only.
+        if self.timer:
+            self.timer.cancel()
+        self.timer = threading.Timer(max(0, self.remaining()-REMINDER), self.warn, (self.deadline,))
+        self.timer.daemon = True
+        self.timer.start()
+
+    def finish_clock(self):
+        if self.timer:
+            self.timer.cancel()
+        self.notice = self.deadline = None
+
+    def can_renew(self):
+        return bool(self.notice and not self.cancelled and 0 < self.remaining() <= REMINDER)
+
+    def elapsed(self):
+        return int((self.intervals*INTERVAL - max(0, self.remaining())) // 60)
+
+    def status(self):
+        return f"{self.stage}，第 {self.data['rounds']} 轮，已读 {len(self.seen)} 行"
+
+    def warn(self, expected):
+        with JOB_LOCK:
+            if (self is not ACTIVE_JOB or self.cancelled or self.deadline is None
+                    or expected != self.deadline or self.notice):
+                return
+            if self.remaining() > REMINDER:
+                return self.schedule()
+            if self.remaining() <= 0:
+                return
+            self.requested = int(time.time())
+            self.notice = self.reported(
+                f"维护续期 · 已运行 {self.elapsed()} 分钟。{self.status()}。\n"
+                f"累计满 {self.intervals*INTERVAL//60} 分钟会暂停。回复「续期」可再给 60 分钟，或发「取消维护」。")
+            try:
+                self.notify(self.notice)
+            except Exception:
+                feed.emit("add", "error", "续期提醒未送达，请在维护工作台确认")
+
+    def extend(self, quote=None):
+        with JOB_LOCK:
+            if not self.can_renew():
+                return "当前不在续期时段，未延长维护时间。"
+            if quote is not None and (quote.get("status") != self.notice
+                    or not self.requested <= quote.get("time", 0) <= time.time()+5):
+                return "没能核对这次续期提醒，未续期。请查看维护进度。"
+            next_deadline = self.deadline + INTERVAL
+            if self.expiry:
+                try:
+                    self.guard_container(next_deadline)
+                except OSError:
+                    return "未能更新隔离容器时限，未续期。请稍后重试。"
+            self.deadline = next_deadline
+            self.intervals += 1
+            self.notices.discard(self.notice)
+            self.notice = None
+            self.schedule()
+            return f"已续期 60 分钟，累计可运行 {self.intervals*INTERVAL//60} 分钟。"
+
+    def guard_container(self, deadline):
+        # A detached edit container must still exit if the worker dies.
+        # Only a timestamp is visible in this dedicated read-only mount.
+        atomic(self.expiry, str(int(time.time() + max(0, deadline-time.monotonic())) + 120) + "\n")
+
+    def checkpoint(self, task, baseline, files):
+        # No output, code, rejection text, external material or deployment approval.
+        keep = ("rounds", "ranges", "recent", "failures", "failed", "errors", "furthest", "privacy_repair")
+        known = {key:self.data[key] for key in keep if key in self.data}
+        task += "".join("\n管理员补充："+note for note in self.additions)
+        if self.additions:
+            known.update(failed="", failures=0)
+        return dict(group=self.group, task=task, work=dict(known, feedback=""), since=int(time.time()),
+                    production=baseline, hash=digest(files), intervals=self.intervals,
+                    stale=0 if self.additions else self.stale, replans=self.replans,
+                    notice=self.notice, requested=getattr(self, "requested", None))
 
     def publish(self, phase):
         if self is not ACTIVE_JOB:
@@ -128,6 +238,8 @@ class Work:
         with JOB_LOCK:
             if self.cancelled:
                 raise Failure("维护已取消")
+            if self.deadline is not None and self.remaining() <= 0:
+                raise TimeUp
             if stage:
                 self.stage = stage
                 self.publish({"插件测试":"plugins","Rust 测试与构建":"rust","模拟 QQ 测试":"smoke",
@@ -138,6 +250,12 @@ class Work:
         self.retry = hint
         if not made_progress:
             self.recover_strategy(self.stale, hint.split("。",1)[0])
+
+    def reject(self, hint):
+        # Keep the rejected patch and its summary out of both the feed and the next thread.
+        if self is ACTIVE_JOB:
+            feed.emit("add", "status", hint.split("。",1)[0])
+        self.progress(False, hint)
 
     def window(self, sources, *, incremental=False):
         return "".join(f"\n--- {p} from {a+1} ---\n"+"".join(sources[p][a:b])
@@ -192,12 +310,17 @@ def busy_control(text, group, *, quote=None):
             return None
         if job.group != group:
             return "其他会话有正在处理的任务，请在原会话查看或取消。"
-        if quote is not None and (not group or quote.get("status") not in job.notices
+        if text == "/维护 续期":
+            return job.extend(quote)
+        if quote is not None and ((not group and quote.get("status") != job.notice)
+                or quote.get("status") not in job.notices
                 or not job.started <= quote.get("time",0) <= time.time()+5):
             return "没能核对当前任务的引用，未取消。请直接 @ 我发送「取消维护」。"
         if text in ("/维护 取消","取消维护","停止维护","取消修改","取消"):
             job.cancelled = True
             return "已收到取消请求，当前步骤结束后停止，不会生成部署确认码。"
+        if job.can_renew():
+            return job.notice
         stage = "正在取消" if job.cancelled else job.stage
         rounds = job.data["rounds"]
         if not rounds:
@@ -279,10 +402,17 @@ def run(*args, timeout=90, stdin="", log=None, follow=None):
         args = ("compose", "--project-directory", cwd, *options, "-f", COMPOSE, *args[1:])
     argv = [*DOCKER, *map(str, args)]
     options = dict(cwd=cwd, input=stdin, text=True, errors="replace", timeout=timeout)
+    job = ACTIVE_JOB
+    if (job and job.worker == threading.get_ident() and job.deadline is not None
+            and args and args[0] in ("exec","run","build","inspect")):
+        options["budget"] = job.remaining
+        if (args[0] == "exec" and len(args) > 2 and args[2].startswith("cirno-maint-edit-")
+                and timeout == EDIT_TIMEOUT):
+            options["timeout"] = None  # Dynamic job deadline, including in-flight extensions.
     if follow and feed.sink is not None:
         result = feed.capture(argv, follow, **options)
     else:
-        result = subprocess.run(argv, capture_output=True, **options)
+        result = feed.execute(argv, capture_output=True, **options)
     if log and ACTIVE_JOB:
         feed.emit("test", log, result)
     if log:
@@ -350,7 +480,10 @@ def initialize():
 
 def check_edits(files, edits, *, repair=None):
     import privacy_review
-    require(1 <= len(edits) <= 36, "没有可用修改，或修改范围太大")
+    if not edits:
+        raise RetryDiff(EMPTY_DIFF)
+    if len(edits) > MAX_EDITS:
+        raise RetryDiff(f"替换数量超过 {MAX_EDITS} 处。" + SMALLER_DIFF)
     result = files.copy()
     views = {}
     denied = repair.denied if repair else None
@@ -389,7 +522,16 @@ def check_edits(files, edits, *, repair=None):
                    for line in difflib.unified_diff(source_view(files[p],denied=denied)[0].splitlines(True),
                                                     views[p][0].splitlines(True),p,p,n=2))
     unsafe=any(privacy_review.credential_hits(diff,diff=True)) if repair else CREDENTIAL.search(diff)
-    require(0 < len(diff) <= 30000 and not unsafe, "差异为空、过大或含敏感数据")
+    if unsafe:
+        if repair:
+            # Use the same closed-thread recovery as a single rejected edit.
+            # Neither the match nor its surrounding lines belong in feedback.
+            raise publisher.blocked_at(None)
+        raise Failure("差异含疑似敏感内容")
+    if not diff:
+        raise RetryDiff(EMPTY_DIFF)
+    if len(diff) > MAX_DIFF:
+        raise RetryDiff(f"完整差异超过 {MAX_DIFF:,} 字符。" + SMALLER_DIFF)
     return result, diff
 
 
@@ -464,6 +606,11 @@ def log_usage(kind,model,effort,stats):
 
 
 CLI_IMAGE = "local/cirno-cli:0.180.0"
+EDIT_EFFORT = "persistent"
+EDIT_TIMEOUT = INTERVAL
+REUSE_FOR = 35 * 60
+# A turn started just before rotation must still have its entire budget.
+EDIT_LIFETIME = REUSE_FOR + EDIT_TIMEOUT + 2 * 60
 
 
 class EditThread:
@@ -473,9 +620,15 @@ class EditThread:
         self.total = None
         self.sent = 0
         self.started = 0
+        self.guard = self.job = None
 
     def close(self):
         name, self.name, self.tid = self.name, None, None
+        if self.guard:
+            with JOB_LOCK:
+                self.job.expiry = None
+                self.guard.cleanup()
+                self.guard = self.job = None
         self.total = None
         self.sent = 0
         if name:
@@ -487,7 +640,7 @@ class EditThread:
 
     def incremental(self):
         # Leave room for the longest call before the hard container timeout.
-        if self.sent >= 2 * WINDOW_SIZE or time.monotonic() - self.started > 35 * 60:
+        if self.sent >= 2 * WINDOW_SIZE or time.monotonic() - self.started >= REUSE_FOR:
             self.close()
         return bool(self.tid)
 
@@ -495,8 +648,20 @@ class EditThread:
         if not self.name:
             self.name = "cirno-maint-edit-" + secrets.token_hex(8)
             self.started = time.monotonic()
-            run("run", "--rm", "-d", "--name", self.name, *mounts,
-                "--entrypoint", "sleep", CLI_IMAGE, str(45 * 60), timeout=30)
+            lifetime = ["--entrypoint", "sleep", CLI_IMAGE, str(EDIT_LIFETIME)]
+            with JOB_LOCK:
+                job = ACTIVE_JOB
+                if job and job.worker == threading.get_ident() and job.deadline is not None:
+                    job.check()
+                    self.job = job
+                    self.guard = tempfile.TemporaryDirectory(dir=ROOT)
+                    job.expiry = Path(self.guard.name)/"until"
+                    job.guard_container(job.deadline)
+                    # This fixed watchdog reads only our integer, never user/model text.
+                    lifetime = ["-v", self.guard.name + ":/lease:ro", "--entrypoint", "sh", CLI_IMAGE, "-c",
+                                'while read -r end < /lease/until; do left=$((end-$(date +%s))); '
+                                '[ "$left" -gt 0 ] || exit; sleep "$left"; done']
+            run("run", "--rm", "-d", "--name", self.name, *mounts, *lifetime, timeout=30)
         # Resume cannot take the fresh-prompt-only memory/subagent switches.
         # Retain the sandbox and all tool restrictions on both paths.
         extra = (["--disable", "multi_agent", "--disable", "memories", "resume", self.tid]
@@ -528,7 +693,7 @@ class EditThread:
         return data
 
 
-def ask(prompt, *, output=None, timeout=360, web=False, privacy_review=False, thread=None, workshop=False):
+def ask(prompt, *, output=None, timeout=None, web=False, privacy_review=False, thread=None, workshop=False):
     if workshop:
         require(output and not web and not thread and not privacy_review, "手记需要独立只读会话")
         model_args = ["--model","gpt-6.3-astra","--effort","low"]
@@ -538,7 +703,10 @@ def ask(prompt, *, output=None, timeout=360, web=False, privacy_review=False, th
     elif output or web:
         model_args = ["--effort","low"]
     else:
-        model_args = ["--model","gpt-6.3-astra","--effort","high"]
+        model_args = ["--model","gpt-6.3-astra","--effort",EDIT_EFFORT]
+        timeout = EDIT_TIMEOUT if timeout is None else min(timeout, EDIT_TIMEOUT)
+    if timeout is None:
+        timeout = 360
     path = ROOT / "schema.json"
     save(path, output or schema())
     kind="privacy" if privacy_review else "research" if web else "intent" if output else "maintenance"
@@ -703,7 +871,7 @@ def generate_pass(files, task, work, thread):
 优先复用测试构造器。要模拟含 user_id、group_id 或 qq 的消息时，Rust 放在 #[cfg(test)] 测试模块，移植的 Python 插件用 test_ 函数中的断言，勿把样例放进业务逻辑。
 注释、示例和管理台声明只写通用说明，省略真实链接和环境数据。移植插件的累计补丁也会检查删除行。不要把私有代码带入修改。
 只提交本次需求的修改。工房手记由独立流程依据已公开增量撰写，不在代码或摘要中夹带对话、原始报错或手记草稿。
-""" + rules + """
+""" + rules + "\n" + DIFF_RULE + """
 先用 reads 选取需要的文件行范围(first/last 为含首尾的行号)，每轮总计不超过 50000 字符。未看到要替换的源码不要猜。
 [REDACTED: read-only] 表示已保护的整行。忽略其内容，使用相邻可见代码定位，跨越保护行的修改请拆开，不要猜测或复制保护行。
 拿到源码后给出 edits，before 要逐字复制唯一的非空原文，after 是完整替换文字，不带行号。按顺序替换。无需修改或无法安全完成时返回空数组。
@@ -712,10 +880,11 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
     while True:
         work.data["rounds"] += 1
         work.check("读取源码与生成修改")
+        require(privacy_fix.policy()==denied, "隐私配置已变化，请重新发起维护")
         try:
             if thread.incremental():
                 msg = "继续本次需求。下方仅附上轮请求的源码片段和反馈，保留先前要求，返回完整 edits 或新的 reads。"
-                msg += "\n" + EDIT_GUARDS + "\n" + panel.RULE + work.window(sources, incremental=True)
+                msg += "\n" + EDIT_GUARDS + "\n" + panel.RULE + "\n" + DIFF_RULE + work.window(sources, incremental=True)
             else:
                 msg = prompt + work.data["feedback"] + work.window(sources)
             response = ask(msg + "\n" + work.retry, thread=thread)
@@ -733,7 +902,7 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
         report = response.get("panel")
         if isinstance(report, dict) and report.get("mode") == "blocked":
             raise Failure("当前权限无法完整接入管理台，未生成候选。请在本地补齐所需控件或接口。")
-        if response["edits"]:
+        if response["edits"] or not response["reads"]:
             # Do not carry an unapproved patch, including a privacy failure,
             # into the next model turn. Rebuild from filtered coordinates.
             thread.close()
@@ -746,6 +915,9 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
                 require(privacy_fix.policy()==denied, "隐私配置已变化，请重新发起维护")
                 summary_prefix = panel.review(files, result, report, task)
                 publisher.preflight(files,result)
+            except RetryDiff as exc:
+                work.reject(str(exc))
+                continue
             except panel.Invalid as exc:
                 work.progress(False, "管理台检查未通过。" + str(exc) + "。请修正并重新提交完整修改。")
                 continue
@@ -760,8 +932,9 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
                 hit = re.search(r"（([\w./-]+) 第 (\d+) 行",str(exc))
                 location = f"（候选 {hit[1]} 第 {hit[2]} 行）" if hit and hit[1] in sources else ""
                 work.data["privacy_repair"] = True
-                work.progress(False,"新代码未通过隐私预检"+location+"。已丢弃整批修改。请从原始源码重新核对取值来源，"
-                              "删除敏感示例，按前述隐私规则提交完整修正。不要还原或转述被拦截的内容。")
+                work.reject("新代码未通过隐私预检"+location+"。已丢弃整批修改。请从原始源码重新核对取值来源，"
+                            "删除敏感示例，业务逻辑只复用已核验的事件、已有配置或变量，重交完整修改。"
+                            "不要还原或转述被拦截的内容，不得用替代值改变收件人或权限。")
                 continue
             if digest(result)==work.data["failed"]:
                 work.progress(False,"与上次测试失败的补丁相同，请按测试反馈修正。")
@@ -773,6 +946,8 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
             if privacy_fix.sensitive(summary,denied) or source_view(summary,denied=denied)[1]:
                 summary = "摘要已隐藏，修改内容请查看差异。"
             summary = (info+summary)[:300]
+            if work is ACTIVE_JOB:
+                feed.emit("answer", summary)
             return result, diff, summary
         work.collect(sources,response["reads"])
 
@@ -1223,12 +1398,18 @@ def prepare(state, task, notify, *, group=None, resume=None):
         if resume:
             require(baseline==resume["production"] and digest(files)==resume["hash"],
                     "线上版本或配置已变化，请取消原任务后重新提出需求")
-            work.data["failures"] = 0
-            work.retry = "管理员已确认继续。利用已有信息，优先解决上次停滞的问题。"
+            if resume.get("intervals"):
+                work.stale, work.replans = resume["stale"], resume["replans"]
+                work.retry = "已获续期。上轮在时限处暂停，依据原需求与已读位置从原始源码重做完整候选，重新检查隐私、测试。"
+            else:
+                work.data["failures"] = 0
+                work.retry = "管理员已确认继续。利用已有信息，优先解决上次停滞的问题。"
+        work.start_clock(notify, resume)
         state.pop("paused",None)
         state["status"] = "正在生成修改"
         save(STATE,state)
-        notify(work.reported("已继续维护。" if resume else
+        notify(work.reported("已续期 60 分钟，从已核验进度继续。测试通过后需单独确认部署。"
+                             if resume and resume.get("intervals") else "已继续维护。" if resume else
                              "寺子屋上课 · 已收到，Codex 正在隔离副本中准备修改。通过测试与独立复核后自动部署。"
                              if invitation else "已收到，Codex 正在隔离副本中准备修改。"))
         tag = secrets.token_hex(6)
@@ -1277,6 +1458,7 @@ def prepare(state, task, notify, *, group=None, resume=None):
                         continue
                     test_feedback(work,stage,result,diff)
                     continue
+                work.check()
                 require(production()==baseline and digest(snapshot(tree))==digest(result), "测试期间版本变化")
                 seal = None
                 if invitation and not work.additions:
@@ -1289,6 +1471,8 @@ def prepare(state, task, notify, *, group=None, resume=None):
                     work.check()
                     if work.additions:
                         continue
+                    # From here the candidate is sealed. Never interrupt an atomic deploy or rollback.
+                    work.finish_clock()
                     tree.rename(RELEASES/tag)
                     track_candidate(tag, expires=int(time.time()) + 1801)
                     state.update(status="测试通过，等待确认",pending=dict(id=tag,rust=rust,plugin=plugin,
@@ -1306,16 +1490,30 @@ def prepare(state, task, notify, *, group=None, resume=None):
                 if invitation:
                     notify("寺子屋复核未能确认可自动上线。请核对测试结果和差异，再决定是否部署。")
                 return describe(state)
-    except Stalled as exc:
+    except (TimeUp, Failure, subprocess.TimeoutExpired) as exc:
         with JOB_LOCK:
-            work.check()
-            state["status"] = f"本次维护未完成，已自动调整方案后仍受阻（第 {work.data['rounds']} 轮）。{exc}。未部署，线上版本不变。"
+            if ACTIVE_JOB is not work:
+                raise
+            if work.cancelled:
+                raise Failure("维护已取消") from None
+            if isinstance(exc, Stalled):
+                state["status"] = f"本次维护未完成，已自动调整方案后仍受阻（第 {work.data['rounds']} 轮）。{exc}。未部署，线上版本不变。"
+                save(STATE,state)
+                work.publish("failed")
+                ACTIVE_JOB = None
+                return state["status"]
+            if work.deadline is None or work.remaining() > 0:
+                raise
+            state["paused"] = work.checkpoint(task, baseline, files)
+            state["status"] = (f"维护累计满 {work.intervals*INTERVAL//60} 分钟。"
+                               f"{work.stage}，已读 {len(work.seen)} 行，已暂停")
             save(STATE,state)
-            work.publish("failed")
+            work.publish("idle")
             ACTIVE_JOB = None
-        return state["status"]
+            return describe(state)
     finally:
         with JOB_LOCK:
+            work.finish_clock()
             if ACTIVE_JOB is work:
                 work.publish("cancel" if work.cancelled else "failed")
                 ACTIVE_JOB = None
@@ -1336,6 +1534,9 @@ def deployment_status(state):
 
 def describe(state):
     if state.get("paused"):
+        if state["paused"].get("intervals"):
+            return (state["status"]+f"（已运行 {state['paused']['work']['rounds']} 轮）。未部署。"
+                    "回复「续期」再给 60 分钟，或发「取消维护」。恢复后重新生成并测试，部署需另行确认。")
         return (state["status"]+f"（已运行 {state['paused']['work']['rounds']} 轮）。"
                 "可在原会话发送「继续维护」或「取消维护」。"
                 + ("可直接回复本条通知，或 @ 我。" if state["paused"]["group"] else ""))
@@ -1395,7 +1596,9 @@ def command(state, text, notify, *, group=None):
     paused = state.get("paused")
     if paused:
         require(paused["group"]==group, "请在原会话处理暂停的任务")
-        if text == "/维护 继续":
+        if text == "/维护 续期" and not paused.get("intervals"):
+            return "当前没有等待续期的维护任务。"
+        if text in ("/维护 继续", "/维护 续期"):
             return prepare(state,paused["task"],notify,group=group,resume=paused)
         if text == "/维护 取消":
             state.pop("paused")
@@ -1403,6 +1606,8 @@ def command(state, text, notify, *, group=None):
             save(STATE,state)
             return state["status"]
         return describe(state)
+    if text == "/维护 续期":
+        return "当前没有等待续期的维护任务。"
     if text == "/维护 继续":
         return "当前没有暂停的维护任务。"
     if text == "/维护 状态":

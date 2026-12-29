@@ -33,6 +33,39 @@ def start(app, state):
     threading.Thread(target=heartbeat, daemon=True).start()
 
 
+def execute(argv, *, budget=None, **options):
+    """Keep a single child and its partial output across approved extensions."""
+    if budget is None:
+        return subprocess.run(argv, **options)
+    timeout = options.pop("timeout")
+    hard_stop = time.monotonic() + timeout if timeout is not None else None
+    data = options.pop("input", None)
+    if data is not None:
+        options["stdin"] = subprocess.PIPE
+    if options.pop("capture_output", False):
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if budget() <= 0:
+        raise subprocess.TimeoutExpired(argv, 0)
+    with subprocess.Popen(argv, **options) as child:
+        try:
+            while True:
+                left = budget()
+                if hard_stop is not None:
+                    left = min(left, hard_stop - time.monotonic())
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout or 0)
+                try:
+                    stdout, stderr = child.communicate(data, timeout=left)
+                except subprocess.TimeoutExpired:
+                    # communicate retains the bytes and offset. Never send stdin twice.
+                    data = None
+                    continue
+                return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
+        except BaseException:
+            child.kill()
+            raise
+
+
 def capture(argv, mode, **options):
     """Drain JSONL as it arrives. Keep the original stdout for the schema parser."""
     chunks = []
@@ -47,7 +80,7 @@ def capture(argv, mode, **options):
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
     try:
-        result = subprocess.run(argv, stdout=write_fd, stderr=subprocess.PIPE, **options)
+        result = execute(argv, stdout=write_fd, stderr=subprocess.PIPE, **options)
     except BaseException:
         os.close(write_fd)
         # A child of sudo may retain stdout until container cleanup.
@@ -185,7 +218,8 @@ class Feed:
         e = json.loads(line)
         tag = e.get("type")
         if tag == "turn.started":
-            start = "codex exec --model gpt-6.3-astra --effort high --json"
+            import controller
+            start = f"codex exec --model gpt-6.3-astra --effort {controller.EDIT_EFFORT} --json"
             self.add("cli", {"maintenance":start + (" · 续接本次维护" if previous else ""),
                 "research":"codex exec --effort low --json · 资料检索",
                 "privacy":"codex exec --model gpt-6.3-astra --effort medium --json · 隐私复核"}[mode])
@@ -206,9 +240,14 @@ class Feed:
             except ValueError:
                 # Partial or free-form responses may contain unreviewed code.
                 return
-            summary = parsed.get("summary")
-            if summary:
-                self.add("answer", summary.strip() if self.safe(summary) else "这段输出已由隐私检查隐藏")
+            # Only relay read-only progress now. The controller releases the
+            # final summary after checking the complete patch.
+            if isinstance(parsed,dict) and parsed.get("reads") and parsed.get("edits")==[]:
+                self.answer(parsed.get("summary"))
+
+    def answer(self, summary):
+        if summary:
+            self.add("answer", summary.strip() if self.safe(summary) else "这段输出已由隐私检查隐藏")
 
     def test(self, name, result):
         labels = dict(rust="Rust", plugins="插件", image="镜像构建", smoke="模拟 QQ")

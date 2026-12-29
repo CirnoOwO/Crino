@@ -11,7 +11,7 @@ import panel
 import classroom
 from listener import (CLASS_HINTS, ADVICE_PREFIX, PLAN_PREFIX, QUESTION_END, aliases, consent_note,
                       deploy_code, quoted_cancel, quoted_resume, part_hint, ASK_AGAIN,
-                      MISSING_REPLY, STALE_REPLY)
+                      MISSING_REPLY, STALE_REPLY, RENEW)
 
 TTL = 60 * 60
 PROGRESS = ("维护状态","维护进度","维护进度怎么样","改得怎么样了","查看维护状态","维护到哪了","查看进度","查看维护进度")
@@ -503,6 +503,26 @@ def route(state, event, notify, decide, *, reading=None, discussion=None):
     same = pending and pending.get("group_id") == group
     plain = text.rstrip("。！!？? ")
     private = "private_ref" in event
+    paused = state.get("paused")
+    if (text.rstrip("。！! ") in RENEW or
+            (paused and paused.get("intervals") and (quoted_resume(event) or quoted_cancel(event)))):
+        if not decide(True):
+            return
+        if not paused or not paused.get("intervals"):
+            return "当前没有等待续期的维护任务。"
+        if paused["group"] != group:
+            return "请在原会话处理暂停的任务。"
+        if "reply_id" in event:
+            quote = event.get("quote") or {}
+            when = quote.get("time", 0)
+            matched = (type(when) is int and when <= time.time()+5 and
+                       (not private or event["private_ref"] == "notice") and (
+                       (quote.get("status") == c.describe(state) and when >= paused["since"]) or
+                       (paused.get("notice") and quote.get("status") == paused["notice"]
+                        and when >= paused["requested"])))
+            if not matched:
+                return "没能核对当前续期提醒，未执行操作。请在原会话查看「维护状态」。"
+        return c.command(state,"/维护 取消" if quoted_cancel(event) else "/维护 续期",notify,group=group)
     trial = False
     if (local and group is None and not event.get("web") and STUDY_ORDER.fullmatch(text)
             and not current_private(event, local)):

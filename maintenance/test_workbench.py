@@ -196,6 +196,59 @@ class Desk(unittest.TestCase):
         self.assertNotIn("pending",c.read(c.STATE))
         self.assertEqual(self.view()["mode"],"draft")
 
+    def test_early_renewal_q_and_web_race(self):
+        self.start()
+        polls=[]
+        def model(*args,**kw):
+            job=c.ACTIVE_JOB
+            before=self.view()
+            tick.return_value += 55*60
+            job.warn(job.deadline)
+            after=self.view()
+            self.assertIn("已运行 55 分钟", after["renewal"])
+            self.assertIn(after["renewal"],[row["text"] for row in feed.sink.data["events"]])
+            self.assertEqual(self.out[-1],(None,after["renewal"]))
+            self.assertNotEqual(after["revision"],before["revision"])
+            control=dict(op="resume",room="private",revision=after["revision"])
+            for rejected in (dict(control,room="group"), dict(control,revision=before["revision"])):
+                self.assertIn("error",self.hub.handle(rejected))
+            self.assertTrue(self.hub.handle(control)["accepted"])
+            self.assertIn("error",self.hub.handle(control))
+            self.assertNotIn("renewal",self.view())
+            self.assertIn("未延长",daemon.busy_reply(dict(text="续期"),lambda b:b))
+            self.assertEqual(job.intervals,2)
+            tick.return_value += 6*60
+            polls.append(job.remaining())
+            return test_progress.read_line(1)
+        with patch("controller.time.monotonic",return_value=10) as tick,patch.object(
+                c,"ask",side_effect=lambda *a,**kw:test_progress.change() if polls else model(*a,**kw)):
+            self.send("start")
+        self.assertEqual(polls,[59*60])
+        self.assertEqual(self.view()["mode"],"pending")
+        self.assertEqual(sum("已续期" in t for _,t in self.out),1)
+
+    def test_resume_new_revision(self):
+        self.start()
+        controls=[]
+        def slow(*args,**kw):
+            work=c.ACTIVE_JOB
+            tick.return_value += 55*60
+            work.warn(work.deadline)
+            controls.append(self.view()["revision"])
+            tick.return_value += 5*60
+            return test_progress.read_line(1)
+        with patch("controller.time.monotonic",return_value=10) as tick,patch.object(c,"ask",side_effect=slow):
+            self.send("start")
+        view=self.view()
+        self.assertEqual(view["mode"],"paused")
+        self.assertIn("部署需另行确认",view["renewal"])
+        self.assertNotEqual(view["revision"],controls[0])
+        self.assertIn("error",self.hub.handle(dict(op="resume",room="private",revision=controls[0])))
+        with patch.object(c,"ask",side_effect=[test_progress.read_line(1),test_progress.change()]):
+            self.send("resume")
+        self.assertEqual(self.view()["mode"],"pending")
+        c.deploy.assert_not_called()
+
     def test_during_tests(self):
         self.start()
         calls=[]

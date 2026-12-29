@@ -181,6 +181,93 @@ class Repair(unittest.TestCase):
             self.assertNotIn(s,str(ask.call_args_list)+diff+summary+stream.getvalue())
 
 
+class DiffRetries(unittest.TestCase):
+    def test_size_boundary(self):
+        src={RS:"old"}
+        def sized(n):
+            return c.check_edits(src,[single(RS,"old","。"*n)],repair=fix.Repair(()))
+        overhead=len(sized(1)[1])-1
+        self.assertEqual(len(sized(c.MAX_DIFF-overhead)[1]),c.MAX_DIFF)
+        with self.assertRaisesRegex(c.RetryDiff,"完整差异超过"):
+            sized(c.MAX_DIFF-overhead+1)
+        self.assertEqual(src[RS],"old")
+
+    def test_empty_and_large_recover(self):
+        one=single(RS,"old","old")
+        oversized=changes(single(RS,"old","待丢弃"+"。"*c.MAX_DIFF))
+        for first,why in (
+            (dict(edits=[],reads=[]),"差异为空"),
+            (changes(one),"差异为空"),
+            (changes(single(RS,"old","tmp"),single(RS,"tmp","old")),"差异为空"),
+            (changes(*([one]*(c.MAX_EDITS+1))),"替换数量超过"),
+            (oversized,"完整差异超过")):
+            work=c.Work()
+            first["summary"]="不要回传的摘要"
+            steps=[test_progress.read_line(1),first,changes(single(RS,"old",SAFE))]
+            with self.subTest(reason=why),patch.object(c,"research",return_value=""), \
+                    patch.object(c,"ask",side_effect=steps) as ask:
+                out,diff,summary=c.generate({RS:"old"},"调整原功能",work=work)
+                retry=ask.call_args.args[0]
+                self.assertIn(why,retry)
+                self.assertIn("old",retry)
+                self.assertNotIn("待丢弃",retry+diff+summary)
+                self.assertNotIn(first["summary"],retry+diff+summary)
+                self.assertNotIn("隐私预检后",summary)
+                self.assertEqual(out[RS],SAFE)
+                self.assertEqual((work.stale,work.data["rounds"]),(1,3))
+                self.assertNotIn("privacy_repair",work.data)
+
+    def test_final_scan_restarts(self):
+        # The deletion marker joins an eleven-letter identifier. The per-edit
+        # scan passes but the actual unified diff trips the stricter scanner.
+        src={RS:"let token =\nold_palette();\nold\n"}
+        first=single(RS,"old_palette","discarded")
+        with self.assertRaisesRegex(p.Blocked,"隐私检查拦截"):
+            c.check_edits(src,[first],repair=fix.Repair(()))
+        with self.assertRaisesRegex(c.Failure,"差异含疑似敏感"):
+            c.check_edits(src,[first])
+        steps=[dict(reads=[dict(file=RS,first=1,last=3)],edits=[]),
+               changes(first,summary="不可信摘要"),changes(single(RS,"\nold\n","\nupdated\n"))]
+        with patch.object(c,"research",return_value=""),patch.object(c,"ask",side_effect=steps) as ask:
+            out,diff,summary=c.generate(src,"调整已有功能")
+        retry=ask.call_args.args[0]
+        self.assertIn("隐私预检",retry)
+        self.assertIn("不要还原",retry)
+        self.assertIn("已重新生成",summary)
+        self.assertNotIn("discarded",retry+diff+summary)
+        self.assertNotIn("不可信摘要",retry+diff+summary)
+        self.assertEqual(out[RS],src[RS].replace("\nold\n","\nupdated\n"))
+
+    def test_stall_reasons_and_safety(self):
+        for why,bad in (("差异为空",changes(single(RS,"old","old"))),
+                        ("完整差异超过",changes(single(RS,"old","。"*c.MAX_DIFF))),
+                        ("未通过隐私预检",changes(single(RS,"old",'let key = "'+ALIAS+'";')))):
+            steps=[test_progress.read_line(1)]+[bad]*c.NO_PROGRESS
+            work=c.Work()
+            with self.subTest(reason=why),patch.object(c,"research",return_value=""), \
+                    patch.object(fix,"policy",return_value=[ALIAS]),patch.object(c,"ask",side_effect=steps) as ask, \
+                    patch.object(c,"verify") as verify,patch.object(c,"deploy") as deploy, \
+                    self.assertRaisesRegex(c.Stalled,why) as error:
+                c.generate({RS:"old"},"调整已有功能",work=work)
+            self.assertEqual(ask.call_count,c.NO_PROGRESS+1)
+            self.assertEqual(work.replans,2)
+            self.assertNotIn(ALIAS,str(ask.call_args_list)+str(error.exception))
+            verify.assert_not_called()
+            deploy.assert_not_called()
+
+    def test_policy_change_aborts_retry(self):
+        policy=[]
+        def attempts():
+            yield test_progress.read_line(1)
+            policy.append(ALIAS)
+            yield changes(single(RS,"old","old"))
+        with patch.object(c,"research",return_value=""),patch.object(fix,"policy",side_effect=lambda:list(policy)), \
+                patch.object(c,"ask",side_effect=attempts()) as ask, \
+                self.assertRaisesRegex(c.Failure,"隐私配置已变化"):
+            c.generate({RS:"old"},"调整已有功能")
+        self.assertEqual(ask.call_count,2)
+
+
 class Candidate(unittest.TestCase):
     def test_final_diff_is_tested_before_approval(self):
         fx=test_progress.Progress()

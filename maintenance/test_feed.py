@@ -54,9 +54,24 @@ print(sys.stdin.read())
             feed.capture([sys.executable, "-c", "import time;time.sleep(1)"], "maintenance",
                          text=True, timeout=.1)
 
+    def test_renew_live_stdin(self):
+        # The first wait expires. The same invocation then gets the new allowance.
+        allowance=iter([.1,.1,4])
+        program = ("import sys,time; data=sys.stdin.read(); print('first',flush=True); "
+                   "time.sleep(.25); print('second',len(data))")
+        result=feed.capture([sys.executable,"-c",program],"maintenance",
+                            input="hello",text=True,timeout=None,budget=lambda:next(allowance))
+        self.assertEqual(result.stdout,"first\nsecond 5\n")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            feed.execute([sys.executable,"-c","import time;time.sleep(4)"],
+                         text=True,capture_output=True,timeout=.1,budget=lambda:5)
+        with self.assertRaises(subprocess.TimeoutExpired),patch("subprocess.Popen") as spawn:
+            feed.execute(["unused"],timeout=None,budget=lambda:0)
+        spawn.assert_not_called()
+
     def test_filter(self):
         def event(kind, value, mode="maintenance"):
-            item = dict(type=kind, text=json.dumps(dict(summary=value, edits=["drop"])))
+            item = dict(type=kind, text=json.dumps(dict(summary=value, reads=["drop"], edits=[])))
             feed.emit("event", mode, json.dumps(dict(type="item.completed", item=item)))
         for kind in ("reasoning", "command_execution", "file_change"):
             event(kind, "drop")
@@ -67,6 +82,30 @@ print(sys.stdin.read())
         event("agent_message", "已修复重复显示")
         self.assertEqual([e["text"] for e in c.read(self.path)["events"]],
                          ["这段输出已由隐私检查隐藏", "已修复重复显示"])
+
+    def test_checked_summary_only(self):
+        case=test_progress.Progress()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        refused=dict(change("original"),summary="候选草稿")
+        huge=dict(change("。"*c.MAX_DIFF),summary="未完成的大改动")
+        accepted=dict(change(),summary="检查后的新版本")
+        for answer in (refused,huge,accepted):
+            data=dict(type="agent_message",text=json.dumps(answer))
+            self.view.event("maintenance",json.dumps(dict(type="item.completed",item=data)))
+        self.assertFalse(self.view.data["events"])
+        with patch.object(c,"ask",side_effect=[read_line(1),refused,huge,accepted]):
+            case.start()
+        view=c.read(self.path)
+        text=str(view["events"])
+        self.assertNotIn("候选草稿",text)
+        self.assertNotIn("未完成的大改动",text)
+        self.assertIn("差异为空",text)
+        self.assertIn("完整差异超过",text)
+        self.assertEqual(text.count("检查后的新版本"),1)
+        self.assertEqual(view["phase"],"ready")
+        c.verify.assert_called_once()
+        c.deploy.assert_not_called()
 
     def test_sequence(self):
         case = test_progress.Progress()

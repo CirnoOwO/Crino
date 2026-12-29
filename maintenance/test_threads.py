@@ -60,6 +60,7 @@ class Threads(unittest.TestCase):
             self.assertIn("--read-only", args)
             self.assertIn("--rm", args)
             self.assertIn("sleep", args)
+            self.assertGreater(int(args[-1]), c.REUSE_FOR + 60*60)
             self.assertTrue(all(args[i+1].endswith(":ro") for i,v in enumerate(args) if v=="-v"))
             self.active[name] = [str(uuid.uuid4()), 0]
             return "ready"
@@ -75,7 +76,8 @@ class Threads(unittest.TestCase):
         self.assertNotIn("--last", args)
         self.assertNotIn("--ephemeral", args)
         self.assertEqual(args[args.index("--model")+1], "gpt-6.3-astra")
-        self.assertEqual(args[args.index("--effort")+1], "high")
+        self.assertEqual(args[args.index("--effort")+1], "persistent")
+        self.assertEqual(kw["timeout"], 60*60)
         self.assertEqual(args[args.index("--web-search")+1], "disabled")
         disabled = {args[i+1] for i,v in enumerate(args) if v=="--disable"}
         self.assertTrue({"apps","image_generation","shell_tool","unified_exec"} <= disabled)
@@ -182,6 +184,34 @@ class Threads(unittest.TestCase):
             self.assertEqual(prompt.count(c.EDIT_PRIVACY), 1)
         self.assertNotIn(marker, "".join(self.calls) + diff + summary)
 
+    def test_edit_budget(self):
+        with patch.object(c.time,"monotonic",return_value=0) as tick:
+            thread=c.EditThread()
+            self.addCleanup(thread.close)
+            self.answers=[read(1)]
+            c.ask("start",thread=thread)
+            tick.return_value=c.REUSE_FOR-1
+            self.assertTrue(thread.incremental())
+            self.assertGreater(c.EDIT_LIFETIME-tick.return_value,c.EDIT_TIMEOUT)
+            tick.return_value=c.REUSE_FOR
+            self.assertFalse(thread.incremental())
+            self.assertEqual(self.closed,self.started)
+        self.assertEqual(self.rows[-1][1:3],("gpt-6.3-astra","persistent"))
+
+    def test_new_context_after_rejection(self):
+        noop,large=change(),change()
+        noop["edits"][0]["after"]="original"
+        large["edits"][0]["after"]="large-draft"+"。"*c.MAX_DIFF
+        for refused in (noop,dict(edits=[],reads=[],summary="skipped"),large):
+            self.answers=[read(1),refused,change()]
+            before=len(self.started)
+            c.generate(PROJECT,"recheck")
+            self.assertEqual(len(self.started),before+2)
+            self.assertEqual(self.started,self.closed)
+            self.assertIn("recheck",self.calls[-1])
+            self.assertNotIn("large-draft",self.calls[-1])
+            self.assertNotIn("skipped",self.calls[-1])
+
     def test_restart_at_budget(self):
         with patch.object(c, "WINDOW_SIZE", 60):
             self.answers = [read(1), change()]
@@ -224,6 +254,7 @@ class Threads(unittest.TestCase):
         for row in events(tid, read(1), 2).splitlines():
             view.event(("maintenance", prev), row)
         projected = (c.ROOT/"view.json").read_text()
+        self.assertIn("--effort persistent", projected)
         self.assertIn("输入 100", projected)
         self.assertIn("缓存 80", projected)
         self.assertNotIn(tid, projected)

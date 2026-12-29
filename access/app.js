@@ -1028,7 +1028,7 @@ function showDesk(data){
   desk=next;
   const mode=desk?.mode, frozen=sending || !desk?.online || !data?.connected;
   showSchool(next,frozen);
-  const pending=mode==="pending", draftMode=mode==="draft";
+  const pending=mode==="pending", draftMode=mode==="draft", renewal=!!desk?.renewal;
   $("schoolWarning").hidden=!(draftMode && desk.ready && desk.selfReview);
   const canType=["idle","working","draft"].includes(mode) || (pending && desk.revisable);
   if(modeNames[mode]) $("stageName").textContent=modeNames[mode];
@@ -1037,9 +1037,11 @@ function showDesk(data){
   $("room").options[1].disabled=!desk?.allowGroup;
   if(desk && mode!=="idle" && mode!=="busy") $("room").value=desk.room;
   $("room").disabled=frozen || mode!=="idle";
-  $("planCard").hidden=!(draftMode||pending);
-  $("planTitle").textContent=draftMode?(desk.ready?"当前方案":"需要补充") : pending?"候选 "+desk.candidate:"";
-  $("planText").textContent=draftMode?desk.plan:pending?"测试或核验已通过，请先核对差异。":"";
+  $("planCard").hidden=!(draftMode||pending||renewal);
+  $("planTitle").textContent=renewal?(mode==="paused"?"等待续期":"维护时间即将用完"):draftMode?(desk.ready?"当前方案":"需要补充") : pending?"候选 "+desk.candidate:"";
+  $("planText").textContent=renewal
+    ? (mode==="paused"?"续期后重新生成并测试，部署需你确认。":"从原截止时间顺延一小时，当前步骤会继续。")
+    : draftMode?desk.plan:pending?"测试或核验已通过，请先核对差异。":"";
   if(desk?.expires) $("planTitle").textContent+=" · "+shortDate(desk.expires)+" 到期";
   $("prompt").disabled=frozen||!canType;
   $("prompt").hidden=$("submitText").hidden=$("promptLabel").hidden=!canType;
@@ -1049,9 +1051,9 @@ function showDesk(data){
   $("submitText").disabled=frozen||!canType;
   $("submitText").textContent=pending?"提交修改":mode==="working"?"补充要求":"发送";
   $("submitText").classList.toggle("primary",!pending && !desk?.ready);
-  $("approve").hidden=!(pending||mode==="paused"||(draftMode && desk.ready));
+  $("approve").hidden=!(pending||renewal||mode==="paused"||(draftMode && desk.ready));
   $("approve").disabled=$("stopJob").disabled=frozen;
-  $("approve").textContent=pending?"核对差异并部署":mode==="paused"?"继续维护":desk?.selfReview?"同意开工并自审":"同意并开工";
+  $("approve").textContent=renewal?"续期 60 分钟":pending?"核对差异并部署":mode==="paused"?"继续维护":desk?.selfReview?"同意开工并自审":"同意并开工";
   $("stopJob").hidden=!["draft","working","paused","pending"].includes(mode);
   $("deskHint").textContent=mode==="busy"?"正在处理，请稍候":mode==="locked"?"暂时无法操作":
     $("room").value==="group"?"方案、进度和确认码对群成员可见":"同步到 QQ 私聊";
@@ -1138,7 +1140,7 @@ $("composer").onsubmit=e=>{
 };
 $("approve").onclick=()=>{
   if($("prompt").value.trim()) return deskError("还有未发送的补充，请先发送或清空。");
-  act(desk.mode==="pending"?"review":desk.mode==="paused"?"resume":"start");
+  act(desk.mode==="pending"?"review":(desk.renewal||desk.mode==="paused")?"resume":"start");
 };
 $("stopJob").onclick=()=>{
   approveMaintenance("取消当前维护？","未上线的修改将不会部署。","确认取消维护",()=>act("cancel"));

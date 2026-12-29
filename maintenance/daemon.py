@@ -93,6 +93,14 @@ def execute(event, reply, decide=None, discussion=None):
 
 def busy_reply(event, decide):
     text = event["text"].strip().rstrip("。！!？? ")
+    quote = (event.get("quote") or {}) if "reply_id" in event else None
+    clock_notice = (quote or {}).get("status","").startswith("维护续期 · ")
+    if (event["text"].strip().rstrip("。！! ") in dialogue.RENEW
+            or clock_notice and (dialogue.quoted_resume(event) or dialogue.quoted_cancel(event))):
+        if decide and not decide(True):
+            return
+        action = "取消维护" if dialogue.quoted_cancel(event) else "/维护 续期"
+        return busy_control(action,event.get("group_id"),quote=quote) or "当前没有等待续期的维护任务。"
     if decide and "private_ref" in event:
         if (event["private_ref"]=="plan" or dialogue.private_action(event["text"]) or dialogue.WORK_HINT.search(text)
                 or dialogue.CHANGE.search(text) or dialogue.REQUEST.search(text)):
@@ -169,7 +177,7 @@ def disabled_request(event):
     # code, a quoted operation or an explicit control to the chat model.
     text = event["text"].strip().rstrip("。！!？? ")
     return (not event.get("natural") or text.startswith(("/维护", "确认部署", "查看差异", "补充：", "补充:"))
-            or text in dialogue.PROGRESS + dialogue.STOP + dialogue.RESUME
+            or text in dialogue.PROGRESS + dialogue.STOP + dialogue.RESUME + dialogue.RENEW
             or "维护" in text or (event.get("quote") and dialogue.approved(text))
             or ("private_ref" in event and (event["private_ref"]=="plan" or dialogue.private_action(event["text"])
                 or dialogue.WORK_HINT.search(text) or dialogue.CHANGE.search(text) or dialogue.REQUEST.search(text)))

@@ -76,6 +76,8 @@ class Hub:
         elif work:
             group = work.group
             mode = "busy" if work.cancelled else "working"
+            if work.can_renew():
+                item.update(renewal=work.notice, expires=int(now + work.remaining()))
         elif not self.running[0].done():
             mode = "busy"
         elif pending and pending["expires"]>now:
@@ -88,6 +90,8 @@ class Hub:
                         ready=draft["ready"], expires=draft["expires"])
         elif state.get("paused"):
             mode, group = "paused", state["paused"]["group"]
+            if state["paused"].get("intervals"):
+                item["renewal"] = c.describe(state)
         else:
             mode = "idle"
         if group is not None and group != self.group:
@@ -98,7 +102,8 @@ class Hub:
             auto = classroom.enabled(classroom.context()[2], "selfReview", default=False)
         except Exception:
             auto = False
-        signature = (mode, group, draft, pending, state.get("active"), work, auto)
+        signature = (mode, group, draft, pending, state.get("active"), work, auto,
+                     item.get("renewal"), (state.get("paused") or {}).get("since"))
         if signature != self.last:
             self.last, self.reviewed = signature, None
             self.revision = secrets.token_urlsafe(18)
@@ -155,8 +160,16 @@ class Hub:
                 if (text.startswith(("/", "确认部署")) or dialogue.is_private(text)
                         or any(ord(ch)<32 and ch!="\n" for ch in text)):
                     return dict(error="请用自然语言描述需求，勿填写凭据、确认码或指令")
-            if mode=="working" and op in ("say","cancel"):
-                if op=="say":
+            if op=="say" and text.rstrip("。！! ") in dialogue.RENEW:
+                op = "resume"
+                if not view.get("renewal"):
+                    return dict(error="当前没有等待续期的维护任务")
+            if mode=="working" and op in ("say","cancel","resume"):
+                if op=="resume":
+                    if not view.get("renewal"):
+                        return dict(error="当前不在续期时段")
+                    result = c.busy_control("/维护 续期", group)
+                elif op=="say":
                     result = supplement(text, group, "web")
                 else:
                     result = c.busy_control("取消维护", group)

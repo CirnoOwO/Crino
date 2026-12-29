@@ -62,6 +62,7 @@ STALE_REPLY = "原引用无法核对，未开工。请直接回复这条方案�
 # Keep reference checks and deployment codes in their original, canonical
 # format. Only the final QQ boundary knows about the two presentation styles.
 GEAR = "⚙ "
+RENEW = ("续期", "维护续期", "续期维护", "同意续期", "续期60分钟", "续期 60 分钟", "/维护 续期")
 QUESTION_TAILS = ("\n你补充一下吧，咱整理好方案，先给你过目再动手！",
                   "\n请再补充一下。老师会先把方案交给你确认，再开始修改。")
 REVISED = "上个候选已作废，需重新测试。\n"
@@ -88,6 +89,8 @@ LESSON_GREETINGS = ("咱去寺子屋上课啦！功课检查过关，回来再�
 
 # Preserve the whole payload for candidates, diffs, status and diagnostics.
 DETAILS = (
+    (("维护续期 · ",), "咱还在努力呢，能再给咱一小时吗？", "老师还需要一些时间，请确认是否再给一小时。"),
+    (("已续期 ",), "收到啦，咱接着做！", "时间已延长，老师会继续核对。"),
     (("GitHub 待确认",), "咱准备好啦，先看看目标和内容，对了再点头哦！", "老师整理好了，请核对目标和内容后再确认。"),
     (("Issue 已创建。",), "办好啦，咱带你去看看！", "已经办妥，老师把结果放在下面。"),
     (("候选 ", "人设来源 GitHub main "), "咱把候选准备好啦，你先核对，可还没上线哦！", "老师已整理好候选，请先核对差异，再决定是否部署。"),
@@ -383,7 +386,11 @@ def quoted_cancel(req):
 
 
 def quoted_resume(req):
-    return "reply_id" in req and req["text"].strip().rstrip("。！! ") == "继续维护"
+    return "reply_id" in req and req["text"].strip().rstrip("。！! ") in RENEW + ("继续维护",)
+
+
+def time_notice(text):
+    return len(text) <= 700 and text.startswith(("维护续期 · ", "维护累计满 "))
 
 
 def own_reply(data, req, bot):
@@ -443,6 +450,11 @@ def private_reply(req, data, bot, sent):
         return result
     if body.lstrip().startswith("⚙"):
         result["private_ref"] = "notice"
+        if quoted_resume(req) or quoted_cancel(req):
+            raw = canonical_notice(body)
+            if time_notice(raw):
+                result["quote"] = dict(time=data["time"], status=raw)
+            return result
         plan = notice_plan(body)
         if (sent and sent[0] > time.monotonic() and sent[1] == req["reply_id"]
                 and sent[2] == hashlib.sha256(body.encode()).digest()):
@@ -482,6 +494,8 @@ def checked_quote(data, req, bot):
     if not isinstance(parts,list) or not all(s.get("type")=="text" for s in parts):
         return None
     text = canonical_notice("".join(s["data"]["text"] for s in parts))
+    if (quoted_resume(req) or quoted_cancel(req)) and time_notice(text):
+        return dict(time=data["time"], status=text)
     if quoted_resume(req):
         if len(text) <= 700 and "，已暂停（已运行 " in text:
             return dict(time=data["time"], status=text)

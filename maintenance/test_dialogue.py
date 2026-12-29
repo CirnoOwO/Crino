@@ -121,7 +121,7 @@ class Dialogue(unittest.TestCase):
         self.assertNotIn("private example",text)
         rows=[json.loads(s) for s in text.splitlines()]
         self.assertEqual([r["kind"] for r in rows],["maintenance","intent","research","privacy"])
-        self.assertEqual([r["effort"] for r in rows],["high","low","low","medium"])
+        self.assertEqual([r["effort"] for r in rows],["persistent","low","low","medium"])
         self.assertTrue(all(r["value"]["cached"]==3 and r["bot"]==9 and r["uid"] is None for r in rows))
 
     def mock(self,obj,name,result):
@@ -1371,7 +1371,8 @@ class Dialogue(unittest.TestCase):
             for options in [{},dict(output=d.SCHEMA),dict(web=True,output=d.SCHEMA)]:
                 c.ask("test",**options)
                 args=cli.call_args.args
-                self.assertEqual(args[args.index("--effort")+1],"low" if options else "high")
+                self.assertEqual(args[args.index("--effort")+1],"low" if options else "persistent")
+                self.assertEqual(cli.call_args.kwargs["timeout"],360 if options else 60*60)
                 if options:
                     self.assertNotIn("--model",args)
                 else:

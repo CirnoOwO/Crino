@@ -9,6 +9,8 @@ import struct
 import threading
 import dialogue
 import feed
+import github_actions
+import self_review
 import workbench
 import time
 import tomllib
@@ -53,13 +55,15 @@ def execute(event, reply, decide=None):
                     mark()
                     return True
                 return False
-            result = dialogue.route(state,event,reply,reserve)
+            with self_review.authorized(event, state.get("draft")):
+                result = dialogue.route(state,event,reply,reserve)
             if not result and event.get("web"):
                 workbench.record("web", event["text"])
                 result = "我没识别到维护需求。请说明要修改的功能或补充条件。"
         else:
             mark()
-            result = command(state, event["text"], reply, group=group)
+            with self_review.authorized(event):
+                result = command(state, event["text"], reply, group=group)
     except Exception as exc:
         if JOURNAL.exists():
             reason = read(JOURNAL).get("failure", "部署未完成")
@@ -175,14 +179,17 @@ def teacher_for(group):
 
 def dispatch(conn, pool, running, decisions, hub=None):
     lock = threading.Lock()
+    github = github_actions.Session()
     with conn.makefile("r", encoding="utf8") as events:
-        def respond(text, *, group):
+        def respond(text, *, group, preview=None):
             try:
                 with lock:
                     # Keep canonical status, diffs and the web feed intact. Reserve
                     # the listener's remaining space for the presentation layer.
                     message = maintenance_notice(text[:1800], teacher_for(group))
-                    if group:
+                    if preview is not None and not group:
+                        payload = {"text": message, "github_preview": preview}
+                    elif group:
                         payload = {"text": message}
                         payload["group_id"] = group
                     else:
@@ -192,9 +199,99 @@ def dispatch(conn, pool, running, decisions, hub=None):
                 feed.emit("add","error","QQ 连接已断开，回复未送达")
                 print("reply lost, check status", flush=True)
 
+        def send_card(number, title, event=None):
+            import classroom
+            _, live, book, _ = classroom.context()
+            owner, bot = int(live["owner"]), int(live["bot"])
+            if not (decisions and qq_maintenance() and book["defaults"].get("githubIssues") is True):
+                return False
+            room = origin = None
+            if event:
+                room, origin = event["group_id"], event["id"]
+                if (owner != event["owner"] or bot != event["bot"] or room == decisions.group
+                        or str(room) not in live["groups"] or not classroom.enabled(book, "groupSuggestions", room)):
+                    return False
+            elif not classroom.enabled(book, "faultIssues"):
+                return False
+            auto = classroom.enabled(book, "selfReview", default=False)
+            note = ("同意后将测试，通过独立复核可自动上线。" if auto
+                    else "测试后仍需确认部署。")
+            request = (f"寺子屋待办 · 公开 Issue #{number}\n{title}\n"
+                       "1 小时内仅机器人管理员可直接引用这条待办回复「同意」开工。"
+                       + note + "进度发往管理员私聊和工作台。")
+            summary = f"建议已登记 · 公开 Issue #{number}\n{title}\n已转交管理员选择是否开工。"
+            packet = dict(todo=number, room=room, origin=origin,
+                          direct=maintenance_notice(request, teacher_for(None)),
+                          mention=maintenance_notice(request, teacher_for(room)),
+                          summary=maintenance_notice(summary, teacher_for(room)))
+            decisions.desk.issued(number, room, owner, bot, auto=auto)
+            with lock:
+                conn.sendall((json.dumps(packet) + "\n").encode())
+            return True
+
+        def approve_card(event):
+            import suggestions
+            answer = partial(respond, group=None)
+            try:
+                if not decisions or not decisions.desk.approve(event):
+                    return
+                with JOB_LOCK:
+                    if not qq_maintenance():
+                        return answer("QQ 维护入口已关闭，没有开始维护。")
+                    if JOURNAL.exists() or not running[0].done():
+                        return answer("当前维护正忙。待办已保留，稍后请在工作台选择。")
+                    state = read(STATE)
+                    if state.get("paused") or any((state.get(k) or {}).get("expires", 0) > time.time()
+                                                  for k in ("draft", "pending")):
+                        return answer("请先处理已有任务，再从工作台选择待办。")
+                    number = event["approve_todo"]
+                    requirement = suggestions.select(number)
+                    if not requirement:
+                        return answer("这条待办已失效或已处理，没有开工。请核对工作台。")
+                    # The private task only receives our verified, locally rendered template.
+                    # Do not route the original room, message contents or quoted payload.
+                    item = dict(id=f"todo:{number}:{event['id']}", from_todo=number,
+                                allow_review=event["allow_review"], text="/维护 修改 " + requirement)
+                    running[0] = pool.submit(execute, item, answer)
+                    running[0].add_done_callback(lambda _: restore(answer) if JOURNAL.exists() else None)
+            except Exception:
+                answer("这条待办没有完成确认，请先核对工作台。")
+
         for line in events:
             event = json.loads(line)
+            # Only the private listener socket feeds this gate. Do not pass requests or
+            # drafts to the maintenance dialogue, web hub, persistent ledger or chat.
+            if "approve_todo" in event:
+                approve_card(event)
+                continue
+            if "classroom" in event:
+                if decisions:
+                    decisions.desk.offer(event)
+                    # A scoped setting in the setup room is never also a coding request.
+                    if event.get("group_id") == decisions.group and event.get("classroom") == "setting":
+                        finish = decisions.begin(event)
+                        if finish:
+                            finish("chat")
+                continue
+            if "github_ack" in event:
+                github.acknowledge(event)
+                continue
+            if "github" in event:
+                if not github_actions.trusted_envelope(event):
+                    continue
+                answer = partial(respond, group=None)
+                with JOB_LOCK:
+                    if not qq_maintenance():
+                        answer("QQ 维护入口已关闭，无法执行 GitHub 操作。")
+                    elif not running[0].done() or JOURNAL.exists():
+                        answer("维护服务正在处理任务，GitHub 操作未执行。请稍后重试。")
+                    else:
+                        running[0] = pool.submit(github.receive, event, answer)
+                continue
             if event.get("ready"):
+                if decisions:
+                    from suggestions import faults
+                    decisions.desk.notify = faults.notify = send_card
                 if hub:
                     hub.attach(respond)
                 print("OneBot verified, private maintenance online", flush=True)
@@ -267,6 +364,16 @@ def main():
         # Keep both control sockets available while the same single worker
         # finishes a confirmed publication. No QQ message is sent on startup.
         running = [pool.submit(complete_publication,state) if resume else pool.submit(lambda: None)]
+        def submit_side_task(fn, *args):
+            # c.ask shares an isolated CLI slot with maintenance. Never run both.
+            with JOB_LOCK:
+                if JOURNAL.exists() or not running[0].done():
+                    return None
+                running[0] = pool.submit(fn, *args)
+                return running[0]
+
+        if decisions:
+            decisions.desk.submit = submit_side_task
         hub = workbench.Hub(pool, running, execute, restore, decisions.group if decisions else None)
         workbench.start(hub)
 
@@ -275,6 +382,10 @@ def main():
                 time.sleep(10)
                 try:
                     direct_release.poll(pool,running)
+                    from suggestions import faults
+                    if decisions:
+                        decisions.desk.prune()
+                        faults.poll(submit_side_task)
                 except Exception as exc:
                     print("Workshop receipt check unavailable",type(exc).__name__,flush=True)
                 try:

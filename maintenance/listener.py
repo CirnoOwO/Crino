@@ -74,8 +74,15 @@ HEADINGS = (
 )
 # Preserve the whole payload for candidates, diffs, status and diagnostics.
 DETAILS = (
+    (("GitHub 待确认",), "咱准备好啦，先看看目标和内容，对了再点头哦！", "老师整理好了，请核对目标和内容后再确认。"),
+    (("Issue 已创建。",), "办好啦，咱带你去看看！", "已经办妥，老师把结果放在下面。"),
     (("候选 ", "人设来源 GitHub main "), "咱把候选准备好啦，你先核对，可还没上线哦！", "老师已整理好候选，请先核对差异，再决定是否部署。"),
     (("差异 ",), "咱把这页改动抄来啦！", "请看老师列出的这一页差异。"),
+    (("寺子屋自审通过",), "功课检查过关，咱要带着新本事回来啦！", "老师已独立复核完毕，现在核验上线结果。"),
+    (("寺子屋待办",), "咱给你带来一道新课题，看看要不要做呀？", "老师整理了一项待办，请看看是否安排。"),
+    (("建议已登记",), "咱把这条建议记下来啦！", "老师已将这条建议登记在案。"),
+    (("寺子屋上课",), "咱去寺子屋上课啦！功课检查过关，回来再跟你报结果。", "老师带这份作业回寺子屋核对，检查完再告诉你结果。"),
+    (("寺子屋复核",), "这份作业咱还拿不准，得请你过目啦。", "这份作业需要你再核对一次。"),
     (("已确认 ",), "收到确认啦，咱现在就检查部署！", "老师收到部署确认了，接下来核对运行情况。"),
     (("正在合并", "已合并"), "补充的地方咱记下啦！", "老师已记下补充要求。"),
     (("部署成功",), "咱检查过啦，新版本已经跑起来了！", "老师已核实新版本上线，下面是检查结果。"),
@@ -173,6 +180,36 @@ def memory_command(text):
     return False
 
 
+GITHUB = re.compile(r"/维护[ \t]+github(?:[ \t]+|\Z)", re.I | re.ASCII)
+
+
+def github_message(event, parts, owner, bot):
+    """Only the private friend ingress may construct this envelope. Never forward quote text."""
+    if (event.get("message_type") != "private" or event.get("sub_type") != "friend"
+            or event.get("group_id") is not None or event.get("anonymous") is not None
+            or any(type(x) is not int or x <= 0 for x in (
+                owner, bot, event["self_id"], event["user_id"], event["sender"]["user_id"]))):
+        return
+    quoted = None
+    if parts[0].get("type") == "reply":
+        data = parts[0].get("data")
+        if not isinstance(data, dict):
+            return
+        value = data.get("id")
+        if not re.fullmatch(r"-?[0-9]{1,10}", str(value)) or not -(2**31) <= int(value) < 2**31 or not int(value):
+            return
+        quoted = int(value)
+        parts = parts[1:]
+    if not parts or any(part.get("type") != "text" or not isinstance(part.get("data"), dict)
+                        or not isinstance(part["data"].get("text"), str) for part in parts):
+        return
+    raw = "".join(part["data"]["text"] for part in parts).replace("\r\n", "\n").strip()
+    match = GITHUB.match(raw)
+    if match and len(raw) <= 1800:
+        return dict(github=raw[match.end():].strip(), id=event["message_id"], when=event["time"],
+                    owner=owner, bot=bot, reply_id=quoted)
+
+
 def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAMES):
     if (event.get("post_type") != "message"
             or event.get("self_id") != bot or event.get("user_id") != owner or owner == bot
@@ -181,9 +218,11 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
             or not -5 <= now - event["time"] <= 90):
         return
     parts = event.get("message")
-    if not isinstance(parts, list) or not parts:
+    if not isinstance(parts, list) or not parts or not all(isinstance(part, dict) for part in parts):
         return
     kind = event.get("message_type")
+    if kind == "private" and (action := github_message(event, parts, owner, bot)):
+        return action
     quote = None
     ats = [s for s in parts if s.get("type") == "at"]
     if ats and (len(ats) != 1 or str(ats[0].get("data", {}).get("qq")) != str(bot)):
@@ -213,7 +252,8 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         return
     elif ats:
         parts = [s for s in parts if s.get("type") != "at"]
-    if any(x.get("type") != "text" for x in parts):
+    if any(x.get("type") != "text" or not isinstance(x.get("data"), dict)
+           or not isinstance(x["data"].get("text"), str) for x in parts):
         return
     text = "".join(x["data"]["text"] for x in parts).strip()
     body = strip_mention(text, names if kind == "group" else PUBLIC_NAMES)
@@ -221,6 +261,8 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         text = body
     elif kind == "group" and not ats and quote is None:
         return
+    if GITHUB.match(text):
+        return  # No group, mixed-segment or chat fallback for GitHub operations.
     if text in ("绘图进度", "取消绘图", "存表情包", "添加表情"):
         return
     if kind == "private" and text.startswith(("公开添加表情", "发布表情")):
@@ -247,6 +289,49 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         return req
 
 
+# Shared with the Rust consumer via mentions.json. These are only dispatch hints.
+# No hint, username, quoted content or client socket can authorize a change.
+CLASS_HINTS = {
+    "set": ["打开", "开启", "启用", "关", "停用", "禁用", "关闭", "开一下", "开了", "开起来",
+            "开个", "开下", "开吧", "设", "改", "调", "加个", "加上", "加一", "增加", "恢复", "继承",
+            "重置", "取消", "不要", "别再", "转发", "折叠", "最多", "冷却", "确认本群", "确认调整"],
+    "idea": ["建议", "希望", "提个需求", "功能需求", "加个", "加一", "新增", "增加", "能不能加", "想要",
+             "能否支持", "可以支持", "支持一下", "能不能支持", "能否增加", "能不能做", "能不能让",
+             "帮忙支持", "做个", "能否做", "提个功能", "提个issue", "提issue", "提个 issue", "提 issue"],
+    "work": ["维护", "改代码", "改源码", "开发", "修复", "排查", "新插件", "写个插件", "漏洞"],
+    "scope": ["本群", "群里", "这个群", "这群", "该群", "当前群", "此群", "这边", "确认调整"],
+}
+
+
+def class_request(event, owner, bot, now, group, names=PUBLIC_NAMES):
+    """Make a short-lived proof for a separate group-only consumer. Never a job."""
+    if event.get("message_type") != "group" or not group:
+        return
+    gid, actor = event.get("group_id"), event.get("user_id")
+    if (not all(type(n) is int and n > 0 for n in
+                (owner, bot, actor, gid, event.get("self_id"), event.get("sender", {}).get("user_id")))
+            or actor == bot or owner == bot or (gid == group and actor != owner)):
+        return
+    # Reuse segment validation only. The verified sender is NOT the privileged owner.
+    temp = request(event, actor, bot, now, gid, True, names if gid == group else PUBLIC_NAMES)
+    if not temp or not temp.get("natural") or not temp["id"] or not -(2**31) <= temp["id"] < 2**31:
+        return
+    text = temp["text"].lower()
+    if (not 1 <= len(text) <= 400 or text.startswith(("/", "同意", "确认部署", "补充", "继续维护"))
+            or any(ch in text for ch in ("\n", "\r", "\0"))):
+        return
+    has = lambda k: any(x in text for x in CLASS_HINTS[k])
+    setting = actor == owner and has("set") and (gid != group or (has("scope") and not has("work")))
+    if not setting and not (actor != owner and has("idea")):
+        return
+    ticket = dict(classroom="setting" if setting else "idea", group_id=gid, id=temp["id"],
+                  actor=actor, bot=bot, owner=owner, when=event["time"], text=temp["text"])
+    # Rust independently checks typed mentions and direct replies against group policy.
+    if temp.get("require_bot_reply"):
+        ticket.update(reply_id=temp["reply_id"], require_bot_reply=True)
+    return ticket
+
+
 def quoted_cancel(req):
     return "reply_id" in req and req["text"].strip().rstrip("。！! ") in ("取消维护", "停止维护")
 
@@ -270,10 +355,15 @@ def own_reply(data, req, bot):
 
 
 def resolve_reply(req, data, bot):
+    if "approve_todo" in req:
+        return verified_card(req, data, bot)
     if req.get("require_bot_reply") and not own_reply(data,req,bot):
         return None
     result = dict(req)
     result.pop("require_bot_reply",None)
+    if "classroom" in result:
+        result.pop("reply_id", None)
+        return result
     result["quote"] = checked_quote(data,req,bot)
     return result
 
@@ -312,6 +402,149 @@ def checked_quote(data, req, bot):
         return {"time":data["time"], "plan":plan}
 
 
+class Cards:
+    """Route only freshly posted receipts. Approval belongs to the addressed owner."""
+    def __init__(self, ws, owner, bot):
+        self.ws, self.owner, self.bot = ws, owner, bot
+        self.rooms, self.sent, self.acks, self.lookups = {}, {}, {}, {}
+
+    def prune(self):
+        now = time.monotonic()
+        for rows in (self.rooms, self.sent, self.acks):
+            for key in [k for k, v in rows.items() if v[0] <= now]:
+                rows.pop(key, None)
+
+    def remember(self, event):
+        self.prune()
+        if event.get("classroom") == "idea" and len(self.rooms) < 256:
+            self.rooms[(event["group_id"], event["id"])] = (time.monotonic()+200,)
+
+    async def send(self, group, text, source_id=None, mention=False, issue=None):
+        params = {"group_id": group} if group else {"user_id": self.owner}
+        items = []
+        if group and source_id is not None:
+            items.append(dict(type="reply", data=dict(id=str(source_id))))
+        if mention:
+            items.append(dict(type="at", data=dict(qq=str(self.owner))))
+        items.append(dict(type="text", data=dict(text=text)))
+        params["message"] = items
+        tag = "maint-reply"
+        if issue:
+            tag = "todo-sent-" + secrets.token_hex(12)
+            self.acks[tag] = (time.monotonic()+30, group, issue, text)
+        await self.ws.send(json.dumps(dict(action="send_group_msg" if group else "send_private_msg",
+                                           params=params, echo=tag)))
+
+    async def deliver(self, packet):
+        if (set(packet) != {"todo", "room", "origin", "direct", "mention", "summary"}
+                or type(packet["todo"]) is not int or packet["todo"] <= 0
+                or any(not isinstance(packet[k], str) or not packet[k].startswith(GEAR)
+                       or len(packet[k]) > 1500 for k in ("direct", "mention", "summary"))):
+            return
+        self.prune()
+        room = packet["room"]
+        if room is None and packet["origin"] is None:
+            await self.send(None, packet["direct"], issue=packet["todo"])
+            return
+        if not self.rooms.pop((room, packet["origin"]), None):
+            return  # No arbitrary destination, even on reconnect or replay.
+        tag = "todo-member-" + secrets.token_hex(12)
+        future = asyncio.get_running_loop().create_future()
+        self.lookups[tag] = future
+        try:
+            await self.ws.send(json.dumps(dict(action="get_group_member_list", params=dict(group_id=room), echo=tag)))
+            here = await asyncio.wait_for(future, timeout=5)
+        except asyncio.TimeoutError:
+            here = False
+        finally:
+            self.lookups.pop(tag, None)
+        if here:
+            await self.send(room, packet["mention"], packet["origin"], True, packet["todo"])
+        else:
+            await self.send(room, packet["summary"], packet["origin"])
+            await self.send(None, packet["direct"], issue=packet["todo"])
+
+    def ack(self, event, emit):
+        tag = event.get("echo")
+        if not isinstance(tag, str) or "post_type" in event:
+            return False
+        info = event.get("data")
+        ok = event.get("retcode") == 0 and event.get("status") == "ok"
+        if tag in self.lookups:
+            future = self.lookups[tag]
+            if not future.done():
+                future.set_result(ok and isinstance(info, list) and any(
+                    isinstance(m, dict) and str(m.get("user_id")) == str(self.owner)
+                    for m in info))
+            return True
+        self.prune()
+        if tag not in self.acks:
+            return False
+        _, group, number, text = self.acks.pop(tag)
+        mid = info.get("message_id") if isinstance(info, dict) else None
+        if ok and type(mid) is int and mid and -(2**31) <= mid < 2**31:
+            self.sent[(group, mid)] = (time.monotonic()+3600, number, text)
+        else:
+            emit({"undelivered": True})
+        return True
+
+    def answer(self, event, now, names):
+        if (event.get("post_type") != "message" or event.get("self_id") != self.bot
+                or event.get("user_id") != self.owner or event.get("sender", {}).get("user_id") != self.owner
+                or event.get("anonymous") is not None or type(event.get("time")) is not int
+                or not -5 <= now-event["time"] <= 90 or type(event.get("message_id")) is not int
+                or not event["message_id"] or not -(2**31) <= event["message_id"] < 2**31):
+            return
+        room = event.get("group_id")
+        if (event.get("message_type"), event.get("sub_type")) != (
+                ("group", "normal") if type(room) is int and room > 0 else ("private", "friend")):
+            return
+        parts = event["message"]
+        if not isinstance(parts, list) or not parts or parts[0]["type"] != "reply":
+            return
+        ref = parts[0]["data"]["id"]
+        if not re.fullmatch("-?[0-9]{1,10}", str(ref)):
+            return
+        self.prune()
+        slot = (room, int(ref))
+        saved = self.sent.get(slot)
+        if not saved:
+            return
+        rest = parts[1:]
+        ats = [s["data"]["qq"] for s in rest if s["type"] == "at"]
+        if (any(s["type"] not in ("at", "text") for s in rest)
+                or len(ats) > 1 or any(str(n) != str(self.bot) for n in ats)):
+            return
+        text = "".join(s["data"]["text"] for s in rest if s["type"] == "text").strip()
+        body = strip_mention(text, names)
+        if (body or text).strip().rstrip("！!。") not in ("同意", "同意开工", "开始维护"):
+            return
+        self.sent.pop(slot)
+        mode = "native" if ats else "typed" if body is not None else "reply"
+        return dict(approve_todo=saved[1], group_id=room, owner=self.owner, bot=self.bot, mode=mode,
+                    id=event["message_id"], when=event["time"], reply_id=int(ref), expected=saved[2])
+
+
+def verified_card(req, data, bot):
+    if not isinstance(data, dict):
+        return
+    if req["group_id"]:
+        if not own_reply(data, req, bot):
+            return
+    elif (data.get("message_type") != "private" or data.get("group_id") is not None
+          or str(data.get("message_id")) != str(req["reply_id"])
+          or str(data.get("sender", {}).get("user_id")) != str(bot)
+          or str(data.get("user_id", bot)) != str(bot)
+          or str(data.get("target_id", req["owner"])) != str(req["owner"])):
+        return
+    if (type(data.get("time")) is not int or not -5 <= req["when"] - data["time"] <= 3600
+            or not isinstance(data.get("message"), list)):
+        return
+    body = "".join(p["data"]["text"] for p in data["message"] if p.get("type") == "text")
+    if body.strip() == req["expected"].strip():
+        return {k:v for k,v in req.items() if k not in ("expected", "reply_id")}
+
+
 async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natural=False):
     await ws.send(json.dumps(dict(action="get_login_info", params={}, echo="maint-login")))
     async with asyncio.timeout(12):
@@ -322,20 +555,29 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
                 if type(bot) is not int or bot <= 0 or bot == owner:
                     raise ValueError("login")
                 break
+    cards = Cards(ws, owner, bot)
     emit({"ready": True, "group_enabled": bool(group)})
 
     async def forward():
         while line := await stream.readline():
             reply = json.loads(line)
+            echo = "maint-reply"
+            if isinstance(reply, dict) and "todo" in reply:
+                await cards.deliver(reply)
+                continue
             if isinstance(reply, str):
                 action, params, text = "send_private_msg", {"user_id": owner}, reply
+            elif (isinstance(reply, dict) and set(reply) == {"github_preview", "text"}
+                  and re.fullmatch(r"[a-f0-9]{32}", str(reply["github_preview"]))):
+                action, params, text = "send_private_msg", {"user_id": owner}, reply["text"]
+                echo = "github-preview-" + reply["github_preview"]
             elif isinstance(reply, dict) and group and reply.get("group_id") == group:
                 action, params, text = "send_group_msg", {"group_id": group}, reply.get("text")
             else:
                 continue
             if isinstance(text, str) and 0 < len(text) <= 2000:
                 params["message"] = [dict(type="text", data=dict(text=text))]
-                await ws.send(json.dumps(dict(action=action, params=params, echo="maint-reply")))
+                await ws.send(json.dumps(dict(action=action, params=params, echo=echo)))
 
     async def outgoing():
         try:
@@ -348,6 +590,7 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
         # Resolve the routing decision even when OneBot never returns get_msg.
         item = lookups.pop(tag,None)
         if item and (req := resolve_reply(item[1],None,bot)):
+            cards.remember(req)
             emit(req)
 
     task = asyncio.create_task(outgoing())
@@ -359,18 +602,35 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
                     emit({"undelivered": True})
                 now = time.time()
                 tag = event.get("echo")
+                if cards.ack(event, emit):
+                    continue
+                if (isinstance(tag, str) and re.fullmatch(r"github-preview-[a-f0-9]{32}", tag)
+                        and "post_type" not in event):
+                    info = event.get("data")
+                    mid = info.get("message_id") if isinstance(info, dict) else None
+                    success = (event.get("retcode") == 0 and event.get("status") == "ok"
+                               and type(mid) is int and mid and -(2**31) <= mid < 2**31)
+                    emit(dict(github_ack=tag.removeprefix("github-preview-"), id=mid if success else None))
+                    if not success:
+                        emit({"undelivered": True})
+                    continue
                 if isinstance(tag,str) and tag in lookups:
                     timer, req = lookups.pop(tag)
                     timer.cancel()
                     req = resolve_reply(req,event.get("data") if event.get("retcode")==0 else None,bot)
                 else:
-                    req = request(event, owner, bot, now, group, natural, names)
-                    if req and "reply_id" in req:
+                    req = cards.answer(event, now, names) if natural else None
+                    if req is None and natural:
+                        req = class_request(event, owner, bot, now, group, names)
+                    if req is None:
+                        req = request(event, owner, bot, now, group, natural, names)
+                    if req and "reply_id" in req and "github" not in req:
                         tag = "plan-" + secrets.token_hex(12)
                         lookups[tag] = (asyncio.get_running_loop().call_later(5,expired,tag),req)
                         await ws.send(json.dumps(dict(action="get_msg",params=dict(message_id=req["reply_id"]),echo=tag)))
                         continue
                 if req:
+                    cards.remember(req)
                     emit(req)
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue

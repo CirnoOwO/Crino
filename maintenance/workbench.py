@@ -92,11 +92,17 @@ class Hub:
             mode = "idle"
         if group is not None and group != self.group:
             mode, item = "locked", {}
-        signature = (mode, group, draft, pending, state.get("active"), work)
+        # The start button must describe the same deployment mode the worker receives.
+        try:
+            import classroom
+            auto = classroom.enabled(classroom.context()[2], "selfReview", default=False)
+        except Exception:
+            auto = False
+        signature = (mode, group, draft, pending, state.get("active"), work, auto)
         if signature != self.last:
             self.last, self.reviewed = signature, None
             self.revision = secrets.token_urlsafe(18)
-        return dict(mode=mode, revision=self.revision, online=bool(self.send),
+        return dict(mode=mode, revision=self.revision, online=bool(self.send), selfReview=auto,
                     room="group" if group else "private", allowGroup=bool(self.group), **item)
 
     def reply(self, group, text):
@@ -116,6 +122,11 @@ class Hub:
                 import publisher
                 import workshop_audit
                 view["noteReviews"] = workshop_audit.recent(publisher.ROOT)
+                try:
+                    import suggestions
+                    view["todos"] = suggestions.todos()
+                except Exception:
+                    view["todoUnavailable"] = True
                 last_note = (state.get("publication") or {}).get("note") or {}
                 if last_note.get("audit_missing"):
                     view["noteReviewUnavailable"] = True
@@ -175,7 +186,7 @@ class Hub:
             else:
                 return dict(error="操作与当前进度不匹配")
             event = {"id":"web-"+secrets.token_hex(12), "text":text,
-                     "web":True, "natural":natural, "revise":revise}
+                     "web":True, "natural":natural, "revise":revise, "allow_review":view["selfReview"]}
             if group:
                 event["group_id"] = group
             self.revision, self.reviewed = secrets.token_urlsafe(18), None

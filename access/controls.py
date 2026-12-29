@@ -13,8 +13,8 @@ class Invalid(Exception):
         self.status = status
 
 
-def flag(title, hint="", scope="both"):
-    return dict(title=title, hint=hint, scope=scope, default=True)
+def flag(title, hint="", scope="both", *, default=True):
+    return dict(title=title, hint=hint, scope=scope, default=default)
 
 
 def number(title, unit, default, low, high=None, hint="", scope="both"):
@@ -31,6 +31,7 @@ PAGES = {
         "typed": flag("文字 @", "群里手打机器人名字也能唤起聊天，原生 @ 不受影响。", "groups"),
         "reply": flag("直接回复免 @", "只接受直接回复机器人的消息。引用群友时仍需 @。", "groups"),
         "bubbles": flag("日常回复分条", "只拆分适合的短对话，讲题、列表和代码保持完整。"),
+        "foldChars": number("长回复合并转发", "字", 0, 0, hint="本群回复达到此字数就合并转发。填 0 关闭，未设置时沿用原有转发规则。", scope="groups"),
         "bubbleCount": number("最多回复", "条", 3, 1),
         "textWaitMs": number("纯文字合并等待", "毫秒", 250, 0, hint="群内 @ 或直接回复时生效。等待越短，连发越容易分成多轮。私聊和媒体沿用原设置。", scope="groups"),
         "shortContext": flag("长对话自动换新会话", "按上一轮最后一次推理的输入量判断。保留近期安全文字，按现有开关读取群聊背景和画像。媒体追问可延后切换，旧记录不删除。"),
@@ -114,9 +115,15 @@ PAGES = {
         "cardNotice": flag("发卡时通知", "好友只私聊，非好友只在已核对的共同群通知。", "global"),
     },
     "admin": {
+        "groupSettings": flag("群内自然语言调参", "仅机器人管理员可在本群 @ 或直接回复机器人。隐私、外发、费用相关调整还需确认。不能更改管理入口或授权。", "groups"),
+        "groupSuggestions": flag("群友建议自动提 Issue", "仅采纳 @ 或直接回复机器人的明确建议。匿名复核和查重后提交到本项目的公开仓库。管理员在群里就 @，否则私聊。还需开启 GitHub 新建 Issue 和 QQ 维护入口。", "groups"),
+        "issueBudget": number("自动提单每日上限", "条", 0, 0, hint="填 0 不设每日上限。群友建议和重复故障共用，每轮最多一条并查重，按北京时间自然日统计。手动发单不计入。", scope="global"),
+        "faultIssues": flag("重复故障自动提 Issue", "仅上报重复出现的固定故障类型，不附日志、对话或账号。需要 GitHub 新建 Issue 和 QQ 维护入口。", "global"),
+        "selfReview": flag("寺子屋 · 自审部署", "管理员明确同意开工后，隔离测试和独立复核通过才会自动部署。风险或结论不明时转人工。旧候选不追认。", "global", default=False),
         "friendNotice": flag("好友申请通知", "关闭后不再私发新申请，未处理的旧申请仍可在有效期内处理。", "global"),
         "restart": flag("QQ 重启指令", "仅限原有管理员。关闭后不影响宿主机管理。", "global"),
-        "maintenance": flag("QQ 维护入口", "同时控制设置群与管理员私聊。关闭后请在网页工作台发起、补充和确认，已有任务不中止。", "global"),
+        "maintenance": flag("QQ 维护入口", "控制管理员私聊、设置群、群内调参与待办确认。关闭时也停用自动提单，网页维护仍可用。", "global"),
+        "githubIssues": flag("GitHub · 新建 Issue", "需开启 QQ 维护入口和专用应用授权。手动发单限管理员好友私聊，核对预览后可投本项目或另行绑定的私有项目。自动提单还受建议与故障开关控制，只投本项目的公开仓库。", "global", default=False),
         "workshopNotes": flag("自动写工房手记", "仅对新部署生效。GitHub 确认公开后，用本次公开代码增量写一条手记。隐私复核未通过就不发布。关闭后保留已有手记。", "global"),
     },
 }
@@ -281,6 +288,20 @@ def preferences(path, data):
 
 
 def update(path, data, body):
+    # The web process and the trusted host share the same directory inode
+    # even across atomic replacement of features.json. Check revision inside.
+    if os.name != "posix":
+        return _update(path, data, body)
+    import fcntl
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return _update(path, data, body)
+    finally:
+        os.close(fd)
+
+
+def _update(path, data, body):
     book, pages = preferences(path, data)
     body = dict(body)
     version = book.pop("catalogVersion", "")

@@ -229,9 +229,14 @@
     </div>
     <section id="maintenance" hidden>
       <div class="heading">
-        <div><h1>维护工作台</h1><p>与 QQ 共用同一项任务。讨论方案、补充要求，测试通过后核对部署。</p></div>
+        <div><h1>维护工作台</h1><p>与 QQ 共用同一项任务。讨论方案、补充要求，跟进测试和部署。</p></div>
         <div id="linkState" role="status">正在连接</div>
       </div>
+      <details id="schoolDesk" class="panel" hidden>
+        <summary><strong>寺子屋待办</strong><span id="schoolCount"></span><span id="schoolMode"></span></summary>
+        <p id="schoolInfo"></p>
+        <div id="schoolList"></div>
+      </details>
       <div class="panel stream">
         <div class="runInfo">
           <div><span class="terminalIcon"><svg><use href="#terminal"/></svg></span>
@@ -240,7 +245,7 @@
           <button id="follow" aria-pressed="true"><svg><use href="#down"/></svg>跟随最新</button>
         </div>
         <div id="timeline" tabindex="0" role="log" aria-label="维护活动" aria-live="off"></div>
-        <div id="planCard" hidden><strong id="planTitle"></strong><div id="planText"></div></div>
+        <div id="planCard" hidden><strong id="planTitle"></strong><div id="planText"></div><p id="schoolWarning" hidden>同意后，通过隔离测试和独立复核可自动部署。涉及风险或复核未通过时仍需手动确认。</p></div>
         <form id="composer">
           <div id="deskError" role="alert" hidden></div>
           <label for="prompt" class="deskLabel" id="promptLabel">维护需求</label>

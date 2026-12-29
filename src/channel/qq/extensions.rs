@@ -154,6 +154,95 @@ pub enum MessageRoute {
     Unknown,
 }
 
+fn school_hint(policy: &Value, text: &str, owner: bool, setup: bool) -> bool {
+    let text = text.trim().to_lowercase();
+    if text.is_empty() || text.chars().count() > 400 || text.contains(['\n','\r','\0'])
+        || ["/","同意","确认部署","补充","继续维护"].iter().any(|s|text.starts_with(s)) {
+        return false;
+    }
+    let has = |key: &str| policy["classHints"][key].as_array().is_some_and(|v|
+        v.iter().filter_map(Value::as_str).any(|word| !word.is_empty() && text.contains(word)));
+    if owner { has("set") && (!setup || (has("scope") && !has("work"))) } else { !setup && has("idea") }
+}
+
+/// The socket receives only the key to an independently authenticated event.
+/// No group text, quote, action, path or configuration is accepted over it.
+pub async fn classroom(event: &MsgEvent, text: &str, owner: bool) -> bool {
+    let (Some(group), Some(policy), Some(path)) = (event.group_id, mention_policy(),
+        std::env::var_os("CIRNO_DECISION_SOCKET")) else { return false; };
+    let setup = policy["group"].as_i64() == Some(group);
+    if !school_hint(&policy, text, owner, setup)
+        || !event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "reply")
+            || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id)))
+        || event.message.iter().filter(|s|s.kind == "reply").count() > 1
+        || event.message.iter().filter(|s|s.kind == "at").count() > 1 {
+        return false;
+    }
+    let request = format!("S {group} {} {} {}\n",event.message_id,event.user_id,event.self_id);
+    let result = tokio::time::timeout(Duration::from_secs(160), async {
+        let mut stream = UnixStream::connect(path).await.ok()?;
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut data = Vec::new();
+        stream.take(4096).read_to_end(&mut data).await.ok()?;
+        serde_json::from_slice::<Value>(&data).ok()
+    }).await;
+    if let Ok(Some(value)) = result {
+        match value.get("notice") {
+            Some(Value::String(msg)) if msg.is_empty() => return false,
+            Some(Value::String(msg)) => send_reply(event, msg),
+            Some(Value::Null) => {}, // Duplicate of an already claimed receipt.
+            _ => return false,
+        }
+    } else {
+        send_as(event,"咱没核实到处理结果，先别重复操作哦！","老师还未核实处理结果，请先不要重复操作。");
+    }
+    true
+}
+
+/// No exception text, identifiers or request bodies enter a fault report.
+pub(super) fn report_fault(tag: &'static str) {
+    let Some(path) = std::env::var_os("CIRNO_DECISION_SOCKET") else {return};
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_millis(500),async {
+            if let Ok(mut s) = UnixStream::connect(path).await {
+                let _ = s.write_all(format!("F {tag}\n").as_bytes()).await;
+            }
+        }).await;
+    });
+}
+
+#[test]
+fn scoped_school_hints() {
+    let policy = serde_json::json!({"classHints":{"set":["转发","确认调整"],"scope":["这个群"],"work":["修复"],"idea":["建议"]}});
+    assert!(school_hint(&policy,"这个群也加个100字以上转发吧",true,true));
+    assert!(!school_hint(&policy,"给合并转发做个插件",true,true));
+    assert!(!school_hint(&policy,"修复这个群合并转发的问题",true,true));
+    assert!(!school_hint(&policy,"同意，本群转发",true,false));
+    assert!(!school_hint(&policy,"建议增加绘图预估",false,true));
+    assert!(school_hint(&policy,"建议增加绘图预估",false,false));
+    assert!(!school_hint(&policy,"/维护 修改 建议",false,false));
+}
+
+/// A quoted todo is independent of the private maintenance dialogue. This is a
+/// read-only claim check: it cannot address an issue or start work.
+pub async fn claimed_todo(event: &MsgEvent, text: &str) -> bool {
+    if !matches!(text.trim().trim_end_matches(['。', '！', '!']), "同意" | "同意开工" | "开始维护")
+        || !event.message.iter().any(|part| part.kind == "reply")
+        || !mention_policy().is_some_and(|p| p["classHints"].is_object()
+            && p["group"].as_i64() != event.group_id) {
+        return false;
+    }
+    let Some(path) = std::env::var_os("CIRNO_DECISION_SOCKET") else { return false; };
+    let request = format!("A {} {} {} {}\n", event.group_id.unwrap_or(0), event.message_id,
+        event.user_id, event.self_id);
+    let status = tokio::time::timeout(Duration::from_secs(7), async {
+        let mut stream = UnixStream::connect(path).await.ok()?;
+        stream.write_all(request.as_bytes()).await.ok()?;
+        stream.read_u8().await.ok()
+    }).await;
+    matches!(status, Ok(Some(b'1')))
+}
+
 /// The independent listener authenticates the OneBot event. This socket can
 /// only read the decision for an existing event. It cannot submit maintenance jobs.
 pub async fn message_route(event: &MsgEvent, text: &str) -> MessageRoute {
@@ -6010,6 +6099,7 @@ pub async fn command(bot: &RuntimeBot, event: &MsgEvent, cmd: &str) {
     let result = tokio::time::timeout(Duration::from_secs(170),
         exchange(bot,event.user_id,request)).await;
     if !matches!(result,Ok(Ok(()))) {
+        report_fault("plugins");
         send_reply(event,"插件暂时无法确认处理结果，请先查状态，避免重复提交。");
     }
 }

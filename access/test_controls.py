@@ -131,6 +131,43 @@ class FeatureTests(unittest.TestCase):
         self.base["revision"] = book["revision"]
         return book
 
+    def test_school_controls(self):
+        fields = controls.PAGES["admin"]
+        self.assertFalse(fields["selfReview"]["default"])
+        self.assertEqual(fields["issueBudget"]["default"], 0)
+        self.assertNotIn("max", fields["issueBudget"])
+        self.assertNotIn("max", controls.PAGES["chat"]["foldChars"])
+        for key in ("selfReview", "issueBudget", "faultIssues"):
+            with self.assertRaises(controls.Invalid):
+                self.save(page="admin", scope="groups", id="4", values={key: fields[key]["default"]})
+        with self.assertRaises(controls.Invalid):
+            self.save(page="admin", values=dict(issueBudget=-1))
+        self.save(page="admin", values=dict(selfReview=True, issueBudget=2**16))
+        for key in ("groupSettings", "groupSuggestions"):
+            with self.assertRaises(controls.Invalid):
+                self.save(page="admin", scope="friends", id="3", values={key:False})
+        self.save(page="admin", scope="groups", id="4",
+                  values=dict(groupSettings=False, groupSuggestions=False))
+        book = self.save(scope="groups", id="4", values=dict(foldChars=2**16))
+        self.assertEqual(book["defaults"],dict(selfReview=True, issueBudget=2**16))
+        self.assertEqual(book["groups"]["4"],dict(groupSettings=False, groupSuggestions=False, foldChars=2**16))
+        self.assertEqual(self.save(scope="groups", id="4")["groups"]["4"],
+                         dict(groupSettings=False, groupSuggestions=False))
+
+    def test_github_is_opt_in_and_global(self):
+        field = "githubIssues"
+        item = controls.PAGES["admin"][field]
+        self.assertIs(item["default"], False)
+        self.assertEqual(item["scope"], "global")
+        for scope in ("friends", "groups"):
+            with self.assertRaises(controls.Invalid):
+                self.save(page="admin", scope=scope, id="4", values={field: True})
+        with self.assertRaises(controls.Invalid):
+            self.save(page="admin", values={field: 1})
+        self.save(page="admin", values={field: True})
+        self.assertEqual(controls.read(self.path, self.data)["defaults"], {field: True})
+        self.assertEqual(self.save(page="admin", values={})["defaults"], {})
+
     def test_personal_skland_scope(self):
         flags = ("sklandBind","sklandAuto","sklandReport")
         for key in flags:
@@ -367,6 +404,9 @@ class PluginGuideTests(unittest.TestCase):
                         self.assertNotRegex(text, r"[<>]|https?://|[0-9]{5,}")
 
     def test_action_examples(self):
+        guide = str(self.guides["admin"])
+        for example in ("Issue 本项目", "Issue ExamplePrivate", "GitHub 确认", "GitHub 取消", "管理员好友私聊"):
+            self.assertIn(example, guide)
         expected = {
             "chat": ["/9 help", "/9 jobs", "/9 model"],
             "voiceTab": ["@琪露诺 切换人格 慧音"],

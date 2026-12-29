@@ -403,6 +403,28 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 }
 
 /* The composer stays below the scrolling CLI timeline. */
+#schoolDesk{margin-bottom:14px;padding:0 18px}
+#schoolDesk summary{padding:14px 0;cursor:pointer;line-height:1.65}
+#schoolDesk summary::marker{color:var(--muted)}
+#schoolDesk summary:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+#schoolCount,#schoolMode{margin-left:10px;font-size:13px;color:var(--muted)}
+#schoolMode{color:var(--blue);float:right;font-weight:600}
+#schoolInfo,.schoolEmpty{font-size:13px;color:var(--muted);padding-bottom:12px}
+#schoolList{max-height:min(40vh,330px);overflow:auto}
+.schoolRow,.schoolName,.schoolActions{display:flex;align-items:center;gap:10px}
+.schoolRow{padding:10px 0;border-top:1px solid var(--line);justify-content:space-between;flex-wrap:wrap}
+.schoolName{overflow-wrap:anywhere}
+.schoolName span{color:var(--muted);font-variant-numeric:tabular-nums}
+.schoolActions{margin-left:auto;gap:6px}
+.schoolActions button{height:34px;padding:0 12px;font-size:13px}
+.schoolActions button:last-child{color:var(--blue)}
+#schoolWarning{margin-top:8px;color:var(--muted);font-size:13px}
+@media(max-width:540px){
+  #schoolDesk{padding:0 12px}
+  #schoolMode{float:none;display:block;margin:3px 0 0 16px}
+  #schoolCount{font-size:12px}
+  .schoolActions button{height:38px}
+}
 #maintenance #timeline{height:clamp(260px,calc(100dvh - 540px),760px)}
 .feedRow:is(.web,.onebot) .content{background:#e9f2ff;border-radius:14px 0 14px 14px;padding:9px 15px;justify-self:end;max-width:88%;font-family:inherit;font-size:14px}
 .feedRow.assistant .content{font-family:inherit;font-size:14px}

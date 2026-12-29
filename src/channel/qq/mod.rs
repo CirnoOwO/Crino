@@ -500,6 +500,17 @@ mod features {
         pub(super) fn count(&self, key: &str, fallback: usize, min: usize) -> usize {
             self.num(key, fallback, min, usize::MAX)
         }
+        pub(super) fn proposals(&self) -> bool {
+            self.on("chat") && self.on("maintenance") && self.on("groupSuggestions")
+                && self.item("githubIssues").and_then(Value::as_bool) == Some(true)
+        }
+        pub(super) fn fold(&self, legacy: Option<usize>) -> Option<usize> {
+            if self.blocked { return None; }
+            match self.item("foldChars") {
+                Some(n) => n.as_u64().and_then(|v|usize::try_from(v).ok()).filter(|n|*n>0),
+                None => legacy,
+            }
+        }
         pub(super) fn epoch(&self) -> u64 {
             let ids = &self.values["epochs"];
             ids["global"].as_u64().unwrap_or(0).max(ids[self.scope][&self.target].as_u64().unwrap_or(0))
@@ -517,6 +528,33 @@ mod features {
         at(event.self_id, event.group_id, event.user_id)
     }
 
+    pub(super) fn scheduled_fold(gid: i64, legacy: Option<usize>) -> Option<usize> {
+        // Background replies have no incoming MsgEvent. Check the same live identity.
+        let Some(socket) = std::env::var_os("CIRNO_DECISION_SOCKET") else { return legacy; };
+        let path = PathBuf::from(socket).with_file_name("presence").join("ids.json");
+        let Some(id) = fs::read(path).ok().and_then(|raw|serde_json::from_slice::<Value>(&raw).ok())
+            .and_then(|v|v["bot"].as_str()?.parse::<i64>().ok()).filter(|id| *id>0)
+            else { return legacy; };
+        at(id, Some(gid), 0).fold(legacy)
+    }
+
+    #[test]
+    fn classroom_preferences_are_local() {
+        let mut r = Rules::default();
+        assert!(!r.proposals());
+        assert_eq!(r.fold(Some(80)),Some(80));
+        r.values=Arc::new(serde_json::json!({"defaults":{"foldChars":140,"githubIssues":true},
+            "groups":{"3":{"foldChars":100},"4":{"foldChars":0,"groupSuggestions":false}}}));
+        r.scope="groups";
+        r.target="3".into();
+        assert!(r.proposals());
+        assert_eq!(r.fold(None),Some(100));
+        r.target="4".into();
+        assert_eq!(r.fold(Some(90)),None);
+        assert!(!r.proposals());
+        r.target="5".into();
+        assert_eq!(r.fold(Some(90)),Some(140));
+    }
     #[test]
     fn overrides_are_scoped() {
         let mut r = Rules {
@@ -9737,6 +9775,22 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         return;
     }
     #[cfg(unix)]
+    if owner && ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1
+        && incoming.reply_msg_id.is_some() && extensions::claimed_todo(&event, &incoming.text).await {
+        return;
+    }
+    #[cfg(unix)]
+    if ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1 && is_group && addressed
+        && (owner || prefs.proposals())
+        && !is_cancelled(&cancel_rx) && tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => true,
+            handled = extensions::classroom(&event, &incoming.text, owner) => handled,
+        }
+    {
+        return;
+    }
+    #[cfg(unix)]
     let route = if owner && ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1 {
         match extensions::message_route(&event, &incoming.text).await {
             extensions::MessageRoute::Maintenance => return,
@@ -12899,10 +12953,8 @@ async fn run_ask_core(
                     // Apply the same role to inline stickers and the catalog, in both DMs and groups.
                     let prefs = features::get(&event);
                     reply_image_policy.allow_stickers = !teacher && prefs.on("emoji");
-                    let group_forward_threshold = event
-                        .group_id
-                        .filter(|_| event.is_group())
-                        .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
+                    let group_forward_threshold = event.group_id.filter(|_| event.is_group())
+                        .and_then(|gid| prefs.fold(ctx.cfg.group_forward_threshold(gid)));
                     let short = ctx.cfg.prefers_short_bubbles(event.user_id);
                     let mut bubbles = if ctx.cfg.owner_private_only {
                         split_chat(&final_text, prompt, bubble_cap)
@@ -12996,6 +13048,8 @@ async fn run_ask_core(
                 send_notice(&event, &crate::runtime::qq_quota::limit_text(message, Tone::event(&event) == Tone::Keine));
             } else {
                 let hide = ctx.cfg.owner_private_only && !full_access;
+                #[cfg(unix)]
+                if ctx.cfg.owner_private_only { extensions::report_fault("chat"); }
                 send_notice(&event, &Tone::event(&event).chat_error(&err, hide));
             }
         }
@@ -13322,7 +13376,7 @@ async fn handle_wakeup_event(
                         .is_some_and(|uid| ctx.cfg.prefers_short_bubbles(uid));
                     let group_forward_threshold = ev
                         .group_id
-                        .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
+                        .and_then(|gid| features::scheduled_fold(gid,ctx.cfg.group_forward_threshold(gid)));
                     let proactive = if is_autonomous {
                         cleaned.to_string()
                     } else {
@@ -13358,7 +13412,7 @@ async fn handle_wakeup_event(
                     .is_some_and(|uid| ctx.cfg.prefers_short_bubbles(uid));
                 let group_forward_threshold = ev
                     .group_id
-                    .and_then(|gid| ctx.cfg.group_forward_threshold(gid));
+                    .and_then(|gid| features::scheduled_fold(gid,ctx.cfg.group_forward_threshold(gid)));
                 send_proactive_bubbles(
                     &bot,
                     ev.group_id,

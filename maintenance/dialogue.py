@@ -8,7 +8,8 @@ import tomllib
 
 import controller as c
 import panel
-from listener import (ADVICE_PREFIX, PLAN_PREFIX, QUESTION_END, aliases, consent_note,
+import classroom
+from listener import (CLASS_HINTS, ADVICE_PREFIX, PLAN_PREFIX, QUESTION_END, aliases, consent_note,
                       deploy_code, quoted_cancel, quoted_resume)
 
 TTL = 60 * 60
@@ -153,6 +154,41 @@ def route(state, event, notify, decide):
     local = draft if draft and draft["group"] == group else None
     same = pending and pending.get("group_id") == group
     plain = text.rstrip("。！!？? ")
+    if plain in ("待办", "查看待办", "寺子屋待办", "待办列表"):
+        if not decide(True):
+            return
+        import suggestions
+        available = [f"#{t['number']} {t['title']}" for t in suggestions.todos() if not t['parked']]
+        if not available:
+            return "当前没有未处理的寺子屋待办。"
+        return ("寺子屋待办\n"+"\n".join(available[:30])+
+                "\n发送「选择 Issue #编号」先查看方案，也可以在工作台查看全部。")
+    if match := re.fullmatch(r"(暂缓|搁置|恢复)(?:待办|\s*issue)\s*#?\s*([1-9][0-9]{0,8})", plain, re.I):
+        if not decide(True):
+            return
+        if draft or pending or state.get("paused") or "reply_id" in event:
+            return "请先处理当前维护，再单独调整待办。"
+        import suggestions
+        restore = match[1] == "恢复"
+        if suggestions.update_todo(int(match[2]), "restore" if restore else "park"):
+            return ("已恢复" if restore else "已搁置")+f"待办 #{match[2]}，GitHub 上的 Issue 保持原样。"
+        return "未找到这一条本地待办。"
+    if match := re.fullmatch(r"(?:选择|选中|认领|处理)\s*issue\s*#?\s*([1-9][0-9]{0,8})", plain, re.I):
+        if not decide(True):
+            return
+        if draft or pending or state.get("paused") or "reply_id" in event:
+            return "请先处理当前维护，再单独选择 Issue。"
+        try:
+            import suggestions
+            selected = suggestions.select(int(match[1]))
+        except Exception:
+            selected = None
+        if not selected:
+            return "未找到本机自动提交并确认过的公开 Issue。没有读取外部正文或开始维护。"
+        state["draft"] = dict(group=group, task=selected, plan=selected, ready=True, issue=int(match[1]),
+                              expires=int(time.time())+TTL)
+        c.save(c.STATE,state)
+        return PLAN_PREFIX + selected
     if ("表情" in text and len(text) <= 96 and not CHANGE.search(text)
             and not re.search(r"改|修|设置|启用|停用|关闭|开启|删除|下架|上架|接入|部署|开发|加个|画|生成|制作", text)
             and STICKER_REQUEST.fullmatch(text.replace(" ", ""))):
@@ -347,6 +383,7 @@ class Decisions:
     def __init__(self, group):
         self.group = group
         self.entries = {}
+        self.desk = classroom.Desk(group)
         self.cv = threading.Condition()
 
     def begin(self, event):
@@ -400,15 +437,20 @@ def start():
         def handle(self):
             self.connection.settimeout(2)
             try:
-                parts=self.rfile.readline(64).split()
-                if len(parts)==2:
+                raw = self.rfile.readline(128)
+                if not raw.endswith(b"\n"):
+                    return
+                parts = raw.split()
+                if parts and parts[0] in (b"S", b"F", b"A"):
+                    self.wfile.write(decisions.desk.answer(parts))
+                elif len(parts)==2:
                     self.wfile.write(decisions.decision(tuple(map(int,parts))))
             except (ValueError,OSError):
                 pass
 
     path=c.ROOT/"route/decision.sock"
     path.parent.mkdir(exist_ok=True,mode=0o700)
-    c.save(path.with_name("mentions.json"),dict(group=decisions.group, aliases=aliases(policy),
+    c.save(path.with_name("mentions.json"),dict(group=decisions.group, aliases=aliases(policy), classHints=CLASS_HINTS,
                                                public_mentions=policy.get("public_mentions") is True))
     path.unlink(missing_ok=True)
     server=socketserver.ThreadingUnixStreamServer(str(path),Handler)

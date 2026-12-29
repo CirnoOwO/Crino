@@ -968,6 +968,55 @@ function showNoteReviews(view){
   });
   reviewList.scrollTop=scroll;
 }
+function showSchool(next, frozen) {
+  const list=$("schoolList"), section=$("schoolDesk");
+  section.hidden=!next;
+  if(!next){
+    list.replaceChildren();
+    delete list.dataset.view;
+    section.open=false;
+    return;
+  }
+  const rows=Array.isArray(next.todos)?next.todos:[];
+  const idle=next.mode==="idle" && !frozen;
+  const value=JSON.stringify([rows,idle,!!next.todoUnavailable,!!next.selfReview]);
+  if(value===list.dataset.view) return;
+  list.dataset.view=value;
+  const remaining=rows.filter(item=>!item.parked).length;
+  $("schoolCount").textContent=next.todoUnavailable?"未能读取":remaining+" 项待处理"+
+    (remaining===rows.length?"":" · "+(rows.length-remaining)+" 项已搁置");
+  $("schoolMode").textContent=next.selfReview?"自审部署已开启":"部署需确认";
+  $("schoolInfo").textContent=next.todoUnavailable?"未能核对本机回执，请稍后刷新。":
+    "来自本机已提交的公开 Issue。选择后先看方案，搁置不会关闭 GitHub 上的 Issue。"+
+    (next.selfReview?"明确同意开工后，通过测试和独立复核可自动上线。":"");
+  const fragment=document.createDocumentFragment();
+  if(!rows.length && !next.todoUnavailable) fragment.append(node("p","schoolEmpty","暂无待办。新的群友建议和重复故障通过复核并提交后会出现在这里。"));
+  for(const item of rows){
+    if(!Number.isSafeInteger(item.number)||item.number<1) continue;
+    const row=node("div","schoolRow");
+    const label=node("div","schoolName");
+    label.append(node("span","","#"+item.number),node("strong","",item.title));
+    row.append(label);
+    const actions=node("div","schoolActions");
+    const action=(caption,word)=>{
+      const btn=node("button","",caption);
+      btn.type="button";
+      btn.disabled=!idle;
+      btn.setAttribute("aria-label",caption+" #"+item.number);
+      btn.onclick=()=>{
+        if(desk?.mode!=="idle"||sending||!desk.online) return;
+        if($("prompt").value.trim()) return deskError("先发送或清空输入框中的内容，再操作待办。");
+        act("say",{text:word+" Issue #"+item.number});
+      };
+      actions.append(btn);
+    };
+    if(item.parked) action("恢复待办","恢复");
+    else { action("搁置","搁置"); action("查看方案","选择"); }
+    row.append(actions);
+    fragment.append(row);
+  }
+  list.replaceChildren(fragment);
+}
 function showDesk(data){
   const next=data?.desk;
   showNoteReviews(next);
@@ -978,7 +1027,9 @@ function showDesk(data){
   if(next?.mode==="idle" && desk?.mode!=="idle") $("room").value="private";
   desk=next;
   const mode=desk?.mode, frozen=sending || !desk?.online || !data?.connected;
+  showSchool(next,frozen);
   const pending=mode==="pending", draftMode=mode==="draft";
+  $("schoolWarning").hidden=!(draftMode && desk.ready && desk.selfReview);
   const canType=["idle","working","draft"].includes(mode) || (pending && desk.revisable);
   if(modeNames[mode]) $("stageName").textContent=modeNames[mode];
   if(mode==="draft") $("stageStats").textContent="等待"+(desk.ready?"确认或补充":"补充需求");
@@ -1000,7 +1051,7 @@ function showDesk(data){
   $("submitText").classList.toggle("primary",!pending && !desk?.ready);
   $("approve").hidden=!(pending||mode==="paused"||(draftMode && desk.ready));
   $("approve").disabled=$("stopJob").disabled=frozen;
-  $("approve").textContent=pending?"核对差异并部署":mode==="paused"?"继续维护":"同意并开工";
+  $("approve").textContent=pending?"核对差异并部署":mode==="paused"?"继续维护":desk?.selfReview?"同意开工并自审":"同意并开工";
   $("stopJob").hidden=!["draft","working","paused","pending"].includes(mode);
   $("deskHint").textContent=mode==="busy"?"正在处理，请稍候":mode==="locked"?"暂时无法操作":
     $("room").value==="group"?"方案、进度和确认码对群成员可见":"同步到 QQ 私聊";

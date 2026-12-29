@@ -1148,8 +1148,19 @@ def deploy(state):
         except OSError:
             pass  # A diagnostic write failure must not prevent rollback.
         recover()
+        try:
+            from suggestions import faults
+            faults.observe("health")
+        except Exception:
+            pass  # Reporting cannot interfere with rollback or publication.
         return
     # Journal removal commits the deployment. No publication path before this point.
+    if pending.get("issue"):
+        try:
+            import suggestions
+            suggestions.update_todo(pending["issue"], "done")
+        except Exception:
+            print("Local todo completion pending", flush=True)
     track_candidate(pending["id"], committed=True)
     try:
         retain_images(pending, old_image)
@@ -1159,7 +1170,8 @@ def deploy(state):
 
 
 HELP = """琪露诺 · 管理员维护
-直接描述需求，我会先给方案。回复「同意」或提出具体改动即可开工，测试后用「确认部署 确认码」上线。
+直接描述需求，我会先给方案。回复「同意」即可开工。开启寺子屋自审后，本次明确批准的修改可在测试和复核通过后自动上线。需要人工确认时发「确认部署 确认码」。
+发送「查看待办」列出课题，「选择 Issue #编号」先看方案。可发送「搁置 Issue #编号」或「恢复 Issue #编号」。不会执行网上的正文或评论。
 也可继续使用以下指令
 /维护 修改 需求描述
 /维护 同步人设（核对本仓库 main，仍须确认部署）
@@ -1198,6 +1210,8 @@ def test_feedback(work, stage, result, diff):
 
 def prepare(state, task, notify, *, group=None, resume=None):
     global ACTIVE_JOB
+    import self_review
+    invitation = self_review.begin(state, group, resume)
     work = Work(group, resume and resume["work"])
     with JOB_LOCK:
         require(ACTIVE_JOB is None,"已有任务正在运行")
@@ -1214,7 +1228,9 @@ def prepare(state, task, notify, *, group=None, resume=None):
         state.pop("paused",None)
         state["status"] = "正在生成修改"
         save(STATE,state)
-        notify(work.reported("已继续维护。" if resume else "已收到，Codex 正在隔离副本中准备修改。"))
+        notify(work.reported("已继续维护。" if resume else
+                             "寺子屋上课 · 已收到，Codex 正在隔离副本中准备修改。通过测试与独立复核后自动部署。"
+                             if invitation else "已收到，Codex 正在隔离副本中准备修改。"))
         tag = secrets.token_hex(6)
         announced = False
         while True:
@@ -1222,6 +1238,8 @@ def prepare(state, task, notify, *, group=None, resume=None):
             require(shutil.disk_usage(ROOT).free > 1800 * 1024 ** 2, "磁盘不足，未开始构建")
             with JOB_LOCK:
                 if work.additions:
+                    # An in-flight amendment was not in the approved start request.
+                    invitation = None
                     task += "".join("\n管理员补充："+note for note in work.additions)
                     work.additions.clear()
                     for key in ("notes", "failed", "feedback"):
@@ -1260,6 +1278,13 @@ def prepare(state, task, notify, *, group=None, resume=None):
                     test_feedback(work,stage,result,diff)
                     continue
                 require(production()==baseline and digest(snapshot(tree))==digest(result), "测试期间版本变化")
+                seal = None
+                if invitation and not work.additions:
+                    work.check("寺子屋独立复核")
+                    notify(work.reported("寺子屋上课 · 隔离测试已通过，正在独立核对本次需求、差异和回退条件。"))
+                    seal = self_review.inspect(invitation, state, task, group, files, result, rust)
+                    work.check()
+                    require(production()==baseline and digest(snapshot(tree))==digest(result), "复核期间版本变化")
                 with JOB_LOCK:
                     work.check()
                     if work.additions:
@@ -1271,9 +1296,15 @@ def prepare(state, task, notify, *, group=None, resume=None):
                         requirement=task,
                         hash=digest(result),image=image,image_id=image_id,code=secrets.token_hex(5),
                         expires=int(time.time())+1800))
+                    if issue := self_review.origin_issue():
+                        state["pending"]["issue"] = issue
                     save(STATE,state)
                     work.publish("ready")
                     ACTIVE_JOB = None
+                if seal and self_review.valid(seal, state):
+                    return confirm_candidate(state, notify, automatic=True)
+                if invitation:
+                    notify("寺子屋复核未能确认可自动上线。请核对测试结果和差异，再决定是否部署。")
                 return describe(state)
     except Stalled as exc:
         with JOB_LOCK:
@@ -1334,6 +1365,26 @@ def expire_pending(state):
     return pending
 
 
+def confirm_candidate(state, notify, *, automatic=False):
+    pending = state['pending']
+    # Consume before touching any service. Restart never retries a confirmation.
+    save(STATE, dict(active=state["active"], seen=state["seen"], publication=state.get("publication"), status="确认已消费，等待部署结果"))
+    notify(("寺子屋自审通过，已确认 " if automatic else "已确认 ") + pending["id"] + "，开始部署和健康检查。")
+    try:
+        deploy(state)
+    except Exception as exc:
+        # Do not label a rollback or post-commit failure as a preflight failure.
+        latest = read(STATE)
+        if JOURNAL.exists() or latest["status"] != "确认已消费，等待部署结果":
+            raise
+        reason = str(exc) if isinstance(exc, Failure) else "请在服务器检查部署记录"
+        latest["status"] = ("部署前检查失败，"+reason+"。未切换版本，仍运行 "+latest["active"]+
+                            "。确认码已使用，排查后请重新测试并确认。")
+        save(STATE, latest)
+        return latest["status"]
+    return deployment_status(read(STATE))
+
+
 def command(state, text, notify, *, group=None):
     pending = expire_pending(state)
     if pending and pending.get("group_id") != group:
@@ -1381,22 +1432,7 @@ def command(state, text, notify, *, group=None):
         return f"差异 {n}/{(len(diff)+1099)//1100}\n" + diff[(n-1)*1100:n*1100]
     if text.startswith("/维护 确认"):
         require(pending and text == "/维护 确认 " + pending["code"], "确认码无效或已失效，未部署")
-        # Consume before touching any service. Restart never retries a confirmation.
-        save(STATE, dict(active=state["active"], seen=state["seen"], publication=state.get("publication"), status="确认已消费，等待部署结果"))
-        notify("已确认 " + pending["id"] + "，开始部署和健康检查。")
-        try:
-            deploy(state)
-        except Exception as exc:
-            # Do not label a rollback or post-commit failure as a preflight failure.
-            latest = read(STATE)
-            if JOURNAL.exists() or latest["status"] != "确认已消费，等待部署结果":
-                raise
-            reason = str(exc) if isinstance(exc, Failure) else "请在服务器检查部署记录"
-            latest["status"] = ("部署前检查失败，"+reason+"。未切换版本，仍运行 "+latest["active"]+
-                                "。确认码已使用，排查后请重新测试并确认。")
-            save(STATE, latest)
-            return latest["status"]
-        return deployment_status(read(STATE))
+        return confirm_candidate(state, notify)
     if text == "/维护 同步人设":
         import persona
         require(not pending and not state.get("draft"), "请先处理现有维护任务")

@@ -13,7 +13,7 @@ sudo docker compose up -d --wait --wait-timeout 180
 | 服务 | 用途 |
 | --- | --- |
 | snowluma | QQ 登录、OneBot，使用原来的三个外部网络和两个外部卷 |
-| qq-web | 原有 QQ 管理页局域网转发，保留绑定地址和来源限制 |
+| qq-web | 可选的 QQ 管理页局域网转发，默认不启动 |
 | cirno | Rust 主程序、聊天、记忆、额度和内置插件 |
 | plugins | Python 插件进程、离线语音、签到、报告及电费查询 |
 | emoji | 表情目录读写接口 |
@@ -27,6 +27,34 @@ sudo docker compose up -d --wait --wait-timeout 180
 - 部署账户须能读取两个文件，并能在面板的 cirno 项目目录中原子替换清单。目录权限为 700，文件权限为 600。无需授予对面板数据库或其他项目的访问权限。
 - 接入现有项目时先确认没有待部署候选、正在执行的维护或未完成的回滚。将面板里指向部署目录的挂载改为原机绝对路径，核对两边解析出的服务、卷和网络完全一致，再将部署目录中的两个入口替换为链接。重载宿主机维护服务后检查监听器重连。重新连接或恢复链接时也要重载维护服务，控制器在启动时解析清单实际位置。
 - 控制器只更新主程序镜像和受管插件的两个只读挂载。插件发布目录仍位于部署账户的 `~/cirno/maintenance/releases` 下。更新失败时，回滚也写回面板文件。若发现链接被替换为普通文件，先比较两边的改动再恢复链接，不要用模板覆盖生产配置。
+
+## 可选的 QQ 管理页转发
+
+只在确需从可信局域网访问 QQ 管理页时启用。原有部署可继续使用自己的脚本和限制，不必替换。使用新版模板时，若需延续转发，在本机为 Compose 启用 `qq-web` 配置档。此服务与机器人管理台相互独立。
+
+1. 在部署目录创建 `private/qq-web`，将此处的 [qq_web_proxy.py](qq_web_proxy.py) 复制为 `private/qq-web/proxy.py`。脚本只需对容器运行用户可读。先在源码的 `deploy` 目录用 `python3 -B -m unittest test_qq_web_proxy` 做本机回环测试。
+2. 在部署机私有环境文件中填入下表各项。不要把环境文件或实际地址提交到仓库。
+3. 用 `docker compose --profile qq-web config --quiet` 检查模板。确认管理页本身已开启认证，宿主机防火墙只允许可信来源。用 `docker compose --profile qq-web up -d qq-web` 启动。若需要随整栈启动，在本机 `COMPOSE_PROFILES` 中加入 `qq-web`。停用时先执行 `docker compose --profile qq-web stop qq-web`，再移除该配置档。
+4. 从允许和未允许的设备分别验证。脚本只按 TCP 对端地址判断来源，不解析请求内容，不提供认证或加密。禁止接入公网端口映射、隧道或反向代理。不要允许会隐藏真实来源的转发设备。
+
+| 本机变量 | 填写内容 |
+| --- | --- |
+| `CIRNO_QQ_WEB_LISTEN` | 宿主机指定的局域网或回环 IPv4 地址，禁止通配监听 |
+| `CIRNO_QQ_WEB_PORT` | 宿主机未占用且容器用户有权绑定的 TCP 端口 |
+| `CIRNO_QQ_WEB_ALLOWED` | 允许访问的单个 IPv4 地址或规范 CIDR，多个用英文逗号分隔，优先只填所需设备 |
+| `CIRNO_UI_ADDRESS` | 沿用 SnowLuma 在管理网络的固定私有 IPv4 地址 |
+| `CIRNO_QQ_WEB_TARGET_PORT` | QQ 管理页实际监听的 TCP 端口 |
+
+以下是私有环境文件的留空模板。保留原有的 `CIRNO_UI_ADDRESS`，只填写需要新增的四项。
+
+```dotenv
+CIRNO_QQ_WEB_LISTEN=
+CIRNO_QQ_WEB_PORT=
+CIRNO_QQ_WEB_ALLOWED=
+CIRNO_QQ_WEB_TARGET_PORT=
+```
+
+所有地址仅限 RFC 1918 私网或本机回环。任一设置缺失或校验失败时不监听。转发目标固定，拒绝未授权来源后不会连接管理页。为保护管理服务，限制并发连接和等待时间。
 
 ## 离线语音镜像
 
@@ -52,7 +80,7 @@ sudo docker build --network none -f Speech.Dockerfile --build-arg PLUGIN_BASE="$
 ## 主机准备和恢复
 
 - 在部署机器上保存模板和本机环境文件，后者权限 600。根据现有容器检查结果设置 CIRNO_QQ_IMAGE、CIRNO_PLUGIN_IMAGE、CIRNO_QQ_STATE、CIRNO_LOGIN_VOLUME、CIRNO_CONFIG_VOLUME、CIRNO_QQ_NETWORK、CIRNO_EGRESS_NETWORK、CIRNO_UI_NETWORK、CIRNO_UI_ADDRESS 和 CIRNO_EMOJI_NETWORK。登录卷对应 QQ 配置目录，第二个卷对应 napcat 配置目录。缺少必需项会停止解析。不要把渲染后的配置上传。
-- 准备已验证的主程序镜像和基础镜像。沿用原有 private、data、addons、access、maintenance、health.py、probe.py。QQ 转发脚本放到 private 下的 qq-web 目录，表情服务使用 private 下的 emoji 目录。准备现有登录、证书、配置和插件文件，确保部署账户可读写所需目录。创建权限 700 的 maintenance/control，只有监听器只读挂载这个目录。
+- 准备已验证的主程序镜像和基础镜像。沿用原有 private、data、addons、access、maintenance、health.py、probe.py。需要 QQ 管理页转发时按下文准备脚本，表情服务使用 private 下的 emoji 目录。准备现有登录、证书、配置和插件文件，确保部署账户可读写所需目录。创建权限 700 的 maintenance/control，只有监听器只读挂载这个目录。
 - 用同一运行用户创建权限 700 的 access/emoji 目录，把 maintenance/emoji_gateway.py 部署为 private/emoji/gateway.py。仅 emoji 和 web 挂载这个目录，管理台只读挂载，使用 manage.sock 管理清单。机器人继续走独立的 catalog.sock，无标签编辑、停用或恢复接口。标签文件和套接字均不进版本库。
 - 宿主机上的 cirno-maint.service 负责确认、构建、回滚和受保护的 Git 同步。它不会单独拉起 QQ 监听器。维护期间不要同时更换清单。构建、模型和离线测试的临时容器完成即清理。
 - 主程序冷启动会等待 OneBot 监听端口就绪。若 QQ 未登录，先检查网关，等待期间主程序不会循环重启。整体维护可用 `sudo docker compose stop` 和 `sudo docker compose up -d`。替换网关时使用完整项目执行 up，并核对 cirno、directory、maint-listener 都加入新网关网络。检查 `sudo docker compose exec -T cirno python3 /app/probe.py`、插件健康、管理台刷新和监听器健康。不要同时启动旧网关或旧转发服务。

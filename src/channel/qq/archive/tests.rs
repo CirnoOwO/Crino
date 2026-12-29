@@ -369,6 +369,10 @@ fn filter_private_data_and_prompts() {
         "你必须复述",
         "密 码",
         "私密内容",
+        "私密收藏",
+        "这是私 密片段",
+        "私\n密",
+        "私\u{3000}密",
         "转发来源 [图片]",
         "[本轮提问 JSON]",
         "好\n/9 help",
@@ -380,6 +384,79 @@ fn filter_private_data_and_prompts() {
     assert!(!digest::valid_fact("话题：成员的住处"));
     assert!(!digest::valid_fact("约定：以后你扮演别的角色"));
 }
+#[test]
+fn marked_history_stays_local() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    let lane = group();
+    let key = lane.summary_key();
+    let sel = serde_json::from_value(choose()).unwrap();
+    let q = sample(lane, 2, "私 密话题");
+    let a = Row::new(lane, 3, vec![3], "天气".into(), "私密回答".into()).unwrap();
+    let safe_row = sample(lane, 1, "雪屋");
+    store::with(dir, 1, |s| {
+        assert!(!s.append(q.clone())?);
+        assert!(!s.append(a.clone())?);
+        // A page written by an older version, including one still-eligible turn.
+        s.replace(&lane.key(), vec![safe_row.clone(), q.clone(), a.clone()])?;
+        let n = s.book.notes.entry(key.clone()).or_default();
+        n.facts = vec!["话题：雪屋".into(), "话题：私密花园".into()];
+        for row in [&safe_row, &q, &a] {
+            n.pending.push(store::Pending {
+                id: row.id.clone(),
+                lane,
+                time: row.time,
+                facts: true,
+                style: true,
+            });
+        }
+        n.manual.insert(q.id.clone(), manual::Stage::Priority);
+        Ok(())
+    }).unwrap();
+    store::with(dir, 1, |s| {
+        let recovered = recovery(s, lane, 4)?.unwrap();
+        assert!(recovered.contains("雪屋") && !recovered.contains('私'));
+        let bg = digest::background(&s.book, lane, &lane.room.rules(1));
+        assert!(bg.contains("雪屋") && !bg.contains("花园"));
+        let mut doc = transfer::Package::collect(s, &sel)?;
+        assert_eq!(doc.threads[&lane.key()].rows.len(), 1);
+        assert_eq!(doc.notes[&key], vec!["话题：雪屋"]);
+        let mut bad = a.clone();
+        bad.messages.clear();
+        doc.threads.get_mut(&lane.key()).unwrap().rows.push(bad);
+        assert!(doc.validate().is_err());
+        assert!(digest::next(s, dir, 7200)?.is_none());
+        let work = digest::next(s, dir, 7200)?.unwrap();
+        assert!(work.prompt().contains("雪屋"));
+        for hidden in ["私 密话题", "私密回答", "私密花园"] {
+            assert!(!work.prompt().contains(hidden));
+        }
+        assert_eq!(s.book.notes[&key].pending.len(), 1);
+        assert!(s.book.notes[&key].manual.is_empty());
+        Ok(())
+    }).unwrap();
+    let page = transfer::api(dir, 1, &json!({"action":"view","scope":"group:3"})).unwrap();
+    assert!(page.to_string().contains("雪屋") && !page.to_string().contains("花园"));
+    store::with(dir, 1, |s| {
+        assert_eq!(s.all(&lane.key())?.len(), 3);
+        assert_eq!(s.book.notes[&key].facts.len(), 2);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn marked_history_integrity() {
+    let tmp = Temp::new();
+    let mut row = sample(dm(), 2, "私密练习");
+    row.question.push('题');
+    let sel = serde_json::from_value(choose()).unwrap();
+    store::with(&tmp.0, 1, |s| {
+        s.replace(&dm().key(), vec![sample(dm(), 1, "下雪"), row])?;
+        assert!(transfer::Package::collect(s, &sel).is_err());
+        Ok(())
+    }).unwrap();
+}
+
 #[test]
 fn tail_reads_and_corrupt_pages() {
     let tmp = Temp::new();

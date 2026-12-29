@@ -178,6 +178,14 @@ const STYLES: [Style; 10] = [
     Style::少感叹号,
 ];
 
+const PRIVATE_MARK: &str = "私密";
+
+// Older local archives excluded the collection command only. Keep the stored
+// bytes intact, but never carry a marked row into a new session or export.
+fn private_mark(text: &str) -> bool {
+    text.contains('私') && text.split_whitespace().collect::<String>().contains(PRIVATE_MARK)
+}
+
 fn safe(text: &str) -> bool {
     use crate::runtime::continuity;
     if text.is_empty() || text.len()>64*1024 || text.trim()!=text
@@ -249,7 +257,7 @@ fn safe(text: &str) -> bool {
         "审核码",
         "撤稿",
         "确认公开",
-        "私密",
+        PRIVATE_MARK,
         "查询额度",
         "查看画像",
         "提示词",
@@ -326,11 +334,15 @@ impl Row {
         })
     }
     fn valid(&self) -> bool {
+        safe(&self.question) && safe(&self.answer) && self.intact()
+    }
+    fn marked(&self) -> bool {
+        private_mark(&self.question) || private_mark(&self.answer)
+    }
+    fn intact(&self) -> bool {
         self.lane.valid()
             && self.time > 0
             && self.time <= millis().saturating_add(5 * 60 * 1000)
-            && safe(&self.question)
-            && safe(&self.answer)
             && store::digest(&(self.lane, self.time, &self.question, &self.answer))
                 .ok()
                 .as_ref()

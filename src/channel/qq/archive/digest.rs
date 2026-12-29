@@ -108,6 +108,16 @@ pub(super) fn valid_facts(f: &[String]) -> bool {
         && f.iter().all(|v| valid_fact(v))
 }
 
+// Local history may predate the stricter marker. Incoming packages and new
+// model output still have to pass the full validator without any edits.
+pub(super) fn saved_facts(items: &[String]) -> Option<Vec<String>> {
+    if items.len() > 6 || items.iter().collect::<BTreeSet<_>>().len() != items.len() {
+        return None;
+    }
+    let kept: Vec<_> = items.iter().filter(|f| !private_mark(f)).cloned().collect();
+    valid_facts(&kept).then_some(kept)
+}
+
 // Keep the console's highlighted expressions in exactly the same order as chat.
 pub(super) const COMMON_STYLES: usize = 2;
 pub(super) fn ranked_growth(book: &store::Book) -> Vec<(Style, u64)> {
@@ -129,8 +139,8 @@ pub(super) fn background(book: &store::Book, lane: Lane, rules: &features::Rules
     let mut map = serde_json::Map::new();
     if rules.on("longDigest")
         && let Some(note) = entry
-        && !note.facts.is_empty()
-        && valid_facts(&note.facts)
+        && let Some(facts) = saved_facts(&note.facts)
+        && !facts.is_empty()
     {
         map.insert(
             if matches!(lane.room, Room::Group(_)) {
@@ -138,7 +148,7 @@ pub(super) fn background(book: &store::Book, lane: Lane, rules: &features::Rules
             } else {
                 "本私聊话题和约定".into()
             },
-            json!(note.facts),
+            json!(facts),
         );
     }
     if !lane.teacher && rules.on("growth") {
@@ -190,7 +200,28 @@ fn live_bot(path: &Path, admin: i64) -> Option<i64> {
     let ids: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     memory::console_identity(admin, &ids, &ids).ok()
 }
-pub(super) fn next(s: &store::Store, dir: &Path, now: u64) -> Result<Option<Work>> {
+pub(super) fn next(s: &mut store::Store, dir: &Path, now: u64) -> Result<Option<Work>> {
+    let mut excluded = BTreeSet::new();
+    let job = pick(s, dir, now, &mut excluded)?;
+    if !excluded.is_empty() {
+        // A stale priority request must not block eligible later batches.
+        // Retire only queue pointers, never delete or rewrite stored rows.
+        for note in s.book.notes.values_mut() {
+            note.pending.retain(|p| !excluded.contains(&p.id));
+            note.manual.retain(|id, _| !excluded.contains(id));
+        }
+        s.changed();
+        WAKE.notify_one();
+    }
+    Ok(job)
+}
+
+fn pick(
+    s: &store::Store,
+    dir: &Path,
+    now: u64,
+    excluded: &mut BTreeSet<String>,
+) -> Result<Option<Work>> {
     let mut ordered: Vec<_> = s
         .book
         .notes
@@ -263,7 +294,7 @@ pub(super) fn next(s: &store::Store, dir: &Path, now: u64) -> Result<Option<Work
             .collect::<BTreeSet<_>>();
         let mut rows = vec![];
         for (lane, (after, wanted)) in lanes {
-            rows.extend(s.pending(lane, after, &wanted, &history)?);
+            rows.extend(s.pending(lane, after, &wanted, &history, excluded)?);
         }
         rows.sort_by_key(|r| r.time);
         let mut ids = vec![];
@@ -304,8 +335,8 @@ pub(super) fn next(s: &store::Store, dir: &Path, now: u64) -> Result<Option<Work
         if examples.is_empty() {
             continue;
         }
-        let old = if facts && valid_facts(&note.facts) {
-            note.facts.clone()
+        let old = if facts {
+            saved_facts(&note.facts).unwrap_or_default()
         } else {
             vec![]
         };

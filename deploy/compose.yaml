@@ -192,6 +192,13 @@ services:
   qq-web:
     <<: *base
     container_name: cirno-qq-web
+    profiles: ["qq-web"]
+    environment:
+      QQ_WEB_LISTEN: "${CIRNO_QQ_WEB_LISTEN:-}"
+      QQ_WEB_PORT: "${CIRNO_QQ_WEB_PORT:-}"
+      QQ_WEB_ALLOWED: "${CIRNO_QQ_WEB_ALLOWED:-}"
+      QQ_WEB_TARGET: "${CIRNO_UI_ADDRESS:?set private gateway address}"
+      QQ_WEB_TARGET_PORT: "${CIRNO_QQ_WEB_TARGET_PORT:-}"
     network_mode: host
     depends_on: [snowluma]
     command: ["/proxy.py"]

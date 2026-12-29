@@ -213,11 +213,11 @@ fn view(book: &store::Book, scope: &str) -> Result<Value> {
         let key = room.summary_key(teacher);
         let empty = store::Summary::default();
         let n = book.notes.get(&key).unwrap_or(&empty);
-        if count == 0 && n.facts.is_empty() && n.habits.is_empty() {
+        let facts = digest::saved_facts(&n.facts).ok_or(store::IO)?;
+        if count == 0 && facts.is_empty() && n.habits.is_empty() {
             continue;
         }
-        if !digest::valid_facts(&n.facts)
-            || !digest::valid_habits(&n.habits)
+        if !digest::valid_habits(&n.habits)
             || (teacher && !n.habits.is_empty())
         {
             return Err(store::IO);
@@ -231,7 +231,7 @@ fn view(book: &store::Book, scope: &str) -> Result<Value> {
             .filter(|p| (p.facts && summarize || p.style && learn) && p.lane.summary_key() == key)
             .count();
         let entries = |prefix: &str| {
-            n.facts
+            facts
                 .iter()
                 .filter_map(|f| f.strip_prefix(prefix))
                 .collect::<Vec<_>>()
@@ -363,6 +363,12 @@ impl Package {
                     {
                         continue;
                     }
+                    if r.marked() {
+                        if !r.intact() {
+                            return Err(store::IO);
+                        }
+                        continue;
+                    }
                     r.digest_use = Some(manual::permissions(
                         &s.book,
                         &r,
@@ -394,8 +400,11 @@ impl Package {
         }
         for (k, n) in &s.book.notes {
             let (room, _) = Room::summary_parts(k).ok_or(store::IO)?;
-            if sel.wants(room, "notes") && !n.facts.is_empty() {
-                doc.notes.insert(k.clone(), n.facts.clone());
+            if sel.wants(room, "notes") {
+                let facts = digest::saved_facts(&n.facts).ok_or(store::IO)?;
+                if !facts.is_empty() {
+                    doc.notes.insert(k.clone(), facts);
+                }
             }
             if sel.wants(room, "habits") && !n.habits.is_empty() {
                 doc.habits.insert(k.clone(), n.habits.clone());

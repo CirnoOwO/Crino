@@ -220,7 +220,7 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, 
     raise ValueError
 
 
-# This visitor-only reader has no logged-in client or write API.
+# This short-lived reader has no logged-in client, no write API and no journal socket.
 BLOG_FILE = Path("/settings/public-blog.json")
 BLOG_SLOTS = asyncio.Semaphore(3)
 BLOG_TEXT_BUDGET = 12 * 1024  # Bound untrusted text added to a single model input.
@@ -228,7 +228,6 @@ BLOG_TEXT_BUDGET = 12 * 1024  # Bound untrusted text added to a single model inp
 
 def blog_config(values):
     import re
-    # Accept the previous config shape but only pass the host to the worker.
     if not isinstance(values, dict) or set(values) not in ({"host"}, {"host", "author", "tag", "label"}):
         raise ValueError
     if not all(isinstance(v, str) and v.isprintable() and v == v.strip() and v for v in values.values()):
@@ -236,15 +235,22 @@ def blog_config(values):
     host = values["host"]
     if (len(host) > 253 or not re.fullmatch(
             r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)
-            or media_host(host, ("local", "localhost", "internal", "home.arpa"))):
+            or media_host(host, ("local", "localhost", "internal", "home.arpa"))
+            or ("author" in values and (
+                not re.fullmatch(r"[\w-]{1,64}", values["author"], re.ASCII)
+                or max(len(values["tag"]), len(values["label"])) > 80))):
         raise ValueError
-    return {"host": host}
+    return values
 
 
 def blog_route(config, route):
     """Rebuild a same-site visitor URL from known fields. No previews or signed links."""
     import re
     from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+    if route == "latest":
+        if "author" not in config:
+            raise ValueError
+        route = "/moments?" + urlencode({"owner": config["author"], "tag": config["tag"]})
     if (not isinstance(route, str) or not route.startswith("/") or route.startswith("//")
             or len(route) > 2048 or "\\" in route or "#" in route
             or any(not ch.isprintable() or ch.isspace() for ch in route)):
@@ -273,12 +279,12 @@ def blog_route(config, route):
     return path, urlunsplit(("https", config["host"], quote(path), urlencode(query), ""))
 
 
-def blog_items(config, path, payload):
+def blog_items(config, path, payload, latest=False):
     """Read only rendered public article bodies, never page chrome or comments."""
     import re
     from datetime import datetime
     from html.parser import HTMLParser
-    from urllib.parse import quote, urlunsplit
+    from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 
     class Reader(HTMLParser):
         voids = set("area base br col embed hr img input link meta param source track wbr".split())
@@ -308,7 +314,7 @@ def blog_items(config, path, payload):
             elif tag == "main" and not parent:
                 scope = "main"
             elif tag == "article" and parent == "main" and article is None:
-                self.opened = dict(parts=[], title=[], key="", stamp="", body=False)
+                self.opened = dict(parts=[], title=[], author=[], tags=set(), key="", stamp="", body=False)
                 scope = "article"
             elif (tag == "button" and parent == "article" and article is not None
                   and "moment-upvote-btn" in names):
@@ -324,6 +330,9 @@ def blog_items(config, path, payload):
                     scope = "title"
                 elif parent == "article" and not self.post and tag == "time" and not article["body"]:
                     article["stamp"] = d.get("datetime") or ""
+                elif (parent == "article" and not self.post and not article["body"]
+                      and tag in ("div", "h1") and {"truncate", "font-bold"}.issubset(names)):
+                    scope = "author"
                 elif ((parent == "post" and d.get("id") == "content" and "markdown-content" in names)
                       or (parent == "article" and not self.post and "moment-feed-content" in names)):
                     if article["body"]:
@@ -332,6 +341,10 @@ def blog_items(config, path, payload):
                     scope = "body"
                 elif tag == "a" and not self.post and "tag" in names and parent == "body":
                     scope = "skip"
+                elif tag == "a" and not self.post and parent == "article" and article["body"]:
+                    target = urlsplit(d.get("href") or "")
+                    if target.path == "/moments" and not target.netloc:
+                        article["tags"].update(parse_qs(target.query, max_num_fields=4).get("tag", []))
                 if parent == "body" and tag in self.blocks:
                     article["parts"].append("\n")
             if tag not in self.voids:
@@ -353,7 +366,7 @@ def blog_items(config, path, payload):
 
         def handle_data(self, data):
             if self.opened and self.stack:
-                field = {"body": "parts", "title": "title"}.get(self.stack[-1][1])
+                field = {"body": "parts", "title": "title", "author": "author"}.get(self.stack[-1][1])
                 if field:
                     self.opened[field].append(data)
 
@@ -375,6 +388,10 @@ def blog_items(config, path, payload):
         key = item["key"]
         if not re.fullmatch(r"[\w-]{1,240}", key) or path not in ("/moments", "/moments/" + key):
             continue
+        if latest and (config["tag"] not in item["tags"]
+                       or "".join(item["author"]).strip() != config["label"]
+                       or not re.fullmatch(r"cirno-diary-\d{4}-\d{2}-\d{2}", key)):
+            continue
         try:
             when = datetime.fromisoformat(item["stamp"].replace("Z", "+00:00"))
             if not when.tzinfo:
@@ -382,14 +399,18 @@ def blog_items(config, path, payload):
         except ValueError:
             continue
         found.append(dict(text=text, path="/moments/" + key, published=when.isoformat()))
+    if latest and found:
+        found = [max(found, key=lambda x: datetime.fromisoformat(x["published"]))]
     for row in found:
         row["source"] = urlunsplit(("https", config["host"], quote(row.pop("path")), "", ""))
     return found
 
 
 def blog_read(config, routes):
-    if not isinstance(routes, list) or not routes:
+    if not isinstance(routes, list) or not routes or "latest" in routes and routes != ["latest"]:
         raise ValueError
+    if routes == ["latest"] and "author" not in config:
+        return {"error": "links_only"}
     limit = BLOG_TEXT_BUDGET
     seen, rows = set(), []
     partial = False
@@ -403,7 +424,7 @@ def blog_read(config, routes):
             partial = True
             break
         raw = public_get(url, 2*MIB, (config["host"],), visitor=True)
-        items = blog_items(config, path, raw)
+        items = blog_items(config, path, raw, routes == ["latest"])
         if not items:
             return {"error": "empty"}
         for item in items:
@@ -457,7 +478,8 @@ async def send_blog(reader, writer):
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL, env={}, cwd="/tmp")
                 try:
-                    payload = json.dumps([cfg, routes], ensure_ascii=False).encode()
+                    profile = cfg if routes == ["latest"] else {"host": cfg["host"]}
+                    payload = json.dumps([profile, routes], ensure_ascii=False).encode()
                     result, _ = await proc.communicate(payload)
                     if proc.returncode or not 1 <= len(result) <= 64*1024:
                         raise ValueError

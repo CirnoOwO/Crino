@@ -186,22 +186,27 @@ impl Store {
         after: u64,
         wanted: &BTreeSet<&str>,
         history: &BTreeSet<&str>,
+        excluded: &mut BTreeSet<String>,
     ) -> Result<Vec<Row>> {
         let key = lane.key();
         let mut out = Vec::new();
+        let baseline = excluded.len();
         if let Some(track) = self.book.tracks.get(&key) {
             for hash in track.pages.iter().rev() {
                 for row in self.page(&key, hash)?.into_iter().rev() {
-                    if row.time < after || out.len() == wanted.len() {
+                    if row.time < after || out.len() + (excluded.len() - baseline) == wanted.len() {
                         return Ok(out);
                     }
                     let prior = row.messages.is_empty() && history.contains(row.id.as_str());
                     if (row.time > track.since || prior)
                         && wanted.contains(row.id.as_str())
                         && !self.book.withdrawn.contains(&row.id)
-                        && row.valid()
                     {
-                        out.push(row)
+                        if row.marked() && row.intact() {
+                            excluded.insert(row.id);
+                        } else if row.valid() {
+                            out.push(row);
+                        }
                     }
                 }
             }

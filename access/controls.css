@@ -257,6 +257,14 @@
 .vaultField{display:grid;gap:6px;min-width:0;font-size:13px;font-weight:600}
 .vaultField input,.vaultBar input,.vaultBar select{border:1px solid var(--edge,#cbd8ec);background:var(--well,#fff);color:inherit;border-radius:9px;font-size:14px;padding:8px 11px;min-width:0;max-width:100%;height:40px}
 .vaultField select{width:100%;min-width:0;max-width:100%;height:40px;padding:8px 11px;border:1px solid var(--edge,#cbd8ec);border-radius:9px;background:var(--well,#fff);color:inherit;font-size:14px;text-overflow:ellipsis}
+
+.groupFollow{display:grid;gap:10px;border:1px solid var(--line);border-radius:12px;padding:14px;min-width:0;overflow-wrap:anywhere}
+.groupFollow p{margin:0;line-height:1.7}
+.groupFollow strong{font-size:14px}
+.followLine{display:flex;gap:8px;align-items:center;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:10px}
+.followLine>span:first-child{flex:1 1 180px;font-size:13px}
+.followState{border-radius:6px;padding:4px 9px;font-size:12px;font-weight:600;color:var(--blue);background:var(--wash,#eef4ff)}
+.groupFollow button{font-size:13px}
 .groupTotals{width:100%;table-layout:fixed;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
 .groupTotals th,.groupTotals td{padding:10px 6px;border-bottom:1px solid var(--line);text-align:right;overflow-wrap:anywhere;white-space:normal}
 .groupTotals th:first-child{width:34%;text-align:left}

@@ -30,6 +30,7 @@ class Archive(unittest.TestCase):
             self.login.encode(),salt=salt,n=2**15,r=8,p=1,maxmem=64*1024*1024).hex())
         self.auth={}
         self.auth["password"]=self.login
+        self.wrong_login=dict.fromkeys(self.auth,self.phrase)
         self.keys=dict(self.auth,passphrase=self.phrase)
         self.missing=dict(self.keys)
         self.missing["password"]=""
@@ -141,6 +142,73 @@ class Archive(unittest.TestCase):
         self.call.return_value=dict(clean,plan={k:(0 if isinstance(v,int) else dict(v,add=0))
                                                for k,v in clean["plan"].items()})
         self.assertIsNone(self.serve("groupPlan",**fields)["handle"])
+
+
+    def test_follow_empty_review(self):
+        opts=dict(source="group:5",target="group:4",undo=False,former=True,follow=True)
+        def follow(req):
+            self.assertIs(req.get("follow"),True)
+            record=self.simulated_group(req)
+            record["plan"]={k:(0 if isinstance(v,int) else dict(v,add=0))
+                            for k,v in record["plan"].items()}
+            return record
+        self.call.side_effect=follow
+        for changes in (dict(undo=True,former=False),dict(follow=1),dict(follow=False),dict(target="group:6")):
+            self.attempt("groupPlan",**dict(opts,**changes))
+        self.call.assert_not_called()
+        preview=self.serve("groupPlan",**opts)
+        self.assertTrue(preview["handle"])
+        self.attempt("groupApply",handle=preview["handle"],follow=False,**self.auth)
+        self.attempt("groupApply",handle=preview["handle"],**self.wrong_login)
+        result=self.serve("groupApply",handle=preview["handle"],**self.auth)
+        self.assertEqual(result["plan"],preview["plan"])
+        self.attempt("groupApply",handle=preview["handle"],**self.auth)
+        self.assertEqual(self.call.call_count,2)
+
+    def test_follow_guards(self):
+        base=dict(source="group:5",target="group:4")
+        opts=dict(base,undo=False,former=True,follow=True)
+        with_notes=self.simulated_group(dict(opts,action="groupPlan"))
+        self.call.side_effect=None
+        self.call.return_value=with_notes
+        self.attempt("groupPlan",**opts)
+        clean=dict(with_notes,plan=dict(with_notes["plan"],notes=dict(add=0,skip=0,blocked=0),habits=dict(add=0,skip=0,blocked=0)))
+        for changed in (dict(archived=False),dict(automatic=True),dict(raw=[])):
+            self.call.return_value=dict(clean,**changed)
+            self.attempt("groupPlan",**opts)
+        self.call.return_value=clean
+        self.attempt("groupPlan",**dict(opts,former=False))
+        self.assertFalse(web.ARCHIVE_BUFFERS)
+        self.call.return_value=dict(clean,automatic=True)
+        review=self.serve("groupPlan",**base,undo=True,former=False)
+        self.assertIs(review["automatic"],True)
+        self.call.return_value=dict(clean,applied=True,automatic=True)
+        self.assertTrue(self.serve("groupApply",handle=review["handle"],**self.auth)["undo"])
+
+    def test_follow_status_and_pause(self):
+        route=dict(source="group:5",target="group:4")
+        row=dict(route,state="on",former=True,recent=False,batches=0)
+        self.call.side_effect=None
+        for unsafe in (dict(row,raw=[]),dict(row,source="private:5"),dict(row,target="group:5"),
+                       dict(row,state="other"),dict(row,batches=True),dict(row,recent=1)):
+            self.call.return_value=dict(bot="1",links=[unsafe])
+            self.attempt("groupLinks")
+        self.call.return_value=dict(bot="1",links=[row,row])
+        self.attempt("groupLinks")
+        self.call.return_value=dict(bot="1",links=[row])
+        self.assertEqual(self.serve("groupLinks")["links"],[row])
+        self.call.reset_mock()
+        self.people["groups"]=[]
+        self.attempt("groupPause",**route)
+        self.attempt("groupPause",**route,**self.wrong_login)
+        self.attempt("groupPause",**route,enable=True,**self.auth)
+        self.attempt("groupPause",target="group:5",source="group:5",**self.auth)
+        self.call.assert_not_called()
+        self.call.return_value=dict(bot="1",paused=True)
+        self.assertEqual(self.serve("groupPause",**route,**self.auth),dict(paused=True))
+        self.call.assert_called_once_with(dict(route,action="groupPause",bot="1",owner="2"))
+        self.call.return_value=dict(bot="1",paused=True,extra=[])
+        self.attempt("groupPause",**route,**self.auth)
 
     def test_features_and_inheritance(self):
         file=self.path/"features.json"

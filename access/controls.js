@@ -43,6 +43,7 @@ const ControlDesk = (() => {
       ["对话档案","进入「查看档案」看琪露诺的成长档案。选择群聊或私聊，按人格查看长期记忆摘要和会话表达习惯。查看时不展示问答原文。"],
       ["手动整理","点击「手动整理」，选当前、多个或全部会话。先预览数量，确认后才会用现有模型整理，包括符合条件的迁移问答。已整理的内容不会重复累计。"],
       ["跨群复制","在「对话档案」里选来源群和目标群。退群后也可选「本地留档」。先预览匹配数量，再用管理台密码确认。已有内容优先，选同一对群可预览撤销。"],
+      ["新成员自动补档","原群已退出且做过手动复制时，在「跨群复制」选用这对群，核对只归档选项，预览并验证密码。入群时和每 10 分钟核对成员。可暂停，也可撤销最近一批，撤销会暂停补档。"],
       ["档案迁移","可按群或私聊导出和导入，需再次验证密码。更换机器人 QQ 需确认重新绑定，成员 QQ 不变。长期整理开关、频率和恢复轮数在功能设置中管理。"],
       ["好友私聊","在「聊天人格 → 人格与权限」为好友单独开启私聊问答。私聊发送帮助指令，可查看自己有权限的功能。","/9 help"],
       ["管理会话","管理员私聊可新建、停止、查状态和列出会话。管理员在群里先 @ 机器人，也能新建或停止会话。","/9 new","/9 stop","/9 status","/9 ls"],
@@ -309,7 +310,7 @@ const ControlDesk = (() => {
       const term=$("findFeature").value.trim().toLowerCase();
       const byField=term && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term))
         && Object.values(catalog?.[key] || {}).some(field=>field.title.toLowerCase().includes(term));
-      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案","查看档案","成长档案","长期记忆","表达习惯","摘要","手动整理","整理档案","跨群","跨群复制","群迁移"].includes(term)?"archive":
+      detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案","查看档案","成长档案","长期记忆","表达习惯","摘要","手动整理","整理档案","跨群","跨群复制","群迁移","补档","自动补档","新成员自动补档"].includes(term)?"archive":
         key==="netease" && term && "账号分配".includes(term)?"accounts":
         advanced || (!byField && !!pages[active][3] && !tasks[active]);
       scope="global"; target=search="";
@@ -831,10 +832,76 @@ const ControlDesk = (() => {
         node("p","","群摘要和表达习惯供目标群参考。画像只补缺，安全问答仍按成员和人格隔离。私聊、权限、额度和全局成长不变。"),
         node("p","","已退群也可选本地留档。只匹配在来源群留有记录、现在仍在目标群的成员。"));
       const hint=node("p","scopeHint"), bar=node("div","vaultFoot");
-      const review=undo=>execute(async()=>{
+
+      const ruleBox=node("section","groupFollow");
+      let links,loadFailed=false;
+      const name=(key)=>origins.get(key)||"本地留档 · "+key.slice(6);
+      function selectLink(item){
+        if(!groups.has(item.target))return;
+        from.list.value=item.source;to.list.value=item.target;
+        former.box.checked=item.state==="off"?false:item.former;
+        sync();
+      }
+      function pause(item){
+        const head=node("div","vaultAddress"),auth=password("管理台密码","pauseAdmin");
+        head.append(node("strong","","暂停新成员自动补档"),
+          node("p","",name(item.source)+" → "+name(item.target)),
+          node("p","","暂停后已复制的档案会保留。恢复时会补查暂停期间加入、现在还在群里的成员。"));
+        const controls=node("div","vaultFoot");
+        const confirm=button("确认暂停",()=>execute(async()=>{
+          if(!auth.input.value)return;
+          const {value:password}=auth.input;auth.input.value="";confirm.disabled=true;
+          try{
+            await rpc("groupPause",{source:item.source,target:item.target,password});
+            if(!live())return;
+            message("自动补档已暂停，已复制的档案保留。");
+            draw();
+          }catch(err){if(live())draw();throw err;}
+        }),"primary");
+        confirm.disabled=true;auth.input.oninput=()=>{confirm.disabled=!auth.input.value;};
+        controls.append(button("返回选群",draw),confirm);
+        content.replaceChildren(head,auth.field,controls);
+        message("");auth.input.focus();
+      }
+      function showLinks(){
+        const head=node("div","vaultFoot");
+        head.append(node("strong","","新成员自动补档"));
+        ruleBox.replaceChildren(head);
+        if(!links){
+          ruleBox.append(node("p","scopeHint",loadFailed?"暂时无法读取补档设置，请刷新档案。":"正在读取补档设置…"));
+          return;
+        }
+        const selected=links.find(item=>item.source===from.list.value&&item.target===to.list.value);
+        if(!selected){
+          ruleBox.append(node("p","scopeHint",links.length?"选择之前复制过的一对群，查看或调整补档设置。":"退出原群后，先用本地留档完成一次手动复制，再为这对群开启补档。"));
+          for(const item of links){
+            const row=node("div","followLine"), end=groups.has(item.target);
+            row.append(node("span","",name(item.source)+" → "+name(item.target)),
+              node("span","followState",item.state==="on"?"已开启":item.state==="paused"?"已暂停":"未开启"));
+            if(end)row.append(button("选用",()=>selectLink(item)));
+            else if(item.state==="on")row.append(button("暂停补档",()=>pause(item)));
+            ruleBox.append(row);
+          }
+          return;
+        }
+        const on=selected.state==="on", paused=selected.state==="paused";
+        head.append(node("span","followState",on?"已开启":paused?"已暂停":"未开启"));
+        const info=node("p","scopeHint",
+          "入群时核对，重启后和每 10 分钟补查。只补本人的画像和安全问答，已有内容优先。群摘要和表达习惯不重复复制。");
+        ruleBox.append(info);
+        if(on)ruleBox.append(node("p","scopeHint","重新加入来源群或关闭目标群的档案、画像时不会补档。名单核实失败后自动重试。"));
+        const foot=node("div","vaultFoot");
+        if(on||paused)foot.append(node("span","scopeHint","已保留 "+counts(selected.batches)+" 批补档 · "+(selected.former?"包含只归档问答":"不含只归档问答")));
+        if(on)foot.append(button("暂停补档",()=>pause(selected)));
+        else if(!groups.has(selected.source))foot.append(button(paused?"预览恢复补档":"预览开启补档",()=>review(false,true)));
+        else foot.append(node("span","scopeHint","自动补档只适用于已退出的来源群。"));
+        ruleBox.append(foot);
+      }
+      const review=(undo,follow=false)=>execute(async()=>{
         const selected={source:from.list.value,target:to.list.value,former:!undo&&former.box.checked,undo};
         if(!selected.source||!selected.target||selected.source===selected.target)return;
-        pair={...selected};
+        pair={...selected,former:former.box.checked};
+        if(follow)selected.follow=true;
         message("正在核对群成员和本地档案…");
         const res=await rpc("groupPlan",selected);
         if(!live())return;
@@ -850,23 +917,47 @@ const ControlDesk = (() => {
         start.disabled=undoBtn.disabled=Boolean(same||!from.list.value||!to.list.value);
         hint.textContent=same?"请选择两个不同的群。":"仅限普通群。预览只显示数量，执行前需验证管理台密码。";
         hint.classList.toggle("featureWarning",Boolean(same));
+        const selected=links?.find(item=>item.source===from.list.value&&item.target===to.list.value);
+        undoBtn.textContent=selected?.recent?"预览撤销上次补档":"预览撤销上次复制";
+        showLinks();
       }
-      from.list.onchange=to.list.onchange=sync;
+      from.list.onchange=to.list.onchange=()=>{
+        const existing=links?.find(item=>item.source===from.list.value&&item.target===to.list.value);
+        former.box.checked=!!existing?.former;
+        sync();
+      };
+      content.replaceChildren(about,fields,former.item,hint,bar,ruleBox);
       sync();
-      content.replaceChildren(about,fields,former.item,hint,bar);
+      const visible=()=>live()&&mode==="group"&&ruleBox.isConnected;
+      rpc("groupLinks",{},visible).then(res=>{
+        if(!visible())return;
+        if(res.bot!==ids.bot||!Array.isArray(res.links))throw Error();
+        links=res.links;
+        for(const item of links){
+          if(origins.has(item.source))continue;
+          origins.set(item.source,name(item.source));
+          from.list.add(new Option(name(item.source),item.source));
+        }
+        if(!from.list.value&&origins.has(pair.source))from.list.value=pair.source;
+        sync();
+      }).catch(()=>{if(visible()){loadFailed=true;links=null;showLinks();}});
       function showPlan(selected,res){
         const {plan,archived,handle}=res,{source,target,undo}=selected;
-        const action=undo?"撤销":"复制", header=node("div","vaultAddress");
+        const follow=selected.follow===true;
+        const action=undo?"撤销":follow?"补档":"复制", header=node("div","vaultAddress");
         const back=()=>{discard();message("");draw();};
         header.append(node("strong","",origins.get(source)+" → "+groups.get(target)),
-          node("p","",undo?"撤销这两个群间最近一批复制。新群后来修改的内容和新增聊天会保留。":
+          node("p","",undo?(res.automatic?"撤销最近一批自动补档，并暂停自动补档。":"撤销最近一批手动复制。如已开启自动补档，将同时暂停。")+"后续变动会保留。":
+            follow?"以下是现在可补的内容。开启后会核实后来入群的成员，即使当前没有可补记录也能开启。":
             (archived?"原群已离开，按本地档案匹配新群实时成员。":"已核对两群实时成员。")+
             " 匹配 "+counts(plan.matched)+" 人，未匹配 "+counts(plan.outside)+" 人。"));
+        if(follow)header.append(node("p","",selected.former?"包含符合条件的只归档问答，仍不进入聊天。":"不复制只归档的旧问答。"));
         const table=node("table","groupTotals"), row=node("tr");
         const thead=node("thead"), tbody=node("tbody");
         for(const text of ["档案类型","可"+action,undo?"已移除":"已有","跳过"])row.append(node("th","",text));
         thead.append(row);
-        for(const [name,label,unit] of kinds){
+        const entries=follow||res.automatic?kinds.filter(([k])=>!["notes","habits"].includes(k)):kinds;
+        for(const [name,label,unit] of entries){
           const tr=node("tr"), c=plan[name];
           const title=node("th","",label);
           title.scope="row";tr.append(title);
@@ -884,9 +975,10 @@ const ControlDesk = (() => {
           content.append(node("p","scopeHint","没有可以"+action+"的记录。"),foot);
           return;
         }
-        const check=choice(undo?"确认撤销本批复制，保留后续变动":"确认复制到目标群，群摘要可供该群成员参考",false);
+        const check=choice(undo?"确认撤销本批并暂停自动补档，保留后续变动":
+          follow?"只为这对群开启自动补档，按本人和人格隔离问答":"确认复制到目标群，群摘要可供该群成员参考",false);
         const auth=password("管理台密码 · 本次预览 10 分钟内有效","groupAdmin");
-        const submit=button("确认"+action,()=>execute(async()=>{
+        const submit=button(follow?"确认开启补档":"确认"+action,()=>execute(async()=>{
           if(!check.box.checked||!auth.input.value)return;
           const {value:password}=auth.input;auth.input.value="";submit.disabled=true;
           message("正在重新核对并"+action+"，请勿重复操作…");
@@ -895,10 +987,12 @@ const ControlDesk = (() => {
           catch(err){if(live()){discard();draw();}throw err;}
           if(!live())return;
           transfer=null;
-          const done=kinds.map(([name,label,unit])=>label+" "+counts(result.plan[name].add)+" "+unit).join(" · ");
+          const done=entries.map(([name,label,unit])=>label+" "+counts(result.plan[name].add)+" "+unit).join(" · ");
           const receipt=node("div","vaultAddress");
-          receipt.append(node("strong","","已"+action+" · "+groups.get(target)),node("p","",done),
+          receipt.append(node("strong","",(follow?"自动补档已开启":"已"+action)+" · "+groups.get(target)),node("p","",done),
             node("p","","原群档案保留。本次未发送消息，也未调用模型。"));
+          if(follow)receipt.append(node("p","","后续入群时核对，每 10 分钟补查。返回选群可暂停或预览撤销。"));
+          if(undo&&res.automatic)receipt.append(node("p","","自动补档已暂停。已撤销的记录不会再自动补回。"));
           content.replaceChildren(receipt,button("返回选群",back));
           message("");
           try{await refresh();}catch{message("操作已完成，统计暂未刷新。请刷新档案核对。",true);}

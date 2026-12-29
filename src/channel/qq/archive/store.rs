@@ -497,6 +497,34 @@ impl Store {
     pub fn receipt(&self, from: i64, to: i64) -> Result<Option<Vec<u8>>> {
         optional_file(&self.dir.join(receipt_file(from, to)))
     }
+    // Rule changes use the same locked receipt as group copies. The combined
+    // journal is needed only when dialogue pages or profiles also change.
+    pub fn save_receipt(&self, from: i64, to: i64, bytes: &[u8]) -> Result<()> {
+        write(&self.dir, &receipt_file(from, to), bytes)?;
+        sync(&self.dir)
+    }
+    pub fn routes(&self) -> Result<Vec<(i64, i64)>> {
+        let mut pairs = vec![];
+        for entry in fs::read_dir(&self.dir).map_err(|_| IO)? {
+            let name = entry.map_err(|_| IO)?.file_name();
+            let Some(s) = name.to_str() else { continue };
+            let Some((a, b)) = s
+                .strip_prefix("group-")
+                .and_then(|s| s.strip_suffix(".receipt"))
+                .and_then(|s| s.split_once('-'))
+            else {
+                continue;
+            };
+            let (Ok(a), Ok(b)) = (a.parse(), b.parse()) else {
+                continue;
+            };
+            if a > 0 && b > 0 && a != b && s == receipt_file(a, b) {
+                pairs.push((a, b));
+            }
+        }
+        pairs.sort_unstable();
+        Ok(pairs)
+    }
     pub fn write_group(
         &mut self,
         state: &Path,

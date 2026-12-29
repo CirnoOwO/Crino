@@ -273,28 +273,78 @@ def archive_view(packet,scope,guard):
     return result
 
 
+
+def follow_pair(source,target):
+    return (all(archive_scope(s) and s.startswith("group:") for s in (source,target))
+            and source!=target)
+
+
+def group_links(packet,guard):
+    result=archive_exchange(packet)
+    guard()
+    bad=Problem(409,"无法核实自动补档设置，请刷新后重试")
+    if (not isinstance(result,dict) or set(result)!={"bot","links"}
+        or result["bot"]!=packet["bot"] or not isinstance(result["links"],list)):
+        raise bad
+    seen=set()
+    for link in result["links"]:
+        if (not isinstance(link,dict)
+            or set(link)!={"source","target","state","former","batches","recent"}
+            or not follow_pair(link["source"],link["target"])
+            or link["state"] not in ("off","on","paused")
+            or any(type(link[k]) is not bool for k in ("former","recent"))
+            or type(link["batches"]) is not int or not 0<=link["batches"]<2**53):
+            raise bad
+        pair=(link["source"],link["target"])
+        if pair in seen:
+            raise bad
+        seen.add(pair)
+    return result
+
+
+def group_pause(packet,body,guard):
+    # Pausing does not release any data, even if the target has left.
+    if not follow_pair(body["source"],body["target"]):
+        raise Problem(400,"请核对来源群和目标群")
+    result=archive_exchange(dict(packet,source=body["source"],target=body["target"]))
+    guard()
+    if result!={"bot":packet["bot"],"paused":True} or result["paused"] is not True:
+        raise Problem(409,"无法核对暂停结果，请刷新档案")
+    return dict(paused=True)
+
+
 def group_preview(data,client,packet,body,guard):
     source,target=body["source"],body["target"]
-    if (not all(archive_scope(s) and s.startswith("group:") for s in (source,target))
-        or source==target or not any("group:"+g["id"]==target for g in data["groups"])
+    follow="follow" in body
+    if (not follow_pair(source,target)
+        or not any("group:"+g["id"]==target for g in data["groups"])
+        or (follow and (body["follow"] is not True or body["undo"]))
         or type(body["undo"]) is not bool or type(body["former"]) is not bool
         or (body["undo"] and body["former"])):
         raise Problem(400,"请选择不同的来源群和当前目标群")
     selection=dict(source=source,target=target,undo=body["undo"],former=body["former"])
+    if follow:
+        selection["follow"]=True
     result=archive_exchange(dict(packet,**selection))
     guard()
-    total=verify_group_result(packet,result,False)
+    total=verify_group_result(packet,result,False,selection)
     handle=None
-    if total:
+    if total or follow:
         handle=archive_slot(client,"group",total)["handle"]
         ARCHIVE_BUFFERS[handle]["review"]=dict(selection=selection,result=result)
-    return dict(handle=handle,plan=result["plan"],archived=result["archived"])
+    reply=dict(handle=handle,plan=result["plan"],archived=result["archived"])
+    if result.get("automatic"):
+        reply["automatic"]=True
+    return reply
 
 
-def verify_group_result(packet,result,applied):
+def verify_group_result(packet,result,applied,selection):
     # Counts only. Never forward rosters, fingerprints or message contents.
     bad=Problem(409,"无法核对群档案数量，请刷新后检查")
-    if (not isinstance(result,dict) or set(result)!={"bot","archived","applied","plan","revision"}
+    required={"bot","archived","applied","plan","revision"}
+    if selection["undo"] and isinstance(result,dict) and result.get("automatic") is True:
+        required.add("automatic")
+    if (not isinstance(result,dict) or set(result)!=required
         or result["bot"]!=packet["bot"] or type(result["archived"]) is not bool
         or result["applied"] is not applied or not isinstance(result["revision"],str)
         or not re.fullmatch("[0-9a-f]{64}",result["revision"])):
@@ -314,11 +364,17 @@ def verify_group_result(packet,result,applied):
     if (not all(count(plan[k]) for k in meta)
         or plan["candidates"]>plan["profiles"]["add"]):
         raise bad
+    if selection.get("follow") or result.get("automatic"):
+        if (selection.get("follow") and not result["archived"]
+            or any(any(plan[k].values()) for k in ("notes","habits"))
+            or not selection["former"] and selection.get("follow") and plan["former"]["add"]):
+            raise bad
     return sum(plan[k]["add"] for k in fields)
 
 
 def apply_group(data,packet,handle,slot,guard):
-    if slot["direction"]!="group" or not slot["review"] or not slot["size"]:
+    if (slot["direction"]!="group" or not slot["review"]
+        or not slot["size"] and not slot["review"]["selection"].get("follow")):
         raise Problem(409,"请重新预览跨群复制")
     approved=slot["review"]["selection"]
     expected=slot["review"]["result"]
@@ -328,7 +384,7 @@ def apply_group(data,packet,handle,slot,guard):
     del ARCHIVE_BUFFERS[handle]
     result=archive_exchange(dict(packet,**approved,revision=expected["revision"]))
     guard()
-    verify_group_result(packet,result,True)
+    verify_group_result(packet,result,True,approved)
     if result!=dict(expected,applied=True):
         raise Problem(409,"请刷新档案后核对本次操作")
     return dict(plan=result["plan"],undo=approved["undo"])
@@ -343,6 +399,10 @@ def archive_action(data,body,ip,key,config,guard):
             "preview":{"handle","password","passphrase"},
             "import":{"handle","password","passphrase","source","revision","selection","bind"}}
     action=body.get("action")
+    fields["groupLinks"]=set()
+    fields["groupPause"]={"source","target","password"}
+    if action=="groupPlan" and "follow" in body:
+        fields[action].add("follow")
     if action=="digestPlan" and "migratedOnly" in body:
         fields[action].add("migratedOnly")
     if not isinstance(action,str) or action not in fields or set(body)!=fields[action]|{"op","bot","owner","action"}:
@@ -383,6 +443,10 @@ def archive_action(data,body,ip,key,config,guard):
             return archive_exchange(packet)
         if action=="view":
             return archive_view(packet,body["scope"],guard)
+        if action=="groupLinks":
+            return group_links(packet,guard)
+        if action=="groupPause":
+            return group_pause(packet,body,guard)
         if action=="groupPlan":
             return group_preview(data,client,packet,body,guard)
         if action=="digestPlan":

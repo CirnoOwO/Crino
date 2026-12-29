@@ -635,10 +635,17 @@ impl Context {
         }
     }
 }
+pub(super) fn member_joined(group: i64) {
+    transfer::groups::arrived(group);
+}
+
 pub(super) fn start(dir: PathBuf, admin: i64, live: PathBuf, runtime: std::sync::Arc<super::RuntimeBot>) {
     if store::resume_groups(&dir).is_err() {
         eprintln!("[archive] group recovery incomplete");
     }
+    tokio::spawn(transfer::groups::scheduler(
+        dir.clone(), admin, live.clone(), runtime.clone(),
+    ));
     tokio::spawn(digest::scheduler(dir.clone(), admin, live.clone()));
     tokio::spawn(async move {
         if transfer::serve(dir, admin, live, runtime).await.is_err() {

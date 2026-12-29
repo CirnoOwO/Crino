@@ -9936,6 +9936,13 @@ fn apply_typing_signal_to_deadline(
 }
 
 fn handle_notice(ctx: Arc<AppCtx>, event: Arc<NoticeEvent>) {
+    #[cfg(unix)]
+    if event.notice_type == "group_increase" {
+        // A notice is a wake-up hint. Membership is verified separately.
+        if let Some(group) = json_i64(event.original_json.get("group_id")) {
+            archive::member_joined(group);
+        }
+    }
     if let Some(key) = parse_recall_notice_fields(&event.notice_type, &event.original_json) {
         if let RecallScope::Group(gid) = key.scope {
             prefix::recall(Some(gid), None, key.message_id);

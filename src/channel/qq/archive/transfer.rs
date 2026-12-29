@@ -647,7 +647,7 @@ pub(super) async fn serve(
             drop(line);
             let state = dir.clone();
             let presence = live.clone();
-            let answer = if matches!(req["action"].as_str(),Some("groupPlan"|"groupApply")) {
+            let answer = if matches!(req["action"].as_str(),Some("groupPlan"|"groupApply"|"groupLinks"|"groupPause")) {
                 groups::run(state,admin,presence,&runtime,req).await
             } else {
                 tokio::task::spawn_blocking(move || {
@@ -712,6 +712,8 @@ pub(super) mod groups {
     #[derive(Default, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Batch {
+        #[serde(default, skip_serializing_if = "no")]
+        automatic: bool,
         // A missing prior fingerprint means there was no candidate file.
         profiles: BTreeMap<i64, (Option<String>, String)>,
         notes: BTreeMap<String, String>,
@@ -727,7 +729,339 @@ pub(super) mod groups {
         source: i64,
         target: i64,
         batches: Vec<Batch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow: Option<Follow>,
     }
+    // Only a previously approved local copy can become a standing rule.
+    // The wait list pins source data at opt-in. It contains no QQ roster,
+    // message text, credentials or model histories.
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Follow {
+        owner: i64,
+        enabled: bool,
+        former: bool,
+        generation: u64,
+        remaining: BTreeMap<String, String>,
+    }
+    #[derive(Clone, Copy, Serialize)]
+    pub(in crate::channel::qq::archive) enum Action {
+        Manual,
+        Enable(i64),
+        Sweep(i64, u64),
+    }
+    const LINK: &str = "请先完成一次手动复制，再为原群留档开启自动补档";
+    const REJOIN: &str = "来源群仍在通讯录中，自动补档只适用于已退出的原群";
+    fn no(value: &bool) -> bool {
+        !value
+    }
+
+    impl Log {
+        fn load(s: &store::Store, from: i64, to: i64) -> Result<Self> {
+            let bot = s.book.bot;
+            let item = match s.receipt(from, to)? {
+                Some(data) => serde_json::from_slice::<Self>(&data).map_err(|_| IO)?,
+                None => Self {
+                    bot,
+                    source: from,
+                    target: to,
+                    batches: vec![],
+                    follow: None,
+                },
+            };
+            if (item.bot, item.source, item.target) != (bot, from, to) {
+                return Err(IO);
+            }
+            Ok(item)
+        }
+        fn bytes(&self) -> Result<Vec<u8>> {
+            serde_json::to_vec(self).map_err(|_| IO)
+        }
+        fn owned(&self, owner: i64) -> Result<()> {
+            if owner <= 0 || self.follow.as_ref().is_some_and(|r| r.owner != owner) {
+                return Err(STALE);
+            }
+            Ok(())
+        }
+        fn has_manual(&self) -> bool {
+            self.batches.iter().any(|b| !b.automatic)
+        }
+        fn member_key(&self, id: i64) -> Result<String> {
+            store::digest(&(self.bot, self.source, self.target, id))
+        }
+        fn exclude(&mut self, members: &Members) -> Result<()> {
+            if self.follow.is_some() {
+                for &uid in members {
+                    let key = self.member_key(uid)?;
+                    if let Some(r) = self.follow.as_mut() {
+                        r.remaining.remove(&key);
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn member_stamp(
+            &self,
+            s: &store::Store,
+            src: &Path,
+            uid: i64,
+            epoch: u64,
+        ) -> Result<String> {
+            let lane = |teacher| {
+                Lane {
+                    room: Room::Group(self.source),
+                    sender: uid,
+                    teacher,
+                }
+                .key()
+            };
+            let p = optional_file(&profile(src, uid))?
+                .as_deref()
+                .map(store::tag);
+            store::digest(&(
+                epoch,
+                p,
+                s.book.tracks.get(&lane(false)),
+                s.book.tracks.get(&lane(true)),
+            ))
+        }
+        fn activate(
+            &mut self,
+            s: &store::Store,
+            src: &Path,
+            route: Route,
+            owner: i64,
+            epoch: u64,
+        ) -> Result<()> {
+            self.owned(owner)?;
+            if !self.has_manual() {
+                return Err(LINK);
+            }
+            if let Some(r) = self.follow.as_mut() {
+                if r.enabled {
+                    return Err(STALE);
+                }
+                r.former = route.former;
+                r.enabled = true;
+                return Ok(());
+            }
+            let mut members = file_members(src)?;
+            for (key, t) in &s.book.tracks {
+                let lane = Lane::parse(key).ok_or(IO)?;
+                if lane.room == Room::Group(route.from) && t.rows > 0 {
+                    members.insert(lane.sender);
+                }
+            }
+            members.remove(&self.bot);
+            for b in &self.batches {
+                for id in b.profiles.keys() {
+                    members.remove(id);
+                }
+                for k in b.rows.keys() {
+                    members.remove(&Lane::parse(k).ok_or(IO)?.sender);
+                }
+            }
+            let mut remaining = BTreeMap::new();
+            for uid in members {
+                remaining.insert(
+                    self.member_key(uid)?,
+                    self.member_stamp(s, src, uid, epoch)?,
+                );
+            }
+            self.follow = Some(Follow {
+                owner,
+                enabled: true,
+                former: route.former,
+                generation: 0,
+                remaining,
+            });
+            Ok(())
+        }
+        fn arrivals(
+            &self,
+            s: &store::Store,
+            src: &Path,
+            current: &Members,
+            epoch: u64,
+        ) -> Result<Members> {
+            let r = self.follow.as_ref().ok_or(LINK)?;
+            let mut matched = Members::new();
+            for &uid in current {
+                if let Some(saved) = r.remaining.get(&self.member_key(uid)?) {
+                    if *saved == self.member_stamp(s, src, uid, epoch)? {
+                        matched.insert(uid);
+                    }
+                }
+            }
+            Ok(matched)
+        }
+    }
+
+    pub(in crate::channel::qq::archive) fn pause(
+        s: &store::Store,
+        owner: i64,
+        from: i64,
+        to: i64,
+    ) -> Result<()> {
+        let mut log = Log::load(s, from, to)?;
+        log.owned(owner)?;
+        let r = log.follow.as_mut().ok_or(LINK)?;
+        r.enabled = false;
+        s.save_receipt(from, to, &log.bytes()?)
+    }
+    pub(in crate::channel::qq::archive) fn links(s: &store::Store, owner: i64) -> Result<Value> {
+        let mut entries = vec![];
+        for (from, to) in s.routes()? {
+            let log = Log::load(s, from, to)?;
+            if !log.has_manual() || log.owned(owner).is_err() {
+                continue;
+            }
+            let rule = &log.follow;
+            let active = rule.as_ref().is_some_and(|r| r.enabled);
+            entries.push(json!({
+                "source":Room::Group(from).key(),"target":Room::Group(to).key(),
+                "state":if active{"on"}else if rule.is_some(){"paused"}else{"off"},
+                "former":rule.as_ref().is_some_and(|r|r.former),
+                "batches":log.batches.iter().filter(|b|b.automatic).count(),
+                "recent":log.batches.last().is_some_and(|b|b.automatic)
+            }));
+        }
+        Ok(json!({"bot":s.book.bot.to_string(),"links":entries}))
+    }
+
+    static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static ARRIVALS: std::sync::Mutex<Members> = std::sync::Mutex::new(Members::new());
+    pub(in crate::channel::qq::archive) fn arrived(g: i64) {
+        if g > 0
+            && let Ok(mut set) = ARRIVALS.lock()
+            && set.insert(g)
+        {
+            WAKE.notify_one();
+        }
+    }
+    fn local_identity(live: &Path, admin: i64) -> Result<i64> {
+        let data: Value =
+            serde_json::from_slice(&fs::read(live).map_err(|_| ROSTER)?).map_err(|_| ROSTER)?;
+        memory::console_identity(admin, &data, &data)
+    }
+    fn setup_group() -> Result<i64> {
+        extensions::mention_policy()
+            .and_then(|x| x["group"].as_i64())
+            .filter(|g| *g > 0)
+            .ok_or(ROSTER)
+    }
+    pub(in crate::channel::qq::archive) fn targets(
+        s: &store::Store,
+        owner: i64,
+        setup: i64,
+        filter: Option<Members>,
+    ) -> Result<Vec<(Route, u64)>> {
+        let mut list = vec![];
+        for (from, to) in s.routes()? {
+            if from == setup || to == setup || filter.as_ref().is_some_and(|ids| !ids.contains(&to))
+            {
+                continue;
+            }
+            let log = Log::load(s, from, to)?;
+            if let Some(r) = log.follow.as_ref()
+                && r.owner == owner
+                && r.enabled
+                && !r.remaining.is_empty()
+                && log.has_manual()
+            {
+                list.push((
+                    Route {
+                        from,
+                        to,
+                        undo: false,
+                        former: r.former,
+                    },
+                    r.generation,
+                ));
+            }
+        }
+        Ok(list)
+    }
+
+    async fn sweep(
+        state: &Path,
+        admin: i64,
+        live: &Path,
+        runtime: &RuntimeBot,
+        filter: Option<Members>,
+    ) -> Result<()> {
+        let bot = local_identity(live, admin)?;
+        let setup = setup_group()?;
+        let root = state.to_owned();
+        let routes = tokio::task::spawn_blocking(move || {
+            store::with(&root, bot, |s| targets(s, admin, setup, filter))
+        })
+        .await
+        .map_err(|_| IO)??;
+        let mut failed = false;
+        for (pair, generation) in routes {
+            let Ok(audience) = audience(runtime, bot, pair, true).await else {
+                failed = true;
+                continue;
+            };
+            let root = state.to_owned();
+            let presence = live.to_owned();
+            let start = std::time::Instant::now();
+            let result = tokio::task::spawn_blocking(move || {
+                store::with(&root, bot, |s| {
+                    let _lock = memory::group_guard()?;
+                    if local_identity(&presence, admin)? != bot
+                        || setup_group()? != setup
+                        || start.elapsed() > Duration::from_secs(5)
+                    {
+                        return Err(STALE);
+                    }
+                    perform(&root, s, pair, audience, None, Action::Sweep(admin, generation))
+                })
+            })
+            .await
+            .map_err(|_| IO)?;
+            if result.is_err() {
+                failed = true;
+            }
+        }
+        if failed { Err(ROSTER) } else { Ok(()) }
+    }
+
+    // Notices wake a scan only. Never accept a notice as proof of membership.
+    // The periodic pass runs even if another room has a steady stream of joins.
+    pub(in crate::channel::qq::archive) async fn scheduler(
+        state: PathBuf,
+        admin: i64,
+        live: PathBuf,
+        runtime: std::sync::Arc<RuntimeBot>,
+    ) {
+        use tokio::time::{Instant, sleep, sleep_until};
+        let mut due = Instant::now() + Duration::from_secs(3);
+        loop {
+            tokio::select! {
+                _=sleep_until(due)=>{},
+                _=WAKE.notified()=>sleep(Duration::from_secs(2)).await,
+            }
+            let ids = ARRIVALS
+                .lock()
+                .map(|mut set| std::mem::take(&mut *set))
+                .unwrap_or_default();
+            let full = Instant::now() >= due;
+            if !full && ids.is_empty() {
+                continue;
+            }
+            let filter = (!full).then_some(ids);
+            let checked = sweep(&state, admin, &live, &runtime, filter).await;
+            if full {
+                due = Instant::now() + Duration::from_secs(600);
+            }
+            if checked.is_err() {
+                due = due.min(Instant::now() + Duration::from_secs(60));
+            }
+        }
+    }
+
     pub(in crate::channel::qq::archive) fn parse(req: &Value, setup: i64) -> Result<Route> {
         let group = |k: &str| match req[k].as_str().and_then(Room::parse) {
             Some(Room::Group(g)) if setup > 0 && g != setup => Ok(g),
@@ -808,10 +1142,66 @@ pub(super) mod groups {
             )
         };
         let bot = identity()?;
-        let setup = extensions::mention_policy()
-            .and_then(|x| x["group"].as_i64())
-            .ok_or(ROSTER)?;
+
+        let setup = setup_group()?;
+        if req["action"] == "groupLinks" {
+            return tokio::task::spawn_blocking(move || {
+                store::with(&state, bot, |s| links(s, admin))
+            })
+            .await
+            .map_err(|_| IO)?;
+        }
+        if req["action"] == "groupPause" {
+            let mut selection = req.clone();
+            selection["undo"] = json!(false);
+            selection["former"] = json!(false);
+            let pair = parse(&selection, setup)?;
+            return tokio::task::spawn_blocking(move || {
+                store::with(&state, bot, |s| {
+                    pause(s, admin, pair.from, pair.to)?;
+                    Ok(json!({"bot":bot.to_string(),"paused":true}))
+                })
+            })
+            .await
+            .map_err(|_| IO)?;
+        }
         let pair = parse(&req, setup)?;
+        let action = match req.get("follow") {
+            None => Action::Manual,
+            Some(Value::Bool(true)) if !pair.undo => Action::Enable(admin),
+            _ => return Err(SELECT),
+        };
+        let audience = audience(runtime, bot, pair, !matches!(action, Action::Manual)).await?;
+        if identity()? != bot {
+            return Err(STALE);
+        }
+        let start = std::time::Instant::now();
+        tokio::task::spawn_blocking(move || {
+            let apply = if req["action"] == "groupApply" {
+                Some(req["revision"].as_str().ok_or(STALE)?)
+            } else {
+                None
+            };
+            store::with(&state, bot, |s| {
+                let _lock = memory::group_guard()?;
+                if start.elapsed() > Duration::from_secs(5)
+                    || setup_group()? != setup
+                    || local_identity(&live, admin)? != bot
+                {
+                    return Err(STALE);
+                }
+                perform(&state, s, pair, audience, apply, action)
+            })
+        })
+        .await
+        .map_err(|_| IO)?
+    }
+    async fn audience(
+        runtime: &RuntimeBot,
+        bot: i64,
+        pair: Route,
+        retired: bool,
+    ) -> Result<Audience> {
         let list = lookup(runtime, "get_group_list", json!({"no_cache":true})).await?;
         let mut joined = BTreeMap::new();
         for row in list.as_array().filter(|g| !g.is_empty()).ok_or(ROSTER)? {
@@ -834,29 +1224,16 @@ pub(super) mod groups {
         let to = *joined.get(&pair.to).ok_or(ROSTER)?;
         // An archived source is allowed only when absent from the fresh list.
         // A failed fetch of an active group must not widen the transfer.
+        if retired && joined.contains_key(&pair.from) {
+            return Err(REJOIN);
+        }
         let original = match joined.get(&pair.from) {
             Some(&size) => Some(roster(runtime, pair.from, bot, size).await?),
             None => None,
         };
         let current = roster(runtime, pair.to, bot, to).await?;
-        if identity()? != bot {
-            return Err(STALE);
-        }
-        tokio::task::spawn_blocking(move || {
-            let apply = if req["action"] == "groupApply" {
-                Some(req["revision"].as_str().ok_or(STALE)?)
-            } else {
-                None
-            };
-            store::with(&state, bot, |s| {
-                let _lock = memory::group_guard()?;
-                process(&state, s, pair, Audience { original, current }, apply)
-            })
-        })
-        .await
-        .map_err(|_| IO)?
+        Ok(Audience { original, current })
     }
-
     fn epoch(folder: &Path) -> Result<u64> {
         optional_file(&folder.join("profile-revision.json"))?
             .map(|v| serde_json::from_slice(&v).map_err(|_| IO))
@@ -1146,14 +1523,16 @@ pub(super) mod groups {
             self.plan.matched = people.len();
             self.plan.outside = size - people.len();
             self.copy_profiles(src, dst, &people)?;
-            for teacher in [false, true] {
-                self.copy_notes(
-                    s,
-                    from,
-                    to,
-                    teacher,
-                    stale.iter().any(|l| l.teacher == teacher),
-                )?;
+            if !self.batch.automatic {
+                for teacher in [false, true] {
+                    self.copy_notes(
+                        s,
+                        from,
+                        to,
+                        teacher,
+                        stale.iter().any(|l| l.teacher == teacher),
+                    )?;
+                }
             }
             for lane in lanes {
                 if people.contains(&lane.sender) {
@@ -1263,12 +1642,23 @@ pub(super) mod groups {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::channel::qq::archive) fn process(
         state: &Path,
         s: &mut store::Store,
         route: Route,
         audience: Audience,
         apply: Option<&str>,
+    ) -> Result<Value> {
+        perform(state, s, route, audience, apply, Action::Manual)
+    }
+    pub(in crate::channel::qq::archive) fn perform(
+        state: &Path,
+        s: &mut store::Store,
+        route: Route,
+        mut audience: Audience,
+        apply: Option<&str>,
+        action: Action,
     ) -> Result<Value> {
         let bot = s.book.bot;
         let Route { from, to, undo, .. } = route;
@@ -1279,23 +1669,55 @@ pub(super) mod groups {
         let src = profile_dir(state, bot, from, false)?;
         let dst = profile_dir(state, bot, to, false)?;
         let epochs = (epoch(&src)?, epoch(&dst)?);
-        let mut log = match s.receipt(from, to)? {
-            Some(data) => serde_json::from_slice::<Log>(&data).map_err(|_| IO)?,
-            None => Log {
-                bot,
-                source: from,
-                target: to,
-                batches: vec![],
-            },
-        };
-        if (log.bot, log.source, log.target) != (bot, from, to) {
-            return Err(IO);
+        let mut log = Log::load(s, from, to)?;
+        let automatic = !matches!(action, Action::Manual);
+        let background = matches!(action, Action::Sweep(..));
+        if automatic {
+            if undo || audience.original.is_some() {
+                return Err(REJOIN);
+            }
+            let rules = room.rules(bot);
+            if !rules.on("archive") || !rules.on("profiles") {
+                return Err("请先开启目标群的对话档案和人物画像");
+            }
+        }
+        match action {
+            Action::Manual => {}
+            Action::Enable(owner) => {
+                log.activate(s, &src, route, owner, epochs.0)?;
+            }
+            Action::Sweep(owner, generation) => {
+                log.owned(owner)?;
+                let r = log.follow.as_ref().ok_or(LINK)?;
+                if !log.has_manual() || !r.enabled || r.generation != generation || r.former != route.former {
+                    return Err(STALE);
+                }
+            }
+        }
+        if automatic {
+            audience.current = log.arrivals(s, &src, &audience.current, epochs.0)?;
+            if background && audience.current.is_empty() {
+                return Ok(Value::Null);
+            }
         }
         let mut edit = Changes::default();
+        let mut local_only = automatic;
         if undo {
-            edit.undo(s, log.batches.last().ok_or(MISSING)?, room, &dst)?;
+            let latest = log.batches.last().ok_or(MISSING)?;
+            local_only = latest.automatic;
+            edit.undo(s, latest, room, &dst)?;
         } else {
+            edit.batch.automatic = automatic;
             edit.preview(s, route, &audience, &src, &dst, epochs)?;
+            if automatic {
+                edit.plan.outside = log
+                    .follow
+                    .as_ref()
+                    .ok_or(LINK)?
+                    .remaining
+                    .len()
+                    .saturating_sub(edit.plan.matched);
+            }
         }
         // Bind both membership and the exact affected content. Activity in
         // unrelated chats should never invalidate this preview.
@@ -1313,6 +1735,7 @@ pub(super) mod groups {
             .filter(|(k, _)| Room::summary_parts(k).is_some_and(|(r, _)| scopes.contains(&r)))
             .collect::<Vec<_>>();
         let revision = store::digest(&(
+            action,
             route,
             &audience,
             epochs,
@@ -1323,14 +1746,48 @@ pub(super) mod groups {
             &edit.plan,
             &edit.profiles,
         ))?;
+
         let count = edit.plan.total();
-        let reply = json!({"bot":bot.to_string(),"plan":edit.plan,"revision":revision,
+        let mut reply = json!({"bot":bot.to_string(),"plan":edit.plan,"revision":revision,
             "archived":audience.original.is_none(),"applied":apply.is_some()});
-        let Some(confirmed) = apply else {
+        if undo && local_only {
+            reply["automatic"] = json!(true);
+        }
+        if !background {
+            let Some(confirmed) = apply else {
+                return Ok(reply);
+            };
+            if confirmed != revision || (count == 0 && !automatic) {
+                return Err(STALE);
+            }
+        }
+        if undo {
+            // Pause in the very same receipt as undo. A worker which already
+            // fetched a roster cannot recreate the just removed batch.
+            if let Some(rule) = log.follow.as_mut() {
+                rule.enabled = false;
+            }
+        } else {
+            if let Action::Enable(_) = action {
+                // Invalidate any previous worker, even if it finished fetching a
+                // roster between a pause and a new confirmation.
+                let rule = log.follow.as_mut().ok_or(LINK)?;
+                rule.generation = rule.generation.checked_add(1).ok_or(IO)?;
+            }
+            log.exclude(&audience.current)?;
+        }
+        if count == 0 {
+            // Opt-in matters even when nobody new has joined. A conflict is
+            // handled once, without creating an empty batch or resetting chats.
+            s.save_receipt(from, to, &log.bytes()?)?;
             return Ok(reply);
-        };
-        if confirmed != revision || count == 0 {
-            return Err(STALE);
+        }
+        let mut affected = Members::new();
+        if local_only {
+            affected.extend(edit.profiles.keys().copied());
+            for key in edit.rows.keys() {
+                affected.insert(Lane::parse(key).ok_or(IO)?.sender);
+            }
         }
         let (creating, extended) = if undo {
             let back = log.batches.pop().ok_or(MISSING)?;
@@ -1382,14 +1839,19 @@ pub(super) mod groups {
                 s.book.notes.insert(key, note);
             }
         }
-        s.invalidate_room(room);
-        s.write_group(
-            state,
-            from,
-            to,
-            edit.profiles,
-            serde_json::to_vec(&log).map_err(|_| IO)?,
-        )?;
+
+        if local_only {
+            for (key, track) in &mut s.book.tracks {
+                let lane = Lane::parse(key).ok_or(IO)?;
+                if lane.room == room && affected.contains(&lane.sender) {
+                    track.restart();
+                }
+            }
+            s.changed();
+        } else {
+            s.invalidate_room(room);
+        }
+        s.write_group(state, from, to, edit.profiles, log.bytes()?)?;
         Ok(reply)
     }
 }

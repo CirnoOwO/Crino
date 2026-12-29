@@ -1843,4 +1843,306 @@ mod group_moves {
             .unwrap();
         }
     }
+
+    use groups::Action;
+
+    fn follow(
+        root: &Path,
+        r: Route,
+        ids: &[i64],
+        action: Action,
+        review: Option<&Value>,
+    ) -> Result<Value> {
+        store::with(root, 1, |s| {
+            let _guard = memory::group_guard()?;
+            groups::perform(
+                root,
+                s,
+                r,
+                Audience {
+                    original: None,
+                    current: ids.iter().copied().collect(),
+                },
+                review.and_then(|x| x["revision"].as_str()),
+                action,
+            )
+        })
+    }
+    fn enable(root: &Path, r: Route, ids: &[i64]) -> Value {
+        let preview = follow(root, r, ids, Action::Enable(2), None).unwrap();
+        let done = follow(root, r, ids, Action::Enable(2), Some(&preview)).unwrap();
+        assert_eq!(done["plan"], preview["plan"]);
+        assert_eq!(done["applied"], true);
+        done
+    }
+    fn armed(root: &Path) -> (Route, Action) {
+        store::with(root, 1, |s| {
+            let jobs = groups::targets(s, 2, 8, None)?;
+            assert_eq!(jobs.len(), 1);
+            Ok((jobs[0].0, Action::Sweep(2, jobs[0].1)))
+        })
+        .unwrap()
+    }
+    fn link(root: &Path) -> Value {
+        store::with(root, 1, |s| groups::links(s, 2)).unwrap()["links"][0].clone()
+    }
+    #[test]
+    fn require_pair_and_review() {
+        let tmp = Temp::new();
+        let path = &tmp.0;
+        fill(path);
+        let r = route();
+        let open = Action::Enable(2);
+        assert!(follow(path, r, &[4], open, None).is_err());
+        run(path, r);
+        assert_eq!(link(path)["state"], "off");
+        assert!(follow(path, Route { to: 6, ..r }, &[4], open, None).is_err());
+        assert!(
+            follow(
+                path,
+                Route {
+                    undo: true,
+                    former: false,
+                    ..r
+                },
+                &[4],
+                open,
+                None
+            )
+            .is_err()
+        );
+        store::with(path, 1, |s| {
+            let a = Audience {
+                original: Some([4, 5].into()),
+                current: [4, 5].into(),
+            };
+            assert!(groups::perform(path, s, r, a, None, open).is_err());
+            Ok(())
+        })
+        .unwrap();
+        let preview = follow(path, r, &[4], open, None).unwrap();
+        assert_eq!(preview["plan"]["rows"]["add"], 0);
+        assert!(follow(path, r, &[4, 5], open, Some(&preview)).is_err());
+        assert!(follow(path, r, &[4], Action::Manual, Some(&preview)).is_err());
+        assert!(follow(path, r, &[4], Action::Enable(6), Some(&preview)).is_err());
+        assert!(
+            follow(
+                path,
+                Route { former: false, ..r },
+                &[4],
+                open,
+                Some(&preview)
+            )
+            .is_err()
+        );
+        assert_eq!(link(path)["state"], "off");
+        enable(path, r, &[4]);
+        assert_eq!(link(path)["batches"], 0);
+        assert!(follow(path, r, &[4], open, Some(&preview)).is_err());
+        store::with(path, 1, |s| {
+            assert!(groups::targets(s, 2, 7, None)?.is_empty());
+            assert!(groups::targets(s, 2, 8, Some([6].into()))?.is_empty());
+            assert!(groups::targets(s, 6, 8, None)?.is_empty());
+            assert!(groups::pause(s, 6, 3, 7).is_err());
+            assert!(groups::links(s, 6)?["links"].as_array().unwrap().is_empty());
+            assert_eq!(groups::targets(s, 2, 8, Some([7].into()))?.len(), 1);
+            Ok(())
+        })
+        .unwrap()
+    }
+    #[test]
+    fn late_member_once() {
+        let tmp = Temp::new();
+        let path = &tmp.0;
+        fill(path);
+        let src = Lane {
+            sender: 5,
+            ..group()
+        };
+        let dst = Lane {
+            room: Room::Group(7),
+            ..src
+        };
+        let other = Lane { sender: 4, ..dst };
+        fixture(&prof(path, 3, 5), true);
+        fixture(&prof(path, 3, 9), true);
+        fixture(&prof(path, 7, 5), false);
+        let saved = fs::read(prof(path, 7, 5)).unwrap();
+        store::with(path, 1, |s| {
+            s.append(migrated_row(src, 2, "旧的萤火虫"))?;
+            s.book.tracks.get_mut(&src.key()).unwrap().since = 2;
+            s.append(sample(
+                Lane {
+                    teacher: true,
+                    ..src
+                },
+                3,
+                "长方形",
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+        run(path, route());
+        let generation = store::with(path, 1, |s| {
+            s.book.notes.remove(&dst.summary_key());
+            s.changed();
+            Ok(s.book.tracks[&other.key()].generation)
+        })
+        .unwrap();
+        enable(path, route(), &[4]);
+        let (r, job) = armed(path);
+        assert!(follow(path, r, &[4, 6], job, None).unwrap().is_null());
+        assert!(!prof(path, 7, 9).exists());
+        let first = follow(path, r, &[4, 5, 6], job, None).unwrap();
+        assert_eq!(first["plan"]["rows"]["add"], 2);
+        assert_eq!(first["plan"]["former"]["add"], 1);
+        assert_eq!(first["plan"]["profiles"]["add"], 1);
+        assert_eq!(first["plan"]["notes"]["add"], 0);
+        assert_eq!(first["plan"]["habits"]["add"], 0);
+        assert_eq!(link(path)["batches"], 1);
+        assert_eq!(link(path)["recent"], true);
+        assert!(!link(path).to_string().contains("雪花"));
+        store::resume_groups(path).unwrap();
+        let (r, job) = armed(path);
+        for members in [vec![4, 5], vec![4], vec![4, 5, 6]] {
+            assert!(follow(path, r, &members, job, None).unwrap().is_null());
+        }
+        store::with(path, 1, |s| {
+            assert!(s.book.notes.get(&dst.summary_key()).is_none());
+            assert_eq!(s.book.tracks[&other.key()].generation, generation);
+            assert_eq!(s.book.growth[&Style::简短], 2);
+            assert_eq!(s.latest(dm(), 4)?[0].question, "小雨伞");
+            assert_eq!(s.latest(dst, 4)?.len(), 1);
+            assert_eq!(s.latest(dst, 4)?[0].question, "月饼");
+            assert_eq!(
+                s.latest(
+                    Lane {
+                        teacher: true,
+                        ..dst
+                    },
+                    4
+                )?[0]
+                    .question,
+                "长方形"
+            );
+            let rows = s.all(&dst.key())?;
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| {
+                r.messages.is_empty()
+                    && r.digest_use
+                        .as_ref()
+                        .is_some_and(|p| !p.facts && !p.style && p.boundary == 0)
+            }));
+            s.append(sample(dst, 9, "新群的风筝"))?;
+            Ok(())
+        })
+        .unwrap();
+        let undo = run(
+            path,
+            Route {
+                undo: true,
+                former: false,
+                ..route()
+            },
+        );
+        assert_eq!(undo["automatic"], true);
+        assert_eq!(link(path)["state"], "paused");
+        assert_eq!(link(path)["batches"], 0);
+        assert_eq!(fs::read(prof(path, 7, 5)).unwrap(), saved);
+        assert!(follow(path, r, &[5, 9], job, None).is_err());
+        enable(path, route(), &[4, 5]);
+        assert!(follow(path, r, &[5, 9], job, None).is_err());
+        let (r, job) = armed(path);
+        assert!(follow(path, r, &[4, 5], job, None).unwrap().is_null());
+        store::with(path, 1, |s| {
+            assert_eq!(s.all(&dst.key())?.len(), 1);
+            assert_eq!(s.latest(dst, 4)?[0].question, "新群的风筝");
+            assert_eq!(s.latest(other, 4)?[0].question, "堆雪人");
+            Ok(())
+        })
+        .unwrap()
+    }
+    #[test]
+    fn new_local_work_wins() {
+        let tmp = Temp::new();
+        let path = &tmp.0;
+        fill(path);
+        fixture(&prof(path, 3, 5), true);
+        fixture(&prof(path, 3, 6), true);
+        run(path, route());
+        let f = prof(path, 7, 5);
+        memory::write_json(
+            &f,
+            &json!({"active":true,"recent":[],"facts":[],"edits":{"兴趣":"金鱼"},"cleared":0}),
+        )
+        .unwrap();
+        let keep = fs::read(&f).unwrap();
+        let done = enable(path, route(), &[4, 5]);
+        assert_eq!(done["plan"]["profiles"]["blocked"], 1);
+        assert_eq!(done["plan"]["rows"]["add"], 1);
+        assert_eq!(done["plan"]["notes"]["add"], 0);
+        assert_eq!(fs::read(&f).unwrap(), keep);
+        let (r, job) = armed(path);
+        store::with(path, 1, |s| groups::pause(s, 2, 3, 7)).unwrap();
+        assert!(follow(path, r, &[5, 6], job, None).is_err());
+        assert_eq!(link(path)["state"], "paused");
+        assert!(!prof(path, 7, 6).exists());
+        assert_eq!(
+            enable(path, route(), &[4, 5, 6])["plan"]["profiles"]["add"],
+            1
+        );
+        assert_eq!(link(path)["batches"], 2);
+        assert!(prof(path, 7, 6).exists());
+        run(
+            path,
+            Route {
+                undo: true,
+                former: false,
+                ..route()
+            },
+        );
+        assert!(!prof(path, 7, 6).exists());
+        assert_eq!(link(path)["batches"], 1);
+        assert_eq!(fs::read(&f).unwrap(), keep);
+    }
+    #[test]
+    fn pin_source_and_skip_conflicts() {
+        let tmp = Temp::new();
+        let path = &tmp.0;
+        fill(path);
+        fixture(&prof(path, 3, 6), true);
+        fixture(&prof(path, 3, 9), true);
+        fixture(&prof(path, 3, 11), true);
+        run(path, route());
+        enable(path, route(), &[4]);
+        let (r, job) = armed(path);
+        fixture(&prof(path, 3, 8), true);
+        let clean = prof(path, 7, 11);
+        memory::write_json(&clean,&json!({"active":true,"recent":[],"facts":[],"edits":{},"ai":{"兴趣":"雪花"},"cleared":0,"updated":2})).unwrap();
+        let diff = prof(path, 7, 9);
+        fixture(&diff, true);
+        let original = fs::read(&diff).unwrap();
+        store::with(path, 1, |s| {
+            s.append(sample(
+                Lane {
+                    sender: 5,
+                    ..group()
+                },
+                6,
+                "后来的星星",
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+        let out = follow(path, r, &[4, 5, 8, 9, 11], job, None).unwrap();
+        assert_eq!(out["plan"]["profiles"]["skip"], 1);
+        assert_eq!(out["plan"]["profiles"]["blocked"], 1);
+        assert_eq!(fs::read(&diff).unwrap(), original);
+        assert_eq!(out["plan"]["rows"]["add"], 0);
+        assert_eq!(link(path)["batches"], 0);
+        assert!(!prof(path, 7, 8).exists());
+        fs::remove_file(prof(path, 7, 9)).unwrap();
+        assert!(follow(path, r, &[5, 8, 9], job, None).unwrap().is_null());
+        assert!(!prof(path, 7, 9).exists());
+    }
 }

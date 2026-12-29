@@ -394,6 +394,7 @@ def main():
         import direct_release
         direct_release.startup()
         state = read(STATE)
+        dialogue.restore_draft(state)
         if state["status"] in ("正在生成修改", "确认已消费，等待部署结果"):
             state["status"] = "上次任务已中断，请重新提交"
             save(STATE, state)

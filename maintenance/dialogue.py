@@ -10,7 +10,8 @@ import controller as c
 import panel
 import classroom
 from listener import (CLASS_HINTS, ADVICE_PREFIX, PLAN_PREFIX, QUESTION_END, aliases, consent_note,
-                      deploy_code, quoted_cancel, quoted_resume, part_hint, ASK_AGAIN)
+                      deploy_code, quoted_cancel, quoted_resume, part_hint, ASK_AGAIN,
+                      MISSING_REPLY, STALE_REPLY)
 
 TTL = 60 * 60
 PROGRESS = ("维护状态","维护进度","维护进度怎么样","改得怎么样了","查看维护状态","维护到哪了","查看进度","查看维护进度")
@@ -138,20 +139,41 @@ def matches_candidate(quote, pending, when):
             and pending["expires"]-1800-2 <= when <= min(pending["expires"],time.time()+5))
 
 
-# Remove only a standalone stock footer before saving a new draft. The text
-# sent to QQ must still match the text reviewed on the web and on approval.
+# Only remove the stock footer at the end of a plan. Old drafts may have
+# joined it to the last acceptance criterion with a semicolon.
 NOTICE_FOOTER = re.compile(
-    r"(?:^|(?<=[。！？\n]))\s*(?:QQ\s*)?系统提示(?:统一)?(?:只|仅)(?:加|添加)一次\s*"
+    r"(?:^|(?<=[。！？!?\n])|(?P<join>[；;]))\s*(?:QQ\s*)?系统提示(?:统一)?(?:只|仅)(?:加|添加)一次\s*"
     r"[「“]?⚙\ufe0f?\s*[」”]?\s*前缀[，,、]\s*(?:并)?分别验证琪露诺(?:和|与|、)慧音"
     r"(?:两种|两个)?人格(?:下)?的(?:措辞|口吻|文案)[。.]?\s*\Z")
 
 
+def without_notice_footer(plan, requirement):
+    if re.search(r"⚙|前缀|人格|口吻|系统提示|措辞|提示文案", requirement):
+        return plan
+    while tail := NOTICE_FOOTER.search(plan):
+        plan = plan[:tail.start()].rstrip()
+        if tail["join"] and plan and plan[-1] not in "。！？!?.":
+            plan += "。"
+    return plan
+
+
 def proposed_text(answer, request, previous=""):
     plan = answer["plan"].strip()
-    if (answer["intent"] in ("propose", "suggest", "revise", "clarify")
-            and not re.search(r"⚙|前缀|人格|口吻|系统提示|措辞|提示文案", request + "\n" + previous)):
-        return NOTICE_FOOTER.sub("", plan).rstrip()
+    if answer["intent"] in ("propose", "suggest", "revise", "clarify"):
+        return without_notice_footer(plan, request + "\n" + previous)
     return plan
+
+
+def restore_draft(state):
+    """Run under the startup lock before exposing the same draft to QQ and the web."""
+    draft = state.get("draft")
+    if (not draft or draft.get("kind") or "issue" in draft or not draft.get("ready")
+            or draft["expires"] <= time.time() or any(state.get(k) for k in ("pending", "paused", "job"))):
+        return
+    plan = without_notice_footer(draft["plan"], draft["task"])
+    if plan and plan != draft["plan"]:
+        state["draft"] = dict(draft, plan=plan)
+        c.save(c.STATE, state)
 
 
 def revise_candidate(state, event):
@@ -484,9 +506,14 @@ def route(state, event, notify, decide, *, reading=None, discussion=None):
     trial = False
     if (local and group is None and not event.get("web") and STUDY_ORDER.fullmatch(text)
             and not current_private(event, local)):
-        if decide(True):
-            return RECHECK
-        return
+        # Never promote this message into consent. A fresh, delivered plan
+        # may be quoted on the next turn, with the original expiry.
+        if not decide(True):
+            return
+        if not local.get("ready"):
+            return "还需补充具体需求。" + local["plan"]
+        heading = STALE_REPLY if "reply_id" in event or private else MISSING_REPLY
+        return heading + local["plan"]
     if private:
         if event["private_ref"] != "plan":
             return private_proposal(state, event, decide, discussion)

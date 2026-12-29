@@ -55,6 +55,8 @@ ASK_AGAIN = "请说明希望修改的功能，重新确认方案后再开工。"
 QUESTION_END = "\n补充后我会先向你确认方案。"
 PLAN_PREFIX = "我打算这样改：\n"
 ADVICE_PREFIX = "我建议这样改：\n"
+MISSING_REPLY = "没有收到引用，未开工。请直接回复这条方案。\n"
+STALE_REPLY = "原引用无法核对，未开工。请直接回复这条方案。\n"
 
 
 # Keep reference checks and deployment codes in their original, canonical
@@ -67,6 +69,10 @@ HEADINGS = (
     (PLAN_PREFIX, "咱打算这么改，看看合不合你心意！\n", "老师把修改方案整理好了，请你过目。\n"),
     (ADVICE_PREFIX, "咱想到个办法，你看这样行不行？\n", "老师建议这样处理。\n"),
     ("等待确认方案\n", "咱还在等你拍板呢！\n", "这份方案还在等你确认，老师先不动手。\n"),
+    (MISSING_REPLY, "咱只收到了文字，还没开工哦！点这条消息的「回复」，再跟咱说一遍吧。\n",
+     "老师没收到引用，尚未开工。请点这条消息的「回复」，再说一遍。\n"),
+    (STALE_REPLY, "刚才那条引用咱没核对上，还没开工。点这条消息的「回复」，再跟咱说一遍吧！\n",
+     "老师无法核实刚才的引用，尚未开工。请点这条消息的「回复」，再确认一次。\n"),
     ("已收到，Codex 正在隔离副本中准备修改。", "收到啦！咱让 Codex 在隔离副本里准备修改啦！",
      "收到。老师已安排 Codex 在隔离副本中准备修改。"),
     ("已继续维护。", "咱接着上次的进度继续维护啦！", "老师已从上次的进度继续维护。"),
@@ -390,7 +396,7 @@ def notice_plan(body):
     if not body.startswith(GEAR):
         return
     text = canonical_notice(body)
-    if text.startswith((PLAN_PREFIX, ADVICE_PREFIX, "等待确认方案\n")):
+    if text.startswith((PLAN_PREFIX, ADVICE_PREFIX, "等待确认方案\n", MISSING_REPLY, STALE_REPLY)):
         return text.split("\n", 1)[1]
     if text.endswith(QUESTION_END):
         return text.removesuffix(QUESTION_END)

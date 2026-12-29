@@ -317,7 +317,8 @@ class Dialogue(unittest.TestCase):
             self.assertEqual(self.dm(text,body,(*sent[:2],b"changed")),b"1")
             self.assertEqual(self.dm(text,body,self.receipt(body,-8)),b"1")
             self.assertEqual(self.dm(text,"咱有个折纸点子。",sent),b"1")
-            self.assertEqual(self.replies[1:],[d.RECHECK]*5)
+            self.assertEqual(self.replies[1:], [prefix+same["plan"] for prefix in
+                             [listener.MISSING_REPLY]+[listener.STALE_REPLY]*4])
             for intent,words in (("hold",text),("chat",""),("proceed","请去找老师学学"),
                                  ("proceed","去找老师"),("propose","学做纸帽。")):
                 self.ask.return_value = dict(intent=intent,plan=words)
@@ -374,6 +375,113 @@ class Dialogue(unittest.TestCase):
         self.assertEqual(d.proposed_text(a,task),a["plan"])
         a = dict(intent="propose",plan=goal+"QQ 系统提示需在失败时只通知发起人。")
         self.assertEqual(d.proposed_text(a,task),a["plan"])
+
+    def test_semicolon_suffix(self):
+        main = "保留同类开关，验证步骤和材料"
+        tail = "QQ 系统提示统一仅加一次「⚙ 」前缀，分别验证琪露诺和慧音人格下的措辞。"
+        for joint in ("；", "; ", "；\n", " ；  ", "。", "。\n"):
+            raw = main+joint+tail
+            for intent in ("propose","revise","suggest","clarify"):
+                answer = dict(intent=intent, plan=raw)
+                self.assertEqual(d.proposed_text(answer,"加个折纸讲解"), main+"。")
+                self.assertEqual(d.proposed_text(answer,"修改系统提示措辞"), raw)
+                self.assertEqual(d.proposed_text(answer,"另加帮助","调整提示前缀"), raw)
+            self.assertEqual(d.without_notice_footer(raw+"还需通知失败原因。","折纸"),raw+"还需通知失败原因。")
+        self.assertEqual(d.without_notice_footer(main+"；"+tail+tail,"折纸"), main+"。")
+        self.assertEqual(d.without_notice_footer(main+"；提示只给本人。","折纸"), main+"；提示只给本人。")
+
+    def test_restore_draft(self):
+        from unittest.mock import Mock
+        import workbench
+        main = "增加纸船配图，验证开关"
+        tail = "QQ 系统提示统一仅加一次「⚙ 」前缀，分别验证琪露诺和慧音人格下的措辞。"
+        old = dict(group=None,task="折纸加配图",ready=True,expires=int(time.time())+120,
+                   from_reply=True,plan=main+"；"+tail)
+        state = dict(c.read(c.STATE),draft=old)
+        c.save(c.STATE,state)
+        d.restore_draft(state)
+        restored = dict(old,plan=main+"。")
+        self.assertEqual(c.read(c.STATE),dict(state,draft=restored))
+        with patch.object(c,"save") as write:
+            d.restore_draft(state)
+            write.assert_not_called()
+        worker = Mock()
+        worker.done.return_value = True
+        hub = workbench.Hub(None,[worker],None,None,None)
+        with patch.object(workbench.feed,"sink") as sink:
+            sink.safe.return_value = True
+            self.assertEqual(hub.view(c.read(c.STATE))["plan"],restored["plan"])
+        self.assertTrue(self.send("维护状态",None))
+        self.assertEqual(self.replies,["等待确认方案\n"+restored["plan"]])
+        self.assertEqual(c.command(state,"/维护 状态",self.fail,group=None),self.replies[0])
+        self.assertEqual(c.read(c.STATE)["draft"],restored)
+        self.ask.assert_not_called()
+        self.generate.assert_not_called()
+
+    def test_restore_exclusions(self):
+        tail = "QQ 系统提示统一仅加一次「⚙ 」前缀，分别验证琪露诺和慧音人格下的措辞。"
+        old = dict(group=None,task="折纸讲解",plan="验证开关；"+tail,ready=True,expires=time.time()+600)
+        with patch.object(c,"save") as write:
+            for change in (dict(kind="persona"),dict(issue=1),dict(ready=False),dict(expires=time.time()-1),
+                           dict(task="修改系统提示的口吻"),dict(plan=tail),dict(plan="验证开关。")):
+                test = dict(old,**change)
+                state = dict(draft=test)
+                d.restore_draft(state)
+                self.assertEqual(state,dict(draft=dict(old,**change)))
+            for flag in ("pending","paused","job"):
+                d.restore_draft(dict(draft=old,**{flag:True}))
+            write.assert_not_called()
+
+    def test_recover_study(self):
+        import self_review
+        plan = "为纸风车增加配图。"
+        old = plan+"QQ 系统提示统一仅加一次「⚙ 」前缀，分别验证琪露诺和慧音人格下的措辞。"
+        self.ask.return_value = dict(intent="propose",plan=old)
+        self.assertTrue(self.send("给折纸课增加纸风车配图",None))
+        saved = c.read(c.STATE)["draft"]
+        self.assertEqual(saved["plan"],plan)
+        previous = listener.maintenance_notice(listener.PLAN_PREFIX+old,False)
+        self.ask.reset_mock()
+        text = "去找慧音老师学学吧"
+        self.ask.return_value = dict(intent="proceed",plan=text)
+        with patch.object(c,"command",side_effect=lambda *a,**kw:self.assertIsNotNone(self_review._origin.get())) as start:
+            self.assertEqual(self.dm("去找老师学学吧",previous),b"1")
+            self.assertEqual(self.replies[-1],listener.STALE_REPLY+plan)
+            self.assertTrue(self.send("维护状态",None))
+            self.assertEqual(self.replies[-1],"等待确认方案\n"+plan)
+            self.assertTrue(self.send(text,None))
+            self.assertEqual(self.replies[-1],listener.MISSING_REPLY+plan)
+            for teacher in (True,False):
+                for prefix in (listener.MISSING_REPLY, listener.STALE_REPLY):
+                    body = listener.maintenance_notice(prefix+plan,teacher)
+                    self.assertEqual(body.count("⚙"),1)
+                    self.assertIn("老师" if teacher else "咱",body)
+                    self.assertIn("「回复」",body)
+                    self.assertEqual(listener.notice_plan(body),plan)
+                    self.assertEqual(listener.canonical_notice(body),prefix+plan)
+                    self.assertEqual(self.dm(text,body,self.receipt(body,mid=-8)),b"1")
+                    self.assertEqual(self.replies[-1],listener.STALE_REPLY+plan)
+            self.assertEqual(c.read(c.STATE)["draft"],saved)
+            self.ask.assert_not_called()
+            start.assert_not_called()
+            body = listener.maintenance_notice(self.replies[-1],True)
+            self.assertEqual(self.dm(text,body,self.receipt(body)),b"1")
+            start.assert_called_once()
+            self.assertIn(plan,start.call_args.args[1])
+            self.assertNotIn("前缀",start.call_args.args[1])
+            self.assertNotIn(text,start.call_args.args[1])
+        self.assertNotIn("draft",c.read(c.STATE))
+        self.assertIsNone(self_review._origin.get())
+
+    def test_recovery_needs_current_plan(self):
+        text = "去找慧音老师学学吧"
+        self.ask.return_value = dict(intent="clarify",plan="折纸用哪种材料？")
+        self.assertTrue(self.send("加个折纸讲解",None))
+        self.assertTrue(self.send(text,None))
+        self.assertNotIn(listener.MISSING_REPLY,self.replies[-1])
+        self.assertNotIn(listener.STALE_REPLY,self.replies[-1])
+        self.assertFalse(c.read(c.STATE)["draft"]["ready"])
+        self.generate.assert_not_called()
 
     def test_short_plan_web_and_group(self):
         main = "为折纸增加一种折法。"

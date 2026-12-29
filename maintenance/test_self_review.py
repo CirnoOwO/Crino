@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import controller as c
 import daemon
+import listener
 import publisher as p
 import self_review as sr
 import suggestions
@@ -89,6 +90,25 @@ class Autonomy(tc.School):
         self.assertIsNone(sr.begin(state,None,None))
         self.explicit(group=55)
         self.apis["switch"].assert_called_once()
+
+    def test_lesson_greeting(self):
+        self.explicit()
+        start = self.sent[0]
+        review = next(n for n in self.sent if "隔离测试已通过" in n)
+        self.assertIn("通过测试与独立复核后自动部署",start)
+        for teacher, line in (
+            (False, "⚙ 咱去寺子屋上课啦！功课检查过关，回来再跟你报结果。"),
+            (True, "⚙ 老师带这份作业回寺子屋核对，检查完再告诉你结果。"),
+        ):
+            self.assertEqual(listener.maintenance_notice(start,teacher),line)
+            self.assertEqual(listener.maintenance_notice(line,teacher),line)
+            self.assertEqual(listener.canonical_notice(line),start)
+            self.assertEqual(listener.canonical_notice(line+"\n"+start),start)
+            self.assertIsNone(listener.notice_plan(line))
+            for detail in (review, "寺子屋上课 · 测试失败，缺少依赖。", start+"\n附加说明"):
+                shown = listener.maintenance_notice(detail,teacher)
+                self.assertTrue(shown.endswith("\n"+detail))
+                self.assertEqual(listener.canonical_notice(shown),detail)
 
     def test_web_approval_without_password(self):
         self.features(maintenance=False)

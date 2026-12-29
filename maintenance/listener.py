@@ -80,6 +80,12 @@ HEADINGS = (
     ("维护进度 · ", "咱做到这一步啦！\n", "老师把维护进度列在这里。\n"),
     (REVISED, "上个候选作废啦，咱得重新测试。\n", "上个候选已作废，老师会重新测试。\n"),
 )
+# The workbench keeps the full acknowledgement. Only its exact QQ rendering
+# is one line; later progress and diagnostics still carry their details.
+LESSON_START = "寺子屋上课 · 已收到，Codex 正在隔离副本中准备修改。通过测试与独立复核后自动部署。"
+LESSON_GREETINGS = ("咱去寺子屋上课啦！功课检查过关，回来再跟你报结果。",
+                    "老师带这份作业回寺子屋核对，检查完再告诉你结果。")
+
 # Preserve the whole payload for candidates, diffs, status and diagnostics.
 DETAILS = (
     (("GitHub 待确认",), "咱准备好啦，先看看目标和内容，对了再点头哦！", "老师整理好了，请核对目标和内容后再确认。"),
@@ -89,7 +95,7 @@ DETAILS = (
     (("寺子屋自审通过",), "功课检查过关，咱要带着新本事回来啦！", "老师已独立复核完毕，现在核验上线结果。"),
     (("寺子屋待办",), "咱给你带来一道新课题，看看要不要做呀？", "老师整理了一项待办，请看看是否安排。"),
     (("建议已登记",), "咱把这条建议记下来啦！", "老师已将这条建议登记在案。"),
-    (("寺子屋上课",), "咱去寺子屋上课啦！功课检查过关，回来再跟你报结果。", "老师带这份作业回寺子屋核对，检查完再告诉你结果。"),
+    (("寺子屋上课",), *LESSON_GREETINGS),
     (("寺子屋复核",), "这份作业咱还拿不准，得请你过目啦。", "这份作业需要你再核对一次。"),
     (("已确认 ",), "收到确认啦，咱现在就检查部署！", "老师收到部署确认了，接下来核对运行情况。"),
     (("正在合并", "已合并"), "补充的地方咱记下啦！", "老师已记下补充要求。"),
@@ -101,6 +107,7 @@ DETAILS = (
     (("方案已过期", "确认码无效", "未能核对", "引用的不是"), "等等，咱得再核对一下！", "先别急，老师需要核对这一步。"),
 )
 LINES = {
+    LESSON_START: LESSON_GREETINGS,
     "已取消方案，没有开始修改。": ("好，咱把方案撤掉啦，还没动手！", "老师已取消这份方案，尚未开始修改。"),
     "正在处理维护任务，请等待结果。其他操作未执行。": ("咱还在维护呢，别的操作没执行，等咱忙完吧！", "老师还在处理维护任务。其他操作未执行，请稍候。"),
     "QQ 维护入口已关闭，请在管理台的维护工作台操作。": ("QQ 维护入口关着呢，去管理台的维护工作台找咱吧！", "QQ 维护入口已关闭，请到管理台的维护工作台找老师。"),
@@ -156,6 +163,8 @@ def canonical_notice(text):
     if not text.startswith(GEAR):
         return text
     body = text[len(GEAR):]
+    if body in LESSON_GREETINGS:
+        return LESSON_START
     for idx in (0, 1):
         revised = HEADINGS[-1][idx + 1]
         part = body.removeprefix(revised)

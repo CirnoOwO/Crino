@@ -63,6 +63,10 @@ def submit(body,ip,config,recheck):
     fields={"review":set(),"start":set(),"cancel":set(),"resume":set(),"say":{"text"},
             "revise":{"text"},"deploy":{"password","candidate","review"}}
     op=body.get("op")
+    if "duration" in body:
+        if op not in ("say","start","resume") or body["duration"] not in ("hour","unlimited"):
+            raise Problem(400,"时限参数有误")
+        fields[op].add("duration")
     if (not isinstance(op,str) or op not in fields or
             set(body)!=fields[op]|{"op","room","revision"} or
             any(not isinstance(v,str) or len(v)>1200 for v in body.values())):

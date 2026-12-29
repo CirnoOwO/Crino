@@ -258,6 +258,14 @@
           <div id="deskError" role="alert" hidden></div>
           <label for="prompt" class="deskLabel" id="promptLabel">维护需求</label>
           <textarea id="prompt" rows="2" maxlength="1200" placeholder="描述要修改的功能，也可以先讨论方案…" required></textarea>
+          <div id="durationRow" hidden>
+            <label for="taskDuration">本次时限</label>
+            <select id="taskDuration" aria-describedby="durationHint">
+              <option value="hour">60 分钟</option>
+              <option value="unlimited">不限时</option>
+            </select>
+            <span id="durationHint"></span>
+          </div>
           <div class="deskBar">
             <select id="room" aria-label="同步 QQ 会话"><option value="private">管理员私聊</option><option value="group">设置群</option></select>
             <span id="deskHint"></span>

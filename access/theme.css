@@ -44,7 +44,7 @@
 [data-theme=dark] .primary{background:var(--accent);color:white;border-color:var(--accent)}
 [data-theme=dark] .primary:enabled:hover{background:#306bd5;border-color:#6ea1ef}
 [data-theme=dark] .controlsActions .primary:disabled{background:var(--raised);color:var(--muted)}
-[data-theme=dark] :is(.search,#catalog .search,.stickerBar .search,form input:not([type=checkbox]),.settingSlot input,.editLine input[type=text],.scopePicker select,#stickerFilter,#meterScope,#artGroup,#weekSource,#noticeGroup,#room){
+[data-theme=dark] :is(.search,#catalog .search,.stickerBar .search,form input:not([type=checkbox]),.settingSlot input,.editLine input[type=text],.scopePicker select,#stickerFilter,#meterScope,#artGroup,#weekSource,#noticeGroup,#room,#taskDuration){
   background:var(--well);border-color:var(--edge);color:var(--text)
 }
 [data-theme=dark] .search input{color:var(--text)}

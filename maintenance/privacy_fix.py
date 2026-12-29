@@ -39,6 +39,54 @@ def protected_rows(text, denied):
             yield i
 
 
+def boundary_block(path, candidate, expected, updated, denied):
+    """Find the first changed masking decision in full candidate coordinates.
+
+    Previous hidden lines may precede or follow it. Matching their text or
+    reporting the start of a potentially huge replacement is misleading.
+    """
+    a,b = expected.splitlines(True),updated.splitlines(True)
+    pos = next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),None)
+    rows = candidate.splitlines(True)
+    if (pos is None or len(a)!=len(b) or len(rows)!=len(b) or not b[pos].startswith(c.HIDDEN)
+            or any(not line.endswith("\n") for line in rows[:pos])):
+        return p.blocked_at(path,rule="protected")
+    row = unicodedata.normalize("NFKC",rows[pos])
+    key = "protected"
+    if any(unicodedata.category(ch) in {"Cf","Cs"} for ch in row):
+        key = "invisible"
+    elif p.denied_text(row,denied):
+        key = "protected"
+    elif p.HARD_PRIVATE.search(row) or "@" in row:
+        key = "identity"
+    elif c.SOURCE_SECRET.search(row) or c.PRIVATE_BLOCK.search(row):
+        key = "credential"
+    elif hit := p.SENSITIVE.search(row):
+        key = p.rule_for(hit[0])
+    return p.blocked_at(path,pos+1,rule=key)
+
+
+def diff_block(diff, offset, paths):
+    """Map a rejected unified diff's first hit, including context and deletions."""
+    row = diff.count("\n",0,offset)+1
+    path = old = new = None
+    lines = diff.split("\n")
+    for i, line in enumerate(lines[:row]):
+        if (line.startswith("--- ") and line[4:] in paths and
+                i+1<len(lines) and lines[i+1]=="+++ "+line[4:]):
+            path, old, new = line[4:], None, None
+        elif match := re.fullmatch(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@",line):
+            old,new = map(int,match.groups())
+        elif path and new is not None and line.startswith((" ","-","+")):
+            if i+1==row:
+                deleted = line.startswith("-")
+                return p.blocked_at(path,old if deleted else new,rule="diff",
+                                    origin="原稿" if deleted else "候选")
+            old += not line.startswith("+")
+            new += not line.startswith("-")
+    return p.blocked_at(None, row, rule="diff", origin="差异")
+
+
 def rust_spans(source):
     """Find comment boundaries without treating strings or nested blocks as code."""
     pos=0
@@ -179,14 +227,15 @@ class Repair:
             choice=next((str(n) for n in range(99,0,-1)
                          if str(n) not in self.reserved and not sensitive(str(n),self.denied)),None)
             if not choice:
-                raise p.blocked_at(path,line)
+                raise p.blocked_at(path,line,rule="identity")
             self.aliases[digits]=choice
             self.reserved.add(choice)
         return raw.replace(digits,self.aliases[digits])
 
     def clean(self,path,before,old,new):
         """Substitute only complete, changed spans inside a proposed replacement."""
-        if not sensitive(new,self.denied) and not re.search(r"\d{3,}",new):
+        header = re.search(r"(?i)-----\s*(?:BEGIN|END)\b|\0",new)
+        if not header and not sensitive(new,self.denied) and not re.search(r"\d{3,}",new):
             return new
         start=before.index(old)
         stop=start+len(new)
@@ -194,8 +243,9 @@ class Repair:
         if not path.endswith((".rs",".py")) or re.search(r"[\r\v\f\x1c-\x1e\x85\u2028\u2029]",source):
             return new
         # Do not scrub just a header, footer or one line of a credential block.
-        if re.search(r"(?i)-----\s*(?:BEGIN|END)\b",new) or "\0" in new:
-            raise p.blocked_at(path,source.count("\n",0,start)+1)
+        if header:
+            key = "invisible" if header[0]=="\0" else "credential"
+            raise p.blocked_at(path,source.count("\n",0,start+header.start())+1,rule=key)
         rows=source.split("\n")
         starts=[0]+[m.end() for m in re.finditer("\n",source)]
         rust=path.endswith(".rs")
@@ -230,7 +280,7 @@ class Repair:
         boundary=stop
         for a,b,value in sorted(replacements,reverse=True):
             if b>boundary:
-                raise p.blocked_at(path,source.count("\n",0,a)+1)
+                raise p.blocked_at(path,source.count("\n",0,a)+1,rule="protected")
             new=new[:a-start]+value+new[b-start:]
             boundary=a
             self.count+=1

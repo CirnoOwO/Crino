@@ -38,6 +38,8 @@ bot builds clears cleans count counts detects dir dirs duplicates extracts false
 grouped guard ignore join lock msg normalizes onebot overrides parse parses persists prefix reads
 recall recalled registry reloads resolves responses safely scopes sessions splits stream streaming
 strip strips temp tracks triggers while
+browser controls control button buttons click clicks navigation redirects redirect forms form
+pages pagination select selection submit submission blocked blocks fields field guard scheme url urls
 """.split())
 TEST_FN = re.compile(r"(?:async )?fn ([a-z]+(?:_[a-z]+)+)\(\) \{")
 FIXTURE = re.compile(r'(?<!\w)(user_id|group_id|qq)"\s*:\s*(?:"[0-9]{1,2}"|[0-9]{1,2})(?=\s*[,}])')
@@ -101,6 +103,87 @@ def short_test(name, language):
         return f"{language} test declaration, {len(words)} words, no digits or values. Tags: "+", ".join(tags)
 
 
+TIMEOUTS = frozenset(str(s*1000) for s in (10,15,20,30,45,60,90))
+SCHEMES = tuple(proto+"://" for proto in ("http","https"))
+MS_FACT = "Conventional browser API timeout in milliseconds, no identifier or string"
+SCHEME_FACT = "Protocol-only prefix check for a web link, no host, path or query"
+GUARD_FACT = "HTML field type check rejecting a protected input, no credential value"
+
+
+def browser_facts(node, lines, facts):
+    """Prove exact spans in a full parse. Never send literals or argument names."""
+    def spelling(arg):
+        if arg.lineno==arg.end_lineno and lines[arg.lineno-1].isascii():
+            return lines[arg.lineno-1][arg.col_offset:arg.end_col_offset]
+
+    def timeout(arg):
+        if (isinstance(arg,ast.Constant) and type(arg.value) is int and
+                spelling(arg) in TIMEOUTS and spelling(arg)==str(arg.value)):
+            facts[arg.lineno,arg.col_offset,arg.end_col_offset] = MS_FACT
+
+    if (isinstance(node,ast.Assign) and len(node.targets)==1 and
+            isinstance(node.targets[0],ast.Name) and spelling(node.targets[0]) in
+            ("PAGE_TIMEOUT_MS","BROWSER_TIMEOUT_MS","NAVIGATION_TIMEOUT_MS")):
+        timeout(node.value)
+    if isinstance(node,ast.If):
+        test=node.test
+        if (not isinstance(test,ast.Compare) or len(test.ops)!=1 or not isinstance(test.ops[0],ast.Eq)
+                or not isinstance(test.left,ast.Name) or test.left.id not in
+                ("field_type","input_type","type_name","kind") or node.orelse or len(node.body)!=1):
+            return
+        value, action = test.comparators[0], node.body[0]
+        if (not isinstance(value,ast.Constant) or value.value!="password" or
+                spelling(value) not in ('"password"',"'password'") or node.lineno!=value.lineno):
+            return
+        if not (isinstance(action,ast.Continue) or
+                (isinstance(action,ast.Return) and (action.value is None or
+                 (isinstance(action.value,ast.Constant) and
+                  (action.value.value is False or action.value.value is None))))):
+            return
+        if action.lineno not in (value.lineno,value.lineno+1) or not spelling(action):
+            return
+        fragment = "\n".join(lines[value.lineno-1:action.lineno])[value.end_col_offset:]
+        if not re.fullmatch(r"[ \t]*:[ \t]*(?:\n[ \t]+)?(?:return(?: None| False)?|continue)[ \t]*",fragment):
+            return
+        # The field regex consumes the first letter of the control statement.
+        stop = action.col_offset+1
+        if action.lineno!=value.lineno:
+            stop += len(lines[value.lineno-1])+1
+        facts[value.lineno,value.col_offset+1,stop]=GUARD_FACT
+    if not isinstance(node,ast.Call) or not isinstance(node.func,ast.Attribute):
+        return
+    receiver, method = node.func.value, node.func.attr
+    if not isinstance(receiver,ast.Name):
+        return
+    if receiver.id in ("page","tab","locator","browser"):
+        if method in ("goto","wait_for_selector","wait_for_load_state","wait_for_url",
+                      "click","fill","select_option","wait_for","wait_for_function"):
+            for kw in node.keywords:
+                if kw.arg=="timeout":
+                    timeout(kw.value)
+        elif (method in ("set_default_timeout","set_default_navigation_timeout","wait_for_timeout")
+              and len(node.args)==1 and not node.keywords):
+            timeout(node.args[0])
+        elif method=="locator" and len(node.args)==1 and not node.keywords:
+            arg = node.args[0]
+            text = spelling(arg)
+            if isinstance(arg,ast.Constant) and text and text==repr(arg.value):
+                for scheme in SCHEMES:
+                    if arg.value=='a[href^="'+scheme+'"]':
+                        start = arg.col_offset+text.index(scheme)
+                        facts[arg.lineno,start,start+len(scheme)]=SCHEME_FACT
+    if (receiver.id in ("url","link","href","src") and method=="startswith"
+            and len(node.args)==1 and not node.keywords):
+        arg = node.args[0]
+        values = arg.elts if isinstance(arg,ast.Tuple) else [arg]
+        for item in values:
+            if not (isinstance(item,ast.Constant) and item.value in SCHEMES
+                    and spelling(item) in (repr(item.value),json.dumps(item.value))):
+                return
+        for item in values:
+            facts[item.lineno,item.col_offset+1,item.end_col_offset-1]=SCHEME_FACT
+
+
 def python_evidence(source, *, fixtures):
     """Map scanner offsets to syntax in the complete file, never to partial snippets."""
     facts = plugin_fixtures(source) if fixtures else {}
@@ -122,6 +205,8 @@ def python_evidence(source, *, fixtures):
                 if tag:
                     facts[fn.lineno,start,start+len(fn.name)]=tag
     for obj in ast.walk(tree):
+        if isinstance(obj,(ast.If,ast.Call,ast.Assign)):
+            browser_facts(obj,lines,facts)
         if obj in test_nodes or not isinstance(obj,(ast.Dict,ast.Assign,ast.AnnAssign,ast.keyword)):
             continue
         if isinstance(obj,ast.Assign) and len(obj.targets)==1 and isinstance(obj.targets[0],ast.Name):
@@ -219,6 +304,15 @@ def in_test_module(lines, index):
     return False
 
 
+def rust_code_start(lines,index):
+    # A marker at the start of this row must lex as a fresh line comment.
+    # This also fails closed in unfinished raw strings or nested block comments.
+    from privacy_fix import rust_spans
+    prefix = "".join(lines[:index])
+    return any(kind=="comment" and start==len(prefix)
+               for kind,start,_ in rust_spans(prefix+"//\n"))
+
+
 def evidence(lines, index, start, end):
     """Return only trusted structural facts. Never forward the original hit."""
     line = lines[index].rstrip("\r\n")
@@ -232,6 +326,12 @@ def evidence(lines, index, start, end):
         return "Rust struct field with a primitive or optional type, no value"
     if RUST_BIND.fullmatch(body) or RUST_PAIR.fullmatch(body):
         return "Rust OneBot identifier read from an existing field or event, no literal"
+    if token in TIMEOUTS and re.fullmatch(
+            r"const (?:PAGE|BROWSER|NAVIGATION)_TIMEOUT_MS: (?:u64|u32) = "+token+r";",body):
+        return MS_FACT if rust_code_start(lines,index) else None
+    if token in SCHEMES and re.fullmatch(
+            r'if !?(?:url|link|href|src)\.starts_with\("'+re.escape(token)+r'"\) \{',body):
+        return SCHEME_FACT if rust_code_start(lines,index) else None
     if token == DAY_SECONDS and re.search(r"\bDuration::from_secs\($",line[:start]) and line[end:].startswith(")"):
         return "Standard library duration of exactly one day in seconds"
     if body == FINGERPRINT and token in ("2166136261", "16777619"):
@@ -245,7 +345,7 @@ def evidence(lines, index, start, end):
         return "Duration in minutes, exactly seven days, in a quota window parser or test"
     fn = TEST_FN.fullmatch(body)
     if fn and token == fn[1] and index and lines[index-1].strip() in ("#[test]", "#[tokio::test]"):
-        return short_test(token,"Rust")
+        return short_test(token,"Rust") if rust_code_start(lines,index) else None
     # A match on a JSON key consumes the first character of its value. Check the
     # whole expression including the delimiter, never just that first character.
     if start and line[start-1]=='"' and line.isascii() and '//' not in line:

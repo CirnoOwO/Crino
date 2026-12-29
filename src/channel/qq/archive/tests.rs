@@ -241,6 +241,23 @@ fn safe_summary_view() {
 }
 
 #[test]
+fn switch_back_limits_recovery() {
+    let tmp = Temp::new();
+    let d = &tmp.0;
+    fill(d);
+    store::with(d, 1, |s| {
+        assert!(s.append(sample(group(), 8, "新雪橇"))?);
+        let resumed = recent_since(s, group(), 4, 6)?.unwrap();
+        assert!(resumed.contains("新雪橇"));
+        assert!(!resumed.contains("堆雪人") && !resumed.contains("三角形"));
+        assert!(recent_since(s, group(), 4, 8)?.is_none());
+        assert!(recovery(s, group(), 4)?.unwrap().contains("堆雪人"));
+        assert!(recovery(s, dm(), 4)?.unwrap().contains("小雨伞"));
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn scoped_and_durable() {
     let tmp = Temp::new();
     let d = &tmp.0;

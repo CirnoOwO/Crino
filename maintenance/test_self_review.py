@@ -91,6 +91,24 @@ class Autonomy(tc.School):
         self.explicit(group=55)
         self.apis["switch"].assert_called_once()
 
+    def test_unlimited_does_not_skip_review(self):
+        self.state["draft"]=dict(group=None,task=TASK,plan=TASK,ready=True,expires=int(time.time())+100)
+        c.save(c.STATE,self.state)
+        self.ask.return_value=dict(YES,privacy=False)
+        daemon.execute(dict(id=1,text="同意，不限时",natural=True),self.sent.append,lambda b:b)
+        self.manual(c.read(c.STATE))
+        self.apis["verify"].assert_called_once()
+        self.ask.assert_called_once()
+        self.assertIn("本次不限时",self.sent[0])
+        self.assertNotIn("不限时",self.ask.call_args.args[0])
+        for teacher in (False,True):
+            shown=listener.maintenance_notice(self.sent[0],teacher)
+            self.assertEqual(shown.count("⚙"),1)
+            self.assertNotIn("\n",shown)
+            self.assertIn("不限时",shown)
+            self.assertIn("老师" if teacher else "咱",shown)
+            self.assertEqual(listener.canonical_notice(shown),self.sent[0])
+
     def test_lesson_greeting(self):
         self.explicit()
         start = self.sent[0]

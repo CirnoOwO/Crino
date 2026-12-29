@@ -97,7 +97,38 @@ class Confirm(tc.School):
     def test_lookup_failure_uses_dm(self):
         asyncio.run(asyncio.wait_for(self.exercise(None, "reply"),9))
 
-    async def exercise(self, present, mode):
+    def test_card_open_time(self):
+        asyncio.run(asyncio.wait_for(self.exercise(True,"reply","同意，不限时"),9))
+        self.assertEqual(self.ask.call_count,2)  # Filing and privacy checks only.
+
+    def test_card_spoken_time(self):
+        read=dict(action="start",order="去学学吧",duration="unlimited",limit="不急着回来")
+        self.ask.side_effect=[tc.decision(),tc.AGREE,read]
+        asyncio.run(asyncio.wait_for(self.exercise(True,"native","去学学吧，不急着回来"),9))
+        self.assertEqual(self.ask.call_count,3)
+        self.assertNotIn(tc.IDEA,self.ask.call_args.args[0])
+        self.assertNotIn(s.select(9),self.ask.call_args.args[0])
+
+    def test_recheck_card(self):
+        self.desk.issued(9,3,11,22,auto=True)
+        ticket = self.desk.approve(receipt(),deferred=True)
+        self.assertTrue(ticket)
+        self.assertFalse(self.desk.approve(receipt(),deferred=True))
+        self.desk.issued(9,3,11,22,auto=True)
+        self.assertFalse(self.desk.approve(receipt(),ticket=ticket))
+        self.assertTrue(self.desk.approve(dict(receipt(),id=5)))
+
+    def test_keep_uncertain_card(self):
+        cards=listener.Cards(None,11,22)
+        cards.sent[(3,6)]=(time.monotonic()+3600,9,"⚙ 待办")
+        req=cards.answer(quoted(text="去学学吧，不急"),time.time(),listener.PUBLIC_NAMES)
+        self.assertNotIn("duration",req)
+        self.assertTrue(cards.answer(quoted(mid=7),time.time(),listener.PUBLIC_NAMES))
+        self.desk.issued(9,3,11,22,auto=True)
+        self.assertTrue(self.desk.approve(receipt(),deferred=True))
+        self.assertTrue(self.desk.approve(dict(receipt(),id=7)))
+
+    async def exercise(self, present, mode, words="同意"):
         incoming, outgoing = asyncio.Queue(), asyncio.Queue()
         observed=[]
         class Fake:
@@ -154,6 +185,8 @@ class Confirm(tc.School):
                     room=None
                 card=sent["params"]["message"][-1]["data"]["text"]
                 self.assertIn("寺子屋待办",card)
+                self.assertIn("预估难度中",card)
+                self.assertIn("同意，不限时",card)
                 self.assertIn("同意",card)
                 self.assertEqual(card.count("⚙"),1)
                 self.assertNotIn(tc.IDEA,card)
@@ -161,7 +194,7 @@ class Confirm(tc.School):
                 ack(sent,dict(message_id=6))
                 await incoming.put(quoted(owner=33))
                 await incoming.put(quoted(room=4))
-                reply=quoted(room=room)
+                reply=quoted(room=room,text=words)
                 if mode=="native":
                     reply["message"].insert(1,dict(type="at",data=dict(qq="22")))
                 await incoming.put(reply)
@@ -179,13 +212,16 @@ class Confirm(tc.School):
                 job,answer=start.call_args.args
                 self.assertNotIn("group_id",job)
                 self.assertEqual(job["from_todo"],9)
+                self.assertEqual(job.get("duration"),"unlimited" if words!="同意" else None)
+                self.assertNotIn("phrase",job)
                 self.assertEqual(job["text"],"/维护 修改 "+s.select(9))
                 self.assertNotIn(tc.IDEA,job["text"])
                 answer("寺子屋上课")
                 progress=await receive("send_private_msg")
                 self.assertEqual(progress["params"]["user_id"],11)
                 self.assertIn("咱去寺子屋",progress["params"]["message"][0]["data"]["text"])
-                await incoming.put(reply)
+                if "学" not in words:
+                    await incoming.put(reply)
                 await incoming.put(None)
                 await bridge
                 self.assertEqual(sum("approve_todo" in x for x in observed),1)
@@ -209,11 +245,13 @@ class Confirm(tc.School):
             view=hub.handle(dict(op="view"))
             self.assertTrue(view["selfReview"])
             self.assertEqual(view["todos"],[dict(number=9,title=s.render(*tc.TOPIC)[0],parked=False)])
-            req=dict(op="say",revision=view["revision"],room="private",text="选择 Issue #9")
+            req=dict(op="say",revision=view["revision"],room="private",text="选择 Issue #9",duration="unlimited")
             self.assertTrue(hub.handle(req)["accepted"])
             running[0].result()
             state=c.read(c.STATE)
             self.assertEqual(state["draft"]["issue"],9)
+            self.assertEqual(state["draft"]["difficulty"],"regular")
+            self.assertTrue(state["draft"]["unlimited"])
             self.assertNotIn("pending",state)
             self.assertEqual(hub.handle(dict(op="view"))["mode"],"draft")
             self.assertIn("error",hub.handle(req))

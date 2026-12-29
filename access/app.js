@@ -1007,7 +1007,8 @@ function showSchool(next, frozen) {
       btn.onclick=()=>{
         if(desk?.mode!=="idle"||sending||!desk.online) return;
         if($("prompt").value.trim()) return deskError("先发送或清空输入框中的内容，再操作待办。");
-        act("say",{text:word+" Issue #"+item.number});
+        const choose=desk.canChooseTime && $("taskDuration").value==="unlimited" && word==="选择";
+        act("say",{text:word+" Issue #"+item.number,...(choose?{duration:"unlimited"}:{})});
       };
       actions.append(btn);
     };
@@ -1018,6 +1019,24 @@ function showSchool(next, frozen) {
   }
   list.replaceChildren(fragment);
 }
+function updateTaskTime(){
+  const open=$("taskDuration").value==="unlimited";
+  $("durationRow").classList.toggle("openTime",open);
+  $("durationHint").textContent=open
+    ?"仅本次有效，持续消耗模型额度，可随时取消。"
+    :desk?.renewal?"本次再给 60 分钟，到期前 5 分钟提醒。":"从开工开始计时，到期前 5 分钟申请续期。";
+  if(desk?.mode==="draft" && desk.difficulty){
+    const advice=!open && desk.suggestUnlimited?"，建议选不限时。":"。";
+    $("durationHint").textContent="预估难度"+desk.difficulty+advice+$("durationHint").textContent;
+  }
+  if(desk?.renewal){
+    $("approve").textContent=open?"改为不限时":"续期 60 分钟";
+    $("planText").textContent=desk.mode==="paused"
+      ?"续期后重新生成并测试，部署需你确认。"
+      :open?"确认后本次任务不再申请续期，当前步骤会继续。":"从原截止时间顺延一小时，当前步骤会继续。";
+  }
+}
+$("taskDuration").onchange=updateTaskTime;
 function showDesk(data){
   const next=data?.desk;
   showNoteReviews(next);
@@ -1026,6 +1045,8 @@ function showDesk(data){
     deskError("候选或任务状态已变化，请重新核对。");
   }
   if(next?.mode==="idle" && desk?.mode!=="idle") $("room").value="private";
+  if(next?.revision!==desk?.revision || !next?.canChooseTime)
+    $("taskDuration").value=next?.mode==="draft" && next.unlimited?"unlimited":"hour";
   desk=next;
   const mode=desk?.mode, frozen=sending || !desk?.online || !data?.connected;
   showSchool(next,frozen);
@@ -1034,16 +1055,18 @@ function showDesk(data){
   const canType=["idle","working","draft"].includes(mode) || (pending && desk.revisable);
   if(modeNames[mode]) $("stageName").textContent=modeNames[mode];
   if(mode==="draft") $("stageStats").textContent="等待"+(desk.ready?"确认或补充":"补充需求");
+  if(mode==="working" && desk.unlimited)
+    $("stageStats").textContent+=" · 不限时 · 已运行 "+desk.elapsed+" 分钟";
   if(!desk?.online) linkState("维护通道未连接");
   $("room").options[1].disabled=!desk?.allowGroup;
   if(desk && mode!=="idle" && mode!=="busy") $("room").value=desk.room;
   $("room").disabled=frozen || mode!=="idle";
   $("planCard").hidden=!(draftMode||pending||renewal);
   $("planTitle").textContent=renewal?(mode==="paused"?"等待续期":"维护时间即将用完"):draftMode?(desk.ready?"当前方案":"需要补充") : pending?"候选 "+desk.candidate:"";
-  $("planText").textContent=renewal
-    ? (mode==="paused"?"续期后重新生成并测试，部署需你确认。":"从原截止时间顺延一小时，当前步骤会继续。")
-    : draftMode?desk.plan:pending?"测试或核验已通过，请先核对差异。":"";
-  if(desk?.expires) $("planTitle").textContent+=" · "+shortDate(desk.expires)+" 到期";
+  $("planText").textContent=draftMode?desk.plan:pending?"测试或核验已通过，请先核对差异。":"";
+  if(desk?.expires) $("planTitle").textContent+=" · "+shortDate(desk.expires)+(draftMode?" 前确认":" 到期");
+  $("durationRow").hidden=!desk?.canChooseTime;
+  $("taskDuration").disabled=frozen||!desk?.canChooseTime;
   $("prompt").disabled=frozen||!canType;
   $("prompt").hidden=$("submitText").hidden=$("promptLabel").hidden=!canType;
   $("prompt").placeholder=mode==="working"?"补充要求，当前步骤结束后将重新生成并测试…":
@@ -1055,6 +1078,7 @@ function showDesk(data){
   $("approve").hidden=!(pending||renewal||mode==="paused"||(draftMode && desk.ready));
   $("approve").disabled=$("stopJob").disabled=frozen;
   $("approve").textContent=renewal?"续期 60 分钟":pending?"核对差异并部署":mode==="paused"?"继续维护":desk?.selfReview?"同意开工并自审":"同意并开工";
+  updateTaskTime();
   $("stopJob").hidden=!["draft","working","paused","pending"].includes(mode);
   $("deskHint").textContent=mode==="busy"?"正在处理，请稍候":mode==="locked"?"暂时无法操作":
     $("room").value==="group"?"方案、进度和确认码对群成员可见":"同步到 QQ 私聊";
@@ -1069,6 +1093,8 @@ function clearDesk(){
   showDesk(null);
 }
 $("room").onchange=()=>{
+  $("taskDuration").value="hour";
+  updateTaskTime();
   $("deskHint").textContent=$("room").value==="group"?"方案、进度和确认码对群成员可见":"同步到 QQ 私聊";
 };
 $("prompt").oninput=()=>{
@@ -1137,11 +1163,17 @@ $("composer").onsubmit=e=>{
     return deskError("任务在输入时发生变化，请核对会话和内容后再次发送。");
   }
   if(desk.mode==="pending") return approveMaintenance("补充维护需求","新方案生成后，当前候选将作废，需要重新测试。","继续修改",()=>act("revise",{text}));
-  act("say",{text});
+  const duration=$("taskDuration").value;
+  const choose=desk.canChooseTime && (duration==="unlimited" || desk.unlimited) &&
+    (desk.mode!=="working" || /^(?:维护续期|续期维护|同意续期|续期)[。！! ]*$/.test(text));
+  act("say",choose?{text,duration}:{text});
 };
 $("approve").onclick=()=>{
   if($("prompt").value.trim()) return deskError("还有未发送的补充，请先发送或清空。");
-  act(desk.mode==="pending"?"review":(desk.renewal||desk.mode==="paused")?"resume":"start");
+  const op=desk.mode==="pending"?"review":(desk.renewal||desk.mode==="paused")?"resume":"start";
+  const duration=$("taskDuration").value;
+  const change=desk.canChooseTime && (duration==="unlimited" || desk.unlimited);
+  act(op,change?{duration}:{});
 };
 $("stopJob").onclick=()=>{
   approveMaintenance("取消当前维护？","未上线的修改将不会部署。","确认取消维护",()=>act("cancel"));

@@ -69,10 +69,48 @@ def private_literals():
     return [unicodedata.normalize("NFKC",s.strip()).casefold() for s in values if s.strip()]
 
 
-def blocked_at(path, line=None, reason="请在服务器核查源码", *, rule="unknown"):
+# Only this closed vocabulary may cross the rejected-candidate boundary. Never
+# attach the literal, a fragment, a digest of a secret, or an exception message.
+DIAGNOSTICS = {
+    "protected": ("受保护的内容", "只引用已有安全配置或事件字段，不写入真实资料。"),
+    "credential": ("疑似凭据或认证字段", "保留认证校验，引用已有配置，不在代码或测试中写入凭据。"),
+    "identity": ("疑似个人标识", "不要写入联系方式、收件人或可识别的个人信息。"),
+    "invisible": ("隐藏字符或无效文本", "检查新增文本的编码和不可见字符。"),
+    "number": ("较长数字或疑似编号", "确认数值用途。测试只用一两位虚构编号，时间量使用有单位的标准写法。"),
+    "network": ("网址或网络地址", "不要写入实际地址。沿用已验证的来源、协议与安全校验。"),
+    "path": ("本机路径", "复用配置目录，不写真实路径。"),
+    "opaque": ("长标识符或不透明字符串", "使用简明的技术命名。不要把私有内容写入标识符。"),
+    "field": ("敏感字段或取值来源不明", "核对类型与来源，仅引用经过验证的字段。"),
+    "limit": ("结构复核项数超出范围", "检查不必要的重复修改，保留完整功能与测试。"),
+    "diff": ("完整差异含疑似凭据", "核对修改边界与相邻上下文，不还原保护行。"),
+    "unknown": ("无法确认内容安全", "核对取值来源，无法证明安全就停止。"),
+}
+
+
+def rule_for(value):
+    """Classify an existing match locally. This never grants an exemption."""
+    if re.match(r"(?i)(?:https?|wss?|ssh|ftp):",value) or re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}",value):
+        return "network"
+    if value[:1].isdecimal():
+        return "number"
+    if "@" in value:
+        return "identity"
+    if value.startswith(("/", ".")) or re.match(r"(?i)^[a-z]:[\\/]",value):
+        return "path"
+    if re.match(r"(?i)(?:bearer|basic|authorization|password|secret|token|cookie|api[_-]?key|ssh-|sk-|gh[pousr]_|github_pat_|AKIA|AIza|xox)",value):
+        return "credential"
+    if len(value)>=36 or value.startswith("\\"):
+        return "opaque"
+    return "field"
+
+
+def blocked_at(path, line=None, reason="请在服务器核查源码", *, rule="unknown", origin="候选"):
     location = ("（" + path + (f" 第 {line} 行" if line else "") + "）") if path else ""
-    exc = Blocked("隐私检查拦截"+location+"，"+reason)
-    exc.path, exc.line, exc.rule = path, line, rule
+    key = rule if rule in DIAGNOSTICS else "unknown"
+    label = " · "+DIAGNOSTICS[key][0] if key!="unknown" else ""
+    exc = Blocked("隐私检查拦截"+location+label+"，"+reason)
+    exc.path, exc.line, exc.rule = path, line, key
+    exc.origin = origin
     return exc
 
 
@@ -89,8 +127,10 @@ def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
     def blocked(line, rule):
         # The maintenance editor works in source coordinates. The publication
         # report instead identifies the exact file and line proposed for Git.
-        if additions is not None and path.startswith("plugins/"):
-            line = additions.get(line)
+        if additions is not None and path and path.startswith("plugins/"):
+            if line not in additions:
+                return blocked_at(path,line,rule=rule,origin="累计补丁")
+            line = additions[line]
         return blocked_at(path, line, rule=rule)
 
     normalized = unicodedata.normalize("NFKC", text)
@@ -99,9 +139,16 @@ def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
                   if findings is not None and lines is not None else c.CREDENTIAL.search(normalized))
     hard = (credential or c.SOURCE_SECRET.search(normalized)
             or HARD_PRIVATE.search(normalized))
-    if hard or any(unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0" for ch in text) or denied_text(normalized,denied):
-        rule = "credential" if credential else "protected"
-        raise blocked(first+normalized.count("\n",0,hard.start()) if hard else None, rule)
+    if hard:
+        kind = "credential" if credential or c.SOURCE_SECRET.search(normalized) else "identity"
+        raise blocked(first+normalized.count("\n",0,hard.start()),kind)
+    invisible = next((i for i,ch in enumerate(text) if unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0"),None)
+    if invisible is not None:
+        raise blocked(first+text.count("\n",0,invisible),"invisible")
+    if denied_text(normalized,denied):
+        # Do not guess a single source line for a value split across rows.
+        line = next((first+i for i,row in enumerate(normalized.split("\n")) if denied_text(row,denied)),None)
+        raise blocked(line,"protected")
     for hit in SENSITIVE.finditer(normalized):
         line = first + normalized.count("\n",0,hit.start())
         fact = None
@@ -109,10 +156,15 @@ def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
             offset = normalized.rfind("\n",0,hit.start())+1
             end = normalized.find("\n",hit.start())
             raw = lines[line-1].removesuffix("\n")
-            if (raw == normalized[offset:end if end>=0 else None] and raw.isascii()
-                    and "\n" not in hit[0] and len(findings)<64):
+            if raw == normalized[offset:end if end>=0 else None] and raw.isascii() and len(findings)<64:
                 start, stop = hit.start()-offset, hit.end()-offset
-                if path.endswith(".rs"):
+                if "\n" in hit[0]:
+                    # Only a verified two-line rejection can cross rows. Never
+                    # infer structure across patch markers or changed offsets.
+                    if (additions is None and python_facts and text==normalized and
+                            python_facts.get((line,start,stop))==privacy_review.GUARD_FACT):
+                        fact = privacy_review.GUARD_FACT
+                elif path.endswith(".rs"):
                     fact = privacy_review.evidence(lines,line-1,start,stop)
                 elif additions is None and python_facts is not None:
                     fact = python_facts.get((line,start,stop))
@@ -122,17 +174,9 @@ def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
                     # Strip only the leading '+' in the verified addition.
                     fact = python_facts.get((additions[line], start-1, stop-1))
         if not fact:
-            # Classify the match only after deciding to reject it. Never return its value.
-            value = hit[0]
-            if value[:1].isdecimal():
-                rule = "number"
-            elif "://" in value or "@" in value or "/" in value:
-                rule = "network"
-            elif len(value) >= 36:
-                rule = "opaque"
-            else:
-                rule = "field"
-            raise blocked(line, rule)
+            if findings is not None and len(findings)>=64:
+                raise blocked(line,"limit")
+            raise blocked(line,rule_for(hit[0]))
         findings.append((path,line,fact))
 
 

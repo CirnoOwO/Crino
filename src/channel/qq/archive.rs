@@ -369,10 +369,15 @@ struct Target {
     generation: u64,
 }
 const CARRY_BYTES: usize = 64 * 1024;
+#[cfg(test)]
 fn recovery(s: &store::Store, lane: Lane, n: usize) -> Result<Option<String>> {
+    recent_since(s, lane, n, 0)
+}
+fn recent_since(s: &store::Store, lane: Lane, n: usize, since: u64) -> Result<Option<String>> {
     let mut pairs = vec![];
     let mut remaining = CARRY_BYTES;
     for row in s.latest(lane, n)? {
+        if row.time <= since { continue; }
         let pair = json!({"问":row.question,"答":row.answer});
         let Some(left) = remaining.checked_sub(pair.to_string().len() + 1) else {
             break;
@@ -390,11 +395,16 @@ fn recovery(s: &store::Store, lane: Lane, n: usize) -> Result<Option<String>> {
     )))
 }
 impl Target {
-    fn restore(
+    #[cfg(test)]
+    fn restore(&self, s: &mut store::Store, rules: &features::Rules, reset: bool) -> Result<Context> {
+        self.restore_since(s, rules, reset, 0)
+    }
+    fn restore_since(
         &self,
         s: &mut store::Store,
         rules: &features::Rules,
         reset: bool,
+        since: u64,
     ) -> Result<Context> {
         let key = self.lane.key();
         let prior = s.book.tracks.get(&key);
@@ -413,7 +423,7 @@ impl Target {
         }
         let generation = s.book.tracks.get(&key).map_or(0, |t| t.generation);
         let background = digest::background(&s.book, self.lane, rules);
-        let carry = recovery(s, self.lane, rules.count("carryTurns", 4, 0))?;
+        let carry = recent_since(s, self.lane, rules.count("carryTurns", 4, 0), since)?;
         Ok(Context {
             background,
             carry,
@@ -474,7 +484,7 @@ pub(super) async fn quiz_habits(cfg: &AppConfig, event: &MsgEvent, teacher: bool
 pub(super) async fn context(
     cfg: &AppConfig,
     event: &MsgEvent,
-    teacher: bool,
+    voice: &memory::Choice,
     backend: &str,
     reset: bool,
 ) -> Context {
@@ -489,13 +499,14 @@ pub(super) async fn context(
     let Ok(revision) = scope.revision() else {
         return Context::default();
     };
+    let since = voice.since();
     let t = Target {
         state: cfg.state_dir.clone(),
         bot: event.self_id,
         lane: Lane {
             room: Room::for_event(event),
             sender: event.user_id,
-            teacher,
+            teacher: voice.teacher(),
         },
         revision,
         backend: backend.into(),
@@ -504,7 +515,7 @@ pub(super) async fn context(
         generation: 0,
     };
     match tokio::task::spawn_blocking(move || {
-        store::with(&t.state, t.bot, |s| t.restore(s, &rules, reset))
+        store::with(&t.state, t.bot, |s| t.restore_since(s, &rules, reset, since))
     })
     .await
     {

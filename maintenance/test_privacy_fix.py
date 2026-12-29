@@ -232,6 +232,8 @@ class DiffRetries(unittest.TestCase):
             out,diff,summary=c.generate(src,"调整已有功能")
         retry=ask.call_args.args[0]
         self.assertIn("隐私预检",retry)
+        self.assertIn("候选 src/main.rs 第 1 行",retry)
+        self.assertIn("完整差异含疑似凭据",retry)
         self.assertIn("不要还原",retry)
         self.assertIn("已重新生成",summary)
         self.assertNotIn("discarded",retry+diff+summary)
@@ -384,6 +386,141 @@ class Candidate(unittest.TestCase):
         self.assertEqual(fx.git("show",head+":"+RS),out[RS])
         self.assertIn("已写入工房",c.publish_active())
         self.assertEqual(len(fx.files()),1)
+
+
+def synthetic_field(name):
+    return name + " = " + json.dumps(SECRET)
+
+
+class Diagnostic(unittest.TestCase):
+    def test_safe_reason_after_edits(self):
+        prefix = 'let text = "' + SECRET + '";'
+        src={RS:"// a\nold\n"}
+        bad=changes(single(RS,"// a","// b\n// c"),single(RS,"old",
+                    'fn run() {\n    let '+synthetic_field("token")+';\n}'),summary=prefix)
+        steps=[test_progress.read_line(1),bad,changes(single(RS,"old",SAFE))]
+        work = c.Work()
+        with patch.object(c,"research",return_value=""),patch.object(c,"ask",side_effect=steps) as ask, \
+                patch.object(c,"ACTIVE_JOB",work),patch.object(c.feed,"emit") as emit:
+            out,diff,summary=c.generate(src,"调整已有功能",work=work)
+        for channel in (ask.call_args.args[0],str(emit.call_args_list)):
+            self.assertIn("候选 src/main.rs 第 4 行",channel)
+            self.assertIn("疑似凭据或认证字段",channel)
+            self.assertNotIn(SECRET,channel)
+        self.assertNotIn(SECRET,str(out)+diff+summary+str(work.data))
+
+    def test_masked_line_positions(self):
+        src={PY:synthetic_field("api_key")+"\nold\n"}
+        for code,rule in (
+                ("value = "+ID,"number"),
+                ("x = '"+ALIAS+"'","protected"),
+                ("name = 'x"+chr(0x200b)+"'","invisible"),
+                ("note = 'a"+chr(64)+"example.invalid'","identity"),
+                ("url = 'http"+"://example.invalid'","network"),
+                ("tag = '"+("z"*40)+"'","opaque"),
+                ("x = '-----BEGIN TEST KEY-----'","credential")):
+            with self.subTest(rule=rule),self.assertRaises(p.Blocked) as err:
+                result,_=c.check_edits(src,[single(PY,"old","x = 1\ny = 2\n"+code)],
+                                       repair=fix.Repair([ALIAS]))
+                p.preflight(src,result)
+            x=err.exception
+            self.assertEqual((x.path,x.line,x.rule),(PY,4,rule))
+            self.assertNotIn(SECRET,str(x))
+            self.assertNotIn(code,str(x))
+
+    def test_patch_locations(self):
+        old="a = 1\nb = 1\nc = 2\n"
+        new=old.replace("b = 1","b = 2\nx = "+ID)
+        for preview,line in ((True,3),(False,6)):
+            with self.assertRaises(p.Blocked) as err:
+                p.checked_patch(PLUGIN,old,new,[],[],preview=preview)
+            self.assertEqual(err.exception.line,line)
+        with self.assertRaises(p.Blocked) as err:
+            p.checked_patch(PLUGIN,new,old,[],[],preview=True)
+        self.assertEqual((err.exception.origin,err.exception.line),("累计补丁",5))
+        with self.assertRaises(p.Blocked) as err:
+            p.scan("ok\n"+ALIAS[:5]+"\n"+ALIAS[5:], [ALIAS.replace("-","")],path=RS)
+        self.assertIsNone(err.exception.line)
+
+    def test_diff_positions(self):
+        diff = "--- "+RS+"\n+++ "+RS+"\n@@ -6,2 +5,2 @@\n same\n-out\n+new\n"
+        for word,origin,num in (("same","候选",5),("-out","原稿",7),("+new","候选",6)):
+            ex = fix.diff_block(diff,diff.index(word),[RS])
+            self.assertEqual((ex.origin,ex.path,ex.line),(origin,RS,num))
+
+
+class BrowserFacts(unittest.TestCase):
+    ms = str(30*1000)
+    scheme = 'https'+"://"
+    guard = 'if input_type == "password"'+':'
+
+    def test_review_structures_only(self):
+        for path,text in (
+                (PY,'page.goto(url, timeout='+self.ms+')'),
+                (PY,'page.set_default_timeout('+self.ms+')'),
+                (PY,'NAVIGATION_TIMEOUT_MS = '+self.ms),
+                (PY,'page.locator('+repr('a[href^="'+self.scheme+'"]')+')'),
+                (PLUGIN,'page.wait_for_selector(field, timeout='+self.ms+')'),
+                (PY,'url.startswith("'+self.scheme+'")'),
+                (PY,'def test_browser_form_handles_'+'hidden_field_selection():\n    pass'),
+                (PY,'def check(input_type):\n    '+self.guard+'\n        return False'),
+                (PLUGIN,'def check(input_type):\n    '+self.guard+' return None'),
+                (RS,'const PAGE_TIMEOUT_MS: u64 = '+self.ms+';'),
+                (RS,'if !url.starts_with("'+self.scheme+'") {\n}'),
+                (RS,'#[test]\nfn browser_form_guard_'+'rejects_hidden_fields() {\n}')):
+            with self.subTest(path=path,sample=text),patch.object(
+                    c,"ask",return_value={"case_1":"false_positive"}) as ask:
+                self.assertEqual(clean(path,text+"\n")[0],text+"\n")
+                ask.assert_not_called()
+                p.plan({path:""},{path:""},{path:text+"\n"},[])
+                ask.assert_called_once()
+                prompt=ask.call_args.args[0]
+                for raw in (self.ms,self.scheme,"input_type","password",text):
+                    self.assertNotIn(raw,prompt)
+                self.assertTrue(ask.call_args.kwargs["privacy_review"])
+                self.assertRaises(p.Blocked,p.scan,text,[])
+
+    def test_ambiguous_inputs_block(self):
+        for path,text in (
+                (PY,"x = "+self.ms),
+                (PY,"page.goto(url, timeout="+str(30*1000+1)+")"),
+                (PY,"send(url, timeout="+self.ms+")"),
+                (PY,"page.goto(url, timeout="+self.ms+"+1)"),
+                (PY,"page.goto(url, timeout="+self.ms+", target="+ID+")"),
+                (PY,"page.goto(url, timeout="+self.ms+")\nmissing("),
+                (PY,'url.startswith("'+self.scheme+'example.invalid")'),
+                (PY,'page.locator('+repr('a[href^="'+self.scheme+'example.invalid"]')+')'),
+                (PY,'url.startswith("'+self.scheme+'" "example.invalid")'),
+                (PY,'url.startswith(("'+self.scheme+'","private"))'),
+                (PY,'url.startswith(f"'+self.scheme+'{host}")'),
+                (PY,'if x == "password"'+': return False'),
+                (PY,self.guard+' return True'),
+                (PY,self.guard+' do_something()'),
+                (PY,self.guard+'\n    return secret_value'),
+                (PY,'note = """'+self.guard+' return None"""'),
+                (RS,'const USER: u64 = '+self.ms+';'),
+                (RS,'let note = r#"\nconst PAGE_TIMEOUT_MS: u64 = '+self.ms+';\n"#;'),
+                (RS,'/* nested /* */\nconst PAGE_TIMEOUT_MS: u64 = '+self.ms+';\n*/'),
+                (RS,'if !url.starts_with("'+self.scheme+'example.invalid") {'),
+                (PLUGIN,'note = "page.set_default_timeout('+self.ms+')"')):
+            with self.subTest(path=path,sample=text),patch.object(c,"ask") as ask:
+                self.assertRaises(p.Blocked,p.plan,{path:""},{path:""},{path:text+"\n"},[])
+                ask.assert_not_called()
+
+    def test_hard_checks_take_priority(self):
+        allowed='page.goto(url, timeout='+self.ms+')\n'
+        cases=[(PY,"",allowed,[self.ms]),(PY,"",allowed+ALIAS,[ALIAS]),
+               (PY,"",allowed+"x = '"+chr(0x200b)+"'",[]),
+               (PY,"",allowed+synthetic_field("token"),[]),
+               (PLUGIN,allowed,"pass\n",[])]
+        with patch.object(c,"ask") as ask:
+            for path,old,new,denied in cases:
+                self.assertRaises(p.Blocked,p.plan,{path:old},{path:old},{path:new},denied)
+            ask.assert_not_called()
+        with patch.object(c,"ask",return_value={"case_1":"uncertain"}):
+            with self.assertRaises(p.Blocked) as err:
+                p.plan({PY:""},{PY:""},{PY:"\n"+allowed},[])
+            self.assertEqual(err.exception.line,2)
 
 
 class Evidence(unittest.TestCase):

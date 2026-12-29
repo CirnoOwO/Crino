@@ -69,6 +69,24 @@ class Access(unittest.TestCase):
                 web.workbench(payload|valid,ip,key,config)
             self.assertEqual(bridge.call_count,1)
 
+    def test_task_duration(self):
+        data = dict(room="group", revision="current")
+        with patch.object(web,"bridge",return_value=dict(accepted=True)) as bridge:
+            for op in ("say","start","resume"):
+                for duration in ("hour","unlimited"):
+                    packet = dict(data,op=op,duration=duration)
+                    if op=="say":
+                        packet["text"]="检查提示"
+                    web.submit(packet,None,None,None)
+                    bridge.assert_called_with(packet)
+            bridge.reset_mock()
+            for bad in (dict(op="cancel",duration="unlimited"), dict(op="start",duration=True),
+                        dict(op="start",duration="forever"),dict(op="start",unlimited=True),
+                        dict(op="deploy",duration="hour"),dict(op="start",duration="hour",allow_review="1")):
+                with self.assertRaises(web.Problem):
+                    web.submit(data|bad,None,None,None)
+            bridge.assert_not_called()
+
     def test_directory(self):
         self.assertEqual(self.data["friends"][1],dict(id="3",name="AB",remark="hello"))
         for value in (-1,0,2**63,"abc"):

@@ -67,6 +67,89 @@ class Desk(unittest.TestCase):
             self.assertIn("error",self.hub.handle(dict(op="publishNote",room="private",
                                                       revision=view["revision"])))
 
+    def test_time_pick_both_directions(self):
+        for initial,final,expected in (("unlimited","hour",False),("hour","unlimited",True)):
+            self.assertTrue(self.view()["canChooseTime"])
+            with patch.object(dialogue,"classify",return_value=dict(intent="propose",plan="改个字",difficulty="small")):
+                self.send("say",text="调整提示",duration=initial)
+            view=self.view()
+            self.assertEqual(view["unlimited"],initial=="unlimited")
+            self.assertIn("低",view["difficulty"])
+            self.assertIn(view["plan"],self.out[-1][1])
+            seen=[]
+            def inspect(*args,**kw):
+                seen.append((c.ACTIVE_JOB.unlimited,self.view().get("unlimited",False)))
+                return test_progress.change() if len(seen)>1 else test_progress.read_line(1)
+            with patch.object(c,"ask",side_effect=inspect):
+                self.send("start",duration=final)
+            self.assertEqual(seen,[(expected,expected)]*2)
+            self.assertEqual(self.view()["mode"],"pending")
+            self.send("cancel")
+            self.assertFalse(self.view().get("unlimited"))
+
+    def test_typed_approval_uses_choice(self):
+        self.start()
+        with patch.object(c,"prepare",return_value="模拟开工") as prepare:
+            self.send("say",text="同意",duration="unlimited")
+            prepare.assert_called_once()
+            self.assertTrue(prepare.call_args.kwargs["unlimited"])
+        self.start()
+        with patch.object(c,"prepare",return_value="模拟开工") as prepare:
+            self.send("say",text="同意，60 分钟",duration="unlimited")
+            self.assertFalse(prepare.call_args.kwargs.get("unlimited"))
+
+    def test_spoken_time(self):
+        self.start()
+        read=dict(action="start",order="去学学吧",duration="unlimited",limit="不急着回来")
+        with patch.object(c,"ask",return_value=read) as ask, patch.object(c,"prepare",return_value="模拟") as start:
+            self.send("say",text="去学学吧，不急着回来")
+            self.assertTrue(start.call_args.kwargs.get("unlimited"))
+            ask.assert_called_once()
+
+    def test_time_needs_current_view(self):
+        self.start()
+        view=self.view()
+        for packet in [dict(op="resume"),dict(op="cancel"),
+                       dict(op="start",duration=True),dict(op="start",room="group")]:
+            request=dict(room="private",revision=view["revision"],duration="unlimited")|packet
+            self.assertIn("error",self.hub.handle(request))
+        def slow(*args,**kw):
+            job=c.ACTIVE_JOB
+            control=dict(op="resume",room="private",duration="unlimited",revision=self.view()["revision"])
+            self.assertIn("error",self.hub.handle(control))
+            clock.return_value+=55*60
+            job.warn(job.deadline)
+            latest=dict(control,revision=self.view()["revision"])
+            self.assertIn("error",self.hub.handle(control))
+            self.assertTrue(self.hub.handle(latest)["accepted"])
+            self.assertIn("error",self.hub.handle(latest))
+            self.assertIn("未延长",daemon.busy_reply(dict(text="续期不限时"),lambda b:b))
+            clock.return_value+=2*c.INTERVAL
+            self.assertTrue(self.view()["unlimited"])
+            self.assertNotIn("renewal",self.view())
+            self.assertEqual(self.view()["elapsed"],175)
+            return test_progress.read_line(1)
+        answers=[slow,lambda *a,**kw:test_progress.change()]
+        with patch("controller.time.monotonic",return_value=10) as clock,patch.object(
+                c,"ask",side_effect=lambda *a,**kw:answers.pop(0)(*a,**kw)):
+            self.send("start")
+        self.assertEqual(self.view()["mode"],"pending")
+
+    def test_resume_needs_review(self):
+        self.start()
+        def expire(*a,**kw):
+            tick.return_value+=c.INTERVAL
+            return test_progress.read_line(1)
+        with patch("controller.time.monotonic",return_value=5) as tick,patch.object(c,"ask",side_effect=expire):
+            self.send("start")
+        self.assertTrue(self.view()["canChooseTime"])
+        self.assertEqual(self.view()["mode"],"paused")
+        with patch.object(c,"ask",side_effect=[test_progress.read_line(1),test_progress.change()]):
+            self.send("resume",duration="unlimited")
+        self.assertTrue(any("不限时" in text and "单独确认" in text for _,text in self.out))
+        self.assertEqual(self.view()["mode"],"pending")
+        c.deploy.assert_not_called()
+
     def test_two_sides(self):
         with patch.object(dialogue,"classify",return_value=dict(intent="propose",plan="修复帮助")):
             self.listener.send("机器人增加帮助功能",55)

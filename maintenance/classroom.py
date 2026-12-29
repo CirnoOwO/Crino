@@ -352,7 +352,7 @@ class Desk:
         with self.cv:
             self.cards[number] = (time.monotonic()+3600, room, owner, bot, auto)
 
-    def approve(self, event):
+    def approve(self, event, *, deferred=False, ticket=None):
         # Only the authenticated OneBot listener can write this envelope.
         # Bind the receipt again here so a room or account change invalidates it.
         if (set(event) != {"approve_todo", "group_id", "owner", "bot", "mode", "id", "when"}
@@ -370,19 +370,27 @@ class Desk:
             if not saved or saved[2:4] != (event["owner"], event["bot"]) or gid not in (None, saved[1]):
                 return False
             key = (gid or 0, event["id"], event["owner"], event["bot"])
-            if key in self.claims:
-                return False
-            self.cards.pop(number)
-            self.claims[key] = time.monotonic()+100
-            self.cv.notify_all()
+            if ticket is not None:
+                if (saved is not ticket or key not in self.claims or deferred):
+                    return False
+            else:
+                if key in self.claims:
+                    return False
+                # Claim only the message for chat deduplication. Recheck the
+                # same live card after a slow classifier or discard its result.
+                self.claims[key] = time.monotonic()+100
+                self.cv.notify_all()
+            if not deferred:
+                self.cards.pop(number)
         _, live, book, _ = context()
         # Grant no more than the mode announced on the actual card.
         event["allow_review"] = saved[4] is True and enabled(book, "selfReview", default=False)
         method = event["mode"]
-        return (event["owner"] == int(live["owner"]) and event["bot"] == int(live["bot"])
+        valid = (event["owner"] == int(live["owner"]) and event["bot"] == int(live["bot"])
                 and book["defaults"].get("githubIssues") is True
                 and (gid is None or (str(gid) in live["groups"] and enabled(book, "groupSuggestions", gid)
                                      and (method == "native" or enabled(book, method, gid)))))
+        return saved if valid and deferred else valid
 
 
     def offer(self, event):

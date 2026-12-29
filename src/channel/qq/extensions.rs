@@ -616,10 +616,33 @@ fn private_route_shape() {
     assert!(!friend_reply(&msg));
 }
 
+// A routing hint only. Never interpret duration or accept a task in the bot.
+fn todo_candidate(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(['。', '！', '!']);
+    if text.chars().count() > 80 { return false; }
+    if matches!(text, "同意" | "同意开工" | "开始维护") { return true; }
+    if ["去学", "学学", "学一学", "去寺子屋", "上课", "开工", "动手", "开整", "开始做", "就按"]
+        .iter().any(|s| text.contains(s)) { return true; }
+    ["学", "搞", "开始", "继续", "接着", "续期", "同意", "办", "做", "弄", "实现", "执行",
+     "按你", "就照", "改吧", "去吧", "安排"].iter().any(|s| text.contains(s))
+        && ["限", "时间", "回来", "回去", "交作业", "不急", "不用赶", "慢慢", "多久都行", "不计时"]
+            .iter().any(|s| text.contains(s))
+}
+
+#[test]
+fn todo_time_routing() {
+    for text in ["同意", "同意，不限时", "开始维护 无限期", "去学学吧，不急着回来", "交给你去做，时间不限"] {
+        assert!(todo_candidate(text));
+    }
+    for text in ["不急", "查一下天气", "不限时", "查看维护状态"] {
+        assert!(!todo_candidate(text));
+    }
+}
+
 /// A quoted todo is independent of the private maintenance dialogue. This is a
 /// read-only claim check: it cannot address an issue or start work.
 pub async fn claimed_todo(event: &MsgEvent, text: &str) -> bool {
-    if !matches!(text.trim().trim_end_matches(['。', '！', '!']), "同意" | "同意开工" | "开始维护")
+    if !todo_candidate(text)
         || !event.message.iter().any(|part| part.kind == "reply")
         || !mention_policy().is_some_and(|p| p["classHints"].is_object()
             && p["group"].as_i64() != event.group_id
@@ -4658,6 +4681,7 @@ pub(super) mod emoji {
         event: &MsgEvent,
         reply: &str,
         cancel: &watch::Receiver<bool>,
+        current_turn: impl Fn() -> bool,
     ) {
         let Some((key, seed)) = draw(event) else { return; };
         let tuning = Tuning::for_event(event);
@@ -4672,10 +4696,12 @@ pub(super) mod emoji {
         };
         if key.0 {
             turn.send_group(key.1, catalog, |api, params| async move {
+                if !current_turn() { return None; }
                 bot.send_api_return(api, params).await.ok().map(|resp| resp.retcode as i64)
             }).await;
         } else if let Some(msg) = turn.prepare(key, catalog).await
             && !is_cancelled(cancel)
+            && current_turn()
             && turn.rate.lock().is_ok_and(|mut rate| rate.try_take(key, seed, Instant::now(), turn.tuning))
         {
             dispatch_event_reply(event, msg);

@@ -62,6 +62,91 @@ class Progress(unittest.TestCase):
         req = listener.request(event,11,22,when,55,True)
         return listener.resolve_reply(req,ref,22)
 
+    def test_unlimited_watchdog_and_cancel(self):
+        work=c.Work(55)
+        with patch.object(c,"ACTIVE_JOB",work),patch("controller.time.monotonic",return_value=10) as clock:
+            work.start_clock(self.out.append,None,unlimited=True)
+            self.addCleanup(work.finish_clock)
+            self.assertIsNone(work.timer)
+            work.expiry=c.ROOT/"until"
+            with patch("controller.time.time",return_value=10) as wall:
+                work.guard_container(work.deadline)
+                self.assertEqual(int(work.expiry.read_text()),190)
+                clock.return_value+=61
+                wall.return_value+=61
+                self.assertLessEqual(work.step_budget(),15)
+                self.assertEqual(int(work.expiry.read_text()),251)
+            clock.return_value+=5*c.INTERVAL
+            work.check()
+            work.warn(None)
+            self.assertFalse(work.can_renew())
+            self.assertEqual(work.elapsed(),301)
+            self.assertIn("不限时", c.busy_control("/维护 状态",55))
+            self.assertIn("未延长",c.busy_control("/维护 续期",55))
+            self.assertIn("原会话",c.busy_control("/维护 取消",None))
+            self.assertIn("取消请求",c.busy_control("/维护 取消",55))
+            self.assertEqual(work.step_budget(),0)
+            with self.assertRaisesRegex(c.Failure,"取消"):
+                work.check()
+        self.assertFalse(self.out)
+
+    def test_no_limit_still_stalls(self):
+        with patch.object(c,"ask",return_value=read_line(1)):
+            self.send("/维护 修改 不限时维护：优化一行文案")
+        self.assertIn("不限时",self.out[0])
+        self.assertIn("仍受阻",self.out[-1])
+        self.assertNotIn("paused",c.read(c.STATE))
+        c.verify.assert_not_called()
+        c.deploy.assert_not_called()
+
+    def test_quote_keeps_counters(self):
+        for group in [55,None]:
+            work=c.Work(group)
+            with patch.object(c,"ACTIVE_JOB",work),patch("controller.time.monotonic",return_value=10) as clock:
+                work.start_clock(self.out.append,None)
+                self.addCleanup(work.finish_clock)
+                before=work.deadline
+                work.replans,work.stale=1,4
+                self.assertIn("未延长",c.busy_control("/维护 续期不限时",group))
+                clock.return_value+=55*60
+                work.warn(before)
+                self.assertIn("续期不限时",work.notice)
+                def extend(body):
+                    return daemon.busy_reply(self.quoted_notice(body,group,teacher=not group,text="无限期续期"),lambda b:b)
+                self.assertIn("未续期",extend(work.notice+"已失效"))
+                self.assertFalse(work.unlimited)
+                work.expiry=c.ROOT/"until"
+                with patch.object(c,"atomic",side_effect=OSError):
+                    self.assertIn("未续期",extend(work.notice))
+                self.assertEqual(work.deadline,before)
+                msg=work.notice
+                self.assertIn("本次维护不限时",extend(msg))
+                self.assertIn("未延长",extend(msg))
+                work.warn(before)
+                self.assertIsNone(work.notice)
+                self.assertLess(int(work.expiry.read_text())-time.time(),200)
+                clock.return_value+=4*c.INTERVAL
+                work.check()
+                self.assertTrue(work.unlimited)
+                self.assertEqual((work.replans,work.stale,work.elapsed()),(1,4,295))
+
+    def test_legacy_pause(self):
+        def slow(*args,**kw):
+            clock.return_value+=c.INTERVAL
+            return read_line(1)
+        with patch("controller.time.monotonic",return_value=10) as clock,patch.object(c,"ask",side_effect=slow):
+            self.start()
+        s=c.read(c.STATE)
+        self.assertTrue(s["paused"].pop("allow_unlimited"))
+        c.save(c.STATE,s)
+        self.send("续期不限时")
+        self.assertIn("旧任务",self.out[-1])
+        self.assertEqual(c.read(c.STATE)["paused"],s["paused"])
+        with patch.object(c,"ask",side_effect=[read_line(1),change()]):
+            self.send("续期")
+        self.assertIn("pending",c.read(c.STATE))
+        c.deploy.assert_not_called()
+
     def test_renew_across_rounds(self):
         notices = []
         def answer(*args, **kwargs):
@@ -110,6 +195,50 @@ class Progress(unittest.TestCase):
             self.start()
         self.assertIn("pending",c.read(c.STATE))
         self.assertIsNone(c.ACTIVE_JOB)
+
+    def test_renew_spoken(self):
+        job = c.Work()
+        text="继续学，学会了再回来"
+        matched=dict(action="renew",order="继续学",duration="unlimited",limit="学会了再回来")
+        signal=threading.Event()
+        def done(result):
+            self.out.append(result)
+            signal.set()
+        with patch.object(c,"ACTIVE_JOB",job),patch.object(c,"ask",return_value=matched) as ask:
+            job.start_clock(self.out.append,None)
+            self.addCleanup(job.finish_clock)
+            job.timer.cancel()
+            job.deadline=time.monotonic()+200
+            job.warn(job.deadline)
+            wrong=self.quoted_notice(job.notice.replace("分钟","分"),None,text=text)
+            self.assertIn("没有更改",daemon.busy_reply(wrong,lambda v:v,done))
+            ask.assert_not_called()
+            event=self.quoted_notice(job.notice,None,teacher=True,text=text)
+            with c.JOB_LOCK:
+                self.assertIsNone(daemon.busy_reply(event,lambda v:v,done))
+            self.assertTrue(signal.wait(3))
+            self.assertTrue(job.unlimited)
+            self.assertFalse(ask.call_args.kwargs["notice_dir"].exists())
+            self.assertIn("已续期",self.out[-1])
+
+    def test_renew_race(self):
+        for manual in ("取消维护","/维护 续期"):
+            job=c.Work()
+            with patch.object(c,"ACTIVE_JOB",job), patch.object(d,"time_verdict",return_value="unlimited"):
+                job.start_clock(self.out.append,None)
+                self.addCleanup(job.finish_clock)
+                job.timer.cancel()
+                job.deadline=time.monotonic()+200
+                job.warn(job.deadline)
+                threads=[]
+                # Pause before the verdict, then deliver a manual decision first.
+                with patch("dialogue.threading.Thread") as spawn:
+                    spawn.side_effect=lambda *,target,daemon:threads.append(target) or spawn.return_value
+                    self.assertIsNone(d.check_renewal("继续学，学会了再回来",None,self.fail,quote=None))
+                c.busy_control(manual,None)
+                threads[0]()
+                self.assertFalse(job.unlimited)
+                self.assertEqual(job.cancelled,manual=="取消维护")
 
     def test_renew_private_quote(self):
         job = c.Work()
@@ -376,7 +505,7 @@ class Progress(unittest.TestCase):
         for pos in (2, 3, 4, 5):
             message = ask.call_args_list[pos].args[0]
             self.assertIn("候选 src/main.rs 第 1 行", message)
-            self.assertIn("受保护的内容", message)
+            self.assertIn("较长数字或疑似编号", message)
             self.assertIn(f"（{pos//2}/3）", message)
             self.assertIn("不要还原", message)
         state = c.read(c.STATE)
@@ -384,7 +513,7 @@ class Progress(unittest.TestCase):
         self.assertTrue(result.startswith("本次维护未完成"))
         self.assertIn("连续 3 份", result)
         self.assertIn("已停止生成", self.out[-1])
-        self.assertIn("避开保护行", self.out[-1])
+        self.assertIn("确认数值用途", self.out[-1])
         self.assertEqual(state["active"], "base")
         self.assertNotIn("pending", state)
         self.assertNotIn("paused", state)

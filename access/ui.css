@@ -440,8 +440,12 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 .deskBar,.deskButtons{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
 .deskBar{margin-top:6px}
 .deskButtons{margin-left:auto}
-#room,.deskButtons button{height:35px;min-width:0;border-radius:9px;font-size:13px;padding:0 12px}
-#room{background:#f5f8fd;color:rgb(57,84,118);border:1px solid var(--line)}
+#durationRow:not([hidden]){display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;margin:6px 0 10px}
+#durationRow label{font-size:13px;font-weight:600;margin:0}
+#durationHint{flex:1 1 180px;font-size:12px;line-height:1.6;color:var(--muted)}
+#durationRow.openTime #durationHint{color:var(--blue)}
+#room,#taskDuration,.deskButtons button{height:35px;min-width:0;border-radius:9px;font-size:13px;padding:0 12px}
+#room,#taskDuration{background:#f5f8fd;color:rgb(57,84,118);border:1px solid var(--line)}
 #deskHint{font-size:12px;color:var(--muted)}
 #stopJob{color:#ae3945}
 #deskError,#deployError{color:#af273a;font-size:13px;padding:5px 0}
@@ -456,7 +460,7 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
   #composer,#planCard{margin:9px 9px 0;padding:10px}
   #maintenance #timeline{height:clamp(220px,calc(100dvh - 565px),540px)}
   #deskHint{flex:1;min-width:108px}
-  #room,.deskButtons button{font-size:12px;padding:0 9px}
+  #room,#taskDuration,.deskButtons button{font-size:12px;padding:0 9px}
   #prompt{font-size:16px}
   .deskButtons{gap:5px;width:100%;justify-content:flex-end}
   #releaseForm{padding:15px}

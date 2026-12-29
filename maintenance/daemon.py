@@ -17,7 +17,7 @@ import tomllib
 from pathlib import Path
 from listener import maintenance_notice
 
-from controller import (JOB_LOCK, JOURNAL, ROOT, STATE, Failure,
+from controller import (DIFFICULTY, JOB_LOCK, JOURNAL, ROOT, STATE, Failure,
                         busy_control, command, complete_publication, production, publish_active, read, recover, run, save)
 
 
@@ -59,9 +59,20 @@ def execute(event, reply, decide=None, discussion=None):
                     return True
                 return False
             draft = state.get("draft")
-            reading = dialogue.read_plan_reply(event, draft)
-            with self_review.authorized(event, draft, reading=reading):
-                result = dialogue.route(state,event,reply,reserve,reading=reading,discussion=discussion)
+            order = dialogue.plan_order(event, draft)
+            if order == "hold":
+                if reserve(True):
+                    reply(dialogue.TIME_HOLD if event.get("reply_id") or event.get("web") else
+                          "请直接引用当前方案确认开工。未开始修改。")
+                return
+            request = dict(event,text=order) if order else event
+            # Check the exact same approval as before. A time choice alone
+            # must never become a start or an authorization to deploy.
+            approval, _ = dialogue.approval_terms(request["text"].strip())
+            control = dict(request, text=approval)
+            reading = dialogue.read_plan_reply(control, draft)
+            with self_review.authorized(control, draft, reading=reading):
+                result = dialogue.route(state,request,reply,reserve,reading=reading,discussion=discussion)
             if discussion is not None:
                 if routed_draw:
                     discussion.clear()
@@ -73,7 +84,14 @@ def execute(event, reply, decide=None, discussion=None):
         else:
             mark()
             with self_review.authorized(event):
-                result = command(state, event["text"], reply, group=group)
+                raw = event["text"]
+                if event.get("from_todo") and event.get("duration") == "unlimited" and raw.startswith("/维护 修改 "):
+                    result = command(state, raw, reply, group=group, unlimited=True)
+                elif raw.startswith("/维护 修改 ") and not event.get("from_todo") and (
+                        first := dialogue.FIRST_TIME.fullmatch(raw[7:].strip())):
+                    result = command(state, "/维护 修改 "+first[1].strip(), reply, group=group, unlimited=True)
+                else:
+                    result = command(state, raw, reply, group=group)
     except Exception as exc:
         if JOURNAL.exists():
             reason = read(JOURNAL).get("failure", "部署未完成")
@@ -91,7 +109,7 @@ def execute(event, reply, decide=None, discussion=None):
         reply(result)
 
 
-def busy_reply(event, decide):
+def busy_reply(event, decide, send=None):
     text = event["text"].strip().rstrip("。！!？? ")
     quote = (event.get("quote") or {}) if "reply_id" in event else None
     clock_notice = (quote or {}).get("status","").startswith("维护续期 · ")
@@ -99,8 +117,17 @@ def busy_reply(event, decide):
             or clock_notice and (dialogue.quoted_resume(event) or dialogue.quoted_cancel(event))):
         if decide and not decide(True):
             return
-        action = "取消维护" if dialogue.quoted_cancel(event) else "/维护 续期"
+        action = "取消维护" if dialogue.quoted_cancel(event) else dialogue.renewal_action(event["text"])
         return busy_control(action,event.get("group_id"),quote=quote) or "当前没有等待续期的维护任务。"
+    if clock_notice and dialogue.time_hint(event["text"]):
+        if decide and not decide(True):
+            return
+        if not send:
+            return dialogue.RENEW_HOLD
+        def report(result):
+            workbench.record("assistant",result)
+            send(result)
+        return dialogue.check_renewal(event["text"],event.get("group_id"),report,quote=quote)
     if decide and "private_ref" in event:
         if (event["private_ref"]=="plan" or dialogue.private_action(event["text"]) or dialogue.WORK_HINT.search(text)
                 or dialogue.CHANGE.search(text) or dialogue.REQUEST.search(text)):
@@ -175,7 +202,9 @@ def qq_maintenance():
 def disabled_request(event):
     # Keep ordinary chat and drawing available. Never release a confirmation
     # code, a quoted operation or an explicit control to the chat model.
-    text = event["text"].strip().rstrip("。！!？? ")
+    text, choice = dialogue.approval_terms(event["text"].strip().rstrip("。！!？? "))
+    if choice:
+        return True
     return (not event.get("natural") or text.startswith(("/维护", "确认部署", "查看差异", "补充：", "补充:"))
             or text in dialogue.PROGRESS + dialogue.STOP + dialogue.RESUME + dialogue.RENEW
             or "维护" in text or (event.get("quote") and dialogue.approved(text))
@@ -252,8 +281,11 @@ def dispatch(conn, pool, running, decisions, hub=None):
             auto = classroom.enabled(book, "selfReview", default=False)
             note = ("同意后将测试，通过独立复核可自动上线。" if auto
                     else "测试后仍需确认部署。")
+            level = dialogue.issue_level(title)
+            advice = "建议" if level in ("external","cross") else "也可"
             request = (f"寺子屋待办 · 公开 Issue #{number}\n{title}\n"
-                       "1 小时内仅机器人管理员可直接引用这条待办回复「同意」开工。"
+                       f"预估难度{DIFFICULTY[level]}。1 小时内仅机器人管理员可直接引用这条待办"
+                       f"回复「同意」开工（默认 60 分钟），{advice}回复「同意，不限时」。"
                        + note + "进度发往管理员私聊和工作台。")
             summary = f"建议已登记 · 公开 Issue #{number}\n{title}\n已转交管理员选择是否开工。"
             packet = dict(todo=number, room=room, origin=origin,
@@ -265,11 +297,39 @@ def dispatch(conn, pool, running, decisions, hub=None):
                 conn.sendall((json.dumps(packet) + "\n").encode())
             return True
 
+        def confirm_card(event, ticket, words, requirement, item, answer):
+            """Runs on the serialized worker. Do not block incoming cancellations or hold JOB_LOCK."""
+            try:
+                verdict = dialogue.time_verdict(words, "待办卡")
+                if verdict is None:
+                    return answer(dialogue.TIME_HOLD)
+                import suggestions
+                state = read(STATE)
+                if (not qq_maintenance() or JOURNAL.exists() or state.get("paused")
+                        or any((state.get(k) or {}).get("expires",0)>time.time() for k in ("draft","pending"))
+                        or suggestions.select(item["from_todo"])!=requirement
+                        or not decisions.desk.approve(event,ticket=ticket)):
+                    return answer("没能再次核对这条待办，未开工。请在工作台确认。")
+                item["allow_review"] &= event["allow_review"]
+                if verdict=="unlimited":
+                    item["duration"]="unlimited"
+            except Exception:
+                return answer("这条待办没有完成确认，请先核对工作台。")
+            execute(item,answer)
+
         def approve_card(event):
             import suggestions
             answer = partial(respond, group=None)
             try:
-                if not decisions or not decisions.desk.approve(event):
+                event = dict(event)
+                if "duration" in event and (event["duration"]!="unlimited" or "phrase" in event):
+                    return
+                if "phrase" in event and (not isinstance(event["phrase"],str) or not dialogue.card_phrase(event["phrase"])):
+                    return
+                duration, words = event.pop("duration",None), event.pop("phrase",None)
+                original = dict(event)
+                ticket = decisions and decisions.desk.approve(event, deferred=bool(words))
+                if not ticket:
                     return
                 with JOB_LOCK:
                     if not qq_maintenance():
@@ -288,7 +348,12 @@ def dispatch(conn, pool, running, decisions, hub=None):
                     # Do not route the original room, message contents or quoted payload.
                     item = dict(id=f"todo:{number}:{event['id']}", from_todo=number,
                                 allow_review=event["allow_review"], text="/维护 修改 " + requirement)
-                    running[0] = pool.submit(execute, item, answer)
+                    if words:
+                        running[0] = pool.submit(confirm_card, original, ticket, words, requirement, item, answer)
+                    else:
+                        if duration:
+                            item["duration"] = duration
+                        running[0] = pool.submit(execute, item, answer)
                     running[0].add_done_callback(lambda _: restore(answer) if JOURNAL.exists() else None)
             except Exception:
                 answer("这条待办没有完成确认，请先核对工作台。")
@@ -365,7 +430,7 @@ def dispatch(conn, pool, running, decisions, hub=None):
                 continue
             with JOB_LOCK:
                 if not running[0].done() or JOURNAL.exists() and decide:
-                    message = busy_reply(event,decide)
+                    message = busy_reply(event,decide,send)
                     if message:
                         workbench.record("assistant", message)
                         send(message)

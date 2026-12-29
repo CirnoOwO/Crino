@@ -62,7 +62,31 @@ STALE_REPLY = "原引用无法核对，未开工。请直接回复这条方案�
 # Keep reference checks and deployment codes in their original, canonical
 # format. Only the final QQ boundary knows about the two presentation styles.
 GEAR = "⚙ "
-RENEW = ("续期", "维护续期", "续期维护", "同意续期", "续期60分钟", "续期 60 分钟", "/维护 续期")
+OPEN_RENEW = ("续期不限时", "不限时续期", "续期无限期", "无限期续期", "续期，不限时", "续期，无限期",
+              "续期，不限时维护", "续期 不限时", "同意续期不限时", "/维护 续期不限时")
+RENEW = ("续期", "维护续期", "续期维护", "同意续期", "续期60分钟", "续期 60 分钟", "/维护 续期") + OPEN_RENEW
+# Routing only. The worker separately verifies the live receipt, scope,
+# intent and the exact words the administrator just wrote.
+OPEN_WORDS = re.compile(
+    r"不限时(?:间)?|无限期|不(?:用|必)?(?:设|限)(?:置)?(?:时限|时间限制|截止时间|期限|时间上限)|"
+    r"(?:不(?:用|必)?(?:着急|急|赶)|慢慢)(?:着|赶着)?(?:回(?:来|去)|交作业|赶回来)|"
+    r"(?:学会了?|学完了?|做完了?|弄好了?|搞定了?|搞好了?|完成了?)再(?:回来|回去|交作业)|"
+    r"(?:多久都行|时间不限|没有截止时间|不限制时间|不计时)")
+TIME_HINTS = ("学","开工","上课","动手","开整","搞","开始","继续","接着","续期","同意",
+              "办","做","弄","实现","执行","按你","就按","就照","改吧","去吧","安排")
+
+
+def time_hint(text):
+    return bool(1 < len(text) <= 80 and any(w in text for w in TIME_HINTS)
+                and (OPEN_WORDS.search(text) or re.search(r"不急|不用赶|慢慢|时限|限时|期限|急着回来",text)))
+
+
+def card_phrase(text):
+    return (1 < len(text) <= 80 and bool(re.fullmatch(r"[\u3400-\u9fff，,！!。 、~～]+",text))
+            and (time_hint(text) or bool(re.search(r"去学|学学|学一学|去寺子屋|上课|开工|动手|开整|开始做|就按",text))))
+
+
+CARD_START = re.compile(r"(?:同意|同意开工|开始维护)(?:[，, ]*(不限时|无限期))?[！!。]*")
 QUESTION_TAILS = ("\n你补充一下吧，咱整理好方案，先给你过目再动手！",
                   "\n请再补充一下。老师会先把方案交给你确认，再开始修改。")
 REVISED = "上个候选已作废，需重新测试。\n"
@@ -86,6 +110,8 @@ HEADINGS = (
 LESSON_START = "寺子屋上课 · 已收到，Codex 正在隔离副本中准备修改。通过测试与独立复核后自动部署。"
 LESSON_GREETINGS = ("咱去寺子屋上课啦！功课检查过关，回来再跟你报结果。",
                     "老师带这份作业回寺子屋核对，检查完再告诉你结果。")
+OPEN_GREETINGS = ("咱去寺子屋上课啦！这次不限时，功课过关再跟你报结果。",
+                  "老师带这份作业回寺子屋了。这次不限时，核对完再告诉你结果。")
 
 # Preserve the whole payload for candidates, diffs, status and diagnostics.
 DETAILS = (
@@ -111,6 +137,7 @@ DETAILS = (
 )
 LINES = {
     LESSON_START: LESSON_GREETINGS,
+    LESSON_START + "本次不限时。": OPEN_GREETINGS,
     "已取消方案，没有开始修改。": ("好，咱把方案撤掉啦，还没动手！", "老师已取消这份方案，尚未开始修改。"),
     "正在处理维护任务，请等待结果。其他操作未执行。": ("咱还在维护呢，别的操作没执行，等咱忙完吧！", "老师还在处理维护任务。其他操作未执行，请稍候。"),
     "QQ 维护入口已关闭，请在管理台的维护工作台操作。": ("QQ 维护入口关着呢，去管理台的维护工作台找咱吧！", "QQ 维护入口已关闭，请到管理台的维护工作台找老师。"),
@@ -168,6 +195,8 @@ def canonical_notice(text):
     body = text[len(GEAR):]
     if body in LESSON_GREETINGS:
         return LESSON_START
+    if body in OPEN_GREETINGS:
+        return LESSON_START + "本次不限时。"
     for idx in (0, 1):
         revised = HEADINGS[-1][idx + 1]
         part = body.removeprefix(revised)
@@ -450,15 +479,16 @@ def private_reply(req, data, bot, sent):
         return result
     if body.lstrip().startswith("⚙"):
         result["private_ref"] = "notice"
+        raw = canonical_notice(body)
+        if time_notice(raw) and (quoted_resume(req) or quoted_cancel(req) or time_hint(req["text"])):
+            result["quote"] = dict(time=data["time"], status=raw)
+            return result
         if quoted_resume(req) or quoted_cancel(req):
-            raw = canonical_notice(body)
-            if time_notice(raw):
-                result["quote"] = dict(time=data["time"], status=raw)
             return result
         plan = notice_plan(body)
         if (sent and sent[0] > time.monotonic() and sent[1] == req["reply_id"]
                 and sent[2] == hashlib.sha256(body.encode()).digest()):
-            if plan and len(plan) <= 520:
+            if plan and len(plan) <= 600:
                 result.update(private_ref="plan", quote=dict(time=data["time"], plan=plan))
             elif body in QUESTION_BODIES:
                 result["private_ref"] = "question"
@@ -494,7 +524,7 @@ def checked_quote(data, req, bot):
     if not isinstance(parts,list) or not all(s.get("type")=="text" for s in parts):
         return None
     text = canonical_notice("".join(s["data"]["text"] for s in parts))
-    if (quoted_resume(req) or quoted_cancel(req)) and time_notice(text):
+    if time_notice(text) and (quoted_resume(req) or quoted_cancel(req) or time_hint(req["text"])):
         return dict(time=data["time"], status=text)
     if quoted_resume(req):
         if len(text) <= 700 and "，已暂停（已运行 " in text:
@@ -518,7 +548,7 @@ def checked_quote(data, req, bot):
         plan = text.split("\n",1)[1].partition("\n回复「同意」开始")[0]
     else:
         return None
-    if 0 < len(plan) <= 520:
+    if 0 < len(plan) <= 600:
         return {"time":data["time"], "plan":plan}
 
 
@@ -716,12 +746,20 @@ class Cards:
             return
         text = "".join(s["data"]["text"] for s in rest if s["type"] == "text").strip()
         body = strip_mention(text, names)
-        if (body or text).strip().rstrip("！!。") not in ("同意", "同意开工", "开始维护"):
+        words = (body or text).strip()
+        extra = {}
+        if match := CARD_START.fullmatch(words):
+            self.sent.pop(slot)
+            if match[1]:
+                extra["duration"] = "unlimited"
+        elif card_phrase(words):
+            # Keep the reference available if the classifier asks for clarification.
+            extra["phrase"] = words
+        else:
             return
-        self.sent.pop(slot)
         mode = "native" if ats else "typed" if body is not None else "reply"
         return dict(approve_todo=saved[1], group_id=room, owner=self.owner, bot=self.bot, mode=mode,
-                    id=event["message_id"], when=event["time"], reply_id=int(ref), expected=saved[2])
+                    id=event["message_id"], when=event["time"], reply_id=int(ref), expected=saved[2], **extra)
 
 
 def verified_card(req, data, bot):

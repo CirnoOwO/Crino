@@ -76,8 +76,10 @@ class Hub:
         elif work:
             group = work.group
             mode = "busy" if work.cancelled else "working"
+            if work.unlimited:
+                item.update(unlimited=True, elapsed=work.elapsed())
             if work.can_renew():
-                item.update(renewal=work.notice, expires=int(now + work.remaining()))
+                item.update(renewal=work.notice, expires=int(now + work.remaining()), canChooseTime=work.allow_unlimited)
         elif not self.running[0].done():
             mode = "busy"
         elif pending and pending["expires"]>now:
@@ -86,14 +88,21 @@ class Hub:
                         revisable=bool(pending.get("requirement")))
         elif draft and draft["expires"]>now:
             mode, group = "draft", draft["group"]
-            item.update(plan=draft["plan"] if feed.sink.safe(draft["plan"]) else "方案已隐藏，请在 QQ 核对",
-                        ready=draft["ready"], expires=draft["expires"])
+            safe = feed.sink.safe(draft["plan"])
+            item.update(plan=draft["plan"] if safe else "方案已隐藏，请在 QQ 核对",
+                        ready=draft["ready"], expires=draft["expires"], unlimited=draft.get("unlimited") is True,
+                        canChooseTime=draft.get("kind") != "persona" and draft["ready"])
+            if safe and draft.get("difficulty") in c.DIFFICULTY and draft["ready"]:
+                item["difficulty"] = c.DIFFICULTY[draft["difficulty"]]
+                item["suggestUnlimited"] = draft["difficulty"] in ("cross","external","migration")
         elif state.get("paused"):
             mode, group = "paused", state["paused"]["group"]
             if state["paused"].get("intervals"):
                 item["renewal"] = c.describe(state)
+                item["canChooseTime"] = state["paused"].get("allow_unlimited") is True
         else:
             mode = "idle"
+            item["canChooseTime"] = True
         if group is not None and group != self.group:
             mode, item = "locked", {}
         # The start button must describe the same deployment mode the worker receives.
@@ -103,7 +112,7 @@ class Hub:
         except Exception:
             auto = False
         signature = (mode, group, draft, pending, state.get("active"), work, auto,
-                     item.get("renewal"), (state.get("paused") or {}).get("since"))
+                     item.get("renewal"), item.get("unlimited"), (state.get("paused") or {}).get("since"))
         if signature != self.last:
             self.last, self.reviewed = signature, None
             self.revision = secrets.token_urlsafe(18)
@@ -152,6 +161,7 @@ class Hub:
             if mode!="idle" and view["room"] != room:
                 return dict(error="请在原会话操作")
             group = self.group if room=="group" else None
+            duration = packet.get("duration")
             text = packet.get("text", "")
             if op in ("say", "revise"):
                 if not isinstance(text, str) or not 0<len(text.strip())<=1200:
@@ -164,11 +174,29 @@ class Hub:
                 op = "resume"
                 if not view.get("renewal"):
                     return dict(error="当前没有等待续期的维护任务")
+                if "duration" not in packet:
+                    duration = "unlimited" if text.rstrip("。！! ") in dialogue.OPEN_RENEW else "hour"
+            if "duration" in packet and (
+                    duration not in ("hour", "unlimited") or not view.get("canChooseTime")
+                    or not (op=="say" and mode in ("idle","draft") or op=="start" and mode=="draft"
+                            or op=="resume" and view.get("renewal"))):
+                return dict(error="此操作不能选择时限，请核对当前任务")
+            if op=="resume" and duration=="unlimited" and not view.get("canChooseTime"):
+                return dict(error="旧任务仍按每次 60 分钟续期")
+            renew = "/维护 续期不限时" if duration=="unlimited" else "/维护 续期"
             if mode=="working" and op in ("say","cancel","resume"):
                 if op=="resume":
                     if not view.get("renewal"):
                         return dict(error="当前不在续期时段")
-                    result = c.busy_control("/维护 续期", group)
+                    result = c.busy_control(renew, group)
+                elif op=="say" and view.get("renewal") and dialogue.time_hint(text):
+                    def heard(result):
+                        record("assistant",result)
+                        self.reply(group,result)
+                    result = dialogue.check_renewal(text, group, heard, quote=None)
+                    if not result:
+                        self.revision = secrets.token_urlsafe(18)
+                        return dict(accepted=True)
                 elif op=="say":
                     result = supplement(text, group, "web")
                 else:
@@ -190,8 +218,10 @@ class Hub:
                 revise = True
             elif op=="cancel" and mode in ("draft","paused","pending"):
                 text = "/维护 取消"
+            elif op=="say" and mode=="paused" and view.get("renewal") and dialogue.time_hint(text):
+                natural = True
             elif op=="resume" and mode=="paused":
-                text = "/维护 继续"
+                text = renew if view.get("renewal") else "/维护 继续"
             elif op=="start" and mode=="draft" and view["ready"]:
                 text, natural = "同意", True
             elif op=="say" and mode in ("idle","draft"):
@@ -200,6 +230,9 @@ class Hub:
                 return dict(error="操作与当前进度不匹配")
             event = {"id":"web-"+secrets.token_hex(12), "text":text,
                      "web":True, "natural":natural, "revise":revise, "allow_review":view["selfReview"]}
+            if natural and duration and (mode=="idle" or dialogue.approved(text)
+                    or dialogue.time_hint(text) or dialogue.consent_note(text) is not None):
+                event["duration"] = duration
             if group:
                 event["group_id"] = group
             self.revision, self.reviewed = secrets.token_urlsafe(18), None

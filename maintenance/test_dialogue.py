@@ -35,6 +35,136 @@ class Dialogue(unittest.TestCase):
         self.generate=self.mock(c,"generate",({"src/main.rs":"new"},"diff-text","完成"))
         self.deploy=self.mock(c,"deploy",None)
 
+    def test_spoken_choice(self):
+        for dm in (True,False):
+            self.send("调整机器人设置",None if dm else 55)
+            shown=listener.maintenance_notice(self.replies[-1],dm)
+            phrase="去学学吧，不急着回来"
+            match=dict(action="start",order="去学学吧",duration="unlimited",limit="不急着回来")
+            with patch.object(c,"prepare",return_value="模拟") as start,patch.object(c,"ask",return_value=match) as reader:
+                if dm:
+                    self.dm(phrase,shown,self.receipt(shown,mid=-8))
+                    reader.assert_not_called()
+                    self.dm(phrase,shown,self.receipt(shown))
+                else:
+                    self.quoted(phrase,shown,when=1)
+                    reader.assert_not_called()
+                    self.quoted(phrase,shown,typed=None)
+                reader.assert_called_once()
+                self.assertNotIn("给电费插件",reader.call_args.args[0])
+                start.assert_called_once()
+                self.assertTrue(start.call_args.kwargs["unlimited"])
+                self.assertNotIn(phrase,start.call_args.args[1])
+
+    def test_two_choices(self):
+        self.send("维护一下机器人提示")
+        draft=c.read(c.STATE)["draft"]
+        shown=listener.maintenance_notice(self.replies[-1],False)
+        phrase="去学学吧，不急着回来"
+        match=dict(action="start",order="去学学吧",duration="unlimited",limit="不急着回来")
+        with patch.object(c,"prepare") as start,patch.object(c,"ask",return_value=match) as reader:
+            self.send(phrase)
+            for words in ("他说去学学吧，不急着回来","去学学吧，不急","去学学吧，不急着回来吗？",
+                          "先别去学学吧，不急着回来","如果去学学吧，不急着回来","去学学吧，不急着回来，别部署"):
+                self.quoted(words,shown)
+            reader.assert_not_called()
+            for fake in (dict(order="现在开工"),dict(limit="不限时"),dict(duration="normal"),
+                         dict(action="renew"),dict(action="hold"),dict(order="不急着回来")):
+                reader.return_value=match|fake
+                self.quoted(phrase,shown)
+            reader.side_effect=TimeoutError()
+            self.quoted(phrase,shown)
+            start.assert_not_called()
+            self.assertEqual(c.read(c.STATE)["draft"],draft)
+
+    def test_initial_words(self):
+        self.ask.return_value=dict(intent="propose",plan="只修正标点。",difficulty="small",time_words="不急着回来")
+        self.send("修复机器人提示，不急着回来")
+        self.assertTrue(c.read(c.STATE)["draft"]["unlimited"])
+        self.send("取消维护")
+        self.send("给机器人加一句「不急着回来」")
+        self.assertFalse(c.read(c.STATE)["draft"].get("unlimited"))
+
+    def test_todo_duration_scope(self):
+        task="/维护 修改 不限时维护：修理计时显示"
+        with patch.object(c,"prepare",return_value="模拟") as start:
+            for ix,args in enumerate([{},dict(duration="unlimited")]):
+                daemon.execute(dict(id=ix+1,text=task,from_todo=9,**args),self.replies.append)
+                self.assertEqual(start.call_args.kwargs.get("unlimited",False),bool(ix))
+
+    def test_advisory_difficulty(self):
+        self.ask.return_value = dict(intent="propose", plan="模拟跨模块查询。", difficulty="external", unlimited=True)
+        self.send("为机器人加入公开查询")
+        shown = listener.maintenance_notice(self.replies[-1],True)
+        self.assertIn("预估难度高",shown)
+        self.assertIn("同意，不限时",shown)
+        self.assertNotIn("unlimited",c.read(c.STATE)["draft"])
+        with patch.object(c,"prepare",return_value="模拟") as start:
+            self.quoted("同意",shown)
+            start.assert_called_once()
+            self.assertFalse(start.call_args.kwargs.get("unlimited"))
+            self.assertNotIn("预估难度",start.call_args.args[1])
+
+    def test_duration_receipt(self):
+        self.ask.return_value = dict(intent="propose",plan="检查按钮。"+"甲"*510,difficulty="cross")
+        self.send("给机器人增加按钮",None)
+        draft=c.read(c.STATE)["draft"]
+        self.assertNotIn("unlimited",draft)
+        self.assertGreater(len(c.plan_text(draft)),520)
+        self.send("维护状态",None)
+        shown=listener.maintenance_notice(self.replies[-1],False)
+        self.assertEqual(listener.notice_plan(shown),c.plan_text(draft))
+        old=listener.maintenance_notice(listener.PLAN_PREFIX+draft["plan"],False)
+        with patch.object(c,"prepare",return_value="模拟") as start:
+            self.dm("同意，不限时",old,self.receipt(old))
+            self.dm("同意，不限时",shown,self.receipt(shown,mid=-8))
+            self.dm("同意，不限时吗？",shown,self.receipt(shown))
+            start.assert_not_called()
+            self.assertEqual(c.read(c.STATE)["draft"],draft)
+            self.dm("同意，不限时",shown,self.receipt(shown))
+            start.assert_called_once()
+            self.assertIs(start.call_args.kwargs.get("unlimited"),True)
+            self.assertNotIn("不限时",start.call_args.args[1])
+
+    def test_task_time_scope(self):
+        self.ask.side_effect=[
+            dict(intent="clarify",plan="请补充范围。",difficulty="unknown"),
+            dict(intent="revise",plan="调整提示。",difficulty="small"),
+            dict(intent="propose",plan="修正标点。",difficulty="small")]
+        self.send("无限期维护：调整机器人提示")
+        self.assertTrue(c.read(c.STATE)["draft"]["unlimited"])
+        self.assertEqual(self.ask.call_args.args[0],"调整机器人提示")
+        self.send("限查询结果")
+        self.assertIn("本次不限时",self.replies[-1])
+        self.assertIn("预估难度低",self.replies[-1])
+        self.assertIn("不限时",c.plan_text(c.read(c.STATE)["draft"]))
+        self.send("修复另一个插件的标点")
+        self.assertNotIn("本次不限时",self.replies[-1])
+        self.assertNotIn("unlimited",c.read(c.STATE)["draft"])
+        self.generate.assert_not_called()
+
+    def test_owner_changes_duration(self):
+        for command,expected in [("同意",True),("同意，60 分钟",False)]:
+            self.send("不限时维护：加一个机器人新提示")
+            shown=listener.maintenance_notice(self.replies[-1],False)
+            self.assertIn("本次不限时",shown)
+            with patch.object(c,"prepare",return_value="模拟") as start:
+                self.quoted(command,shown,typed=None)
+                start.assert_called_once()
+                self.assertEqual(start.call_args.kwargs.get("unlimited",False),expected)
+                self.assertNotIn("不限时",start.call_args.args[1])
+
+    def test_time_mention_is_not_a_control(self):
+        self.ask.return_value=dict(intent="propose",plan="添加时间显示。",difficulty="not-a-level")
+        self.send("给插件加一个名为「不限时」的展示选项")
+        self.assertNotIn("not-a-level",self.replies[-1])
+        before=c.read(c.STATE)["draft"]
+        self.assertNotIn("unlimited",before)
+        for text in ("同意，不限时吗","不限时","不限时维护：同意","同意，先别开工，不限时"):
+            self.send(text)
+            self.assertEqual(c.read(c.STATE)["draft"],before)
+        self.generate.assert_not_called()
+
     def test_notice_scope(self):
         app=c.ROOT
         root=app/"maintenance"

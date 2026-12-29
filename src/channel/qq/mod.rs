@@ -5280,7 +5280,7 @@ mod room_history {
         }
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let lower = text.to_lowercase();
-        if text.is_empty() || crate::core::persona::assigns_role(&text)
+        if text.is_empty() || text.starts_with("切换人格") || crate::core::persona::assigns_role(&text)
             || memory::note_command(&text) || text.starts_with(['/', '／', '#', '@', '＠'])
             || extensions::route(&text).is_some()
             || text.contains(['@','＠','\u{200b}','\u{202e}'])
@@ -5465,6 +5465,7 @@ mod room_history {
         bot: &RuntimeBot,
         event: &MsgEvent,
         prev: Option<&prefix::Cursor>,
+        voice: &memory::Choice,
     ) -> Option<prefix::Block> {
         let gid = event.group_id?;
         let policy = extensions::mention_policy()?;
@@ -5500,15 +5501,19 @@ mod room_history {
             if response.retcode != 0 { break; }
             if !response.data.is_array() && !response.data["messages"].is_array() { break; }
             let next = append_page(&mut rows, response.data, gid, before);
+            let crossed = rows.iter().any(|row| !voice.current(row));
             // Keep the original single request for small windows. The anchor
             // itself is not part of the requested number of messages.
-            if window.cap <= LIMIT || rows.len() > window.cap || next.is_none_or(|v| v <= 1)
+            if crossed || window.cap <= LIMIT || rows.len() > window.cap || next.is_none_or(|v| v <= 1)
                 || tokio::time::Instant::now() >= deadline {
                 break;
             }
             before = next;
         }
         if rows.is_empty() { return Some(unavailable()); }
+        // Filter before deduplication and delta generation, including the very
+        // first request after a switch. Keep the anchor for ordering only.
+        rows.retain(|row| json_i64(row.get("message_id")) == Some(window.mid) || voice.current(row));
         let mut recalls = ctx.recalls.inner.lock().unwrap_or_else(|e| e.into_inner());
         RecallTracker::prune_expired(&mut recalls, Instant::now());
         let removed: HashSet<i64> = recalls
@@ -8271,6 +8276,7 @@ async fn send_reply_bubbles(
     short_mode: bool,
     group_forward_threshold: Option<usize>,
     cancel_rx: &mut watch::Receiver<bool>,
+    current_turn: impl Fn() -> bool,
 ) {
     if bubbles.is_empty() {
         return;
@@ -8325,7 +8331,7 @@ async fn send_reply_bubbles(
                 .flat_map(|(_, msgs, _)| msgs.iter())
                 .collect();
             if should_fold_group_reply(&flat_msgs, Some(threshold)) {
-                if is_cancelled(cancel_rx) {
+                if is_cancelled(cancel_rx) || !current_turn() {
                     return;
                 }
                 let text_chars = visible_text_chars(&flat_msgs);
@@ -8341,7 +8347,7 @@ async fn send_reply_bubbles(
                 {
                     for (_, _, poke_actions) in &prepared {
                         for &action in poke_actions {
-                            if is_cancelled(cancel_rx) {
+                            if is_cancelled(cancel_rx) || !current_turn() {
                                 return;
                             }
                             dispatch_poke_action(bot, action).await;
@@ -8385,6 +8391,9 @@ async fn send_reply_bubbles(
             }
         }
         for msg in msgs {
+            // The persona may have changed during the bubble delay, an API
+            // round trip, or a failed attempt to fold a long reply.
+            if is_cancelled(cancel_rx) || !current_turn() { return; }
             if (receipt.is_some() || track_parts) && !is_temp_session {
                 let msg=match (is_group && !sent_any,quote_target) {
                     (true,Some(id))=>prepend_reply_segment(msg,id),
@@ -8420,7 +8429,7 @@ async fn send_reply_bubbles(
             sent_any = true;
         }
         for action in poke_actions {
-            if is_cancelled(cancel_rx) {
+            if is_cancelled(cancel_rx) || !current_turn() {
                 return;
             }
             dispatch_poke_action(bot, action).await;
@@ -10473,12 +10482,72 @@ mod memory {
             }
         }
     }
-    #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
-    struct Choice {
+    // Store a boundary per change, not a second copy of anybody's messages.
+    // Only a QQ switch can supply an ordering within a single second.
+    #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+    struct SwitchPoint {
+        at_ms: u64,
+        seq: Option<i64>,
+        before: Option<Voice>,
+    }
+    impl SwitchPoint {
+        fn order(self, row: &Value) -> Option<std::cmp::Ordering> {
+            let second = json_i64(row.get("time")).filter(|t| *t > 0)? as u64;
+            // OneBot timestamps are in seconds. Do not turn a malformed or
+            // millisecond timestamp into a false claim of current authorship.
+            if second > now_unix_secs().saturating_add(60) { return None; }
+            let order = second.cmp(&(self.at_ms / 1000));
+            if !order.is_eq() { return Some(order); }
+            let seq = json_i64(row.get("message_seq")).filter(|v| *v > 0)?;
+            Some(seq.cmp(&self.seq?))
+        }
+    }
+    #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+    pub(super) struct Choice {
         role: Voice,
         dm: bool,
         epoch: u64,
         last: Option<i32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        switches: Vec<SwitchPoint>,
+    }
+    impl Choice {
+        pub(super) fn teacher(&self) -> bool { self.role == Voice::Keine }
+        pub(super) fn since(&self) -> u64 {
+            self.switches.last().map_or(0, |s| s.at_ms)
+        }
+        pub(super) fn current(&self, row: &Value) -> bool {
+            self.switches.last().is_none_or(|s| s.order(row).is_some_and(|v| v.is_gt()))
+        }
+        pub(super) fn stale(&self, row: &Value) -> bool {
+            // Only discard a live request if we know it predates the switch.
+            // A just-arrived question may have the same second as a web change.
+            self.switches.last().is_some_and(|s| s.order(row).is_some_and(|v| v.is_lt()))
+        }
+        pub(super) fn here(&self, q: &QuotedMessage) -> bool {
+            self.switches.is_empty() || q.raw_data.as_ref().is_some_and(|row| self.current(row))
+        }
+        fn author_at(&self, row: &Value) -> Option<Voice> {
+            let mut author = Some(self.role);
+            for point in self.switches.iter().rev() {
+                match point.order(row)? {
+                    std::cmp::Ordering::Greater => break,
+                    std::cmp::Ordering::Equal => return None,
+                    std::cmp::Ordering::Less => author = point.before,
+                }
+            }
+            author
+        }
+        pub(super) fn attribution(&self, q: &QuotedMessage) -> &'static str {
+            if self.here(q) {
+                return if self.teacher() { "本次接话的上白泽慧音" } else { "本次接话的琪露诺" };
+            }
+            match q.raw_data.as_ref().and_then(|row| self.author_at(row)) {
+                Some(Voice::Keine) => "切换前的其他发言者（上白泽慧音）",
+                Some(Voice::Cirno) => "切换前的其他发言者（琪露诺）",
+                None => "其他发言者（当时的人格无法核实）",
+            }
+        }
     }
     #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -10512,26 +10581,54 @@ mod memory {
         }
         fn load(root: &Path, admin: i64) -> Result<Self> {
             let path = root.join("voices.json");
-            match fs::read(path) {
+            match fs::File::open(path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self { admin, ..Self::default() }),
-                Ok(bytes) => serde_json::from_slice::<Self>(&bytes).ok()
-                    .filter(|book| book.admin == admin && admin > 0).ok_or(VOICE_ERROR),
+                Ok(file) => {
+                    let mut book = serde_json::from_reader::<_, Self>(std::io::BufReader::new(&file)).ok()
+                        .filter(|book| book.admin == admin && admin > 0).ok_or(VOICE_ERROR)?;
+                    for choice in book.groups.values_mut().chain(book.friends.values_mut()) {
+                        if choice.epoch > 0 && choice.switches.is_empty() {
+                            // A legacy file proves the current role only from its last write.
+                            // Never guess who was speaking before then, or rewrite it on read.
+                            let at_ms = file.metadata().and_then(|m| m.modified()).ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as u64).ok_or(VOICE_ERROR)?;
+                            choice.switches.push(SwitchPoint { at_ms, seq: None, before: None });
+                        }
+                        if choice.switches.windows(2).any(|p| p[0].at_ms > p[1].at_ms) {
+                            return Err(VOICE_ERROR);
+                        }
+                    }
+                    Ok(book)
+                }
                 _ => Err(VOICE_ERROR),
             }
         }
         fn choice(&self, group: bool, id: i64) -> Choice {
             let map = if group { &self.groups } else { &self.friends };
-            map.get(&id).copied().unwrap_or_default()
+            map.get(&id).cloned().unwrap_or_default()
         }
         fn set(&mut self, root: &Path, group: bool, id: i64, role: Voice, dm: bool, mid: Option<i32>) -> Result<&'static str> {
+            self.change(root, group, id, role, dm, mid, None)
+        }
+        fn change(&mut self, root: &Path, group: bool, id: i64, role: Voice, dm: bool,
+                  mid: Option<i32>, event: Option<&MsgEvent>) -> Result<&'static str> {
             if id <= 0 || (dm && (group || id == self.admin)) { return Err("请选择普通好友"); }
             let prev = self.choice(group, id);
             if mid.is_some() && mid == prev.last { return Ok(""); }
             if prev.role == role && prev.dm == dm {
                 return Ok(if role == Voice::Keine { "慧音老师已经在这里了。" } else { "咱就是琪露诺呀！" });
             }
+            if event.is_some_and(|e| prev.stale(&e.original_json)) { return Ok(""); }
+            let mut switches = prev.switches;
+            let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| VOICE_ERROR)?.as_millis() as u64;
+            if switches.last().is_some_and(|p| p.at_ms > at_ms) { return Err(VOICE_ERROR); }
+            let seq = event.filter(|e| e.time > 0 && e.time as u64 == at_ms / 1000)
+                .and_then(|e| json_i64(e.original_json.get("message_seq"))).filter(|v| *v > 0);
+            switches.push(SwitchPoint { at_ms, seq, before: Some(prev.role) });
             self.revision = self.revision.checked_add(1).ok_or(VOICE_ERROR)?;
-            let next = Choice { role, dm, epoch: self.revision, last: mid.or(prev.last) };
+            let next = Choice { role, dm, epoch: self.revision, last: mid.or(prev.last), switches };
             let map = if group { &mut self.groups } else { &mut self.friends };
             map.insert(id, next);
             write_json(&root.join("voices.json"), self).map_err(|_| VOICE_ERROR)?;
@@ -10648,13 +10745,18 @@ mod memory {
         }
         Ok(choice)
     }
-    pub(super) fn dialogue(cfg: &AppConfig, event: &MsgEvent, base: &str) -> Result<(String, bool)> {
+    pub(super) fn session(cfg: &AppConfig, event: &MsgEvent, base: &str) -> Result<(String, Choice)> {
         let voice = selected(cfg, event)?;
         let key = Scope::new(cfg, event).key(base)?;
         let mut key = format!("{key}:voice-v1:{}", voice.epoch);
+        // Discard pre-isolation model threads only in rooms with a previous change.
+        if !voice.switches.is_empty() { key.push_str(":isolated"); }
         let generation = features::get(event).epoch();
         if generation > 0 { key.push_str(&format!(":prefs-{generation}")); }
-        Ok((key, voice.role == Voice::Keine))
+        Ok((key, voice))
+    }
+    pub(super) fn dialogue(cfg: &AppConfig, event: &MsgEvent, base: &str) -> Result<(String, bool)> {
+        session(cfg, event, base).map(|(key, voice)| (key, voice.teacher()))
     }
     fn desired(text: &str, current: Voice) -> Option<Voice> {
         let target = text.trim().trim_end_matches(['。','!','！']).trim();
@@ -10681,7 +10783,78 @@ mod memory {
         let _lock = LOCK.lock().map_err(|_| VOICE_ERROR)?;
         let mut book = Voices::load(&scope.root, event.user_id)?;
         let role = desired(text, book.choice(true, gid).role).ok_or("请发送「切换人格」「切换人格 琪露诺」或「切换人格 慧音」。")?;
-        book.set(&scope.root, true, gid, role, false, Some(event.message_id))
+        book.change(&scope.root, true, gid, role, false, Some(event.message_id), Some(event))
+    }
+
+    #[test]
+    fn quote_by_voice_interval() {
+        use serde_json::json;
+        let mut choice = Choice::default();
+        let quoted = |time, seq| QuotedMessage {
+            raw_data: Some(json!({"time":time, "message_seq":seq})),
+            sender_name: "改过的群名片".into(), ..Default::default()
+        };
+        let winter = quoted(2, 3);
+        assert!(choice.here(&winter));
+        choice.switches.push(SwitchPoint { at_ms: 3000, seq: Some(7), before: Some(Voice::Cirno) });
+        choice.role = Voice::Keine;
+        let lesson = quoted(3, 8);
+        assert!(!choice.here(&winter) && choice.attribution(&winter).contains("其他发言者（琪露诺"));
+        assert!(choice.here(&lesson) && choice.attribution(&lesson).contains("本次接话的上白泽慧音"));
+        assert!(!choice.here(&quoted(3, 7)));
+        assert!(!choice.here(&quoted(3, 6)));
+        assert!(!choice.here(&quoted(3, 0)));
+        assert!(choice.stale(&json!({"time":3,"message_seq":6})));
+        assert!(!choice.stale(&json!({"time":3,"message_seq":8})));
+        choice.switches.push(SwitchPoint { at_ms: 5000, seq: None, before: Some(Voice::Keine) });
+        choice.role = Voice::Cirno;
+        assert!(!choice.here(&winter) && !choice.here(&lesson));
+        assert!(choice.attribution(&winter).contains("其他发言者（琪露诺"));
+        assert!(choice.attribution(&lesson).contains("其他发言者（上白泽慧音"));
+        for uncertain in [quoted(5, 9), quoted(0, 2), QuotedMessage::default()] {
+            assert!(!choice.here(&uncertain));
+            assert!(choice.attribution(&uncertain).contains("无法核实"));
+        }
+        assert!(choice.here(&quoted(6, 1)));
+        assert!(choice.current(&json!({"time":6})));
+        assert!(!choice.current(&json!({"time":4})));
+        assert!(!choice.current(&json!({"time":"unknown"})));
+        assert!(!choice.current(&json!({"time":now_unix_secs() * 1000})));
+        assert!(choice.stale(&json!({"time":4})));
+        assert!(!choice.stale(&json!({"time":5})));
+    }
+
+    #[test]
+    fn voice_history_reload() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("switch-scope-{}", std::process::id()));
+        let path = dir.join("voices.json");
+        let old = json!({"admin":1, "revision":1, "friends":{},
+            "groups":{"3":{"role":"keine","dm":false,"epoch":1,"last":null}}});
+        write_json(&path, &old).unwrap();
+        let mut book = Voices::load(&dir, 1).unwrap();
+        let legacy = book.choice(true, 3);
+        assert!(legacy.since() > 0 && legacy.teacher());
+        assert!(legacy.author_at(&json!({"time":1})).is_none());
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(), old);
+        book.set(&dir, true, 3, Voice::Keine, false, None).unwrap();
+        assert_eq!(book.revision, 1);
+        book.set(&dir, true, 3, Voice::Cirno, false, Some(8)).unwrap();
+        book.set(&dir, true, 3, Voice::Keine, false, Some(8)).unwrap();
+        book.set(&dir, false, 3, Voice::Keine, true, None).unwrap();
+        let loaded = Voices::load(&dir, 1).unwrap();
+        assert_eq!(loaded.revision, 3);
+        assert_eq!(loaded.choice(true, 3).switches.len(), 2);
+        assert_eq!(loaded.choice(true, 3).switches[0].at_ms, legacy.since());
+        assert!(!loaded.choice(true, 3).teacher());
+        assert_eq!(loaded.choice(false, 3).switches.len(), 1);
+        assert!(loaded.choice(false, 3).teacher());
+        assert!(loaded.choice(true, 4).switches.is_empty());
+        let mut damaged = serde_json::to_value(&loaded).unwrap();
+        damaged["groups"]["3"]["switches"][1]["at_ms"] = json!(1);
+        write_json(&path, &damaged).unwrap();
+        assert!(Voices::load(&dir, 1).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -13929,14 +14102,26 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         return;
     }
 
+    // Pin the switch interval before resolving nested quotes. A direct quote
+    // may cross a switch, but its parents must never be pulled in implicitly.
+    let has_full_access = ctx.cfg.has_full_access(event.user_id)
+        && !(is_group && ctx.cfg.owner_private_only);
+    let chat_key = chat_scope_key(has_full_access, is_group, event.group_id, event.user_id);
+    let (chat_key, voice) = if profiles_enabled {
+        match memory::session(&ctx.cfg, &event, &chat_key) {
+            Ok(pair) => pair,
+            Err(msg) => { send_reply(&event, msg); return; }
+        }
+    } else { (chat_key, memory::Choice::default()) };
     let mut quoted_chain: Vec<QuotedMessage> = Vec::new();
     if matches!(cmd, Command::Ask(_) | Command::New(Some(_))) {
+        if voice.stale(&event.original_json) { return; }
         if let Some(first_q) = quoted.take() {
             let mut visited: Vec<i32> = Vec::new();
             if let Some(id) = first_q.msg_id {
                 visited.push(id);
             }
-            let mut next_parent = first_q.reply_msg_id;
+            let mut next_parent = first_q.reply_msg_id.filter(|_| voice.here(&first_q));
             quoted_chain.push(first_q);
 
             while let Some(parent_id) = next_parent {
@@ -13955,6 +14140,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 let Some(parent_q) = parent else {
                     break;
                 };
+                if !voice.here(&parent_q) { break; }
                 next_parent = parent_q.reply_msg_id;
                 quoted_chain.push(parent_q);
             }
@@ -13976,16 +14162,6 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     if profiles_enabled && matches!(&cmd,Command::Ask(_)) && !is_cancelled(&cancel_rx) {
         memory::observe(&ctx, &event, &incoming.text, true).await;
     }
-    // Permission to speak in a group does not grant owner runtime privileges there.
-    let has_full_access = ctx.cfg.has_full_access(event.user_id)
-        && !(is_group && ctx.cfg.owner_private_only);
-    let chat_key = chat_scope_key(has_full_access, is_group, event.group_id, event.user_id);
-    let chat_key = if profiles_enabled {
-        match memory::dialogue(&ctx.cfg, &event, &chat_key) {
-            Ok((key, _)) => key,
-            Err(msg) => { send_reply(&event, msg); return; }
-        }
-    } else { chat_key };
     let role_tag = if ctx.cfg.owner_private_only { "管理员私聊" } else if has_full_access { "管理员" } else { "访客" };
     let session_tag = if is_group && profiles_enabled { "本群个人会话" } else if is_group { "群共享会话" } else { role_tag };
 
@@ -16224,13 +16400,22 @@ async fn run_ask_core(
     #[allow(unused_mut)]
     let mut room_block = None;
     let profile_scope = memory::enabled(&ctx.cfg).then(|| memory::Scope::new(&ctx.cfg, &event));
-    let mut teacher = false;
-    if profile_scope.is_some() {
+    let voice = if profile_scope.is_some() {
         let base = chat_scope_key(full_access, event.is_group(), event.group_id, event.user_id);
-        let Ok((key, chosen)) = memory::dialogue(&ctx.cfg, &event, &base) else { return };
-        if key != chat_key { return; }
-        teacher = chosen;
-    }
+        match memory::session(&ctx.cfg, &event, &base) {
+            Ok((key, chosen)) if key == chat_key => chosen,
+            _ => {
+                if let Some(task) = &hb_handle { task.abort(); }
+                return;
+            }
+        }
+    } else { memory::Choice::default() };
+    let teacher = voice.teacher();
+    let current_reply = |q: &QuotedMessage| q.sender_id == Some(event.self_id) && voice.here(q);
+    let current_turn = || profile_scope.is_none() || {
+        let base = chat_scope_key(full_access, event.is_group(), event.group_id, event.user_id);
+        memory::dialogue(&ctx.cfg, &event, &base).is_ok_and(|(k, t)| k == chat_key && t == teacher)
+    };
     let tone = Tone::from_teacher(teacher);
     let playback_notice = tone.media(&playback.render(teacher, none_read));
     if none_read {
@@ -16250,7 +16435,7 @@ async fn run_ask_core(
     let portable=if is_side_branch || profile_scope.is_none() {
         archive::Context::default()
     } else {
-        archive::context(&ctx.cfg,&event,teacher,ctx.runner.backend_kind().as_str(),force_new).await
+        archive::context(&ctx.cfg,&event,&voice,ctx.runner.backend_kind().as_str(),force_new).await
     };
     #[cfg(unix)]
     let (active_uuid,chat_window,last_soul_hash)={
@@ -16312,8 +16497,12 @@ async fn run_ask_core(
         }
     }
     for (idx, q) in quoted_chain.iter().enumerate() {
-        if !q.text.is_empty() {
+        if !voice.here(q) {
+            model_prompt.push_str("[切换前或时间不明的引用。只按他人的话或附件理解，哪怕同名也不是你本轮说过或做过的事。]\n");
+        }
+        if !q.text.is_empty() || (profile_scope.is_some() && q.sender_id == Some(event.self_id)) {
             let who = match q.sender_id {
+                Some(uid) if profile_scope.is_some() && uid == event.self_id => voice.attribution(q).to_owned(),
                 Some(uid) if ctx.cfg.owner_private_only && ctx.cfg.is_owner(uid) => "机器人管理员".to_owned(),
                 Some(uid) => resolve_user_label(&bot, uid, Some(&q.sender_name)).await,
                 None => q.sender_name.clone(),
@@ -16496,7 +16685,7 @@ async fn run_ask_core(
         if let Some(block) = tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancel_rx) => return,
-            history = room_history::context(&ctx, &bot, &event, plan.prior()) => history,
+            history = room_history::context(&ctx, &bot, &event, plan.prior(), &voice) => history,
         } {
             room_block = Some(block);
         }
@@ -16628,7 +16817,7 @@ async fn run_ask_core(
         // Forwarded messages are appended by prepare_incoming_media. Keep
         // their text out of the actionable question and short-session history.
         let forward = prompt.split_once("\n[转发来源 #");
-        if forward.is_some() || quoted_chain.iter().any(|q| q.sender_id != Some(event.self_id)) {
+        if forward.is_some() || quoted_chain.iter().any(|q| !current_reply(q)) {
             model_prompt.push_str(crate::core::persona::QQ_EXTERNAL);
         }
         let question = if let Some((question, data)) = forward {
@@ -16682,8 +16871,12 @@ async fn run_ask_core(
             input: last, threshold: bubble_rules.count("contextBudget", 60_000, 1) as u64,
             keep: bubble_rules.count("carryTurns", 4, 0),
             media_followup: mentions_attachment(prompt),
-            bot_reply: quoted_chain.first().is_some_and(|q| q.sender_id == Some(event.self_id)),
+            bot_reply: quoted_chain.first().is_some_and(current_reply),
         });
+    }
+    if !current_turn() {
+        if let Some(task) = &hb_handle { task.abort(); }
+        return;
     }
     let next_input = turn.next_input.clone();
     let ask = crate::runtime::QQ_QUOTA_ACCOUNT
@@ -16724,6 +16917,7 @@ async fn run_ask_core(
     }
     drop(progress_guard);
 
+    if !current_turn() { return; }
     match ask_res {
         Ok(reply) => {
             if is_cancelled(&cancel_rx) {
@@ -16825,12 +17019,7 @@ async fn run_ask_core(
                             loop_guidance.fast_botlike_count
                         );
                     }
-                    if profile_scope.is_some() {
-                        let base = chat_scope_key(full_access, event.is_group(), event.group_id, event.user_id);
-                        if !memory::dialogue(&ctx.cfg, &event, &base).is_ok_and(|(key, _)| key == chat_key) {
-                            return;
-                        }
-                    }
+                    if !current_turn() { return; }
                     let mut reply_image_policy = if full_access {
                         LocalImagePolicy::owner_default()
                     } else if let Some(guard) = media_guard.as_ref() {
@@ -16862,7 +17051,7 @@ async fn run_ask_core(
                     #[cfg(unix)]
                     let record=!is_backgrounded && !is_side_branch && !loop_guidance.strip_quote_and_at_sender
                         && incoming_media.is_empty() && attached_images.is_empty() && !has_av && !blog_only
-                        && quoted_chain.iter().all(|q|q.sender_id==Some(event.self_id))
+                        && quoted_chain.iter().all(current_reply)
                         && archive::receipts(&event,merged_count).is_some() && portable.accepts(prompt,&natural);
                     #[cfg(not(unix))]
                     let record=false;
@@ -16890,25 +17079,21 @@ async fn run_ask_core(
                             short,
                             group_forward_threshold,
                             &mut cancel_rx,
+                            current_turn,
                         ).await;
                     }
+                    if !current_turn() { return; }
                     #[cfg(unix)]
                     if record && acknowledged && !is_cancelled(&cancel_rx)
-                        && let Some(refs)=archive::receipts(&event,merged_count)
-                        && memory::dialogue(&ctx.cfg,&event,&chat_scope_key(full_access,event.is_group(),
-                            event.group_id,event.user_id)).is_ok_and(|(key,voice)|key==chat_key && voice==teacher) {
+                        && let Some(refs)=archive::receipts(&event,merged_count) {
                         portable.delivered(refs,prompt,&natural).await;
                     }
                     #[cfg(unix)]
                     if !paired && reply_image_policy.allow_stickers && !is_backgrounded && !is_side_branch
                         && !loop_guidance.strip_quote_and_at_sender && !is_cancelled(&cancel_rx)
-                        && profile_scope.as_ref().is_none_or(|_| {
-                            let base = chat_scope_key(full_access, event.is_group(), event.group_id, event.user_id);
-                            memory::dialogue(&ctx.cfg, &event, &base)
-                                .is_ok_and(|(key, teacher)| !teacher && key == chat_key)
-                        })
+                        && current_turn()
                     {
-                        extensions::emoji::reaction(&bot, &event, &final_text, &cancel_rx).await;
+                        extensions::emoji::reaction(&bot, &event, &final_text, &cancel_rx, current_turn).await;
                     }
                     #[cfg(unix)]
                     if !teacher && !is_backgrounded && !is_side_branch && !is_cancelled(&cancel_rx) {

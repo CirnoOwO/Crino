@@ -1,6 +1,6 @@
 # Cirno
 
-This fork connects the Rust bot directly to SnowLuma using OneBot v11 and runs Codex CLI via its app server. The QQ configuration accepts owner friend messages only by default. The Docker template also enables direct group @mentions from owners. Optionally allow direct or quoted mentions from members outside the designated maintenance group. Check-ins and electricity queries stay in private chats. Chat directly, use `/9` for help, `/9 new` for a fresh thread or `/9 stop` to interrupt a turn. The original `/a` prefix remains available.
+Cirno connects directly to SnowLuma using OneBot v11 and runs Codex CLI via its app server. The QQ configuration accepts owner friend messages only by default. The Docker template also enables direct group @mentions from owners. Optionally allow direct or quoted mentions from members outside the designated maintenance group. Check-ins and electricity queries stay in private chats. Chat directly, use `/9` for help, `/9 new` for a fresh thread or `/9 stop` to interrupt a turn. The original `/a` prefix remains available.
 
 [Owner-only maintenance (Chinese)](maintenance/README.md) · [Docker deployment (Chinese)](deploy/README.md) · [Storage cleanup and rollback (Chinese)](maintenance/RETENTION.md) · [Cirno persona](examples/SOUL.example.md)
 
@@ -10,9 +10,13 @@ A privacy-first, three-layer AI chat agent orchestration framework written in Ru
 
 Cirno bridges IM channels (**QQ via OneBot v11 / Kovi** and **Telegram Bot API**, standalone or concurrently in one process) with pluggable agent/LLM runtimes (**Antigravity CLI `stream-json`**, **OpenAI Codex App Server**, **Claude Agent ACP**, native **Claude API**, and native **OpenAI / OpenAI-compatible HTTP API**), featuring strict owner-vs-guest sandboxing, typing-aware message debouncing, concurrent turn routing, containerized document extraction, and clean separation between open-source code and personal persona/memory data.
 
+## Project origins
+
+Crino began as a fork of [majmadoka/madoka](https://github.com/majmadoka/madoka) and is now maintained independently. We thank the Madoka contributors for the original framework and retain their copyright notice and the [MIT license](LICENSE).
+
 ## Contributors
 
-- [CirnoOwO](https://github.com/CirnoOwO) maintains this fork, reviews changes and approves releases.
+- [CirnoOwO](https://github.com/CirnoOwO) maintains Crino, reviews changes and approves releases.
 - [Cirno07](https://github.com/Cirno07) is the Cirno maintenance bot. She wrote the [QQ deployment guide](#deploying-a-change-from-qq) below.
 
 ## Highlights

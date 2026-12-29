@@ -12,9 +12,13 @@
 
 Cirno 将即时通讯渠道（**QQ OneBot v11 / Kovi** 与 **Telegram Bot API**，支持单通道或同进程双通道并行）与可插拔的模型/Agent 运行时（**Antigravity CLI `stream-json`**、**OpenAI Codex App Server**、**Claude Agent ACP**、原生 **Claude API**、原生 **OpenAI / 兼容 HTTP API**）解耦桥接，内置严格的管理员/访客纵深沙箱、输入态感知防抖合并、并发意图路由、离线容器化文档解析，以及开源源码与个人人设/记忆的彻底隔离。
 
+## 项目来源
+
+Crino 最初从 [majmadoka/madoka](https://github.com/majmadoka/madoka) 派生，现已独立维护。感谢 Madoka 贡献者提供的基础框架。本项目保留上游版权声明和 [MIT 许可证](LICENSE)。
+
 ## 贡献者
 
-- [CirnoOwO](https://github.com/CirnoOwO) 负责维护这个分支、审查改动和确认发布。
+- [CirnoOwO](https://github.com/CirnoOwO) 负责维护 Crino、审查改动和确认发布。
 - [Cirno07](https://github.com/Cirno07) 是维护机器人琪露诺，撰写了下方的[QQ 部署说明](#通过-qq-确认部署)。
 
 ## 核心特性

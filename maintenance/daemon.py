@@ -55,8 +55,10 @@ def execute(event, reply, decide=None):
                     mark()
                     return True
                 return False
-            with self_review.authorized(event, state.get("draft")):
-                result = dialogue.route(state,event,reply,reserve)
+            draft = state.get("draft")
+            reading = dialogue.read_plan_reply(event, draft)
+            with self_review.authorized(event, draft, reading=reading):
+                result = dialogue.route(state,event,reply,reserve,reading=reading)
             if not result and event.get("web"):
                 workbench.record("web", event["text"])
                 result = "我没识别到维护需求。请说明要修改的功能或补充条件。"
@@ -83,6 +85,14 @@ def execute(event, reply, decide=None):
 
 def busy_reply(event, decide):
     text = event["text"].strip().rstrip("。！!？? ")
+    if decide and "private_ref" in event:
+        if (event["private_ref"]=="plan" or dialogue.private_action(event["text"]) or dialogue.WORK_HINT.search(text)
+                or dialogue.CHANGE.search(text) or dialogue.REQUEST.search(text)):
+            if decide(True):
+                return "正在处理维护任务，请等待结果。其他操作未执行。"
+        else:
+            decide(False)
+        return
     if decide and text.startswith(("补充：","补充:")) and decide(True):
         return workbench.supplement(text[3:].strip(),event.get("group_id"),"onebot")
     control = text in dialogue.PROGRESS + dialogue.STOP + ("/维护 状态","/维护 取消")
@@ -151,6 +161,8 @@ def disabled_request(event):
     return (not event.get("natural") or text.startswith(("/维护", "确认部署", "查看差异", "补充：", "补充:"))
             or text in dialogue.PROGRESS + dialogue.STOP + dialogue.RESUME
             or "维护" in text or (event.get("quote") and dialogue.approved(text))
+            or ("private_ref" in event and (event["private_ref"]=="plan" or dialogue.private_action(event["text"])
+                or dialogue.WORK_HINT.search(text) or dialogue.CHANGE.search(text) or dialogue.REQUEST.search(text)))
             or dialogue.quoted_cancel(event) or dialogue.quoted_resume(event))
 
 
@@ -262,6 +274,12 @@ def dispatch(conn, pool, running, decisions, hub=None):
             # Only the private listener socket feeds this gate. Do not pass requests or
             # drafts to the maintenance dialogue, web hub, persistent ledger or chat.
             if "approve_todo" in event:
+                # Reserve the same friend reply once, before any slow work.
+                # Only the existing card checks below can authorize the todo.
+                if decisions and event.get("group_id") is None:
+                    finish = decisions.begin({"id":event["id"]})
+                    if finish:
+                        finish(True)
                 approve_card(event)
                 continue
             if "classroom" in event:

@@ -579,13 +579,53 @@ fn scoped_school_hints() {
     assert!(!school_hint(&policy,"/维护 修改 建议",false,false));
 }
 
+// Only the owner's friend chat reaches the maintenance route. The listener
+// independently verifies the message and the target of the quote via OneBot.
+fn friend_reply(raw: &Value) -> bool {
+    if raw["message_type"] != "private" || raw["sub_type"] != "friend"
+        || !raw["group_id"].is_null() || !raw["anonymous"].is_null()
+    {
+        return false;
+    }
+    let Some(parts) = raw["message"].as_array() else { return false };
+    let Some((first, rest)) = parts.split_first() else { return false };
+    first["type"] == "reply" && rest.iter().all(|p| p["type"] == "text" || p["type"] == "at")
+        && rest.iter().any(|p| p["type"] == "text")
+}
+
+#[test]
+fn private_route_shape() {
+    use serde_json::json;
+    let mut msg = json!({"message_type":"private","sub_type":"friend",
+        "message":[{"type":"reply","data":{"id":"-7"}},{"type":"text","data":{"text":"想改个功能"}}]});
+    assert!(friend_reply(&msg));
+    msg["sub_type"] = json!("group");
+    assert!(!friend_reply(&msg));
+    msg["sub_type"] = json!("friend");
+    msg["group_id"] = json!(3);
+    assert!(!friend_reply(&msg));
+    msg["group_id"] = Value::Null;
+    msg["message"].as_array_mut().unwrap().push(Value::Null);
+    for kind in ["reply","forward","image","record"] {
+        msg["message"][2] = json!({"type":kind});
+        assert!(!friend_reply(&msg));
+    }
+    msg["message"][2] = json!({"type":"at"});
+    assert!(friend_reply(&msg));
+    msg["message"][0]["type"] = json!("text");
+    assert!(!friend_reply(&msg));
+}
+
 /// A quoted todo is independent of the private maintenance dialogue. This is a
 /// read-only claim check: it cannot address an issue or start work.
 pub async fn claimed_todo(event: &MsgEvent, text: &str) -> bool {
     if !matches!(text.trim().trim_end_matches(['。', '！', '!']), "同意" | "同意开工" | "开始维护")
         || !event.message.iter().any(|part| part.kind == "reply")
         || !mention_policy().is_some_and(|p| p["classHints"].is_object()
-            && p["group"].as_i64() != event.group_id) {
+            && p["group"].as_i64() != event.group_id
+            // New listeners reserve private cards on the same read-only socket as
+            // other replies. Avoid a second six-second wait for every "同意".
+            && !(p["privateReplies"] == true && friend_reply(&event.original_json))) {
         return false;
     }
     let Some(path) = std::env::var_os("CIRNO_DECISION_SOCKET") else { return false; };
@@ -609,16 +649,21 @@ pub async fn message_route(event: &MsgEvent, text: &str) -> MessageRoute {
     // The independent listener reserves the same commands for the local plugin.
     if emoji::command(event.is_group(), text) { return MessageRoute::Unknown; }
     // A reply to the current clarification can be ordinary text, including a question.
-    // Only the owner in the designated group can enter this branch.
+    let private_quote = !event.is_group() && event.group_id.is_none()
+        && friend_reply(&event.original_json);
     let setup_quote = event.is_group() && event.message.iter().any(|s| s.kind == "reply")
         && mention_policy().is_some_and(|p| p["group"].as_i64() == event.group_id);
     if text.is_empty() || text.starts_with('/') || text.chars().count() > 1800
         || !event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "at")
-            || (setup_quote && s.kind == "reply"))
+            || ((setup_quote || private_quote) && s.kind == "reply"))
     {
         return MessageRoute::Unknown;
     }
-    let request = format!("{} {}\n", event.group_id.unwrap_or(0), event.message_id);
+    let request = if private_quote {
+        format!("Q {}\n", event.message_id)
+    } else {
+        format!("{} {}\n", event.group_id.unwrap_or(0), event.message_id)
+    };
     let decision = tokio::time::timeout(Duration::from_secs(46), async move {
         let mut stream = UnixStream::connect(path).await.ok()?;
         stream.write_all(request.as_bytes()).await.ok()?;
@@ -628,7 +673,7 @@ pub async fn message_route(event: &MsgEvent, text: &str) -> MessageRoute {
     // Quoted approvals and cancellations belong to the maintenance listener.
     // Ordinary chat cannot know whether a job stopped, even on a lookup timeout.
     if matches!(decision, Ok(Some(b'1'))) || text.starts_with("确认部署")
-        || (setup_quote && (consent_prefix(text)
+        || ((setup_quote || private_quote) && (consent_prefix(text)
             || matches!(text.trim_end_matches(['。', '！', '!', ' ']), "取消维护" | "停止维护" | "继续维护")))
     {
         return MessageRoute::Maintenance;

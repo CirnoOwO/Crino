@@ -30,14 +30,17 @@ VERDICTS = ("in_scope", "correct", "tested", "privacy", "safe", "rollback")
 
 
 @contextlib.contextmanager
-def authorized(event, draft=None):
+def authorized(event, draft=None, *, reading=None):
     """Only the trusted worker enters this scope after authenticating the transport."""
-    from dialogue import approved
+    from dialogue import approved, current_private, private_action
     from listener import consent_note
     text = event["text"].strip()
     web = event.get("web") is True
     explicit = (text.startswith("/维护 修改 ") or (event.get("natural") and
                 (approved(text) or consent_note(text) is not None)))
+    if "private_ref" in event:
+        explicit = (event.get("natural") and current_private(event, draft)
+                    and draft.get("ready") and private_action(text, reading))
     # A generic acknowledgement can keep the existing dialogue behavior,
     # but cannot opt in to unattended deployment.
     if event.get("natural") and re.fullmatch(r"(?:好[的]?|可以[了]?|行|没问题|ok)[。！!]*",text,re.I):

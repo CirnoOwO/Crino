@@ -1,5 +1,6 @@
 """Only this small container sees OneBot. No Docker socket or code checkout."""
 import asyncio
+import hashlib
 import json
 import re
 import secrets
@@ -100,6 +101,15 @@ LINES = {
     "请在原会话中确认维护方案。": ("回刚才讨论的会话找咱确认方案吧！", "请回到原会话，和老师确认维护方案。"),
     "当前没有暂停的维护任务。": ("咱查过啦，现在没有暂停的维护任务。", "老师查过了，目前没有暂停的维护任务。"),
     "暂时无法判断维护需求，请稍后重试。没有开始修改。": ("咱还没弄清要改什么，暂时没动手。等会儿再跟咱说一次吧！", "老师暂时无法判断维护需求，尚未开始修改。请稍后重试。"),
+    "未能核对当前私聊方案，未开始修改。请发「维护状态」后直接引用最新的 ⚙ 方案。": (
+        "咱没对上这份方案，还没动手哦！发「维护状态」，再回复咱最新的 ⚙ 方案吧。",
+        "老师没有核对到当前方案，尚未开始修改。请发「维护状态」，再回复最新的 ⚙ 方案。"),
+    "请说明希望修改的功能，重新确认方案后再开工。": (
+        "咱还没弄清要学什么新本事。用自己的话说一遍吧，咱先拟好方案给你看！",
+        "请说说希望修改的功能。老师会先整理方案，等你确认后再动手。"),
+    "当前方案已保留，未开始修改。": (
+        "咱先把方案留着啦，等你说定了再动手！",
+        "老师会保留这份方案，等你明确要开始时再动手。"),
     "还需补充具体需求。": ("咱还想知道具体要改什么。", "老师还需要了解具体需求。"),
 }
 
@@ -250,6 +260,23 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         parts = [s for s in parts if s.get("type") not in ("at", "reply")]
     elif kind != "private" or event.get("sub_type") != "friend" or event.get("group_id") is not None:
         return
+    elif any(s.get("type") == "reply" for s in parts):
+        # QQ friend replies arrive as a leading reference plus the owner's new text.
+        # IDs embedded in a segment never prove who sent the referenced message.
+        if (not natural or parts[0].get("type") != "reply" or event.get("anonymous") is not None
+                or type(event.get("target_id", bot)) is not int or event.get("target_id", bot) != bot
+                or not all(type(x) is int and x > 0 for x in
+                           (owner, bot, event["self_id"], event["user_id"], event["sender"]["user_id"]))
+                or not event["message_id"] or not -(2**31) <= event["message_id"] < 2**31):
+            return
+        data = parts[0].get("data")
+        ref = data.get("id") if isinstance(data, dict) else None
+        if not re.fullmatch(r"-?[0-9]{1,10}", str(ref)):
+            return
+        quote = int(ref)
+        if not -(2**31) <= quote < 2**31 or quote in (0, event["message_id"]):
+            return
+        parts = [s for s in parts[1:] if s.get("type") != "at"]
     elif ats:
         parts = [s for s in parts if s.get("type") != "at"]
     if any(x.get("type") != "text" or not isinstance(x.get("data"), dict)
@@ -267,10 +294,11 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         return
     if kind == "private" and text.startswith(("公开添加表情", "发布表情")):
         return
-    if text.startswith("切换人格") or profile_command(text) or (quote is None and memory_command(text)):
+    if text.startswith("切换人格") or profile_command(text) or ((quote is None or kind == "private") and memory_command(text)):
         return
     if quote is not None:
-        # Quoted answers must first resolve to the bot's active question or plan.
+        # Resolve the reference before any decision. A verified ordinary
+        # private message can open a discussion but cannot authorize work.
         # Do not turn a quoted slash command into an unverified explicit command.
         if text.startswith("/") or text=="取消" or (text.startswith("确认部署") and not deploy_code(text)):
             return
@@ -279,7 +307,9 @@ def request(event, owner, bot, now, group=None, natural=False, names=PUBLIC_NAME
         req = {"id": event["message_id"], "text": text}
         if quote is not None:
             req["reply_id"] = quote
-            if not ats and body is None:
+            if kind == "private":
+                req.update(peer=owner, sent_at=event["time"])
+            elif not ats and body is None:
                 # This is only a lookup request. It cannot be dispatched on timeout.
                 req["require_bot_reply"] = True
         if not explicit:
@@ -354,9 +384,66 @@ def own_reply(data, req, bot):
     return str(author)==str(bot) and str(data.get("user_id",author))==str(bot)
 
 
-def resolve_reply(req, data, bot):
+# A question alone never authorizes work. A short imperative must follow it.
+def notice_plan(body):
+    if not body.startswith(GEAR):
+        return
+    text = canonical_notice(body)
+    if text.startswith((PLAN_PREFIX, ADVICE_PREFIX, "等待确认方案\n")):
+        return text.split("\n", 1)[1]
+    if text.endswith(QUESTION_END):
+        return text.removesuffix(QUESTION_END)
+
+
+def private_reply(req, data, bot, sent):
+    # get_msg may omit self_id. An outgoing message must still identify the
+    # actual recipient. An incoming one must be from this very administrator.
+    result = {k:req[k] for k in ("natural", "text", "id", "reply_id")}
+    result["private_ref"] = "unknown"
+    owner = req["peer"]
+    if (not isinstance(data, dict) or data.get("message_type") != "private"
+            or data.get("sub_type") != "friend" or data.get("group_id") is not None
+            or data.get("anonymous") is not None or str(data.get("self_id", bot)) != str(bot)
+            or str(data.get("message_id")) != str(req["reply_id"])
+            or type(data.get("time")) is not int or not 0 < data["time"] <= req["sent_at"] + 5
+            or not isinstance(data.get("sender"), dict)):
+        return result
+    author = str(data["sender"].get("user_id"))
+    if author != str(data.get("user_id")):
+        return result
+    if author == str(owner) and str(data.get("target_id", bot)) == str(bot):
+        result["private_ref"] = "owner"
+        return result  # Never open a forwarded bundle or use quoted owner text.
+    if author != str(bot) or str(data.get("target_id")) != str(owner):
+        return result
+    result["private_ref"] = "bot"
+    parts = data.get("message")
+    if not isinstance(parts, list) or not parts or not all(
+            isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("data"), dict)
+            and isinstance(x["data"].get("text"), str) for x in parts):
+        return result
+    body = "".join(x["data"]["text"] for x in parts)
+    if not 0 < len(body) <= 1200:
+        return result
+    if body.lstrip().startswith("⚙"):
+        result["private_ref"] = "notice"
+        plan = notice_plan(body)
+        if (sent and plan and len(plan) <= 520 and sent[0] > time.monotonic()
+                and sent[1] == req["reply_id"] and sent[2] == hashlib.sha256(body.encode()).digest()):
+            result.update(private_ref="plan", quote=dict(time=data["time"], plan=plan))
+        return result
+    # This is ephemeral input to the local privacy gate. Only a request to
+    # adopt an idea can send the filtered text to a non-executing planner.
+    if len(body) <= 800 and req["sent_at"] - data["time"] <= 3600:
+        result["suggestion"] = body
+    return result
+
+
+def resolve_reply(req, data, bot, sent=None):
     if "approve_todo" in req:
         return verified_card(req, data, bot)
+    if "peer" in req:
+        return private_reply(req, data, bot, sent)
     if req.get("require_bot_reply") and not own_reply(data,req,bot):
         return None
     result = dict(req)
@@ -407,6 +494,16 @@ class Cards:
     def __init__(self, ws, owner, bot):
         self.ws, self.owner, self.bot = ws, owner, bot
         self.rooms, self.sent, self.acks, self.lookups = {}, {}, {}, {}
+        self.plan_tag = self.plan = None
+
+    def track_plan(self, body):
+        if not notice_plan(body):
+            return "maint-reply"
+        self.prune()
+        self.plan = None
+        self.plan_tag = "plan-sent-" + secrets.token_hex(12)
+        self.acks[self.plan_tag] = (time.monotonic()+30, None, None, hashlib.sha256(body.encode()).digest())
+        return self.plan_tag
 
     def prune(self):
         now = time.monotonic()
@@ -483,7 +580,11 @@ class Cards:
         _, group, number, text = self.acks.pop(tag)
         mid = info.get("message_id") if isinstance(info, dict) else None
         if ok and type(mid) is int and mid and -(2**31) <= mid < 2**31:
-            self.sent[(group, mid)] = (time.monotonic()+3600, number, text)
+            if number is None:
+                if tag == self.plan_tag:
+                    self.plan = (time.monotonic()+3600, mid, text)
+            else:
+                self.sent[(group, mid)] = (time.monotonic()+3600, number, text)
         else:
             emit({"undelivered": True})
         return True
@@ -567,6 +668,7 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
                 continue
             if isinstance(reply, str):
                 action, params, text = "send_private_msg", {"user_id": owner}, reply
+                echo = cards.track_plan(text)
             elif (isinstance(reply, dict) and set(reply) == {"github_preview", "text"}
                   and re.fullmatch(r"[a-f0-9]{32}", str(reply["github_preview"]))):
                 action, params, text = "send_private_msg", {"user_id": owner}, reply["text"]
@@ -617,7 +719,8 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
                 if isinstance(tag,str) and tag in lookups:
                     timer, req = lookups.pop(tag)
                     timer.cancel()
-                    req = resolve_reply(req,event.get("data") if event.get("retcode")==0 else None,bot)
+                    valid = event.get("retcode") == 0 and "post_type" not in event
+                    req = resolve_reply(req, event.get("data") if valid else None, bot, cards.plan)
                 else:
                     req = cards.answer(event, now, names) if natural else None
                     if req is None and natural:

@@ -19,6 +19,30 @@ OK = dict(privacy="safe", facts="supported", focus="primary", scope="correct")
 
 
 class Privacy(unittest.TestCase):
+    def test_credit_excerpts_hide_values(self):
+        for header in ("Co-authored-by:", "Signed-off-by:", "Authored-by:"):
+            prefix = r'message += f"\n\n' + header
+            line = prefix + ' SnowFixture <{author}>"'
+            self.assertEqual(w.public_excerpt(line, []), prefix)
+            self.assertFalse(w.public_excerpt(line, ["snowfixture"]))
+        for line in ('return f"{number}+{login}@users.noreply.github.com"',
+                     'env.update(GIT_AUTHOR_NAME=label)', 'env["GIT_COMMITTER_EMAIL"] = value'):
+            self.assertFalse(w.public_excerpt(line, []))
+        self.assertEqual(w.public_excerpt("if coauthor:", []), "if coauthor:")
+
+    def test_credit_names_still_vetoed(self):
+        safe = dict(label="代码发布支持共同署名", text="可以为这次提交单独加上共同作者。")
+        brief = dict(primary=["代码发布"], changes=[], support=[], segmented=False)
+        self.assertTrue(w.checked_copy(safe, []))
+        with patch.object(c, "ask") as model:
+            for copy in (dict(safe, text="给雪团样例署名。"),
+                         dict(safe, label="署名给雪团", text="样例参与了维护。")):
+                self.assertEqual(w.review_copy(copy,brief,["雪团样例"],w.audit.Trail(),lambda:True), "rewrite")
+            model.assert_not_called()
+            model.return_value = dict(OK, privacy="body_identity")
+            self.assertEqual(w.review_copy(safe,brief,[],w.audit.Trail(),lambda:True), "rewrite")
+            model.assert_called_once()
+
     def test_delta_excludes_moves(self):
         delta=w.delta("a\nb\nkeep\nold\n","b\na\nkeep\nnew\n")
         self.assertEqual(delta,{"+":{"new":1},"-":{"old":1}})

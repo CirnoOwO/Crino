@@ -125,6 +125,24 @@ class Local(unittest.TestCase):
             for item in ("Co-authored-by", "noreply", "ice-fixture"):
                 self.assertNotIn(item, text)
 
+    def test_credit_logic_anonymous(self):
+        source = "maintenance/publisher.py"
+        self.web = direct.paths()[source]
+        self.web.parent.mkdir(exist_ok=True)
+        self.newer = (
+            'if coauthor:\n'
+            '    message += f"\\n\\nCo-authored-by: SnowFixture <{author}>"\n'
+            '    return f"{number}+{login}@users.noreply.github.com"\n')
+        self.files = {source: (None, self.newer)}
+        self.publish()
+        self.assertIn("已写入工房", c.publish_active())
+        self.assertEqual(len(self.fx.prompts), 2)
+        for prompt in self.fx.prompts:
+            self.assertIn("if coauthor:", prompt)
+            self.assertIn("Co-authored-by:", prompt)
+            for value in ("SnowFixture", "{author}", "noreply", "{login}"):
+                self.assertNotIn(value, prompt)
+
     def test_web_only_and_no_second_git(self):
         f = self.fx
         self.publish()

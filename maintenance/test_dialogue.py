@@ -675,9 +675,9 @@ class Dialogue(unittest.TestCase):
 
     def test_dm_chat_and_draw(self):
         with patch.object(c,"ask") as planner:
-            for text,kind,code in [("你喜欢什么颜色","chat",b"C"),("帮咱画一只纸鹤","draw",b"D")]:
-                self.ask.return_value = dict(intent=kind,plan="")
-                self.assertEqual(self.dm(text,"咱想给你加道折纸题。"),code)
+            for text in ("你喜欢什么颜色","帮咱画一只纸鹤"):
+                self.assertEqual(self.dm(text,"咱想给你加道折纸题。"),b"0")
+            self.ask.assert_not_called()
             planner.assert_not_called()
         self.assertNotIn("draft",c.read(c.STATE))
         self.assertFalse(self.replies)
@@ -756,7 +756,8 @@ class Dialogue(unittest.TestCase):
         context = self.window()
         subject = "你能教小妖精折纸船吗？"
         self.ask.return_value = dict(intent="chat",plan="")
-        self.assertEqual(self.threaded(context,subject),b"C")
+        self.assertEqual(self.threaded(context,subject),b"0")
+        self.ask.assert_not_called()
         self.assertEqual(context.current(),(subject,))
         self.assertNotIn(subject,str(c.read(c.STATE)))
         with patch.object(c,"ask",return_value=dict(intent="propose",plan="加入纸船折法示意。")) as ask:
@@ -825,7 +826,8 @@ class Dialogue(unittest.TestCase):
         subject = "你会教人折纸吗？"
         event = dict(natural=True,text=subject)
         self.ask.return_value = dict(intent="chat",plan="")
-        self.assertEqual(self.threaded(context,subject),b"C")
+        self.assertEqual(self.threaded(context,subject),b"0")
+        self.ask.assert_not_called()
         context.observe(dict(event,web=True,text="网页功能"),None,{})
         group = dict(event,text="群聊功能")
         group["group_id"] = 55
@@ -837,7 +839,7 @@ class Dialogue(unittest.TestCase):
         with patch.object(c,"ask",return_value=dict(intent="chat",plan="")) as ask:
             self.assertEqual(self.threaded(context,"那就先别做了"),b"C")
             self.assertFalse(context.current())
-            self.assertEqual(self.threaded(context,"去学一下吧"),b"C")
+            self.assertEqual(self.threaded(context,"去学一下吧"),b"0")
             ask.assert_called_once()
         context.observe(event,None,{})
         until = context.until
@@ -1548,20 +1550,105 @@ class Dialogue(unittest.TestCase):
         for group in (55,None):
             self.ask.return_value=dict(intent="draw",plan="")
             self.assertFalse(self.send("给你自己画个新头像呗",group))
-            self.assertEqual(self.router.decision((group or 0,self.index)),b"D")
+            self.assertEqual(self.router.decision((group or 0,self.index)),b"D" if group else b"0")
             self.ask.return_value=dict(intent="chat",plan="")
             self.assertFalse(self.send("你会画头像吗",group))
-            self.assertEqual(self.router.decision((group or 0,self.index)),b"C")
+            self.assertEqual(self.router.decision((group or 0,self.index)),b"C" if group else b"0")
         self.assertEqual(c.read(c.STATE),state)
         self.generate.assert_not_called()
         self.deploy.assert_not_called()
+
+    def test_plugin_followups_cannot_repurpose_a_maintenance_draft(self):
+        self.assertTrue(self.send("请给机器人增加答题插件",None))
+        before = c.read(c.STATE)
+        self.ask.reset_mock()
+        self.ask.return_value = dict(intent="revise", plan="误判")
+        for words in ("无尽模式全都做完", "做 4 题", "5", "全部做完", "换 B 卷", "下一页", "查看订阅",
+                      "全都答一遍", "题目都来一遍", "看看订阅更新", "现在支持换卷吗", "把头像改成水彩风",
+                      "给这张照片加个相框", "调整签到时间", "关掉复读插件", "能不能使用答题功能",
+                      "用电月报给我看看", "森空岛打卡了吗", "网易云这周签了几天", "还能画几张图", "我的画像呢"):
+            self.assertFalse(self.send(words,None), words)
+            event = dict(natural=True,text=words,private_ref="owner",id=3,reply_id=-7)
+            self.assertFalse(daemon.disabled_request(event))
+            route = []
+            self.assertIsNone(daemon.busy_reply(event,route.append))
+            self.assertEqual(route,[False])
+        self.dm("做这套测试吧","虚构题集",sender=11)
+        self.ask.assert_not_called()
+        self.assertEqual(c.read(c.STATE),before)
+        self.generate.assert_not_called()
+        self.send("给答题插件增加无尽模式的提示")
+        self.ask.assert_called_once()
+
+    def test_plugins_do_not_release_protected_turns_while_busy_or_disabled(self):
+        for reserved in [
+                dict(private_ref="plan"), dict(private_ref="question"),
+                dict(quote=dict(plan="虚构方案")), dict(quote=dict(status="维护续期 · 测试")),
+                dict(text="确认部署 示例 这套测试"), dict(text="查看订阅，确认部署 示例")]:
+            event = dict(natural=True,text="无尽模式全都做完",id=3,reply_id=-7)
+            event.update(reserved)
+            self.assertFalse(d.plugin_turn(event))
+            self.assertTrue(daemon.disabled_request(event))
+            decisions = []
+            daemon.busy_reply(event, decisions.append)
+            self.assertEqual(decisions, [True],reserved)
+        self.ask.assert_not_called()
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
+    def test_unclaimed_preserves_maintenance_scope(self):
+        for meta in [dict(private_ref="plan"), dict(quote=dict(status="维护进度")),
+                     dict(text="一次性确认"), dict(text="确认部署 示例")]:
+            route = []
+            msg = d.unclaimed(dict(natural=True, text="跟着做") | meta,
+                              lambda claim: route.append(claim) or True)
+            self.assertEqual(route, [True])
+            self.assertIn("未执行", msg)
+        self.assertTrue(self.send("这是一次性确认吗", None))
+        self.assertNotIn("draft", c.read(c.STATE))
+        self.ask.assert_not_called()
+        self.deploy.assert_not_called()
+
+    def test_private_text_is_not_a_plugin_followup(self):
+        for text in ("查看订阅，附带验证码示例", "无尽模式，附带私人口令", "查电费，带凭据"):
+            event = dict(natural=True, text=text, id=3, reply_id=-7)
+            self.assertFalse(d.plugin_turn(event))
+            self.assertTrue(daemon.disabled_request(event))
+            self.assertTrue(self.send(text, None))
+            self.assertIn("敏感信息", self.replies[-1])
+        self.assertFalse(d.protected_turn(dict(natural=True, text="做这套测试 https://quiz.invalid/play?p=B")))
+        self.ask.assert_not_called()
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
+    def test_refuse_only_verified_private_maintenance_question(self):
+        self.ask.return_value = dict(intent="clarify",plan="想新增哪个功能？")
+        self.send("给机器人新增一项功能",None)
+        draft = c.read(c.STATE)["draft"]
+        question = listener.maintenance_notice(self.replies[-1],False)
+        receipt = self.receipt(question)
+        self.ask.return_value = dict(intent="chat",plan="")
+        self.send("拒绝",None)
+        self.assertEqual(self.dm("拒绝",question,receipt,mid=-5), b"1")
+        self.assertEqual(self.dm("拒绝",question+"别的要求",receipt), b"1")
+        self.assertIn("未取消", self.replies[-1])
+        self.assertEqual(c.read(c.STATE)["draft"],draft)
+        self.assertEqual(self.dm("拒绝",question,receipt),b"1")
+        self.assertNotIn("draft",c.read(c.STATE))
+        self.generate.assert_not_called()
+
+    def test_model_alone_cannot_invent_a_new_request(self):
+        for words in ("帮我看看还有几张卡","今天的晚饭吃了吗","随便聊聊"):
+            self.assertFalse(self.send(words,None))
+        self.assertNotIn("draft",c.read(c.STATE))
+        self.generate.assert_not_called()
 
     def test_normal_and_plugin(self):
         self.ask.return_value=dict(intent="chat",plan="")
         self.assertFalse(self.send("帮我解释一下相对论"))
         for line in ("早呀","你好","电费","网易云状态","森空岛签到","电费 历史 7","电费绑定 示例","skdlogin 示例"):
             self.assertFalse(self.send(line,None))
-        self.ask.assert_called_once()
+        self.ask.assert_not_called()
         self.assertEqual([],self.replies)
         self.assertEqual([],c.read(c.STATE)["seen"])
 

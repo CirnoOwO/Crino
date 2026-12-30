@@ -129,6 +129,15 @@ def busy_reply(event, decide, send=None):
             workbench.record("assistant",result)
             send(result)
         return dialogue.check_renewal(event["text"],event.get("group_id"),report,quote=quote)
+    if (decide and dialogue.reserved_turn(event) and not dialogue.quoted_cancel(event)
+            and not text.startswith(("补充：","补充:"))):
+        if decide(True):
+            return "正在处理维护任务，请等待结果。其他操作未执行。"
+        return
+    if decide and dialogue.plugin_turn(event):
+        # Share only the release/claim decision. No maintenance context,
+        # user text or draft is copied into the chat channel.
+        return dialogue.unclaimed(event, decide)
     if decide and "private_ref" in event:
         if (event["private_ref"]=="plan" or dialogue.private_action(event["text"]) or dialogue.WORK_HINT.search(text)
                 or dialogue.CHANGE.search(text) or dialogue.REQUEST.search(text)):
@@ -201,6 +210,10 @@ def qq_maintenance():
 
 
 def disabled_request(event):
+    if dialogue.reserved_turn(event):
+        return True
+    if dialogue.plugin_turn(event):
+        return False
     # Keep ordinary chat and drawing available. Never release a confirmation
     # code, a quoted operation or an explicit control to the chat model.
     text, choice = dialogue.approval_terms(event["text"].strip().rstrip("。！!？? "))

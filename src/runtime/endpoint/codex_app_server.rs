@@ -1377,12 +1377,12 @@ pub(crate) mod usage {
 
     // Drain the output even when a drawing event is large. Retain at most
     // one bounded line, the final answer and the numeric usage event.
+    // Shared decoder. Only the final answer is returned to the caller. The
+    // accounting functions below accept structured counters, never CLI output.
     #[cfg(unix)]
-    pub(crate) async fn finish_cli(
+    async fn cli_output(
         mut child: tokio::process::Child,
-        source: Option<&Source>,
-        kind: &str,
-    ) -> Option<Option<String>> {
+    ) -> Option<(bool, Option<String>, Option<Usage>)> {
         use tokio::io::AsyncReadExt;
         let mut stdout = child.stdout.take()?;
         let mut buf = [0u8; 8192];
@@ -1423,8 +1423,56 @@ pub(crate) mod usage {
             }
         }
         let ok = child.wait().await.ok()?.success();
+        Some((ok, text, value))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn finish_cli(
+        child: tokio::process::Child,
+        source: Option<&Source>,
+        kind: &str,
+    ) -> Option<Option<String>> {
+        let (ok, text, value) = cli_output(child).await?;
         if let Some(src) = source {
             src.record(kind, "gpt-6.3-astra", "low", value, false);
+        }
+        ok.then_some(text)
+    }
+
+    // Extra plugin classification is a system cost. Keep the counter separate
+    // from Source and Record so it cannot carry a speaker, room or bot id.
+    const INTENT_STORE: &str = "llm-intent-usage";
+    const INTENT_MODEL: &str = "gpt-6.3-astra";
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct IntentCount {
+        at: u64,
+        kind: String,
+        model: String,
+        value: Option<Usage>,
+    }
+    fn count_intent(state: &Path, value: Option<Usage>) -> std::io::Result<()> {
+        // The finest timeline in the console is five minutes. Rounding the
+        // timestamp avoids recording the exact second a message arrived.
+        let at = now() / 60 * 60;
+        let sample = IntentCount {
+            at,
+            kind: "intent".into(),
+            model: INTENT_MODEL.into(),
+            value,
+        };
+        append_sample(&state.join(INTENT_STORE), at, &sample)
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn finish_intent(
+        child: tokio::process::Child,
+        state: &Path,
+    ) -> Option<Option<String>> {
+        let (ok, text, value) = cli_output(child).await?;
+        if count_intent(state, value).is_err() {
+            eprintln!("[usage] anonymous counters unavailable");
         }
         ok.then_some(text)
     }
@@ -1504,11 +1552,14 @@ pub(crate) mod usage {
         dir.join(format!("calls-{day}.jsonl"))
     }
     fn append(dir: &Path, r: &Record) -> std::io::Result<()> {
+        append_sample(dir, r.at, r)
+    }
+    fn append_sample(dir: &Path, at: u64, r: &impl Serialize) -> std::io::Result<()> {
         let _guard = APPEND.lock().unwrap_or_else(|e| e.into_inner());
         fs::create_dir_all(dir)?;
-        let path = dayfile(dir, r.at / DAY);
+        let path = dayfile(dir, at / DAY);
         if !path.exists() {
-            prune(dir, r.at)
+            prune(dir, at)
         }
         let mut opts = fs::OpenOptions::new();
         opts.create(true).append(true);
@@ -1548,9 +1599,12 @@ pub(crate) mod usage {
     }
     impl Rollup {
         fn apply(&mut self, r: &Record) {
+            self.count(r.value.as_ref(), r.delta);
+        }
+        fn count(&mut self, value: Option<&Usage>, delta: bool) {
             self.calls += 1;
-            self.delta += u64::from(r.delta);
-            if let Some(v) = &r.value {
+            self.delta += u64::from(delta);
+            if let Some(v) = value {
                 self.tokens.add(v)
             } else {
                 self.missing += 1
@@ -1568,6 +1622,46 @@ pub(crate) mod usage {
         members: BTreeMap<String, Rollup>,
         timeline: BTreeMap<u64, Rollup>,
         invalid: u64,
+    }
+    impl Report {
+        fn system_intents(&mut self, state: &Path, begin: u64, now: u64, step: u64) {
+            let dir = state.join(INTENT_STORE);
+            for day in begin / DAY..=now / DAY {
+                let path = dayfile(&dir, day);
+                let file = match fs::File::open(path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        self.invalid += 1;
+                        continue;
+                    }
+                };
+                for line in std::io::BufReader::new(file).lines() {
+                    let Some(r) = line.ok().and_then(|s| serde_json::from_str::<IntentCount>(&s).ok())
+                    else {
+                        self.invalid += 1;
+                        continue;
+                    };
+                    if r.at <= begin || r.at > now {
+                        continue;
+                    }
+                    if r.kind != "intent" || r.model != INTENT_MODEL || r.at % 60 != 0
+                        || r.value.as_ref().is_some_and(|u| u.input == 0 || u.cached > u.input)
+                    {
+                        self.invalid += 1;
+                        continue;
+                    }
+                    self.since = Some(self.since.map_or(r.at, |v| v.min(r.at)));
+                    self.last = Some(self.last.map_or(r.at, |v| v.max(r.at)));
+                    let count = |rollup: &mut Rollup| rollup.count(r.value.as_ref(), false);
+                    count(&mut self.total);
+                    count(self.kinds.entry("intent".into()).or_default());
+                    count(self.models.entry(format!("{INTENT_MODEL} · low")).or_default());
+                    count(self.groups.entry("system".into()).or_default());
+                    count(self.timeline.entry((r.at - begin - 1) / step).or_default());
+                }
+            }
+        }
     }
     pub(crate) fn report(
         state: &Path,
@@ -1596,6 +1690,9 @@ pub(crate) mod usage {
             return None;
         }
         let mut report = Report::default();
+        if matches!(filter, "all" | "system") {
+            report.system_intents(state, begin, at, step);
+        }
         for (dir, system) in [(state.join(STORE), false), (route.join(STORE), true)] {
             for day in begin / DAY..=at / DAY {
                 let path = dayfile(&dir, day);
@@ -1782,6 +1879,91 @@ pub(crate) mod usage {
             let (answer, stats) = cli_result(events);
             assert_eq!(answer.as_deref(), Some("ok"));
             assert_eq!(stats.unwrap().cached, 5);
+        }
+        #[test]
+        fn plugin_intent_usage_has_no_recipient() {
+            let dir = std::env::temp_dir().join(format!("intent-count-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let at = now() / 60 * 60;
+            let value = Usage { input: 8, cached: 3, output: 2 };
+            count_intent(&dir, Some(value.clone())).unwrap();
+            count_intent(&dir, None).unwrap();
+            assert!(!dir.join(STORE).exists());
+            let mut lines = Vec::new();
+            for f in fs::read_dir(dir.join(INTENT_STORE)).unwrap() {
+                let path = f.unwrap().path();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+                }
+                for row in fs::read_to_string(path).unwrap().lines() {
+                    let v: Value = serde_json::from_str(row).unwrap();
+                    let minute = v["at"].as_u64().unwrap();
+                    assert!(minute >= at && minute <= now() && minute % 60 == 0);
+                    assert!(v["value"].is_null() || v["value"] == json!(value));
+                    assert_eq!(v, json!({"at":minute, "model":INTENT_MODEL, "kind":"intent", "value":v["value"]}));
+                    lines.push(v);
+                }
+            }
+            assert_eq!(lines.len(), 2);
+            let get = |filter: &str| {
+                report(&dir, &dir.join("route"), 1, 2, &json!({"groups":["3"]}),
+                    &json!({"filter":filter,"period":"1h"})).unwrap()["report"].clone()
+            };
+            for filter in ["system", "all"] {
+                let r = get(filter);
+                assert_eq!(r["total"]["calls"], 2);
+                assert_eq!(r["total"]["missing"], 1);
+                assert_eq!(r["total"]["input"], 8);
+                assert_eq!(r["total"]["cached"], 3);
+                assert_eq!(r["total"]["output"], 2);
+                assert_eq!(r["kinds"]["intent"], r["total"]);
+                assert_eq!(r["groups"], json!({"system":r["total"]}));
+                assert_eq!(r["members"], json!({}));
+                assert_eq!(r["invalid"], 0);
+                for key in ["models", "timeline"] {
+                    let calls: u64 = r[key].as_object().unwrap().values().map(|v| v["calls"].as_u64().unwrap()).sum();
+                    assert_eq!(calls, 2);
+                }
+            }
+            for filter in ["private", "3"] {
+                assert_eq!(get(filter)["total"]["calls"], 0);
+            }
+            // The pre-existing drawing classifier still uses its original source.
+            let source = Source { dir: dir.clone(), bot: 1, gid: Some(3), uid: 4 };
+            source.record("intent", INTENT_MODEL, "low", Some(value), false);
+            assert_eq!(get("3")["members"]["4"]["calls"], 1);
+            assert_eq!(get("system")["total"]["calls"], 2);
+            assert_eq!(get("all")["kinds"]["intent"]["calls"], 3);
+            assert_eq!(get("all")["members"]["4"]["calls"], 1);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn anonymous_usage_rejects_extra_fields_and_prunes() {
+            let dir = std::env::temp_dir().join(format!("intent-private-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let store = dir.join(INTENT_STORE);
+            fs::create_dir(&store).unwrap();
+            let at = now() / 60 * 60;
+            let old = dayfile(&store, at / DAY - 31);
+            fs::write(&old, b"").unwrap();
+            count_intent(&dir, None).unwrap();
+            assert!(!old.exists());
+            for extra in [json!({"uid":2}),json!({"gid":3}),json!({"bot":1}),json!({"text":"fixture"}),
+                          json!({"kind":"chat"}),json!({"model":"other"}),
+                          json!({"value":{"input":2,"cached":3,"output":1}})] {
+                let mut row = json!({"kind":"intent","model":INTENT_MODEL,"at":at,"value":null});
+                row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                append_sample(&store, at, &row).unwrap();
+            }
+            let mut report = Report::default();
+            report.system_intents(&dir, at - 3600, now(), 300);
+            assert_eq!(report.invalid, 7);
+            assert_eq!(report.total.calls, 1);
+            assert!(report.members.is_empty());
+            fs::remove_dir_all(dir).unwrap();
         }
         #[test]
         fn legacy_chat_stays_separate() {

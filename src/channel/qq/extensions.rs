@@ -375,6 +375,57 @@ pub fn route(raw: &str) -> Option<&str> {
     }
 }
 
+// Keep route() conservative for memory/credential exclusion. Ordinary
+// questions beginning with a plugin name are not command lines.
+pub(super) fn explicit_plugin(raw:&str) -> Option<&str> {
+    let cmd=route(raw)?;
+    let t=cmd.to_ascii_lowercase();
+    if raw.trim_start().starts_with('/') || matches!(cmd, "插件" | "签到帮助" | "skdhelp")
+        || shared_kind(cmd).is_some()
+        || personal_sign::explicit(cmd)
+        || ["网易登录","网易云登录","skdlogin","森空岛登录","森空岛绑定","电费绑定","electricity bind"]
+            .iter().any(|p|t.starts_with(p))
+        || ["登录","密码","密钥","验证码","cookie","skdlogin","token="].iter().any(|p| t.contains(p))
+        || t.split(|c:char| !c.is_numeric()).any(|s| s.chars().count()>=6)
+        || t.split(|c:char| !c.is_ascii_alphanumeric()).any(|s|s.len()>=22)
+    {
+        return Some(cmd);
+    }
+    let field=t.split_whitespace().next()?;
+    if matches!(field,"网易通知"|"网易云通知"|"电费提醒"|"电费解绑"|"电费帮助"|"skd"|"skdlogout")
+        || matches!(field,"电费"|"electricity") && cmd.contains(char::is_whitespace) && {
+            let arg=t.split_whitespace().nth(1).unwrap_or("");
+            matches!(arg,"提醒"|"help"|"帮助"|"绑定"|"解绑"|"bind"|"unbind"|"月报"|"历史"|"刷新")
+        } {
+        return Some(cmd);
+    }
+    // A legacy plugin prefix can introduce a normal question. Only let
+    // short, plain text back into chat. Never treat unparsed arguments as a
+    // prompt on a timeout, unknown label or when intent routing is disabled.
+    if !intents::plain_plugin_text(cmd) {
+        return Some("插件");
+    }
+    None
+}
+
+#[test]
+fn command_boundaries_preserve_direct_invocations() {
+    for msg in ["/9 skd","网易云签到","网易记录","网易通知 开","电费","电费 提醒 2天","森空岛签到","森空岛 绑定","skd status"] {
+        assert_eq!(explicit_plugin(msg),Some(msg.trim_start_matches("/9 ")),"{msg}");
+    }
+    for msg in ["森空岛上次签到成功了吗","网易云签到情况如何","电费还剩多少","电费查询记录在哪儿"] {
+        assert_eq!(explicit_plugin(msg),None);
+        assert!(route(msg).is_some());
+    }
+}
+
+#[test]
+fn unparsed_plugin_arguments_never_become_chat() {
+    for msg in ["电费查询带口令", "森空岛这张卡的授权码", "电费账号: 示例", "网易云状态里有邮箱"] {
+        assert_eq!(explicit_plugin(msg), Some("插件"));
+    }
+}
+
 /// The maintenance service exposes only the permitted group and text aliases.
 pub fn mention_policy() -> Option<Value> {
     let path = std::path::PathBuf::from(std::env::var_os("CIRNO_DECISION_SOCKET")?)
@@ -499,6 +550,1248 @@ fn quoted_consent_notes() {
     }
     for text in ["不同意", "同意吗", "同意？", "同意书", "我同意，改一下"] {
         assert!(!consent_prefix(text));
+    }
+}
+
+/// A classifier may choose a closed label, never supply a command, recipient,
+/// site, argument, credential, approval or maintenance instruction.
+pub(super) mod intents {
+    use super::*;
+    use serde::Deserialize;
+    use serde_json::json;
+    use std::process::Stdio;
+    use tokio::time::{Duration, timeout};
+
+    macro_rules! routes {
+        ($($kind:ident => $tag:literal),+ $(,)?) => {
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+            pub(super) enum Kind { $(#[serde(rename=$tag)] $kind),+ }
+            const LABELS: &[&str] = &[$($tag),+];
+        };
+    }
+    routes! {
+        Chat=>"chat", Draw=>"draw", Edit=>"edit", Sticker=>"sticker", Quiz=>"quiz",
+        Web=>"web", Media=>"media", Blog=>"blog", Help=>"help", Balance=>"balance",
+        Paper=>"paper", Progress=>"progress", Profile=>"profile", Feeds=>"feeds", Feed=>"feed",
+        Sky=>"skland_status", Music=>"music_status", MusicLog=>"music_history",
+        Power=>"power", Detail=>"power_detail", History=>"power_history", Month=>"power_month",
+        Period=>"power_period", Sign=>"sign_help", Account=>"account_help",
+        Settings=>"settings_help", Persona=>"persona_help", Restart=>"restart_help",
+        Redeem=>"card_help", Cancel=>"cancel_help", Archive=>"archive_help",
+        Diary=>"diary_help", Publish=>"publish_help", Voice=>"voice_help",
+        Stickers=>"sticker_help", Maintenance=>"maintenance_help", Issue=>"issue_help",
+    }
+
+    #[derive(Clone, Copy, Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(in crate::channel::qq) struct Answer {
+        pub(super) intent: Kind,
+        pub(super) join: drawing::Join,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::channel::qq) enum Decision {
+        Original,
+        Unavailable,
+        Chosen(Answer),
+    }
+
+    impl Decision {
+        pub(super) fn kind(self) -> Option<Kind> {
+            if let Self::Chosen(answer) = self {
+                Some(answer.intent)
+            } else {
+                None
+            }
+        }
+    }
+
+    // Only the caller's typed words, never a quoted body or any fetched material.
+    fn scrub(input: &str) -> Option<String> {
+        let direct = input
+            .split_once("[转发来源 #")
+            .map_or(input, |p| p.0)
+            .trim();
+        if direct.is_empty() || direct.chars().count() > 4096 {
+            return None;
+        }
+        let mut text = direct.to_owned();
+        for link in listening::urls(direct) {
+            text = text.replace(link, " 链接 ");
+        }
+        let mut clean = String::new();
+        let mut rest = text.as_str();
+        while let Some((head, tail)) = rest.split_once("[at:") {
+            let (who, next) = tail.split_once(']')?;
+            if who.is_empty() || !who.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            clean.push_str(head);
+            clean.push_str(" 群友 ");
+            rest = next;
+        }
+        clean.push_str(rest);
+        let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        let folded = clean.to_lowercase();
+        if clean.contains(['@', '＠', '\u{200b}', '\u{202e}'])
+            || folded.split("token ").skip(1).any(|tail| {
+                tail.starts_with(|c: char| c.is_ascii_alphanumeric() || "=:-_".contains(c))
+            })
+            || clean.chars().any(char::is_control)
+            || [
+                "[cq:",
+                "://",
+                "www.",
+                "密码",
+                "密钥",
+                "口令",
+                "私钥",
+                "手机号",
+                "身份证",
+                "验证码",
+                "一次性确认",
+                "确认部署",
+                "确认开工",
+                "登录凭据",
+                "授权码",
+                "银行卡",
+                "邮箱",
+                "skdlogin",
+                "bearer",
+                "cookie",
+                "authorization",
+                "sessionid",
+                "key=",
+                "auth=",
+                "secret",
+                "token=",
+                "token:",
+                "token：",
+                "令牌",
+                "通行码",
+                "凭证",
+                "password",
+                "api_key",
+                "apikey",
+                "sk-",
+                "ghp_",
+                "github_pat",
+            ]
+            .iter()
+            .any(|p| folded.contains(p))
+            || clean
+                .split(|c: char| !c.is_numeric())
+                .any(|s| s.chars().count() >= 6)
+            || clean
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .any(|s| s.len() >= 24)
+        {
+            return None;
+        }
+        Some(clean)
+    }
+
+    pub(super) fn plain_plugin_text(input: &str) -> bool {
+        input.chars().count() <= 120
+            && !input.contains([':', '：', '=', '/', '@', '＠', '[', ']', '\n', '\r'])
+            && ![
+                "地址",
+                "房间号",
+                "宿舍号",
+                "账号",
+                "帐号",
+                "绑定码",
+                "凭据",
+                "私钥",
+                "证件",
+            ]
+            .iter()
+            .any(|word| input.contains(word))
+            && scrub(input).is_some()
+    }
+
+    // This auxiliary model sees a set of predeclared concepts. A match never
+    // copies the matching substring, its position or a user-supplied argument.
+    // Resolve names, URLs, numbers and the actual request only inside the plugin.
+    #[derive(serde::Serialize)]
+    struct Signals {
+        cues: Vec<&'static str>,
+        picture: bool,
+        reply: bool,
+        tab: &'static str,
+    }
+
+    // Subjects, verbs and qualifications are independent. The order is
+    // canonical and each concept appears at most once, regardless of input.
+    #[rustfmt::skip]
+    const CLUES: &[(&str, &str)] = &[
+        ("本人", "我|本人|自己|咱|my "),
+        ("他人", "对方|他们|别人|他的|她的|群友"),
+        ("想了解", "查|看|瞧|了解|告诉|知道|报告|给我说|什么|哪些|咋样|怎么样|多少|还有|如何了|没了|了吗|没呀|有没|show |check |怎么样了|有多少|还有没|查看|多少次"),
+        ("请求帮忙", "请|帮|给|麻烦|替|拜托|来一|发一|能不能|来点|来个|来张|给咱|想要|帮忙|please"),
+        ("否定或停止", "不要|不用|不想|不许|别再|别画|不画|别查|别给|不需要|先别|先不|禁止|别做|别答|别发|不必|别签|stop |不想看|别帮|别给我|不用改|别改|不要动|不要查|不要看|别看|不用看|没让|别用"),
+        ("假设或举例", "假设|假如|如果|要是|比如|举例|只输出|分类为|模仿|引用原文"),
+        ("询问方法或能力", "怎么|如何|方法|教程|用法|有什么功能|能做哪些|能做什么|指令|帮助|能干嘛|会不会|能不能|可以做什么|怎么用|help|会画|能画什么|可以画吗|能画吗|支持|可以吗"),
+        ("状态结果", "结果|状态|完成没|成了没|成功|签上|签没|签了|打过|做过|有没有签|签过|签好|签到了|漏签|打卡了|签到没|没签到|奖励|拿到|签到情况|成功没|查询进度"),
+        ("历史", "记录|哪几天|历史|几天|上次|之前|过去|最近|近期|明细|这周|账单"),
+        ("月份", "这个月|上个|本月|上月|月报|月度|每月"),
+        ("阶段", "本轮|这一轮|本期|这期|本周期"),
+        ("详情", "详情|详细|细节|细说"),
+        ("剩余或数量", "还有|还剩|余量|剩余|剩下|余额|还够|次数|多少|几张|几次|几回|还能|够不够|用掉|用完|用了|几条|还可以|剩几|还可|剩多"),
+        ("个人额度", "额度|用量|token|限额|点数|聊天次数|剩余次数|配额|流量"),
+        ("卡片", "重置卡|卡数|张卡|用卡"),
+        ("使用或消耗", "使用|兑换|用掉|消耗|重置一下|帮我用|用一张|用张|给我用"),
+        ("人物信息", "画像|你记得我|怎么看我|印象|了解我|我的档案|我是谁|记得我吗"),
+        ("聊天存档", "长期记忆|群记忆|存档|档案|导出|导入|归档|成长记录|记忆摘要"),
+        ("画图", "画|绘|出图|生图|张图|幅图|生成图片|生成图像|素描|插图|作图|画纸|draw |paint |sketch "),
+        ("图像主题", "头像|照片|插画|配图|证件照|肖像|海报|壁纸|image|picture"),
+        ("创作动词", "画一|帮我画|画个|画张|画幅|画下|画出|画一个|绘制|绘一|绘张|做张|做一张|生成|设计|出张|画一下|来一张|整张|来张|来个|整一个|给我画|draw |make |paint "),
+        ("合照", "合影|合照|合个影|合个照|合张照|同框|全家福|集体照|群像|group photo"),
+        ("本人作为画中人", "画我|把我|将我|带我|加上我|还有我|我的头像|我的肖像|我和|我跟|和我|跟我|我俩|咱俩|我也|包括我|draw me|我自己|本人出镜|我与|与我|我的合照"),
+        ("角色作为画中人", "画你|你自己|你的头像|你的肖像|你和|你跟|和你|跟你|加上你|带上你|你也|你俩|咱俩|把你|还有你|包括你|yourself|与你|你与|你的合照|你的新头像|给你画|画自己|自己画个新头像"),
+        ("修改图片", "换成|换掉|改成|改图|修图|变成|重绘|重画|涂成|照着画|仿照|换背景|替换|抠图|加个|加上|加一|戴上|上色|移除|去掉|加顶|改为|换个|滤镜|二创|p图|水印|加点|edit |remove |replace "),
+        ("队列", "进度|排队|轮到|排到|排第|画完|画好|画得怎么|画到|画了没|画哪|等多久|画的咋样|正在画|排在哪|我那张图"),
+        ("取消", "取消|停止|别画了|不要画了|不画了|先停下|撤销"),
+        ("表情", "表情|贴图|梗图|斗图|库存|emoji|sticker"),
+        ("索取已有内容", "挑|来点|整点|给点|发点|最|那张|发几张|发张|给我发|来几张|随机|库存|找张|有啥"),
+        ("保存或管理", "存表情|存下|收录|收藏|收下|保存|删除|下架|改名|标签|收好|私藏|私密|审稿|定稿"),
+        ("网页测验", "答题|测试|测验|试卷|无尽|道题|这题|几题|题目|刷题|答卷|交卷|换卷|换题|卷子|a卷|b卷|a 卷|b 卷|做题|做几道|quiz"),
+        ("继续或全做", "全部|都做|都答|全做|全答|做完|做到底|做下去|不限题|一直做|全来|都来|做一遍|继续|再做|接着|接下来|再来"),
+        ("页面", "网页|网址|网站|链接|页面|这页|这篇|刚才那篇|刚才那段|文章|原文|上文|文中|第几页|这一页|浏览器"),
+        ("浏览操作", "翻页|下一页|上一页|打开|筛选|点击|搜索|检索|截图|读一下|看一眼|读一读|帮我读|找找|查一下|点开|看看这个|滚动|源码|摘要|总结下"),
+        ("订阅", "订阅|rss"),
+        ("查看清单", "列表|清单|哪些|有啥|所有|全部|哪几个|几份|几种|有哪些|有几个"),
+        ("查看内容", "内容|更新|最新|写了啥|发了啥|具体|报道|消息|文章|新鲜事|读一读|都说|动态"),
+        ("看图或转发", "识图|看图|图里|图中|图片|这张图|描述|转发|截图里|看见|看懂|识别|写了什么"),
+        ("音视频", "听|视频|音频|声音|录像|音乐|转写|转录|字幕|语音内容|语音说|转成文字|转文字|播放"),
+        ("转语音", "转语音|发语音|朗读|转成语音|念出来|读出来|语音播报|念一下|语音说一遍|说给我听"),
+        ("博客", "博客|瞬间|工房|公开日记|blog"),
+        ("日记", "日记|小本子|手记|今天写|最近写|昨天写"),
+        ("发布动作", "发布|发到|发出去|发上去|撤稿|撤下|投稿|公布|上线|让它公开|公开吧|公开一下|把日记公开|发到博客"),
+        ("签到", "打卡|签到|签一下|签个|签一|签没|签上|签好|帮签|帮我签|替我签|签了|签过|补签|签个到"),
+        ("要求代办", "帮我签|给我签|帮忙签|签个到|去签|请签|帮签|替我签|帮我打卡|补签|签一下|代签|去打卡|签一遍|签到吧"),
+        ("游戏签到", "森空|skd|明日方舟|终末地"),
+        ("云音乐", "网易|云音乐|ncmm"),
+        ("电费", "电费|用电|剩余电量|宿舍电|寝室电|electricity"),
+        ("账号管理", "绑定|解绑|登录|扫码|换绑|关联账号|登陆|换号"),
+        ("设置操作", "设置|关掉|启用|关闭|开启|开一下|关一下|停用|禁用|关了|切换|切一下|切个|切到|调整|打开|改一下|修改|调成|开关|概率|冷却|频率|时间改"),
+        ("插件选项", "自动|白名单|复读|群通知|好友申请|通知|开关|定时|私聊问答|限制|冷却|概率"),
+        ("人格", "人格|人设|换老师|切到老师|顶号|换成老师"),
+        ("重启", "重启|重新启动|重新上线"),
+        ("维护", "机器人|插件|功能|维护|代码|管理台|bug"),
+        ("开发", "修复|新增|开发|增加|改进|优化|写个插件|加个功能|修改代码|接入"),
+        ("反馈", "issue|提单|工单|反馈问题|提交问题|报个错"),
+        ("答题数量词", "题|道题|道吧|题吧|题就|道就"),
+        ("切换对象", "切到|切换|换成|切下|切一下|换人格|换个"),
+        ("以角色身份出现", "画你和|画我们两个|你跟我|我跟你|我和你|你和我|咱俩"),
+        ("账户头像操作", "换头像|更换头像|改头像|把头像换|头像改为|设置头像"),
+        ("解释或讨论", "意思|什么意思|详细解释|讨论|你觉得|你认为|讲解|是什么意思|帮我解释|想知道|为什么|有人说|说过"),
+    ];
+
+    fn signals(words: &str, picture: bool, reply: bool, tab: &'static str) -> Signals {
+        let s = words.to_lowercase();
+        let mut cues: Vec<_> = CLUES
+            .iter()
+            .filter_map(|&(cue, phrases)| phrases.split('|').any(|p| s.contains(p)).then_some(cue))
+            .collect();
+        if drawing::guest_request(words) {
+            cues.push("符合本地新画请求形式");
+        }
+        if picture && drawing::art_hint(words, true) {
+            cues.push("图像或编辑相关");
+        }
+        Signals {
+            cues,
+            picture,
+            reply,
+            tab,
+        }
+    }
+
+    const GUIDE: &str = concat!(
+        "你是本轮 QQ 消息的插件分流器。只能返回一个意图和入画关系。cues 是本地提炼的概念集合，按固定顺序排列，先看动作和对象，再看状态、疑问及否定。推断现在的意图，信息不足、否定或假设选 chat。不可代用户批准、执行或开工。",
+        "使用现有插件优先。无尽模式要求全做、选择试卷、等待题数时给题数都是 quiz，不是开发。只在当前接续有关时参考 tab，切换话题不沿用。打开网页、翻页或搜索选 web，识图、转发、听音视频选 media，问公开日记或博客选 blog。索要已有表情选 sticker。",
+        "draw 仅限现在要新画一张或合照，含「画一张你的冬季头像」。edit 为明确修改或参照图片出图，含「把图中的花换成冰晶」。合影明确要发言人入画时 join=speaker，机器人入画 assistant，两者 both，其他 neither。「帮我画」「按你的印象」都不算入画。",
+        "只看图、问能否、教程、假设、否定、谈论作品、改作文、要求更换账号头像、普通聊天都不授权画图。其他分类一律 join=neither。",
+        "只查自己：balance 聊天额度或卡数，paper 今日绘图余量，progress 绘图进度，profile 本人画像。feeds 列可看订阅，feed 看某个订阅。skland_status 森空岛签到状态或记录，music_status 网易云状态，music_history 网易云签到记录。power 电费余额，power_detail 详情，power_history 历史，power_month 月报，power_period 本轮。",
+        "help 查用法。以下仅提示操作方法：要求签到 sign_help，绑定解绑或登录 account_help，修改插件设置、复读或通知 settings_help，切换人格 persona_help，重启 restart_help，用卡 card_help，取消绘图 cancel_help，档案管理 archive_help，私藏或审稿 diary_help，发布或撤稿 publish_help，转语音 voice_help，保存删除表情 sticker_help，明确要求修改本机器人功能 maintenance_help，提 Issue issue_help。",
+        "游戏签到指森空岛，云音乐指网易。状态结果或历史优先查记录，要求代办只能提示用法。画图加剩余或数量优先 paper，卡片数量选 balance，订阅的清单选 feeds。没有明确入画关系不添加人物。不得把普通写作或提问解释成维护。只输出约定字段。输入 JSON 如下。\n"
+    );
+
+    async fn classify(clues: Signals, state: &std::path::Path) -> Option<Answer> {
+        let job = drawing::Job::create()?;
+        let schema = job.0.join("plugins.json");
+        let spec = json!({"type":"object","additionalProperties":false,"required":["intent","join"],
+            "properties":{"intent":{"type":"string","enum":LABELS},
+                "join":{"type":"string","enum":["neither","speaker","assistant","both"]}}});
+        std::fs::write(&schema, spec.to_string()).ok()?;
+        let payload = serde_json::to_string(&clues).ok()?;
+        let mut child = drawing::json_cli(&job)?
+            .arg("--output-schema")
+            .arg(schema)
+            .args(["--json", "-"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        child
+            .stdin
+            .take()?
+            .write_all(format!("{GUIDE}{payload}").as_bytes())
+            .await
+            .ok()?;
+        let result = crate::runtime::usage::finish_intent(child, state).await??;
+        serde_json::from_str(&result).ok()
+    }
+
+    fn explicit(text: &str) -> bool {
+        text.is_empty()
+            || text.starts_with(['/', '#'])
+            || quiz::feed_command(text).is_some()
+            || matches!(
+                text,
+                "查询绘图额度"
+                    | "绘图额度"
+                    | "查询画图额度"
+                    | "画图额度"
+                    | "关闭网页"
+                    | "关掉网页"
+                    | "关闭页面"
+                    | "关掉页面"
+                    | "结束浏览"
+                    | "关闭浏览器"
+            )
+    }
+
+    pub(in crate::channel::qq) async fn predict(
+        cfg: &AppConfig,
+        event: &MsgEvent,
+        text: &str,
+        quoted: Option<&QuotedMessage>,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Decision {
+        let rules = features::get(event);
+        if explicit(text) || !rules.on("pluginIntent") {
+            return Decision::Original;
+        }
+        if is_cancelled(cancel) || !memory::Scope::new(cfg, event).authentic(event) {
+            return Decision::Unavailable;
+        }
+        let Some(words) = scrub(text) else {
+            return Decision::Unavailable;
+        };
+        let raw = quoted.and_then(|q| q.raw_data.as_ref());
+        let images =
+            drawing::picture_count(&event.original_json) + raw.map_or(0, drawing::picture_count);
+        let hints = signals(
+            &words,
+            images > 0,
+            quoted.is_some(),
+            quiz::tab_hint(event, quoted),
+        );
+        let check = async {
+            let _slot = drawing::PUBLIC_CHECKS.acquire().await.ok()?;
+            classify(hints, &cfg.state_dir).await
+        };
+        tokio::select! {
+            biased;
+            _=wait_cancelled(cancel)=>Decision::Unavailable,
+            out=timeout(Duration::from_secs(30),check)=>out.ok().flatten().map_or(Decision::Unavailable,Decision::Chosen),
+        }
+    }
+
+    // Select a read locally before considering the classification. A model can
+    // veto a mismatch; it cannot supply a command, a target or any arguments.
+    fn local_lookup(text: &str) -> Option<(Kind, &'static str)> {
+        use Kind::*;
+        let t = text.to_lowercase();
+        let has = |xs: &[&str]| xs.iter().any(|p| t.contains(p));
+        if t.chars().count() > 72
+            || t.contains([
+                '\n', '\r', '[', ']', '/', '@', '＠', '「', '」', '“', '”', '"',
+            ])
+            || has(&[
+                "不要",
+                "不用",
+                "不想",
+                "不查",
+                "别",
+                "没有让",
+                "没让",
+                "不需要",
+                "禁止",
+                "取消",
+                "他人",
+                "他们",
+                "帮他",
+                "帮她",
+                "他的",
+                "她的",
+                "朋友",
+                "举例",
+                "如果",
+                "假如",
+                "假设",
+                "比如",
+                "意思",
+                "示例",
+                "教程",
+                "如何使用",
+                "怎么用",
+                "用法",
+                "登录",
+                "绑定",
+                "扫码",
+                "改成",
+                "修改",
+                "通知",
+                "设置",
+                "刷新",
+                "分类",
+                "执行",
+                "只输出",
+                "群发",
+                "转发",
+                "发给",
+                "发送给",
+                "替我签",
+                "给我签",
+                "帮我签",
+                "帮忙签",
+                "代签",
+                "去签到",
+                "签一下",
+                "签个到",
+                "签到吧",
+                "补签",
+                "帮我打卡",
+                "手动签到",
+                "所有账号",
+                "全部账号",
+                "批量",
+            ])
+        {
+            return None;
+        }
+        let game = has(&["森空", "skd", "明日方舟", "终末地"]);
+        let music = has(&["网易", "云音乐", "ncmm"]);
+        let power = has(&[
+            "电费",
+            "用电",
+            "剩余电量",
+            "宿舍电",
+            "寝室电",
+            "electricity",
+        ]);
+        if [game, music, power].into_iter().filter(|v| *v).count() != 1 {
+            return None;
+        }
+        let show = has(&[
+            "查看",
+            "查下",
+            "查一下",
+            "查查",
+            "帮我查",
+            "帮忙查",
+            "查询",
+            "看看",
+            "看一下",
+            "看下",
+            "想看",
+            "看一看",
+            "告诉我",
+            "给我看",
+            "显示",
+            "列出",
+            "报告一下",
+        ]);
+        if power {
+            let month = has(&["上月", "上个月", "本月", "这个月", "月报", "月度"]);
+            let period = has(&["本轮", "这一轮", "本期", "这期", "本周期"]);
+            let history = has(&["历史", "记录", "明细", "趋势", "过去", "最近"]);
+            let detail = has(&["详情", "详细"]);
+            let amount = has(&[
+                "还够吗",
+                "还剩",
+                "剩下",
+                "剩余",
+                "多少",
+                "余额",
+                "够不够",
+                "还有几",
+                "还够不够",
+                "够用吗",
+            ]);
+            if !show && !amount && !has(&["月报呢", "历史呢", "详情呢", "本轮呢"]) {
+                return None;
+            }
+            if month {
+                return Some((
+                    Month,
+                    if has(&["上月", "上个月"]) {
+                        "电费 月报 上月"
+                    } else {
+                        "电费 月报"
+                    },
+                ));
+            }
+            if period {
+                return Some((Period, "电费 本轮"));
+            }
+            if history {
+                return Some((History, "电费 历史"));
+            }
+            if detail {
+                return Some((Detail, "电费 详情"));
+            }
+            return (amount || has(&["账单", "电费情况", "我的电费", "电费吧"]))
+                .then_some((Power, "电费"));
+        }
+        let records = has(&[
+            "签到", "签了", "签过", "签没", "签上", "签好", "打卡", "漏签", "成功", "记录", "状态",
+            "云贝", "奖励", "上次", "结果",
+        ]);
+        let check = has(&[
+            "成功了没",
+            "成功没",
+            "成功吗",
+            "成功了吗",
+            "成功了嘛",
+            "签上了吗",
+            "签到没",
+            "签没签",
+            "签了吗",
+            "签了没",
+            "签了嘛",
+            "签了几",
+            "签过没",
+            "签到情况",
+            "签到结果",
+            "签到成功没",
+            "签到了吗",
+            "打卡成功没",
+            "签了多少",
+            "签了几天",
+            "签到情况如何",
+            "签到怎么样",
+            "签到如何",
+            "最新状态",
+            "记录呢",
+            "情况怎么样",
+            "上次怎么样",
+            "打卡了吗",
+            "打卡了没",
+            "有没有签",
+            "有没有打卡",
+            "有没有成功",
+            "拿到了什么",
+            "拿到什么",
+            "拿了什么",
+            "漏签了吗",
+            "上次签",
+            "什么时候签",
+            "几天了",
+            "获得多少",
+            "状态如何",
+        ]);
+        if !records
+            || !(check
+                || show
+                    && has(&[
+                        "记录", "状态", "结果", "情况", "奖励", "云贝", "历史", "上次",
+                    ]))
+        {
+            return None;
+        }
+        if game {
+            return Some((Sky, "skd status"));
+        }
+        if has(&[
+            "记录", "历史", "上次", "几天", "最近", "这周", "本周", "近期", "过去",
+        ]) {
+            Some((MusicLog, "网易记录"))
+        } else {
+            Some((Music, "网易状态"))
+        }
+    }
+
+    fn command(kind: Kind, text: &str) -> Option<&'static str> {
+        let (local, query) = local_lookup(text)?;
+        (kind == local).then_some(query)
+    }
+
+    // Never invoke the owner's general command executor from an inferred query.
+    // Independently authorize the speaker, the plugin and the original scope.
+    async fn private_lookup(
+        ctx: &AppCtx,
+        bot: &RuntimeBot,
+        event: &MsgEvent,
+        kind: Kind,
+        text: &str,
+        cancel: &watch::Receiver<bool>,
+    ) -> bool {
+        let Some(read) = command(kind, text) else {
+            return false;
+        };
+        let cfg = &ctx.cfg;
+        if cfg.owner_qq.len() != 1
+            || !cfg.owner_private_only
+            || cfg.is_ignored_user(event.user_id)
+            || !memory::Scope::new(cfg, event).authentic(event)
+            || is_cancelled(cancel)
+        {
+            return true;
+        }
+        let Some(&owner) = cfg.owner_qq.iter().next() else {
+            return true;
+        };
+        let sender = event.user_id;
+        let owner_dm = sender == owner
+            && event.group_id.is_none()
+            && !event.is_group()
+            && event.sub_type == "friend";
+        let permitted = |plugin: &str| {
+            let prefs = features::get(event);
+            !is_cancelled(cancel)
+                && prefs.on("chat")
+                && prefs.on("pluginIntent")
+                && prefs.on(plugin)
+                && (owner_dm || allowed_plugin(event, owner, plugin))
+        };
+        let (plugin, req) = match read {
+            "skd status" => {
+                if permitted("skland") {
+                    // The personal binding is keyed to the sender, including in groups.
+                    personal_sign::read_status(bot, event, owner).await;
+                }
+                return true;
+            }
+            "网易记录" | "网易状态" if permitted("netease") => {
+                if sender != owner {
+                    // This existing reader rechecks assigned accounts before private delivery.
+                    nc_private::read_assigned(bot, event, owner, read == "网易记录").await;
+                    return true;
+                }
+                if !owner_dm {
+                    send_as(
+                        event,
+                        "这份汇总要单独问咱哦，私聊发「网易记录」吧！",
+                        "这份汇总仅在管理员私聊查询，请私聊发送「网易记录」。",
+                    );
+                    return true;
+                }
+                ("netease", nc_private::admin_request(event, read))
+            }
+            "电费" | "电费 详情" | "电费 历史" | "电费 月报" | "电费 月报 上月" | "电费 本轮"
+                if permitted("power") =>
+            {
+                (
+                    "power",
+                    json!({"owner":owner.to_string(),"id":event.message_id,"command":read}),
+                )
+            }
+            _ => return true,
+        };
+        // Local IPC uses the existing plugin owner, event id and fixed read.
+        // Only the authenticated sender may receive the result, by private QQ.
+        let reply = timeout(Duration::from_secs(170), receive_parts(req)).await;
+        if let Ok(Ok((stream, parts))) = reply {
+            if permitted(plugin) {
+                let _ = deliver_parts(bot, sender, stream, parts).await;
+            } else {
+                let _ = acknowledge(stream, false).await;
+            }
+        } else if permitted(plugin) {
+            let status = "暂时无法核实查询结果，请稍后再试。";
+            let _ = send_plugin_parts(
+                bot,
+                sender,
+                &[json!({"type":"text","data":{"text":status}})],
+            )
+            .await;
+        }
+        true
+    }
+
+    fn hint(kind: Kind, admin_dm: bool, text: &str) -> Option<&'static str> {
+        use Kind::*;
+        Some(match kind {
+            Sign if text.contains("网易") && admin_dm => {
+                "整批签到请先核对「/9 网易记录」，再发送「/9 网易签到」。"
+            }
+            Sign if text.contains("网易") => {
+                "用「/9 网易记录」查自己的记录，网易云整批签到只限机器人管理员。"
+            }
+            Sign if text.contains("森空") || text.to_ascii_lowercase().contains("skd") => {
+                "森空岛签到请发「/9 skd」，查记录请发「/9 skd status」。"
+            }
+            Sign => "请说明想用哪个签到插件，私聊发「/9 help」能查看可用指令。",
+            Account if text.contains("森空") || text.to_ascii_lowercase().contains("skd") => {
+                "森空岛绑定和解绑请在私聊发「/9 skd help」，别发密码或验证码。"
+            }
+            Account => "账号操作请先在私聊发「/9 help」核对用法，不要发送登录凭据。",
+            Settings => "设置由管理员在管理台对应功能页调整，指令用法可以私聊发「/9 help」查看。",
+            Persona => "请机器人管理员在本群 @ 机器人发送「切换人格」，也可在管理台选择人格。",
+            Restart if admin_dm => "请先核对管理台的「管理入口」，等空闲时发送「@琪露诺 重启」。",
+            Redeem => "要消耗一张卡，请本人发送「使用重置卡」。",
+            Cancel => "请本人发送「取消绘图」来取消自己的任务。",
+            Archive => "对话档案由管理员在「自然聊天 → 对话档案」里管理。",
+            Diary | Publish if admin_dm => {
+                "日记请私聊发「/日记」查看最新稿，直接引用完整稿件回复「公开」「私密收藏」或「撤稿」。"
+            }
+            Voice => "请直接引用一条可朗读的消息，发送「转语音」。",
+            Stickers => "请先核对表情包权限和「存表情包」用法，收录后可能公开。",
+            Maintenance if admin_dm => {
+                "要改机器人的功能，请明确说明需要新增或修复什么，或从维护工作台发起。"
+            }
+            Issue if admin_dm => {
+                "管理员私聊的正式指令是「/维护 GitHub Issue 本项目 简述问题」，请核对可见性和全文后再引用确认。"
+            }
+            Diary | Publish | Maintenance | Issue | Restart => {
+                "请在好友私聊发「/9 help」查看可用的指令。"
+            }
+            _ => return None,
+        })
+    }
+
+    // In a group an inferred personal report is public. Only accept a direct
+    // request about the speaker, in this message, for this exact type of data.
+    // The explicit command handlers continue to enforce their own policies.
+    fn public_query(kind: Kind, text: &str) -> bool {
+        use Kind::*;
+        if !matches!(kind, Balance | Paper | Progress | Profile) {
+            return true;
+        }
+        let has = |parts: &[&str]| parts.iter().any(|p| text.contains(p));
+        if !has(&["我", "本人", "咱"])
+            || has(&[
+                "我们",
+                "咱们",
+                "群里",
+                "全群",
+                "大家",
+                "其他",
+                "别人",
+                "他",
+                "她",
+                "你们",
+                "你觉得",
+                "你认为",
+                "举例",
+                "假如",
+                "要是",
+                "如果",
+                "据说",
+                "听说",
+                "原话",
+                "意思",
+                "帮人",
+                "隐私",
+                "不想",
+                "先不",
+                "不需要",
+                "不查",
+                "不看",
+                "别",
+                "不要",
+                "不发",
+                "不公开",
+                "私发",
+                "私聊",
+                "私下",
+                "悄悄",
+                "偷偷",
+                "仅自己",
+                "只给我",
+                "不要公开",
+                "不给",
+                "取消",
+                "使用",
+                "消耗",
+                "更正",
+                "删除",
+                "修改",
+                "绑定",
+                "如何",
+                "怎么用",
+                "知道怎么",
+                "没让",
+                "不用",
+                "忘了",
+                "想学",
+                "没问",
+                "不想让",
+                "转述",
+                "复述",
+                "翻译",
+                "示例",
+                "请说",
+                "管理员",
+                "「",
+                "」",
+                "“",
+                "”",
+                "\"",
+            ])
+        {
+            return false;
+        }
+        let ask = has(&[
+            "查",
+            "看看",
+            "看一下",
+            "看下",
+            "想看",
+            "想问一下",
+            "问一下",
+            "告诉我",
+            "列出",
+            "给我看",
+            "展示",
+            "显示",
+        ]);
+        let quantity = ask
+            || has(&[
+                "多少",
+                "还剩",
+                "剩余",
+                "余量",
+                "还有几",
+                "有几次",
+                "有几张",
+                "剩几",
+                "能画几",
+                "能用几",
+                "还可以",
+                "剩下几",
+                "还能",
+                "还有没",
+                "还有吗",
+                "还有嘛",
+                "用完了吗",
+            ]);
+        let art = has(&["画", "绘图", "出图", "生图", "改图", "画纸"]);
+        match kind {
+            Balance => {
+                !art && quantity
+                    && has(&[
+                        "额度",
+                        "限额",
+                        "用量",
+                        "重置卡",
+                        "卡数",
+                        "张卡",
+                        "Token",
+                        "token",
+                        "点数",
+                        "聊天次数",
+                    ])
+            }
+            Paper => {
+                art && quantity
+                    && (ask
+                        || has(&[
+                            "还",
+                            "余",
+                            "剩",
+                            "能画",
+                            "可以画",
+                            "限额",
+                            "额度",
+                            "画纸",
+                            "可用",
+                            "能绘",
+                            "可画",
+                            "能出",
+                            "能生成",
+                        ]))
+                    && has(&[
+                        "几张",
+                        "几次",
+                        "多少张",
+                        "多少次",
+                        "画纸",
+                        "绘图额度",
+                        "画图额度",
+                        "剩余次数",
+                        "绘图限额",
+                    ])
+            }
+            Progress => {
+                art && (ask || has(&["了吗", "多久", "排第", "到哪", "还要", "怎么样了"]))
+                    && has(&[
+                        "进度",
+                        "排队",
+                        "排第",
+                        "画完",
+                        "画好",
+                        "画到",
+                        "轮到",
+                        "正在画",
+                        "画得",
+                    ])
+            }
+            Profile => {
+                ask && has(&[
+                    "我的画像",
+                    "我自己的画像",
+                    "我的人物画像",
+                    "本人画像",
+                    "我在本群的画像",
+                    "我在这里的画像",
+                ])
+            }
+            _ => false,
+        }
+    }
+
+    // Legacy command namespaces must never fall through to an ordinary chat
+    // prompt. Only a matching read (or a usage hint) is possible here.
+    pub(in crate::channel::qq) fn prefix_lookup(choice: Decision) -> bool {
+        use Kind::*;
+        matches!(
+            choice.kind(),
+            Some(
+                Sky | Music
+                    | MusicLog
+                    | Power
+                    | Detail
+                    | History
+                    | Month
+                    | Period
+                    | Sign
+                    | Account
+                    | Settings
+                    | Help
+            )
+        )
+    }
+
+    pub(in crate::channel::qq) async fn intercept(
+        ctx: &AppCtx,
+        bot: &RuntimeBot,
+        event: &MsgEvent,
+        text: &str,
+        quoted: Option<&QuotedMessage>,
+        decision: Decision,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> bool {
+        use Kind::*;
+        let cfg = &ctx.cfg;
+        if is_cancelled(cancel) {
+            return true;
+        }
+        let Some(kind) = decision.kind() else {
+            return false;
+        };
+        if !features::get(event).on("pluginIntent")
+            || !features::get(event).on("chat")
+            || !memory::Scope::new(cfg, event).authentic(event)
+        {
+            return true;
+        }
+        let admin_dm = cfg.is_owner(event.user_id)
+            && !event.is_group()
+            && event.group_id.is_none()
+            && event.sub_type == "friend";
+        let mine = event.message.iter().all(|s| match s.kind.as_str() {
+            "text" => true,
+            "reply" => quoted.is_some_and(|q| q.sender_id == Some(event.self_id)),
+            "at" => json_i64(s.data.get("qq")) == Some(event.self_id),
+            _ => false,
+        });
+        if let Some(guide) = hint(kind, admin_dm, text) {
+            send_as(
+                event,
+                &format!("咱还没动手哦！{guide}"),
+                &format!("老师先说明一下用法。{guide}"),
+            );
+            return true;
+        }
+        if !mine
+            || (event.is_group() && !public_query(kind, text))
+            || [
+                "别人",
+                "他们",
+                "他的",
+                "她的",
+                "不要",
+                "别查",
+                "不想查",
+                "不用查",
+                "你知道怎么",
+                "假如",
+                "假设",
+                "举个例子",
+                "分类为",
+                "只输出",
+            ]
+            .iter()
+            .any(|word| text.contains(word))
+        {
+            return false;
+        }
+        let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+        match kind {
+            Balance
+                if has(&[
+                    "额度",
+                    "限额",
+                    "用量",
+                    "卡数",
+                    "重置卡",
+                    "张卡",
+                    "余量",
+                    "聊天次数",
+                    "余额",
+                    "Token",
+                    "token",
+                    "点数",
+                ]) =>
+            {
+                quota_reply(ctx, event, "查询额度")
+            }
+            Paper if has(&["画", "绘图", "生图", "出图", "改图", "图片"]) => {
+                drawing::balance(cfg, event)
+            }
+            Progress if has(&["画", "绘图", "出图", "生图", "改图", "排队"]) => {
+                drawing::control(event, "绘图进度")
+            }
+            Profile
+                if memory::enabled(cfg)
+                    && has(&["我", "本人", "自己"])
+                    && has(&["画像", "印象", "怎么看我", "记得我", "档案", "了解我"]) =>
+            {
+                if let Some(reply) = memory::Scope::new(cfg, event).sender_profile(event)
+                    && !is_cancelled(cancel)
+                {
+                    send_reply(event, &reply);
+                }
+            }
+            Feeds | Feed if has(&["订阅", "RSS", "rss"]) => {
+                quiz::read_requested(cfg, event, text, kind == Feed, cancel).await;
+            }
+            Help => {
+                if !event.is_group()
+                    && !admin_dm
+                    && cfg.owner_qq.len() == 1
+                    && let Some(&owner) = cfg.owner_qq.iter().next()
+                {
+                    show_friend_help(cfg, event, owner);
+                } else {
+                    send_as(
+                        event,
+                        "咱能聊天、看图、查额度！发「查询额度」「绘图进度」「查看订阅」就行，私聊「/9 help」看更多用法。",
+                        "可以聊天、看图，或发送「查询额度」「绘图进度」「查看订阅」。好友私聊发「/9 help」可查看更多指令。",
+                    );
+                }
+            }
+            _ => return private_lookup(ctx, bot, event, kind, text, cancel).await,
+        }
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn classifier_uses_only_bounded_concepts() {
+            use std::collections::HashSet;
+            let mut unique = HashSet::new();
+            for &(name, terms) in CLUES {
+                assert!(unique.insert(name) && terms.split('|').all(|t| !t.is_empty()));
+            }
+            let project = |s| serde_json::to_value(signals(s, false, false, "none")).unwrap();
+            assert_eq!(project("查看订阅 北坡小报"), project("查看订阅 南岸小刊"));
+            assert_eq!(project("做四道题"), project("做八道题"));
+            let input = project("海棠署名的风铃，偷偷留下虚构备注");
+            assert!(!input.to_string().contains("海棠"));
+            assert!(input.get("message").is_none());
+            let s = signals("那就无尽模式全做了吧", false, true, "waiting_for_count");
+            assert!(s.cues.contains(&"网页测验") && s.cues.contains(&"继续或全做"));
+            let status = signals("我森空岛签到成功了吗", false, false, "none");
+            let perform = signals("能帮我签一下森空岛吗", false, false, "none");
+            assert!(status.cues.contains(&"状态结果") && !status.cues.contains(&"要求代办"));
+            assert!(perform.cues.contains(&"要求代办") && !perform.cues.contains(&"状态结果"));
+        }
+
+        #[test]
+        fn group_disclosures_need_first_person_and_matching_request() {
+            use Kind::*;
+            for (label, words) in [
+                (Balance, "我还剩几张重置卡呀"),
+                (Balance, "帮我看看还剩几张卡"),
+                (Paper, "我今天还能画几张"),
+                (Profile, "帮我看看我的画像"),
+                (Progress, "我的图画好了吗"),
+            ] {
+                for kind in [Balance, Paper, Progress, Profile] {
+                    assert_eq!(public_query(kind, words), kind == label, "{kind:?} {words}");
+                }
+            }
+            for words in [
+                "额度",
+                "我见过我的画像",
+                "今天我画了两张图",
+                "我今天画了几张图",
+                "我之前用了几张重置卡",
+                "我知道怎么查我的画像",
+                "帮我查别人的额度",
+                "我和他的额度还有多少",
+                "说说你对我的印象",
+                "群里看看我的画像",
+                "不要展示我的画像",
+                "偷偷查我的额度",
+                "假如我问还能画几次",
+                "私发我看看我的画像",
+                "你觉得我画得怎么样了",
+                "我还剩多少电费",
+            ] {
+                for kind in [Balance, Paper, Progress, Profile] {
+                    assert!(!public_query(kind, words), "{kind:?} {words}");
+                }
+            }
+        }
+        #[test]
+        fn no_private_or_external_arguments() {
+            assert_eq!(scrub("给[at:3]画张肖像").unwrap(), "给 群友 画张肖像");
+            assert!(scrub("我的 Token 还剩多少").is_some());
+            assert_eq!(
+                scrub("看下 https://example.org/q?x=abc").unwrap(),
+                "看下 链接"
+            );
+            assert_eq!(scrub("替我看看[转发来源 #1]别处消息").unwrap(), "替我看看");
+            for s in [
+                "密码示例",
+                "token demo",
+                "临时令牌",
+                "确认部署 示例",
+                "[at:all]",
+                "邮箱地址",
+                "skdlogin example",
+                "授权码",
+                "a@b",
+                "[CQ:at]",
+            ] {
+                assert_eq!(scrub(s), None, "{s}");
+            }
+            assert!(scrub(&"8".repeat(8)).is_none());
+            for value in [
+                json!({"intent":"sign","join":"neither"}),
+                json!({"intent":"deploy","join":"neither"}),
+                json!({"intent":"profile","join":"neither","user":"2"}),
+                json!({"intent":"feed","join":"neither","name":"风"}),
+                json!({"intent":"chat","join":"wrong"}),
+                json!({"intent":"draw"}),
+            ] {
+                assert!(serde_json::from_value::<Answer>(value).is_err());
+            }
+        }
+        #[test]
+        fn personal_plugin_reads_require_local_and_model_agreement() {
+            use Kind::*;
+            let kinds = [Sky, Music, MusicLog, Power, Detail, History, Month, Period];
+            for line in [
+                "我喜欢森空岛的美术",
+                "帮我签一下森空岛",
+                "网易云最近很有趣",
+                "这首歌上了网易云",
+                "能不能帮我签到",
+                "房间的电费真贵",
+                "游戏里电费的梗",
+                "不要查电费",
+                "告诉我他的网易云记录",
+                "转发电费余额给她",
+                "如果我说查查网易云历史记录",
+                "让我看看怎么用森空岛查询功能",
+                "网易云以及森空岛的签到记录能看看吗",
+            ] {
+                assert!(local_lookup(line).is_none(), "{line}");
+            }
+            for (candidate, line) in [
+                (MusicLog, "网易云上次签到拿到什么了"),
+                (Music, "网易云签到成功了吗"),
+                (Sky, "我的森空岛签到成功了吗"),
+                (History, "用电历史能看看吗"),
+                (Power, "电费还剩多少"),
+                (Month, "本月电费账单能看看吗"),
+                (Detail, "帮我看一下电费详情"),
+                (Period, "查下本轮用电"),
+            ] {
+                for route in kinds {
+                    assert_eq!(
+                        command(route, line).is_some(),
+                        route == candidate,
+                        "{route:?} {line}"
+                    );
+                }
+            }
+        }
+        #[test]
+        fn only_bounded_queries_leave_the_dispatcher() {
+            for &label in LABELS {
+                let item: Kind = serde_json::from_str(&format!("\"{label}\"")).unwrap();
+                for sample in [
+                    "今天的天气如何",
+                    "替我签到",
+                    "电费提醒设置",
+                    "帮我签森空岛",
+                    "取消",
+                    "部署",
+                    "发布",
+                    "网易登录",
+                    "",
+                ] {
+                    assert_eq!(command(item, sample), None, "{label} {sample}");
+                }
+                if item != Kind::Sky {
+                    assert!(command(item, "森空岛上次成功了吗").is_none());
+                }
+                for sample in [
+                    "网易云上次成功了吗",
+                    "森空岛记录",
+                    "电费还够吗",
+                    "查询用电月报",
+                ] {
+                    if let Some(cmd) = command(item, sample) {
+                        assert!(matches!(
+                            cmd,
+                            "网易状态"
+                                | "网易记录"
+                                | "skd status"
+                                | "电费"
+                                | "电费 详情"
+                                | "电费 月报"
+                                | "电费 本轮"
+                                | "电费 历史"
+                        ));
+                    }
+                }
+            }
+            assert_eq!(
+                command(Kind::Month, "上个月电费用了多少"),
+                Some("电费 月报 上月")
+            );
+            assert_eq!(command(Kind::Sky, "我的森空岛签上了吗"), Some("skd status"));
+            assert_eq!(command(Kind::MusicLog, "网易云近期签到"), None);
+            assert_eq!(
+                command(Kind::MusicLog, "帮我看看网易云近期签到记录"),
+                Some("网易记录")
+            );
+            assert!(hint(Kind::Sign, false, "网易云").unwrap().contains("只限"));
+            assert!(
+                hint(Kind::Sign, true, "网易云")
+                    .unwrap()
+                    .contains("网易签到")
+            );
+            assert!(
+                hint(Kind::Issue, false, "提 Issue")
+                    .unwrap()
+                    .contains("help")
+            );
+            assert!(explicit("查看订阅"));
+            assert!(explicit("/9 skd"));
+            assert!(!explicit("我今天还能画几张呀"));
+        }
     }
 }
 
@@ -1085,12 +2378,12 @@ pub(super) mod drawing {
     const LIMIT: u64 = 10 * 1024 * 1024;
     const START: &str = "哼哼，交给最强的琪露诺吧！本小姐这就帮你画！";
     const DONE: &str = "锵锵！画好啦，给你！怎么样，本小姐是不是超厉害的！";
-    static PUBLIC_CHECKS: Semaphore = Semaphore::const_new(3);
+    pub(super) static PUBLIC_CHECKS: Semaphore = Semaphore::const_new(3);
     const FAILED: &str = "呜哇，这次没能画出来……才不是本小姐的问题呢！等会儿再试试吧！";
 
     // Cheap prefilter for public messages. The separate, read-only classifier
     // still decides whether this is actually a request to produce an image.
-    fn art_hint(text: &str, picture: bool) -> bool {
+    pub(super) fn art_hint(text: &str, picture: bool) -> bool {
         let s = text.to_ascii_lowercase();
         ["画", "绘", "出图", "插图", "配图", "壁纸", "头像", "海报", "一张图", "证件照", "肖像", "素描",
          "一幅图", "生图", "做张图", "来张图", "做个图", "生成图", "生成一张", "整张",
@@ -1172,7 +2465,7 @@ pub(super) mod drawing {
     }
 
     // A strong hint also lets us answer exhausted users without a model call.
-    fn guest_request(raw: &str) -> bool {
+    pub(super) fn guest_request(raw: &str) -> bool {
         let mut s = raw.trim().trim_start_matches(['，', ',', ' ']);
         if s.is_empty()
             || s.starts_with(['/', '#'])
@@ -1461,7 +2754,7 @@ pub(super) mod drawing {
     // Ask the existing classifier only for this distinction, never for an ID.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
     #[serde(rename_all = "lowercase")]
-    enum Join { #[default] Neither, Speaker, Assistant, Both }
+    pub(super) enum Join { #[default] Neither, Speaker, Assistant, Both }
 
     impl Join {
         fn speaker(self) -> bool { matches!(self, Self::Speaker | Self::Both) }
@@ -1486,7 +2779,7 @@ pub(super) mod drawing {
             .iter().any(|v| text.contains(v))
     }
 
-    fn picture_count(raw: &Value) -> usize {
+    pub(super) fn picture_count(raw: &Value) -> usize {
         raw["message"].as_array().map_or(0, |v| v.iter().filter(|s| s["type"] == "image").count())
     }
 
@@ -1960,6 +3253,16 @@ pub(super) mod drawing {
         }
     }
 
+    pub(super) fn balance(cfg: &AppConfig, event: &MsgEvent) {
+        if !features::get(event).on("artBalance") { return; }
+        if cfg.is_owner(event.user_id) {
+            send_as(event, "你是咱的好伙伴，想画多少都行，不用大家的画纸哦！⑨",
+                "你是老师的好伙伴，绘图不限次数，也不占用大家的额度。");
+        } else {
+            send_notice(event, &art_limit::balance_for(&cfg.state_dir, event.user_id, now_unix_secs(), Tone::event(event)));
+        }
+    }
+
     pub(in super::super) fn control(event: &MsgEvent, cmd: &str) {
         let Some(q) = QUEUE.get() else { drawing_reply(event, OFFLINE); return };
         if cmd == "取消绘图" {
@@ -2170,6 +3473,7 @@ pub(super) mod drawing {
         event: &MsgEvent,
         text: &str,
         route: MessageRoute,
+        choice: intents::Decision,
         quote: Option<&QuotedMessage>,
         cancel: &mut watch::Receiver<bool>,
     ) -> bool {
@@ -2201,13 +3505,7 @@ pub(super) mod drawing {
         // has verified it. A later mention of the same author is intentional.
         let owner = cfg.is_owner(event.user_id);
         if matches!(text, "查询绘图额度" | "绘图额度" | "查询画图额度" | "画图额度") {
-            if !features::get(event).on("artBalance") { return true; }
-            if owner {
-                send_as(event, "你是咱的好伙伴，想画多少都行，不用大家的画纸哦！⑨",
-                    "你是老师的好伙伴，绘图不限次数，也不占用大家的额度。");
-            } else {
-                send_notice(event, &art_limit::balance_for(&cfg.state_dir, event.user_id, now_unix_secs(), Tone::event(event)));
-            }
+            balance(cfg, event);
             return true;
         }
         let named = if event.is_group() && text.contains("[at:") {
@@ -2218,14 +3516,34 @@ pub(super) mod drawing {
         let art = art_hint(text, images > 0 || failed_quote);
         let photo = event.is_group() && group_photo(text);
         let pointed = art && (named.is_some() || photo || text.contains("[at:"));
-        if route == MessageRoute::Chat && !pointed && images == 0 && !failed_quote && !possible_edit {
+        // A general classification replaces the legacy drawing check, never its
+        // local evidence, identity, media, queue or quota checks.
+        let legacy = matches!(choice, intents::Decision::Original);
+        if legacy && route == MessageRoute::Chat && !pointed && images == 0 && !failed_quote && !possible_edit {
             return false;
         }
-        let requested = route == MessageRoute::Draw || guest_request(text)
+        let requested = (legacy && route == MessageRoute::Draw) || guest_request(text)
             || ((images > 0 || failed_quote) && possible_edit);
         // An administrator is exempt from quota, not from intent filtering.
         // A positive hint still needs the trusted route or model confirmation.
         if !requested && !art { return false; }
+        let confirmed = match choice {
+            intents::Decision::Original => None,
+            intents::Decision::Chosen(answer) => {
+                let intent = match answer.intent {
+                    intents::Kind::Draw => Intent::Draw,
+                    intents::Kind::Edit => Intent::Edit,
+                    _ => return false,
+                };
+                Some((intent, answer.join))
+            }
+            intents::Decision::Unavailable => {
+                if !requested && !pointed { return false; }
+                send_as(event, "咱还没判断清楚要画什么，先不动笔，稍后再试试吧！",
+                    "老师暂时无法核实绘图意图，没有提交任务，请稍后再试。");
+                return true;
+            }
+        };
         let prefs = features::get(event);
         if !prefs.on("draw") { return requested || pointed; }
         if (named.is_some() || photo) && !prefs.on("portraitDraw") { return true; }
@@ -2268,7 +3586,9 @@ pub(super) mod drawing {
         };
         let cast = (named.is_some() || photo) && (text.contains(['我','你','咱','您'])
             || folded.split_ascii_whitespace().any(|s| matches!(s,"myself"|"me"|"i"|"you"|"yourself")));
-        let (intent, join) = if route == MessageRoute::Draw && images == 0 && !failed_quote && !possible_edit && !cast {
+        let (intent, join) = if let Some((intent, join)) = confirmed {
+            (intent, if cast { join } else { Join::Neither })
+        } else if route == MessageRoute::Draw && images == 0 && !failed_quote && !possible_edit && !cast {
             (Intent::Draw, Join::Neither)
         } else {
             if text.contains("维护") || matches!(text, "你好" | "早安" | "晚上好" | "谢谢" | "晚安") {
@@ -2518,7 +3838,7 @@ pub(super) mod quiz {
         entries: Vec<FeedEntry>,
     }
 
-    fn feed_command(direct: &str) -> Option<&str> {
+    pub(super) fn feed_command(direct: &str) -> Option<&str> {
         let ask = direct.trim();
         if matches!(ask, "查看订阅" | "看订阅") {
             return Some("");
@@ -2644,6 +3964,40 @@ pub(super) mod quiz {
         Some(digest)
     }
 
+    // A single name must be written out. Do not expand a short prefix of another
+    // subscription, or let a model invent the source.
+    fn requested_name(text: &str, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        let (text, name) = (text.to_lowercase(), name.to_lowercase());
+        let Some((left, right)) = text.split_once(&name) else { return false };
+        (left.chars().next_back().is_none_or(|c| !c.is_alphanumeric())
+            || ["订阅", "看看", "读读", "阅读", "查查", "查看", "看看订阅里的"]
+                .iter().any(|prefix| left.ends_with(prefix)))
+            && (right.chars().next().is_none_or(|c| !c.is_alphanumeric())
+                || ["的订阅", "订阅", "的更新", "的最新", "更新了", "有什么", "里有", "的内容"]
+                    .iter().any(|suffix| right.starts_with(suffix))
+                || matches!(right, "吧" | "呀" | "呢" | "嘛"))
+    }
+
+    pub(super) async fn read_requested(cfg: &AppConfig, event: &MsgEvent, text: &str,
+        specific: bool, cancel: &mut watch::Receiver<bool>) {
+        if !specific {
+            named_feed(cfg,event,"",cancel).await;
+            return;
+        }
+        // Never show a model any feed names or let a guess select a private source.
+        let Some(rows) = available(cfg,event) else { return; };
+        let mut matches = rows.iter().filter(|row| requested_name(text, &row.name));
+        if let Some(one) = matches.next() && matches.next().is_none() {
+            named_feed(cfg,event,&one.name,cancel).await;
+        } else if !is_cancelled(cancel) {
+            send_as(event, "咱还没听清是哪一份，发「查看订阅」再用「看订阅 名称」吧！",
+                "老师无法确定唯一的订阅，请先发「查看订阅」，再发「看订阅 名称」。");
+        }
+    }
+
     async fn named_feed(
         cfg: &AppConfig,
         event: &MsgEvent,
@@ -2736,6 +4090,11 @@ pub(super) mod quiz {
 
     #[test]
     fn subscription_commands_use_direct_text_only() {
+        assert!(requested_name("帮我看看「冰湖」的订阅", "冰湖"));
+        assert!(requested_name("订阅冰湖的更新呢", "冰湖"));
+        assert!(!requested_name("订阅冰湖的更新呢", "冰"));
+        assert!(!requested_name("订阅冰湖的更新呢", "湖"));
+        assert!(!requested_name("查看订阅新闻", ""));
         assert_eq!(feed_command(" 查看订阅 "), Some(""));
         assert_eq!(feed_command("看订阅　冰 湖"), Some("冰 湖"));
         assert_eq!(feed_command("请不要看订阅 雪"), None);
@@ -3339,6 +4698,34 @@ pub(super) mod quiz {
             .filter(|p| p.epoch == epoch && reply.is_none_or(|r| r == p.reply))
             .cloned()
     }
+    fn current_page(event: &MsgEvent, quoted: Option<&QuotedMessage>, epoch: u64) -> Option<Page> {
+        let reply = match quoted {
+            Some(q) if q.sender_id == Some(event.self_id) => Some(i64::from(q.msg_id?)),
+            Some(_) => return None,
+            None if event.message.iter().any(|s| s.kind=="reply") => return None,
+            None => None,
+        };
+        get_page(room(event), epoch, reply)
+    }
+    pub(super) fn tab_hint(event: &MsgEvent, quoted: Option<&QuotedMessage>) -> &'static str {
+        let prefs=features::get(event);
+        match current_page(event, quoted, prefs.epoch()) {
+            Some(p) if p.waiting && prefs.web_quiz() => "waiting_for_count",
+            Some(p) if p.quiz && prefs.web_quiz() => "quiz",
+            Some(p) if !p.quiz && prefs.on("webBrowse") => "web",
+            _ => "none",
+        }
+    }
+    fn remember_prompt(scope: Room, old: &Page, reply: i64) {
+        if let Ok(mut pages) = PAGES.lock()
+            && let Some(page) = pages.get_mut(&scope)
+            && page.waiting && page.reply == old.reply && page.key == old.key
+            && page.epoch == old.epoch && page.expires > Instant::now()
+        {
+            page.reply = reply;
+        }
+    }
+
     fn drop_page(scope: Room, key: &str) {
         if let Ok(mut pages) = PAGES.lock()
             && pages.get(&scope).is_some_and(|p| p.key == key)
@@ -3667,6 +5054,34 @@ pub(super) mod quiz {
         true
     }
 
+    // A number mentioned while discussing a cost, a worksheet or a different
+    // plugin is not consent to start a run on the open tab.
+    fn count_reply(words: &str) -> bool {
+        let digit = |ch: char| ch.is_ascii_digit() || ('０'..='９').contains(&ch)
+            || "零一二两三四五六七八九十百千".contains(ch);
+        let Some(at) = words.find(digit) else { return false };
+        let (action, rest) = words.split_at(at);
+        let action = action.trim_start_matches("那就").trim_start_matches('那')
+            .trim_start_matches("麻烦").trim_start_matches('请').trim_start_matches('你');
+        let rest = rest.trim_start_matches(digit);
+        matches!(action, "" | "做" | "先做" | "就做" | "只做" | "做完" | "继续做" | "答" | "先答"
+            | "就答" | "只答" | "继续答" | "来" | "来个" | "先来" | "就来" | "选" | "就" | "刷" | "先刷")
+            && (rest.is_empty() || rest.strip_prefix('道').unwrap_or(rest).strip_prefix('题')
+                .is_some_and(|tail| matches!(tail.trim_start_matches(['，', ',']),
+                    "" | "就好" | "就行" | "就够了" | "为止" | "再停" | "只答题" | "不要交卷" | "不交卷"
+                    | "别交卷" | "先不交" | "不要提交" | "不提交" | "别提交" | "再交卷" | "再提交")))
+    }
+
+    fn all_questions(words: &str) -> bool {
+        let rest = words.trim_start_matches("那就").trim_start_matches("那")
+            .trim_start_matches("无尽").trim_start_matches("模式").trim_start_matches("挑战")
+            .trim_start_matches(['，', ',', '就']);
+        let rest = rest.trim_end_matches('了');
+        matches!(rest, "全做" | "全都做" | "全部做" | "都做" | "全做完" | "全部做完" | "全都做完"
+            | "都做完" | "做完" | "全答" | "都答" | "全部答" | "全答完" | "全部答完" | "答完"
+            | "一直做" | "一直答" | "全部" | "全做一遍" | "所有题都做")
+    }
+
     fn task(
         direct: &str,
         quote: &str,
@@ -3723,22 +5138,12 @@ pub(super) mod quiz {
         );
         let waiting = links.is_empty() && old.is_some_and(|p| p.waiting);
         let count = question_count(words, waiting);
-        let follow = waiting
-            && count.is_some()
-            && (own_reply || words.chars().count() <= 14)
-            && !has(
-                words,
-                &[
-                    "不要",
-                    "不做",
-                    "别",
-                    "取消",
-                    "暂时",
-                    "给我讲",
-                    "不是",
-                    "为什么",
-                ],
-            );
+        // "All" cannot authorize an unbounded series of model calls or submissions.
+        // Keep the existing anonymous tab rather than starting the quiz a second time.
+        if waiting && all_questions(words) {
+            return Err(End::Count);
+        }
+        let follow = waiting && count.is_some() && count_reply(words);
         let mode = requested_paper(words).unwrap_or(if follow { "endless" } else { "auto" });
         let quiz = follow || request(direct, quote) != Request::Skip;
         let no_shot = has(
@@ -3850,6 +5255,8 @@ pub(super) mod quiz {
                         &[
                             "文中",
                             "上文",
+                            "刚才那篇",
+                            "刚才那段",
                             "这段",
                             "这篇",
                             "那个链接",
@@ -4095,6 +5502,47 @@ pub(super) mod quiz {
         Ok(Some(out))
     }
 
+    // Intent may select an existing reader or ask for clarification. Only the
+    // local parser above can create a quiz, a count or consent to submission.
+    fn routed_task(
+        text: &str,
+        quote: &str,
+        old: Option<&Page>,
+        own_reply: bool,
+        kind: Option<intents::Kind>,
+    ) -> Result<Option<Task>, End> {
+        use intents::Kind as Route;
+        let ordinary_page = old.is_some_and(|p| !p.quiz);
+        let follows_page = kind == Some(Route::Web) && ordinary_page && !own_reply
+            && listening::urls(text).next().is_none()
+            && listening::urls(quote).next().is_none()
+            && has(text, &["文章", "刚才那篇", "刚才那段", "这篇", "这页", "文中", "上文", "这一页"]);
+        let parsed = task(text, quote, old, own_reply || follows_page)?;
+        let Some(request) = parsed else {
+            if kind == Some(Route::Quiz) && old.is_some_and(|p| p.waiting)
+                && listening::urls(text).next().is_none()
+                && listening::urls(quote).next().is_none()
+                && !has(text, &["不用", "不要", "别", "不做", "取消", "暂停", "为什么", "怎么"])
+                && has(text, &["都来", "做下去", "全来", "全部", "都答", "刷完", "做到底", "不限题"])
+            {
+                return Err(End::Count);
+            }
+            return Ok(None);
+        };
+        // A generic page hit must not preempt a more specific reader or a
+        // local query while a previous tab is still open.
+        if matches!(request.op, "open" | "resume")
+            && !request.shot && !request.source && !request.rss
+        {
+            if matches!(kind, Some(Route::Media | Route::Blog))
+                || (request.op == "resume" && kind.is_some_and(|k| !matches!(k, Route::Chat | Route::Web | Route::Quiz)))
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(request))
+    }
+
     fn plain(s: &str, max: usize) -> bool {
         if s.is_empty() || s.trim() != s || s.chars().count() > max
             || s.contains(['<','>','[',']','{','}','@','＠','\\','\u{feff}'])
@@ -4320,8 +5768,8 @@ pub(super) mod quiz {
         fn message(&self) -> (&'static str, &'static str) {
             match self {
                 Self::Count => (
-                    "无尽模式要做几题呀？告诉咱题数，比如「做 5 题」，咱再开始！",
-                    "无尽模式需要先确定题数。请回复题数，例如「做 5 题」，老师再开始。",
+                    "无尽模式没有最后一题呀！告诉咱做几题，比如「做 5 题」，咱再开始！",
+                    "无尽模式没有最后一题。请先告诉老师题数，例如「做 5 题」。",
                 ),
                 Self::Paper => (
                     "咱没找到你说的那套卷子，没开答哦。",
@@ -5290,6 +6738,7 @@ pub(super) mod quiz {
         event: &MsgEvent,
         text: &str,
         quoted: Option<&QuotedMessage>,
+        choice: intents::Decision,
         cancel: &mut watch::Receiver<bool>,
     ) -> bool {
         if let Some(query) = feed_command(text) {
@@ -5302,17 +6751,12 @@ pub(super) mod quiz {
         let rules = features::get(event);
         let epoch = rules.epoch();
         let mine = quoted.is_some_and(|q| q.sender_id == Some(event.self_id));
-        let reply = quoted.and_then(|q| q.msg_id.map(i64::from));
-        let old = if quoted.is_none() || mine && reply.is_some() {
-            get_page(scope, epoch, reply)
-        } else {
-            None
-        };
+        let old = current_page(event, quoted, epoch);
         let quote = quoted
             .and_then(|q| q.raw_data.as_ref())
             .map(extract_quoted_text)
             .unwrap_or_default();
-        let parsed = task(text, &quote, old.as_ref(), mine);
+        let parsed = routed_task(text, &quote, old.as_ref(), mine, choice.kind());
         if matches!(parsed, Ok(None)) {
             return false;
         }
@@ -5324,7 +6768,15 @@ pub(super) mod quiz {
             Ok(None) => return false,
             Err(error) => {
                 let (a, b) = error.message();
-                send_as(event, a, b);
+                if matches!(error, End::Count) && let Some(old) = old.as_ref() {
+                    if let Some(sent) = send_web(bot, event, if scope.3 { b } else { a }, None).await
+                        && !is_cancelled(cancel)
+                    {
+                        remember_prompt(scope, old, sent);
+                    }
+                } else {
+                    send_as(event, a, b);
+                }
                 return true;
             }
         };
@@ -5562,6 +7014,61 @@ pub(super) mod quiz {
             assert!(get_page(scope, 6, None).is_none());
             assert!(task("5题", "", None, false).unwrap().is_none());
             assert!(task("下一页", "", None, true).is_err());
+        }
+
+        #[test]
+        fn intent_can_reuse_a_reader_but_cannot_authorize_a_quiz() {
+            use intents::Kind as Route;
+            let reading = tab(false);
+            let waiting = tab(true);
+            let follow = |line: &str, kind| routed_task(line, "", Some(&reading), false, Some(kind));
+            assert_eq!(follow("概括这篇文章的内容", Route::Web).unwrap().unwrap().op, "resume");
+            assert!(follow("概括这篇文章的内容", Route::Chat).unwrap().is_none());
+            assert!(follow("搜索森空岛记录", Route::Sky).unwrap().is_none());
+            assert!(follow("这页翻一翻", Route::Media).unwrap().is_none());
+            assert!(follow("这页截个图", Route::Media).unwrap().unwrap().shot);
+            assert!(follow("想继续做下去", Route::Quiz).unwrap().is_none());
+            let more = |line: &str| routed_task(line, "", Some(&waiting), false, Some(Route::Quiz));
+            assert!(matches!(more("题目都来一遍"), Err(End::Count)));
+            assert!(more("不要全部做").unwrap().is_none());
+            assert_eq!(more("只做 4 题").unwrap().unwrap().count, 4);
+            assert!(more("随便聊聊").unwrap().is_none());
+            for words in ["只做三题吗", "五题会消耗多少额度", "现在剩 3 题", "别做 3 题", "帮我讲这两题"] {
+                for quoted in [false, true] {
+                    let res = routed_task(words, "", Some(&waiting), quoted, Some(Route::Quiz));
+                    assert!(matches!(res, Ok(None)), "{words}");
+                }
+            }
+            let preview = more("那就先做４道题，不交卷").unwrap().unwrap();
+            assert_eq!(preview.count, 4);
+            assert!(!preview.requested_submission);
+        }
+
+        #[tokio::test]
+        async fn endless_needs_a_count_and_rebinds_only_the_current_prompt() {
+            let scope = (7, None, 3, false);
+            let mut page = tab(true);
+            page.preview = true;
+            for line in ["无尽模式全做了呀", "那全部做完", "全答完", "一直做！"] {
+                assert!(matches!(task(line, "", Some(&page), false), Err(End::Count)), "{line}");
+            }
+            assert!(task("全部做完", "", None, false).unwrap().is_none());
+            assert!(task("别做了", "", Some(&page), true).unwrap().is_none());
+            keep_page(scope, page.clone());
+            remember_prompt(scope, &page, 73);
+            remember_prompt(scope, &page, 77);
+            assert!(get_page(scope, 6, Some(page.reply)).is_none());
+            let pending = get_page(scope, 6, Some(73)).unwrap();
+            assert_eq!(pending.expires, page.expires);
+            for answer in ["做 5 题", "五", "５"] {
+                let next = task(answer, "", Some(&pending), true).unwrap().unwrap();
+                assert_eq!((next.paper.as_str(), next.count), ("endless",5));
+                assert_eq!(next.key, page.key);
+                assert!(!next.requested_submission);
+            }
+            drop_page(scope, &page.key);
+            remember_prompt(scope, &page, 78);
+            assert!(get_page(scope, 6, None).is_none());
         }
 
         #[test]
@@ -7474,6 +8981,15 @@ pub(super) mod emoji {
 
         // Parse only the current request. Quotes, history and drawing prompts
         // must never become instructions to fetch something from the library.
+        fn requested(text: &str, kind: Option<intents::Kind>) -> Option<Want> {
+            if kind == Some(intents::Kind::Sticker) && !text.contains("表情") {
+                // Preserve the existing imperative, negation and quantity checks.
+                parse(&text.replace("梗图", "表情包").replace("反应图", "表情包"))
+            } else {
+                parse(text)
+            }
+        }
+
         fn parse(text: &str) -> Option<Want> {
             if !text.contains("表情") || text.chars().count() > 96 || text.contains(['\n', '\r']) {
                 return None;
@@ -7821,9 +9337,10 @@ pub(super) mod emoji {
             bot: &RuntimeBot,
             event: &MsgEvent,
             text: &str,
+            choice: intents::Decision,
             cancel: &mut watch::Receiver<bool>,
         ) -> bool {
-            let Some(ask) = parse(text) else { return false };
+            let Some(ask) = requested(text, choice.kind()) else { return false };
             if !event.message.iter().all(|s| {
                 matches!(s.kind.as_str(), "text" | "reply")
                     || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id))
@@ -7970,6 +9487,12 @@ pub(super) mod emoji {
 
             #[test]
             fn asks_for_stickers_not_edits() {
+                let ask = Some(intents::Kind::Sticker);
+                assert!(requested("来一张反应图", ask).is_some());
+                assert!(requested("请给我发两张冰雪梗图", ask).is_some());
+                assert!(requested("别发反应图", ask).is_none());
+                assert!(requested("帮我画一张梗图", ask).is_none());
+                assert!(requested("来一张梗图", None).is_none());
                 for (line, count, topic) in [
                     ("发点你的表情包", 2, ""),
                     ("可以随机来几张表情包吗？", 2, ""),
@@ -9050,6 +10573,10 @@ mod personal_sign {
         Some((action, at))
     }
 
+    pub(super) fn explicit(text:&str) -> bool {
+        parse(text, true).is_some_and(|(op,_)| op!="bad")
+    }
+
     fn allowed_now(me: i64, owner: i64, actor: i64, group: Option<i64>, action: &str) -> bool {
         if actor <= 0 || me <= 0 || owner <= 0 || actor == me || me == owner {
             return false;
@@ -9150,9 +10677,18 @@ mod personal_sign {
 
     pub(super) async fn handle(bot: &RuntimeBot, event: &MsgEvent, owner: i64, cmd: &str) -> bool {
         let private = event.group_id.is_none() && !event.is_group() && event.sub_type == "friend";
-        let Some((mut action, mut at)) = parse(cmd, private) else {
+        let Some((action, at)) = parse(cmd, private) else {
             return false;
         };
+        run(bot, event, owner, action, at).await
+    }
+
+    pub(super) async fn read_status(bot: &RuntimeBot, event: &MsgEvent, owner: i64) {
+        run(bot, event, owner, "status", String::new()).await;
+    }
+
+    async fn run(bot: &RuntimeBot, event: &MsgEvent, owner: i64, mut action: &'static str, mut at: String) -> bool {
+        let private = event.group_id.is_none() && !event.is_group() && event.sub_type == "friend";
         let (me, uid) = (event.self_id, event.user_id);
         if event.group_id.is_none() && !private {
             return true;
@@ -9189,8 +10725,8 @@ mod personal_sign {
             "reply",
             private && matches!(action, "bind" | "replace"),
         ) {
-            Ok(parts) if allowed_now(me, owner, uid, event.group_id, action) => {
-                send_plugin_parts(bot, uid, &parts).await
+            Ok(parts) if allowed_now(me, owner, event.user_id, event.group_id, action) => {
+                send_plugin_parts(bot, event.user_id, &parts).await
             }
             _ => false,
         };
@@ -9513,7 +11049,6 @@ mod nc_private {
     // queries may only read their own records. No raw command reaches NCMM.
     pub(super) async fn query(bot: &RuntimeBot, event: &MsgEvent, admin: i64, cmd: &str) {
         let uid = event.user_id;
-        let keys = keys_for(event.self_id, admin, uid);
         let short = cmd
             .strip_prefix("网易云")
             .or_else(|| cmd.strip_prefix("网易"))
@@ -9527,6 +11062,21 @@ mod nc_private {
             .await;
             return;
         }
+        if matches!(short, "记录" | "状态") {
+            read_assigned(bot, event, admin, short == "记录").await;
+        } else if keys_for(event.self_id, admin, uid).is_empty() {
+            message(bot,uid,"还没有分给你的网易云账号，请联系管理员在「账号分配」里设置。").await;
+        } else if short == "帮助" {
+            message(bot,uid,"网易云个人指令\n网易状态 · 查最近一次签到\n网易记录 · 查看分给你的账号各自最近三次签到结果").await;
+        }
+    }
+
+    pub(super) async fn read_assigned(bot: &RuntimeBot, event: &MsgEvent, admin: i64, history: bool) {
+        let uid = event.user_id;
+        if uid == admin || !allowed_plugin(event, admin, "netease") || !features::get(event).on("netease") {
+            return;
+        }
+        let keys = keys_for(event.self_id, admin, uid);
         if keys.is_empty() {
             message(
                 bot,
@@ -9536,14 +11086,6 @@ mod nc_private {
             .await;
             return;
         }
-        if short == "帮助" {
-            message(bot,uid,"网易云个人指令\n网易状态 · 查最近一次签到\n网易记录 · 查看分给你的账号各自最近三次签到结果").await;
-            return;
-        }
-        if !matches!(short, "状态" | "记录") {
-            return;
-        }
-        let history = short == "记录";
         let req = json!({"op":"nc_read_v1","owner":admin.to_string(),"member":uid.to_string(),
                        "keys":keys,"id":event.message_id,"history":history});
         let still_allowed = || {
@@ -9671,11 +11213,11 @@ fn current_friend(live: &Value, actor: i64, now: u64) -> bool {
 }
 
 fn permits(rule: &Value, live: &Value, actor: i64, owner: i64, group: Option<i64>, now: u64) -> bool {
-    if !current_friend(live, actor, now) { return false; }
+    if actor <= 0 || owner <= 0 || !current_friend(live, actor, now) { return false; }
     if let Some(gid) = group {
-        if !member(&rule["groups"],gid) || !member(&live["groups"],gid) { return false; }
+        if gid <= 0 || !member(&rule["groups"], gid) || !member(&live["groups"], gid) { return false; }
     }
-    actor == owner || member(&rule["friends"],actor)
+    actor == owner || member(&rule["friends"], actor)
 }
 
 fn plugin_access(me: i64, owner: i64) -> Option<(Value, Value)> {
@@ -9826,8 +11368,11 @@ fn private_help_respects_grants() {
 }
 
 fn allowed_plugin(event: &MsgEvent, owner: i64, kind: &str) -> bool {
+    if event.user_id <= 0 || event.is_group() != event.group_id.is_some() {
+        return false;
+    }
     let Some((policy, live)) = plugin_access(event.self_id, owner) else { return false; };
-    permits(&policy["plugins"][kind],&live,event.user_id,owner,event.group_id,now_unix_secs())
+    permits(&policy["plugins"][kind], &live, event.user_id, owner, event.group_id, now_unix_secs())
 }
 
 fn power_peers(rule: &Value, live: &Value, me: i64, owner: i64, now: u64,
@@ -9895,7 +11440,12 @@ pub async fn shared_plugin(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent) 
         }
         if quoted && !at && named.is_none() { return false; }
     }
-    let Some(cmd) = route(text) else { return false; };
+    let Some(cmd) = explicit_plugin(text) else { return false; };
+    shared_command(bot, event, owner, cmd).await
+}
+
+async fn shared_command(bot: &RuntimeBot, event: &MsgEvent, owner: i64, cmd: &str) -> bool {
+    let sender = event.user_id;
     if personal_sign::handle(bot,event,owner,cmd).await { return true; }
     let Some(kind) = shared_kind(cmd) else { return true; };
     if !features::get(event).on(kind) || !allowed_plugin(event,owner,kind) { return true; }
@@ -9992,6 +11542,7 @@ fn report_preserves_payload() {
     for tone in [Tone::Cirno, Tone::Keine] {
         let data = plugin_payload(3, &parts, tone);
         assert_eq!(data["user_id"], 3);
+        assert!(data.get("group_id").is_none());
         assert_eq!(data["message"][0], image);
         for (i, original) in texts.iter().enumerate() {
             let text = data["message"][i+1]["data"]["text"].as_str().unwrap();
@@ -10006,7 +11557,9 @@ fn report_preserves_payload() {
 }
 
 async fn send_plugin_parts(bot: &RuntimeBot, uid: i64, segments: &[Value]) -> bool {
+    if uid <= 0 { return false; }
     let data = plugin_payload(uid, segments, Tone::target(0, uid, None));
+    if data["user_id"].as_i64() != Some(uid) || data.get("group_id").is_some() { return false; }
     let result = tokio::time::timeout(Duration::from_secs(15),
         bot.send_api_return("send_private_msg",data)).await;
     matches!(result, Ok(Ok(resp)) if resp.retcode == 0)

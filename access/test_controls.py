@@ -251,6 +251,19 @@ class FeatureTests(unittest.TestCase):
         self.assertNotIn("3",self.save(**local,values={})["friends"])
         self.assertFalse(controls.read(self.path,self.data)["defaults"]["sklandAuto"])
 
+    def test_plugin_intent_scope(self):
+        field = controls.PAGES["chat"]["pluginIntent"]
+        self.assertIs(field["default"], True)
+        self.assertEqual(field["scope"], "both")
+        self.save(values={"pluginIntent":False})
+        for scope in ("friends","groups"):
+            book = self.save(scope=scope,id="4",values={"pluginIntent":True})
+            self.assertIs(book[scope]["4"]["pluginIntent"],True)
+            with self.assertRaises(controls.Invalid):
+                self.save(scope=scope,id="4",values={"pluginIntent":1})
+            self.assertNotIn("4",self.save(scope=scope,id="4",values={})[scope])
+        self.assertEqual(controls.read(self.path,self.data)["defaults"],{"pluginIntent":False})
+
     def test_short_conversation_settings(self):
         fields = controls.PAGES["chat"]
         for name, default in dict(textWaitMs=250, contextBudget=60_000, carryTurns=4).items():

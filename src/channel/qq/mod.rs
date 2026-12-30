@@ -12770,6 +12770,20 @@ mod memory {
             if !p.active { WINDOWS.lock().map_err(|_|UNAVAILABLE)?.remove(path); }
             Ok(())
         }
+        // Natural-language lookup has no target argument or quoted sender.
+        // A group can only see the requesting member's own profile in that group.
+        pub(super) fn sender_profile(&self, event: &MsgEvent) -> Option<String> {
+            let same_message = self.sender == event.user_id && self.bot == event.self_id
+                && self.group == event.group_id && self.group.is_some() == event.is_group();
+            (same_message && self.authentic(event)).then(|| {
+                if !features::get(event).on("profiles") {
+                    return "这里暂未开启人物画像。".into();
+                }
+                let name = self.group_name(self.sender, event, None);
+                self.manage(self.sender, "我的画像", name.as_deref()).unwrap_or_else(str::to_string)
+            })
+        }
+
         pub(super) async fn profile_command(
             &self,
             bot: &RuntimeBot,
@@ -12836,6 +12850,9 @@ mod memory {
             }
             if is_cancelled(cancel) {
                 return Some(invalid.into());
+            }
+            if other.is_none() && matches!(simple, "我的画像" | "查看我的画像") {
+                return self.sender_profile(event);
             }
             let uid = other.unwrap_or(self.sender);
             let name = self.group_name(uid, event, quote);
@@ -13877,7 +13894,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
 
     #[cfg(unix)]
-    if let Some(cmd) = extensions::route(&incoming.text) {
+    if let Some(cmd) = extensions::explicit_plugin(&incoming.text) {
         if !is_group && event.sub_type == "friend" && event.group_id.is_none()
             && ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1
             && ctx.cfg.is_owner(event.user_id)
@@ -13991,29 +14008,44 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         }
         return;
     }
-    // Handle only the sender's explicit intent after QQ authentication and
-    // same-room quote lookup. No other text participates in the quiz.
     #[cfg(unix)]
-    if ctx.cfg.owner_private_only && (!is_group || addressed) && prefs.on("chat")
-        && matches!(parsed_cmd.as_ref(), Some(Command::Ask(_)))
-        && extensions::quiz::handle(&ctx.cfg, &bot, &event, incoming.text.trim(), quoted.as_ref(), &mut cancel_rx).await
-    {
-        return;
-    }
-    #[cfg(unix)]
-    if ctx.cfg.owner_private_only && (!is_group || addressed)
-        && prefs.on("chat") && matches!(parsed_cmd.as_ref(), Some(Command::Ask(_)))
-        && extensions::emoji::requests::handle(
-            &ctx.cfg, &bot, &event, incoming.text.trim(), &mut cancel_rx,
-        ).await
-    {
-        return;
-    }
-    #[cfg(unix)]
-    if (!is_group || addressed)
-        && extensions::drawing::handle(&ctx.cfg, &bot, &event, incoming.text.trim(), route, quoted.as_ref(), &mut cancel_rx).await
-    {
-        return;
+    if !is_group || addressed {
+        // Classify only the authenticated incoming text, never the expanded prompt.
+        let text = incoming.text.trim();
+        let mut choice = extensions::intents::Decision::Original;
+        if ctx.cfg.owner_private_only && prefs.on("chat") && matches!(parsed_cmd.as_ref(), Some(Command::Ask(_))) {
+            // The authenticated maintenance listener may already have classified an
+            // owner request as drawing. Reuse only that positive decision. Edits
+            // and portraits still pass through their own media and subject checks.
+            if route != extensions::MessageRoute::Draw {
+                choice = extensions::intents::predict(&ctx.cfg, &event, text, quoted.as_ref(), &mut cancel_rx).await;
+            }
+            if is_cancelled(&cancel_rx) { return; }
+            // Before natural-language lookup these prefixes went only to a
+            // plugin. Retain that boundary even on an unavailable classifier.
+            if extensions::route(text).is_some() {
+                if extensions::intents::prefix_lookup(choice)
+                    && extensions::intents::intercept(&ctx, &bot, &event, text, quoted.as_ref(), choice, &mut cancel_rx).await
+                {
+                    return;
+                }
+                if !is_cancelled(&cancel_rx) {
+                    send_as(&event, "咱没查记录哦！私聊发「/9 help」看看可用的指令吧。", "未查询记录。请私聊发送「/9 help」查看可用指令。");
+                }
+                return;
+            }
+            // The sender's own verified tab and explicit commands take priority.
+            if extensions::quiz::handle(&ctx.cfg, &bot, &event, text, quoted.as_ref(), choice, &mut cancel_rx).await
+                || extensions::intents::intercept(&ctx, &bot, &event, text, quoted.as_ref(), choice, &mut cancel_rx).await
+                || extensions::emoji::requests::handle(&ctx.cfg, &bot, &event, text, choice, &mut cancel_rx).await
+            {
+                return;
+            }
+        }
+        if extensions::route(text).is_some() { return; }
+        if extensions::drawing::handle(&ctx.cfg, &bot, &event, text, route, choice, quoted.as_ref(), &mut cancel_rx).await {
+            return;
+        }
     }
     if !prefs.on("chat") && matches!(&parsed_cmd, Some(Command::Ask(_) | Command::New(Some(_)))) { return; }
     if is_group {

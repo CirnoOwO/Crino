@@ -1,6 +1,7 @@
 """Synthetic sites only. No direct Internet access, even during setup."""
 
 import asyncio
+import struct
 from pathlib import Path
 import unittest
 from urllib.parse import urlunsplit
@@ -52,7 +53,10 @@ function third(){
  document.getElementById('paper').innerHTML='%s<button onclick="end()">下一题</button>'
 }
 function end(){
- if (document.querySelector('textarea').value==='冰晶') document.body.innerHTML='<button>查看结果</button>'
+ if (document.querySelector('textarea').value==='冰晶') document.body.innerHTML='<button onclick="reveal()">查看结果</button>'
+}
+function reveal(){
+ setTimeout(()=>document.body.innerHTML='<h2>测试结果</h2><p>冬日旅人</p>',250)
 }
 </script>""" % WRITE,
     }
@@ -122,8 +126,22 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(worker.valid(one, [2]))
         self.assertFalse(worker.valid({"kind": "text"}, ["<script>"]))
 
+    def test_result_links(self):
+        links = []
+        load({"/demo": """<a href="/submit">查看结果</a>
+<a href="/write">提交并查看结果</a><a href="/end">查看结果</a>""",
+              "/end": "<h1>测试结果</h1>"}, links)
+        self.assertEqual(links, [(url(), "html"), (url("/end"), "html")])
+
 
 class BrowserTests(unittest.IsolatedAsyncioTestCase):
+    def check_result(self, result, title):
+        self.assertIsInstance(result, worker.Result)
+        self.assertEqual(result.title, title)
+        self.assertTrue(result.png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(struct.unpack(">II", result.png[16:24]), (1280, 720))
+        self.assertLessEqual(len(result.png), worker.SHOT_LIMIT)
+
     async def play(self, pages, replies):
         requests, events = [], []
         snapshot = load(pages, requests)
@@ -145,13 +163,71 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_delayed_multi_page_quiz(self):
         status, qs, done = await self.play(story(), [[[1]], [[2], [1, 3]], [["冰晶"]]])
-        self.assertEqual((status, done), ("done", 3))
+        self.assertEqual(done, 3)
+        self.check_result(status, "冬日旅人")
         self.assertEqual([q["kind"] for page in qs for q in page], ["one", "select", "many", "text"])
         self.assertEqual(qs[0][0]["title"], "第一题，选一个季节")
         self.assertEqual(qs[-1][0]["title"], "第二题，取个名字")
 
     async def test_never_click_submit(self):
-        self.assertEqual((await self.play({"/demo": PICK+END}, [[[2]]]))[::2], ("done", 1))
+        self.assertEqual((await self.play({"/demo": PICK+END}, [[[2]]]))[::2], ("submit", 1))
+
+    async def test_separate_finish_button(self):
+        body = PICK + '<a href="/end">查看结果</a>'
+        result, _, count = await self.play({"/demo": body, "/end": "<h1>你的测试结果：冰湖旅人</h1>"}, [[[2]]])
+        self.check_result(result, "冰湖旅人")
+        self.assertEqual(count, 1)
+
+    async def test_auto_result(self):
+        body = PICK + """<script>document.onchange=()=>setTimeout(()=>{
+          document.body.innerHTML='<span data-result>测试结果</span><div class="title">雪地飞人</div>'
+        },350)</script>"""
+        result, _, count = await self.play({"/demo": body}, [[[2]]])
+        self.check_result(result, "雪地飞人")
+        self.assertEqual(count, 1)
+
+    async def test_result_is_not_a_submit(self):
+        for nav in ['<form><button>查看结果</button></form>',
+                    '<button type="submit">查看结果</button>',
+                    '<button>提交并查看结果</button>',
+                    '<button aria-label="查看结果">提交</button>',
+                    '<button formmethod="post">查看结果</button>',
+                    '<button disabled>查看结果</button>', '<button>交卷</button>']:
+            result, _, count = await self.play({"/demo": PICK+nav}, [[[1]]])
+            self.assertEqual((result, count), ("submit", 1), nav)
+
+    async def test_result_absent(self):
+        body = PICK + """<button onclick="finish()">查看结果</button>
+<script>let calls=0;function finish(){if(++calls>1)document.body.innerHTML='<h2>结果：误点</h2>'}</script>"""
+        self.assertEqual((await self.play({"/demo": body}, [[[1]]]))[::2], ("unconfirmed", 1))
+
+    async def test_score_below_answers(self):
+        body = PICK + """<button onclick="document.querySelector('h2').hidden=false">查看结果</button>
+<div style="height:100vh"></div><h2 hidden>测验结果：风雪旅人</h2>"""
+        self.check_result((await self.play({"/demo": body}, [[[2]]]))[0], "风雪旅人")
+
+    async def test_static_score(self):
+        body = '<h2>测试结果：示例</h2>' + PICK + '<button>查看结果</button>'
+        self.assertEqual((await self.play({"/demo": body}, [[[1]]]))[::2], ("unconfirmed", 1))
+
+    async def test_hidden_score(self):
+        body = PICK + '<button>查看结果</button><div style="opacity:0"><h2>测试结果：隐藏</h2></div>'
+        self.assertEqual((await self.play({"/demo": body}, [[[1]]]))[::2], ("unconfirmed", 1))
+
+    async def test_denied_result(self):
+        body = PICK + """<button onclick="fetch('/grade',{method:'POST'})">查看结果</button>"""
+        self.assertEqual((await self.play({"/demo": body}, [[[1]]]))[::2], ("network", 1))
+
+    async def test_sensitive_result(self):
+        body = PICK + '<button onclick="document.body.innerHTML=\'<h1>结果：冰湖</h1>请先填写手机号\'">查看结果</button>'
+        self.assertEqual((await self.play({"/demo": body}, [[[1]]]))[::2], ("unsafe", 1))
+
+    async def test_no_screenshot_before_answer(self):
+        self.assertEqual(await self.play({"/demo": "<h1>结果：冰湖</h1>"}, []), ("unsupported", [], 0))
+
+    async def test_loading_is_not_a_result(self):
+        pages = {"/demo": PICK+'<a href="/end">下一页</a>', "/end": '<h2>测试结果</h2><p>计算中</p>'}
+        self.assertEqual((await self.play(pages, [[[1]]]))[::2], ("unconfirmed", 1))
 
     async def test_auto_upload_is_blocked(self):
         body = PICK+"""<script>document.onchange=()=>fetch('/save',{method:'POST',body:'example'})</script>"""+END

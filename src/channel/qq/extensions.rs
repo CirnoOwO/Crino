@@ -2472,6 +2472,7 @@ pub(super) mod quiz {
     //! Explicit personal quizzes only. The browser gets no QQ context and has
     //! no network. The model never sees the request, the URL or the browser.
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use crate::runtime::{self, usage};
     use serde::{Deserialize, Serialize};
     use serde_json::json;
@@ -2480,6 +2481,7 @@ pub(super) mod quiz {
     use tokio::time::timeout;
 
     const LINE: u64 = 24 * 1024;
+    const SHOT_LIMIT: usize = 2 * 1024 * 1024;
 
     #[derive(Debug, PartialEq)]
     enum Request {
@@ -2689,7 +2691,45 @@ pub(super) mod quiz {
     enum Event {
         Questions(Vec<Question>),
         Applied(bool),
+        Result(Preview),
         End(String),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Preview {
+        title: String,
+        size: usize,
+    }
+
+    struct Card {
+        title: String,
+        png: Vec<u8>,
+        quota: Option<String>,
+    }
+
+    impl Preview {
+        async fn read(self, reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Card, End> {
+            if !plain(&self.title, 80) || !archive::safe(&self.title)
+                || self.title.contains(['「', '」', '⚙']) {
+                return Err(End::Unsafe);
+            }
+            if !(45..=SHOT_LIMIT).contains(&self.size) {
+                return Err(End::Limit);
+            }
+            // The broker decodes the PNG. Check the envelope again before QQ
+            // receives it. Do not interpret page data as a URL or a file name.
+            let mut png = vec![0; self.size];
+            timeout(Duration::from_secs(5), reader.read_exact(&mut png))
+                .await.map_err(|_| End::Timeout)?.map_err(|_| End::Screenshot)?;
+            if !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+                || png[16..20] != 1280u32.to_be_bytes()
+                || png[20..24] != 720u32.to_be_bytes()
+                || !png[..png.len() - 4].ends_with(b"\0\0\0\0IEND") {
+                return Err(End::Screenshot);
+            }
+            Ok(Card { title: self.title, png, quota: None })
+        }
     }
 
     fn plain(s: &str, max: usize) -> bool {
@@ -2848,7 +2888,10 @@ pub(super) mod quiz {
 
     #[derive(Debug, PartialEq)]
     enum End {
-        Done,
+        Unconfirmed,
+        Submit,
+        Screenshot,
+        Delivery(String),
         Busy,
         Changed,
         Unsafe,
@@ -2866,7 +2909,9 @@ pub(super) mod quiz {
     impl End {
         fn from_code(s: &str) -> Self {
             match s {
-                "done" => Self::Done,
+                "done" | "unconfirmed" => Self::Unconfirmed,
+                "submit" => Self::Submit,
+                "screenshot" => Self::Screenshot,
                 "unsafe" => Self::Unsafe,
                 "network" => Self::Network,
                 "changed" => Self::Changed,
@@ -2881,9 +2926,21 @@ pub(super) mod quiz {
 
         fn message(&self) -> (&'static str, &'static str) {
             match self {
-                Self::Done => (
-                    "咱选好啦！只在这儿给你看，没交卷哦。",
-                    "老师已在本地完成作答，没有提交给网站。",
+                Self::Unconfirmed => (
+                    "咱选完这页啦，可还没看到结果，就不乱猜啦！",
+                    "老师已作答，但没看到可确认的结果页。",
+                ),
+                Self::Submit => (
+                    "再往下可能要交卷啦，咱就停在这儿！",
+                    "下一步可能提交答案，老师已停在提交前。",
+                ),
+                Self::Screenshot => (
+                    "咱看到结果了，可惜没能截好图。",
+                    "老师看到了结果，但未能取得完整截图。",
+                ),
+                Self::Delivery(_) => (
+                    "咱没能确认结果图发到了，就不重复发图啦。",
+                    "老师未收到结果图的发送确认，已停止重发。",
                 ),
                 Self::Busy => (
                     "咱还在做上一份测验，等一会儿再来吧！",
@@ -2930,26 +2987,76 @@ pub(super) mod quiz {
         }
     }
 
+    fn append_choices(message: &mut String, selected: &[String]) {
+        for (i, s) in selected.iter().enumerate() {
+            message.push_str(&format!("\n{}. {}", i + 1, s));
+        }
+    }
+
     fn report(outcome: &End, selected: &[String], teacher: bool) -> String {
         let (ice, tutor) = outcome.message();
         let mut message = if teacher { tutor } else { ice }.to_owned();
+        if let End::Delivery(title) = outcome {
+            message.push_str(&format!("测验结果是「{title}」。"));
+        }
         if !selected.is_empty() {
-            if *outcome != End::Done {
-                message.push_str(if teacher {
-                    "以下为已选答案，未提交。"
-                } else {
-                    "已经选的在这儿，没交卷哦！"
-                });
-            }
-            for (i, s) in selected.iter().enumerate() {
-                message.push_str(&format!("\n{}. {}", i + 1, s));
-            }
+            message.push_str(if teacher {
+                "以下为已选答案，未提交。"
+            } else {
+                "已经选的在这儿，没交卷哦！"
+            });
+            append_choices(&mut message, selected);
         }
         if let End::Quota(s) = outcome {
             message.push('\n');
             message.push_str(&runtime::qq_quota::limit_text(s, teacher));
         }
         message
+    }
+
+    impl Card {
+        fn caption(&self, selected: &[String], teacher: bool) -> String {
+            let title = &self.title;
+            let mut body = if teacher {
+                format!("老师测出的是「{title}」。这个结果挺有意思，拿它和下面的选择对照看看吧。")
+            } else if title.contains(['冰', '雪', '冻']) {
+                format!("咱测出了「{title}」！嘿嘿，冰雪可是本小姐的拿手好戏！")
+            } else {
+                format!("咱测出了「{title}」！哼哼，你觉得像不像本小姐？")
+            };
+            body.push_str(if teacher { "答案未提交给网站。" } else { "咱没向网站交卷哦。" });
+            append_choices(&mut body, selected);
+            if let Some(reason) = &self.quota {
+                body.push('\n');
+                body.push_str(&runtime::qq_quota::limit_text(reason, teacher));
+            }
+            notices::marked(&body)
+        }
+
+        async fn send(&self, bot: &RuntimeBot, event: &MsgEvent, selected: &[String]) -> bool {
+            if event.is_group() != event.group_id.is_some() {
+                return false;
+            }
+            let mut msg = Vec::new();
+            if event.is_group() {
+                msg.push(json!({"type":"reply","data":{"id":event.message_id.to_string()}}));
+            }
+            let body = self.caption(selected, Tone::event(event) == Tone::Keine);
+            msg.push(json!({"type":"text","data":{"text":body}}));
+            let file = format!("base64://{}", STANDARD.encode(&self.png));
+            msg.push(json!({"type":"image","data":{"file":file}}));
+            let mut params = json!({"message": msg});
+            let api = if let Some(room) = event.group_id {
+                params["group_id"] = room.into();
+                "send_group_msg"
+            } else {
+                params["user_id"] = event.user_id.into();
+                "send_private_msg"
+            };
+            matches!(timeout(Duration::from_secs(20), bot.send_api_return(api, params)).await,
+                Ok(Ok(r)) if r.retcode == 0 && r.status == "ok"
+                    && json_i64(r.data.get("message_id")).is_some_and(|mid| mid != 0))
+        }
     }
 
     struct Session<'a> {
@@ -3010,7 +3117,7 @@ pub(super) mod quiz {
             link: &str,
             selected: &mut Vec<String>,
             cancel: &mut watch::Receiver<bool>,
-        ) -> Result<(), End> {
+        ) -> Result<Card, End> {
             let event = self.event;
             if let Some(uid) = qq_quota_account(self.cfg, event)
                 && let Some(reason) =
@@ -3082,19 +3189,12 @@ pub(super) mod quiz {
                         sent = Some(choices);
                     }
                     Event::Applied(true) => selected.extend(sent.take().ok_or(End::Page)?),
-                    Event::End(code) => {
-                        let outcome = End::from_code(&code);
-                        if outcome == End::Done {
-                            if selected.is_empty() || sent.is_some() {
-                                return Err(End::Page);
-                            }
-                            if let Some(reason) = quota {
-                                return Err(End::Quota(reason));
-                            }
-                            return Ok(());
-                        }
-                        return Err(outcome);
+                    Event::Result(preview) if sent.is_none() && !selected.is_empty() => {
+                        let mut card = preview.read(&mut stream).await?;
+                        card.quota = quota;
+                        return Ok(card);
                     }
+                    Event::End(code) => return Err(End::from_code(&code)),
                     _ => return Err(End::Page),
                 }
             }
@@ -3103,6 +3203,7 @@ pub(super) mod quiz {
 
     pub(in crate::channel::qq) async fn handle(
         cfg: &AppConfig,
+        bot: &RuntimeBot,
         event: &MsgEvent,
         text: &str,
         quoted: Option<&QuotedMessage>,
@@ -3157,7 +3258,22 @@ pub(super) mod quiz {
                 selected.clear();
                 End::Changed
             }
-            Ok(Ok(())) => End::Done,
+            Ok(Ok(card)) => {
+                if card.send(bot, event, &selected).await || is_cancelled(cancel) || !quiz.active() {
+                    return true;
+                }
+                let reason = End::Delivery(card.title);
+                let fallback = |teacher| {
+                    let mut body = report(&reason, &selected, teacher);
+                    if let Some(limit) = &card.quota {
+                        body.push('\n');
+                        body.push_str(&runtime::qq_quota::limit_text(limit, teacher));
+                    }
+                    body
+                };
+                send_as(event, &fallback(false), &fallback(true));
+                return true;
+            }
             Ok(Err(End::Cancelled)) => return true,
             Ok(Err(reason)) => reason,
             Err(_) => End::Timeout,
@@ -3296,6 +3412,47 @@ pub(super) mod quiz {
                 }))
                 .is_err()
             );
+        }
+
+        #[test]
+        fn result_notice() {
+            let card = Card { title: "冰湖旅人".into(), png: vec![], quota: None };
+            let answers = vec!["冰鞋".into()];
+            for teacher in [true, false] {
+                let message = card.caption(&answers, teacher);
+                assert!(message.starts_with(notices::MARK));
+                assert_eq!(message.matches(notices::MARK).count(), 1);
+                assert!(message.contains("冰湖旅人") && message.ends_with("1. 冰鞋"));
+                assert!(message.contains(if teacher { "老师" } else { "本小姐" }));
+                let failed = report(&End::Delivery(card.title.clone()), &answers, teacher);
+                assert!(failed.contains("冰湖旅人") && failed.contains("确认"));
+                for code in ["done", "unconfirmed", "submit", "screenshot", "network"] {
+                    let line = report(&End::from_code(code), &answers, teacher);
+                    assert!(!line.contains("测出了") && !line.contains("已完成"));
+                    assert!(line.contains(if teacher { "老师" } else { "咱" }));
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn result_bounds() {
+            let mut input: &[u8] = &[];
+            for (title, size, expected) in [
+                ("切换人格", 80, End::Unsafe),
+                ("[CQ:at]", 80, End::Unsafe),
+                ("雪人", 0, End::Limit),
+                ("雪人", SHOT_LIMIT + 1, End::Limit),
+                ("雪人", 200, End::Screenshot),
+            ] {
+                let header = Preview { title: title.to_owned(), size };
+                assert_eq!(header.read(&mut input).await.err(), Some(expected));
+            }
+            let header = Preview { title: "雪人".into(), size: 80 };
+            let mut raw: &[u8] = &[0; 80];
+            assert_eq!(header.read(&mut raw).await.err(), Some(End::Screenshot));
+            assert!(serde_json::from_value::<Event>(json!({
+                "result":{"title":"湖","size":47,"file":"example"}
+            })).is_err());
         }
 
         #[test]

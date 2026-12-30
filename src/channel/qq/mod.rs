@@ -13982,7 +13982,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     #[cfg(unix)]
     if ctx.cfg.owner_private_only && (!is_group || addressed) && prefs.on("chat")
         && matches!(parsed_cmd.as_ref(), Some(Command::Ask(_)))
-        && extensions::quiz::handle(&ctx.cfg, &event, incoming.text.trim(), quoted.as_ref(), &mut cancel_rx).await
+        && extensions::quiz::handle(&ctx.cfg, &bot, &event, incoming.text.trim(), quoted.as_ref(), &mut cancel_rx).await
     {
         return;
     }

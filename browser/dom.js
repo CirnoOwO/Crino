@@ -6,7 +6,8 @@
   const visible = el => {
     if (!el || el.closest("[hidden],[inert],[aria-hidden=true]")) return false;
     const css = getComputedStyle(el);
-    return css.display !== "none" && css.visibility === "visible" && el.getClientRects().length > 0;
+    return css.display !== "none" && css.visibility === "visible" && el.getClientRects().length > 0 &&
+      el.checkVisibility({opacityProperty: true, visibilityProperty: true});
   };
   const text = el => clean(el?.innerText || el?.textContent);
   const label = el => clean(el.getAttribute("aria-label")
@@ -14,7 +15,8 @@
   const short = s => clean(s).toLowerCase().replace(/[\s→»›＞>！!]+/g,"");
   const start = /^(开始|开始测试|开始答题|开始测验|开始作答|进入测试|start|startquiz|begintest|begin)$/;
   const next = /^(下一题|下一步|下一页|继续答题|next|nextpage|nextquestion|continue)$/;
-  const finish = /^(完成|完成测试|完成答题|查看结果|显示结果|查看报告|提交.*|提交并查看结果|交卷|submit.*|finish|see(results?|score)|done|showresults?)$/;
+  const finish = /^(完成|完成测试|完成答题|.*(?:提交|交卷).*|.*submit.*|finish|done)$/;
+  const reveal = /^(?:查看|显示|看看)(?:我的|测试|测验)?(?:结果|报告|得分|分数)$|^(?:see|show|view)(?:my)?(?:results?|score|report)$/;
   const danger = /^(登录|登陆|注册|支付|付款|确认订单|购买|充值|立即报名|验证码|sign(in|up)|log(in|on)|pay|buy|checkout)$/i;
   const privacy = /真实姓名|身份证|家庭地址|账户|收货地址|手机号|验证码|手机号码|电话号码|邮箱|密码|银行卡|信用卡|登录凭证|QQ号码?|密码|签名|your (?:full name|address)|e[- ]?mail|passw(?:or)?d|credit card|phone number|social security/i;
   const questionBox = "fieldset,[role=radiogroup],[role=group],[data-question],.question,.quiz-question,.question-item,.form-group,.quiz-item";
@@ -77,12 +79,41 @@
         (q.kind === "one" && q.options.length < 2) || (q.kind === "select" && !q.options.length)) return blocked();
   }
   const pick = pattern => actions.find(el => pattern.test(name(el)));
-  const nav = pick(next), begin = pick(start);
-  const allowed = el => el && !el.matches(":disabled,[aria-disabled=true],input[type=submit],[download],[target=_blank]") &&
-      !(el.tagName === "BUTTON" && el.type === "submit" && el.form);
-  const result = Array.from(document.querySelectorAll("[data-result],.result,.quiz-result,h1,h2,[role=status]"))
-    .some(el => visible(el) && /^(?:答题完成|已完成测试|测试完成|你的测试结果|测试结果|全部完成|quiz complete|results?)/i.test(text(el)));
+  const nav = pick(next), begin = pick(start), show = pick(reveal);
+  // Only act on an unambiguous local control. In particular, a button in a
+  // form defaults to submit even when its label says "view results".
+  const allowed = (el, pattern) => {
+    if (!el || el.matches(":disabled,[aria-disabled=true],[download],[target],[formaction],[formmethod],[formtarget],input[type=submit],button[type=submit]") ||
+        (el.tagName === "BUTTON" && el.type === "submit" && el.form) ||
+        el.closest("a,button") && el.closest("a,button") !== el) return false;
+    if (el.tagName === "A" && (!el.href.startsWith(location.origin + "/") || el.hasAttribute("ping"))) return false;
+    const caption = short(text(el) || el.value);
+    return !!caption && pattern.test(caption);
+  };
+  // A result needs a visible heading AND content. A button or an empty
+  // "Results" tab alongside the questions is not evidence of a score.
+  const marker = /^(?:(?:你|您)的)?(?:测试结果|测验结果|答题结果|测评结果|测试报告|结果|得分|成绩|(?:your )?results?|(?:your )?score)(?:\s*(?:[：:]\s*|为|是)\s*|$)/i;
+  const titles = "[data-result],#result,.result,.quiz-result,.result-title,h1,h2,h3,[role=status],[role=heading]";
+  const headingResult = Array.from(document.querySelectorAll(titles))
+    .find(el => visible(el) && !el.closest("button,a,[role=button]") && marker.test(text(el)));
+  let result = "", focus = headingResult;
+  if (headingResult) {
+    const inline = text(headingResult).replace(marker, "");
+    if (!inline) {
+      const area = headingResult.closest("#result,.result,.quiz-result,main,section,article") || document.body;
+      focus = Array.from(area.querySelectorAll(".title,.result-title,[data-result-title],h1,h2,h3,h4,[role=heading],strong,b,p"))
+        .find(el => visible(el) && !el.closest("button,a,[role=button],label,fieldset") && text(el) &&
+          (headingResult.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+    }
+    result = clean(inline || text(focus));
+    if (!result || result.length > 80 || marker.test(result) ||
+        /加载|计算中|请稍候|请等待|正在生成|等待结果|尚未|请先|广告|(?:^loading|^calculating)|^[.。…—\s-]+$/i.test(result)) result = "";
+  }
+  const exposed = result && clean(document.body.innerText);
+  const sensitive = !!exposed && (privacy.test(exposed) ||
+    /(?:\d[\s-]*){7}|[\w.+-]+@[\w.-]+|密码|私钥|聊天记录|群号|授权码|口令|访问令牌|Bearer\s|https?:\/\/|\[CQ:/i.test(exposed));
   const view = {questions: records.map(r => r.data), next: !!nav,
-    canNext: !!allowed(nav), start: !!allowed(begin), finish: !!pick(finish), result};
-  return {view, records, nav, begin};
+    canNext: allowed(nav, next), start: allowed(begin, start), finish: !!pick(finish),
+    reveal: !!show, canReveal: allowed(show, reveal), result, sensitive};
+  return {view, records, nav, begin, show, focus};
 }

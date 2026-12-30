@@ -229,6 +229,7 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, 
 QUIZ_SOCKET = Path("/quiz/worker.sock")
 QUIZ_SLOTS = asyncio.Semaphore(1)
 QUIZ_BYTES = 6 * 1024 * 1024
+QUIZ_SHOT = 2 * 1024 * 1024
 QUIZ_MIME = {"html": ("text/html",), "js": ("text/javascript", "application/javascript"),
              "css": ("text/css",), "json": ("application/json",)}
 
@@ -302,7 +303,9 @@ def quiz_links(html):
                 self.anchor = None
                 if "".join(label.lower().split()) in (
                         "下一题", "下一页", "下一步", "开始测试", "开始答题",
-                        "next", "nextpage", "nextquestion", "startquiz"):
+                        "next", "nextpage", "nextquestion", "startquiz",
+                        "查看结果", "显示结果", "查看报告", "查看测试结果",
+                        "seeresults", "showresults", "viewresults"):
                     self.add("html", href)
 
     parser = Links()
@@ -393,12 +396,52 @@ async def quiz_line(reader, timeout):
     return line
 
 
+def quiz_image(data):
+    """Only accept a single browser viewport. No paths, redirects or attachments."""
+    import io
+    import zlib
+    from PIL import Image
+    if not data.endswith(b"\0\0\0\0IEND" + struct.pack(">I", zlib.crc32(b"IEND"))):
+        return False
+    if not data.startswith(b"\x89PNG\r\n\x1a\n") or data[16:24] != struct.pack(">II", 1280, 720):
+        return False
+    try:
+        source = io.BytesIO(data)
+        with Image.open(source, formats=("PNG",)) as im:
+            if im.size != (1280, 720) or im.mode not in ("RGB", "RGBA") or im.is_animated:
+                return False
+            im.verify()
+            if source.tell() + 4 != len(data):
+                return False
+        with Image.open(io.BytesIO(data), formats=("PNG",)) as im:
+            im.load()
+            return not im.text
+    except (ValueError, SyntaxError, OSError, zlib.error, Image.DecompressionBombError):
+        return False
+
+
+async def relay_result(meta, incoming, writer):
+    if not isinstance(meta, dict) or set(meta) != {"title", "size"}:
+        raise ValueError
+    title, size = meta["title"], meta["size"]
+    if not (isinstance(title, str) and 0 < len(title) <= 80 and title.isprintable()
+            and type(size) is int and 0 < size <= QUIZ_SHOT):
+        raise ValueError
+    data = await asyncio.wait_for(incoming.readexactly(size), 4)
+    if not await asyncio.to_thread(quiz_image, data):
+        writer.write(b'{"end":"screenshot"}\n')
+    else:
+        writer.write(json.dumps({"result": meta}).encode() + b"\n")
+        writer.write(data)
+    await writer.drain()
+
+
 async def quiz_exchange(reader, writer):
     raw = json.loads(await quiz_line(reader, 4))
     if not isinstance(raw, str):
         raise ValueError
     # Bound even stalled resolvers and responses. No later request is
-    # accepted from the renderer, only questions and applied/stop events.
+    # accepted from the renderer. A validated screenshot terminates the exchange.
     incoming, outgoing = await asyncio.open_unix_connection(QUIZ_SOCKET)
     try:
         data = await quiz_packet(raw)
@@ -407,6 +450,8 @@ async def quiz_exchange(reader, writer):
         while True:
             line = await quiz_line(incoming, 22)
             event = json.loads(line)
+            if isinstance(event, dict) and set(event) == {"result"}:
+                return await relay_result(event["result"], incoming, writer)
             if not isinstance(event, dict) or set(event) not in ({"end"}, {"applied"}, {"questions"}):
                 raise ValueError
             writer.write(line)

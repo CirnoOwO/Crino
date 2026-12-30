@@ -7,6 +7,7 @@ import re
 import struct
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urldefrag
 
@@ -18,6 +19,13 @@ SLOT = asyncio.Lock()
 TYPES = {"html": "text/html", "css": "text/css", "js": "text/javascript", "json": "application/json"}
 LINE_LIMIT = 24 * 1024
 INPUT_LIMIT = 12 * 1024 * 1024
+SHOT_LIMIT = 2 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class Result:
+    title: str
+    png: bytes
 
 
 class Stop(Exception):
@@ -91,7 +99,7 @@ async def snapshot(page, old, state, wait=4.0):
         qs = view.get("questions")
         if not isinstance(qs, list) or len(json.dumps(qs, ensure_ascii=False).encode()) > LINE_LIMIT - 128:
             raise Stop("size")
-        if (qs or view["start"] or view["result"] or view["finish"]) and qs != old:
+        if view["result"] or ((qs or view["start"] or view["reveal"] or view["finish"]) and qs != old):
             return refs, view
         if time.monotonic() >= deadline:
             return refs, view
@@ -99,10 +107,74 @@ async def snapshot(page, old, state, wait=4.0):
         await asyncio.sleep(.12)
 
 
+async def capture(page, state, refs, view):
+    """One viewport of the actual result. Never return a question or an interim frame."""
+    if view["sensitive"]:
+        raise Stop("unsafe")
+    title = view["result"]
+    try:
+        focus = (await prop(refs, "focus")).as_element()
+        await focus.scroll_into_view_if_needed()
+        await asyncio.sleep(.32)
+        # Wait for delayed scoring, and discard if the page changes during capture.
+        for step in ("before", "after"):
+            check, latest = await snapshot(page, None, state, .35)
+            if latest["sensitive"]:
+                raise Stop("unsafe")
+            if latest["result"] != title or latest["questions"] != view["questions"]:
+                raise Stop("changed")
+            label = (await prop(check, "focus")).as_element()
+            box = await label.bounding_box()
+            await check.dispose()
+            if not box or box["width"] <= 0 or box["height"] <= 0 or not (
+                    box["x"] < 1280 and box["x"] + box["width"] > 0 and
+                    0 <= box["y"] and box["y"] + box["height"] <= 720):
+                raise Stop("screenshot")
+            if step == "before":
+                png = await page.screenshot(type="png", animations="disabled", timeout=3200)
+        if state["denied"]:
+            raise Stop("network")
+        if not png or len(png) > SHOT_LIMIT:
+            raise Stop("screenshot")
+        return Result(title, png)
+    except Error:
+        raise Stop("network" if state["denied"] else "screenshot")
+
+
+async def conclude(page, state, refs, view, prior):
+    # A reveal is distinct from a submit. Never click twice, even on a
+    # slow transition. All navigation stays inside the prefetched bundle.
+    def ready(current):
+        # Some tests append the result below the last question. A pre-existing
+        # sample score on that page is not this run's result.
+        return (current["result"] and current["result"] != prior["result"]
+                and (not current["questions"] or current["questions"] == prior["questions"]))
+
+    if ready(view):
+        return await capture(page, state, refs, view)
+    if view["finish"] or (view["reveal"] and not view["canReveal"]):
+        return "submit"
+    if not view["canReveal"]:
+        return "unconfirmed"
+    await (await prop(refs, "show")).as_element().click()
+    await refs.dispose()
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        await asyncio.sleep(.12)
+        refs, view = await snapshot(page, None, state, .4)
+        if ready(view):
+            return await capture(page, state, refs, view)
+        if view["finish"]:
+            return "submit"
+        await refs.dispose()
+    return "unconfirmed"
+
+
 async def interact(page, state, exchange):
     seen = set()
     started = False
     previous = None
+    check = None
     while True:
         refs, view = await snapshot(page, previous, state)
         questions = view["questions"]
@@ -113,8 +185,8 @@ async def interact(page, state, exchange):
                 await (await prop(refs, "begin")).as_element().click()
                 await refs.dispose()
                 continue
-            if seen and (view["result"] or view["finish"]):
-                return "done"
+            if seen:
+                return await conclude(page, state, refs, view, check)
             raise Stop("unsupported")
         sig = json.dumps(questions, ensure_ascii=False, sort_keys=True)
         if sig in seen:
@@ -138,22 +210,22 @@ async def interact(page, state, exchange):
         if after["questions"] and after["questions"] != previous:
             await refs.dispose()
             continue
+        if after["result"] and after["result"] != check["result"]:
+            return await conclude(page, state, refs, after, check)
         if after["next"]:
             if not after["canNext"]:
                 raise Stop("network")
             await (await prop(refs, "nav")).as_element().click()
             await refs.dispose()
             continue
-        if after["finish"] or after["result"]:
-            return "done"
+        if after["finish"] or after["reveal"]:
+            return await conclude(page, state, refs, after, check)
         # Some single-question pages advance automatically after a delay.
         more, after = await snapshot(page, previous, state, 1.7)
-        await more.dispose()
         if after["questions"] and after["questions"] != previous:
+            await more.dispose()
             continue
-        if after["finish"] or after["result"]:
-            return "done"
-        raise Stop("unsupported")
+        return await conclude(page, state, more, after, check)
 
 
 async def render(playwright, bundle, exchange):
@@ -164,7 +236,7 @@ async def render(playwright, bundle, exchange):
         raise Stop("invalid")
     async with await playwright.chromium.launch(chromium_sandbox=True, timeout=8000) as browser:
         context = await browser.new_context(offline=True, accept_downloads=False, service_workers="block",
-                                            locale="zh-CN")
+                                            locale="zh-CN", viewport={"width": 1280, "height": 720})
         context.set_default_timeout(2300)
         page = await context.new_page()
 
@@ -242,7 +314,13 @@ async def serve(reader, writer):
             reason = "timeout"
         except Exception:
             reason = "unsupported"
-        await exchange({"end": reason})
+        if isinstance(reason, Result):
+            # The final header is followed by exactly one bounded binary PNG.
+            await exchange({"result": {"title": reason.title, "size": len(reason.png)}})
+            writer.write(reason.png)
+            await writer.drain()
+        else:
+            await exchange({"end": reason})
     except (OSError, ValueError):
         pass
     finally:

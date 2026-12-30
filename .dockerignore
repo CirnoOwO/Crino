@@ -1,0 +1,20 @@
+# Runtime inputs and previews never belong in a build context.
+.git
+**/.env*
+**/*.env
+**/*.env.*
+**/.local
+**/private
+**/addons
+**/data
+**/.codex
+**/*.key
+**/*.pem
+**/cirno.toml
+**/kovi.conf.toml
+**/kovi.plugin.toml
+**/maintenance.toml
+**/publish-deny.txt
+**/auth.json
+**/credentials.json
+**/token.json

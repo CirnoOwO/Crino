@@ -58,6 +58,10 @@ token.json
 *.sqlite3
 *.env
 .env.*
+*.env.*
+.env*
+!/.env.example
+/.local/
 
 # Python & OS clutter
 __pycache__/

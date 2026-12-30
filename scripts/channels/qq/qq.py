@@ -83,27 +83,11 @@ def get_cache_db_path() -> str:
 
 
 def load_onebot_conf() -> Tuple[str, str]:
-    section = ""
-    vals = {"server.host": "127.0.0.1", "server.port": "3011", "server.access_token": ""}
-    if os.path.exists(KOVI_CONF):
-        with open(KOVI_CONF, "r", encoding="utf-8") as f:
-            for raw in f:
-                line = raw.split("#", 1)[0].strip()
-                if not line:
-                    continue
-                m = re.match(r"^\[([^\]]+)\]$", line)
-                if m:
-                    section = m.group(1).strip()
-                    continue
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    key = f"{section}.{k.strip()}"
-                    if key in vals:
-                        vals[key] = v.strip().strip('"').strip("'")
-    host = vals["server.host"]
-    http_port = int(os.environ.get("ONEBOT_HTTP_PORT", str(int(vals["server.port"]) - 1)))
+    from onebot_config import load
+    _, host, port, token = load(KOVI_CONF)
+    http_port = int(os.environ.get("ONEBOT_HTTP_PORT", str(int(port) - 1)))
     base_url = os.environ.get("ONEBOT_HTTP_URL", f"http://{host}:{http_port}").rstrip("/")
-    return base_url, vals["server.access_token"]
+    return base_url, token
 
 
 def _http_post_json(endpoint: str, payload: dict, timeout: float = 15.0) -> dict:

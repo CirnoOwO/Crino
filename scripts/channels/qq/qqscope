@@ -118,41 +118,10 @@ def _to_int(val: Any) -> int:
 
 
 def _load_kovi_onebot_conf() -> Dict[str, Any]:
-    section = ""
-    vals = {
-        "config.main_admin": "",
-        "server.host": "127.0.0.1",
-        "server.port": "3011",
-        "server.access_token": "",
-    }
-    if os.path.exists(KOVI_CONF):
-        try:
-            with open(KOVI_CONF, "r", encoding="utf-8") as f:
-                for raw in f:
-                    line = raw.split("#", 1)[0].strip()
-                    if not line:
-                        continue
-                    m = re.match(r"^\[([^\]]+)\]$", line)
-                    if m:
-                        section = m.group(1).strip()
-                        continue
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        key = f"{section}.{k.strip()}"
-                        if key in vals:
-                            vals[key] = v.strip().strip('"').strip("'")
-        except OSError:
-            pass
-    try:
-        http_port = int(vals["server.port"]) - 1
-    except ValueError:
-        http_port = 3010
-    return {
-        "main_admin": _to_int(vals["config.main_admin"]),
-        "host": vals["server.host"] or "127.0.0.1",
-        "http_port": http_port,
-        "access_token": vals["server.access_token"],
-    }
+    from onebot_config import load
+    owner, host, port, token = load(KOVI_CONF)
+    return {"main_admin": _to_int(owner), "host": host or "127.0.0.1",
+            "http_port": int(port) - 1, "access_token": token}
 
 
 def _onebot_post(endpoint: str, payload: Dict[str, Any], timeout: float = 5.0) -> Optional[Dict[str, Any]]:

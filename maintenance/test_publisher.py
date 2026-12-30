@@ -216,6 +216,27 @@ class ContextReview(unittest.TestCase):
                      "access/diary.js","extensions/cirno_speech.py","secret.json","test.pem"):
             self.assertRaises(p.Blocked,p.review_rows,name,"","ok",[])
 
+    def test_only_blank_root_template_can_reach_review(self):
+        template = "# 填写私有副本\nCIRNO_QQ_IMAGE=\n"
+        self.assertTrue(p.review_rows(".env.example", "", template, []))
+        for name in (".env", ".envrc", "deploy/.env.example", ".env.example.old",
+                     ".local/preview/config.json", ".ENV.EXAMPLE"):
+            self.assertRaises(p.Blocked, p.review_rows, name, "", template, [])
+        for text in (template.rstrip() + "value", "CIRNO_QQ_IMAGE= \n", "export KEY=", "unknown"):
+            self.assertRaises(p.Blocked, p.review_rows, ".env.example", "", text, [])
+            self.assertRaises(p.Blocked, p.review_rows, ".env.example", text, template, [])
+        self.assertRaises(p.Blocked, p.review_rows, ".env.example", "", "# example\n", ["example"])
+
+    def test_existing_scanner_still_needs_content_review(self):
+        name = "scripts/core/secret-guard.py"
+        before = '#!/usr/bin/env python3\n"""Pre-commit / pre-reincarnation leak scanner"""\n'
+        after = before + "# updated\n"
+        self.assertTrue(p.private_path(name))
+        self.assertEqual(p.review_rows(name, before, after, [])[-1][3], "# updated\n")
+        self.assertRaises(p.Blocked, p.review_rows, name, "", after, [])
+        self.assertRaises(p.Blocked, p.review_rows, name, before, after, ["updated"])
+        self.assertRaises(p.Blocked, p.review_rows, "other/" + name, before, after, [])
+
     def test_policy_precedes_model_across_batch(self):
         old = {"src/main.rs":"old",self.path:"init()"}
         new = {"src/main.rs":TEST_SOURCE,self.path:"init()\n"+fixture()}

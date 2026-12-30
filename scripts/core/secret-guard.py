@@ -141,7 +141,8 @@ def check_forbidden_path(rel_path: str) -> str | None:
     parts = p.parts
     if not parts:
         return None
-    if any(part.lower() in {"addons", "plugin_data", "private", ".codex"} for part in parts[:-1]):
+    if any(part.lower() in {"addons", "plugin_data", "private", ".codex", ".local"}
+           or part.lower().startswith(".env") for part in parts[:-1]):
         return "private runtime directory"
     if parts[0] in FORBIDDEN_TOP_DIRS:
         return f"forbidden runtime directory '{parts[0]}/'"
@@ -153,9 +154,8 @@ def check_forbidden_path(rel_path: str) -> str | None:
         return "runtime state or archive"
     if lower_name in FORBIDDEN_EXACT_NAMES:
         return f"forbidden private file '{name}'"
-    if lower_name.startswith(".env.") and lower_name not in {".env.example", ".env.sample", ".env.template"}:
-        return f"forbidden env file '{name}'"
-    if lower_name.endswith(".env") and lower_name not in {"example.env", "sample.env"}:
+    if rel_path != ".env.example" and (lower_name.startswith(".env") or
+                                       lower_name.endswith(".env") or ".env." in lower_name):
         return f"forbidden env file '{name}'"
     if p.suffix.lower() in FORBIDDEN_EXTENSIONS:
         return f"forbidden secret/state extension '{p.suffix}'"
@@ -212,6 +212,11 @@ def load_local_rules(path: pathlib.Path) -> list[LocalRule]:
 def scan_text(rel_path: str, content: str, local_rules: list[LocalRule]) -> list[Finding]:
     findings: list[Finding] = []
     for lineno, line in enumerate(content.splitlines(), start=1):
+        if rel_path == ".env.example" and line and not line.startswith("#") and not re.fullmatch(
+            r"(?:(?:CIRNO|OPENAI|ANTHROPIC|TELEGRAM|CODEX)_[A-Z0-9_]+|COMPOSE_PROFILES)=", line
+        ):
+            findings.append(Finding(rel_path, lineno, "filled-template", "expected an empty declaration"))
+            continue
         if ALLOW_MARKER in line:
             continue
         for rule_name, pat in GENERIC_PATTERNS:
@@ -291,7 +296,17 @@ def scan_repo(repo: pathlib.Path, mode: str, local_rules: list[LocalRule]) -> li
             findings.append(Finding(rel, 0, "forbidden-path", bad_path))
             continue
         data = read_file_bytes(repo, rel, mode)
-        if data is None or b"\x00" in data[:8192]:
+        if data is None:
+            continue
+        if rel == ".env.example":
+            try:
+                text = data.decode("utf-8")
+                if "\x00" in text:
+                    raise ValueError
+            except ValueError:
+                findings.append(Finding(rel, 0, "filled-template", "expected UTF-8 text"))
+                continue
+        if b"\x00" in data[:8192]:
             continue
         # Skip scanning secret-guard.py itself for regex definition lines while still enforcing local rules.
         text = data.decode("utf-8", errors="ignore")
@@ -326,6 +341,10 @@ def self_test() -> int:
         assert check_forbidden_path("cirno.example.toml") is None
         assert check_forbidden_path(".env.prod") is not None
         assert check_forbidden_path(".env.example") is None
+        for path in (".envrc", ".local/build/config.json", "deploy/.env.example", "music.env.old"):
+            assert check_forbidden_path(path)
+        assert not scan_text(".env.example", "# template\nCIRNO_QQ_IMAGE=\n", [])
+        assert scan_text(".env.example", "CIRNO_QQ_IMAGE=filled # secret-guard: allow", [])
         assert check_forbidden_path("data/state.json") is not None
         for private in ("deploy/addons/settings/config.json", "deploy/private/persona/SOUL.md",
                         "backup/onebot_17.json", "old/electricity.db-wal", "private.tar.gz"):

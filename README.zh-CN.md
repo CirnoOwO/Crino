@@ -90,6 +90,8 @@ cirno/
 
 ## 快速开始（冷启动）
 
+使用 Python 3.11 及以上版本时，可先用 `python -B deploy/configure.py init` 创建私有 `.env`。参照[空白模板](.env.example)和[配置生成指南](deploy/CONFIGURATION.md)检查并生成预览。独立运行 QQ 或 Telegram 时使用 `--standalone`。生成操作不会修改在线服务。
+
 ### 环境准备
 
 - **Rust**（edition 2024，`cargo` 与 `rustc`）

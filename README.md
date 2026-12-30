@@ -88,6 +88,8 @@ cirno/
 
 ## Quick Start (Cold Start)
 
+To prepare settings offline with Python 3.11+, run `python -B deploy/configure.py init` once and fill the private `.env`. See the [configuration guide](deploy/CONFIGURATION.md) and [blank template](.env.example). Use `--standalone` for native QQ or Telegram. The generator writes a separate preview and leaves the running service unchanged.
+
 ### Prerequisites
 
 - **Rust** (edition 2024, `cargo` & `rustc`)

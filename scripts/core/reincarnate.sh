@@ -290,31 +290,11 @@ find_ancestor_agy_pid() {
 }
 
 read_kovi_conf() {
-  python3 - "$PROJECT_DIR/kovi.conf.toml" <<'PY'
-import os, re, sys
-path = sys.argv[1]
-section = ""
-vals = {"config.main_admin": "", "server.host": "127.0.0.1", "server.port": "3011", "server.access_token": ""}
-if os.path.isfile(path):
-    with open(path, "r", encoding="utf-8") as f:
-        for raw in f:
-            line = raw.split("#", 1)[0].strip()
-            if not line:
-                continue
-            m_sec = re.match(r'^\[([^\]]+)\]$', line)
-            if m_sec:
-                section = m_sec.group(1).strip()
-                continue
-            if "=" in line:
-                k, v = line.split("=", 1)
-                key = f"{section}.{k.strip()}"
-                val = v.strip().strip('"').strip("'")
-                if key in vals:
-                    vals[key] = val
-print(vals["config.main_admin"])
-print(vals["server.host"])
-print(vals["server.port"])
-print(vals["server.access_token"])
+  python3 -I - "$SCRIPT_DIR/../channels/qq" "$PROJECT_DIR/kovi.conf.toml" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from onebot_config import load
+print(*load(sys.argv[2]), sep="\n")
 PY
 }
 

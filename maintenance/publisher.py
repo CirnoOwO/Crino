@@ -273,8 +273,16 @@ def cirno_author():
 
 
 def private_path(name):
-    return (any(part in ("", ".", "..", "private", ".git") for part in name.lower().split("/"))
+    return (any(part in ("", ".", "..", "private", ".git", ".local") or part.startswith(".env")
+                for part in name.lower().split("/"))
             or re.search(r"(?i)(?:^|[./_-])(?:diary|speech|secrets?|credentials|env)(?:[./_-]|$)|\.(pem|key)$",name) is not None)
+
+
+def empty_template(text):
+    """Only the tracked root example can contain comments and empty declarations."""
+    return all(not line or line.startswith("#") or re.fullmatch(
+        r"(?:(?:CIRNO|OPENAI|ANTHROPIC|TELEGRAM|CODEX)_[A-Z0-9_]+|COMPOSE_PROFILES)=", line
+    ) for line in text.split("\n"))
 
 
 def review_view(name, text, denied):
@@ -297,7 +305,15 @@ def review_view(name, text, denied):
 def review_rows(name, before, after, denied):
     """Review only the actual public delta. Never read the server work tree."""
     scan(name,denied)
-    require(not private_path(name), "私有路径不能发布")
+    if private_path(name):
+        # The existing tracked scanner contains "secret" in its name. Only let
+        # edits of this public source file enter normal content and model review.
+        # Neither special case grants the maintenance writer access to the path.
+        header = '#!/usr/bin/env python3\n"""Pre-commit / pre-reincarnation leak scanner'
+        scanner = name == "scripts/core/secret-guard.py" and all(
+            source.startswith(header) for source in (before, after))
+        template = name == ".env.example" and empty_template(before) and empty_template(after)
+        require(template or scanner, "私有路径或已填写的环境模板不能发布")
     require("\0" not in before+after, "无法审核二进制文件")
     old, new = before.splitlines(True), after.splitlines(True)
     left, right = (review_view(name,text,denied) for text in (before,after))

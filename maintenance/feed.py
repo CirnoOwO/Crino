@@ -199,7 +199,7 @@ class Feed:
         if re.search(r"确认码|确认部署|凭据|口令|密码|密钥|[a-fA-F0-9]{10,}|[<>{}]", text) or any(ord(ch)<32 and ch!="\n" for ch in text):
             return False
         try:
-            publisher.scan(text, publisher.private_literals())
+            publisher.screen_unreviewed(text, publisher.private_literals())
         except Exception:
             return False
         return True

@@ -45,6 +45,12 @@ class Privacy(unittest.TestCase):
             self.assertEqual(w.review_copy(safe,brief,[],w.audit.Trail(),lambda:True), "rewrite")
             model.assert_called_once()
 
+    def test_evidence_does_not_sample_continuations_of_credentials(self):
+        old="password =\n"+repr("first-sample")+"\nflag = False\n"
+        new="password =\n"+repr("next-sample")+"\nflag = True\n"
+        self.assertEqual(w.evidence_delta("sample.py",old,new),
+                         {"-":{"flag = False":1},"+":{"flag = True":1}})
+
     def test_delta_excludes_moves(self):
         delta=w.delta("a\nb\nkeep\nold\n","b\na\nkeep\nnew\n")
         self.assertEqual(delta,{"+":{"new":1},"-":{"old":1}})
@@ -53,13 +59,15 @@ class Privacy(unittest.TestCase):
         example = urlunsplit(("https", "example.invalid", "", "", ""))
         self.assertTrue(w.checked_copy(COPY, []))
         self.assertTrue(w.checked_copy(dict(label="琪露诺会听啦",text="现在 QQ 语音也能听了！"), []))
-        for text in ("", " QQ", "新的私密称呼", "示例密 码 为雪团", "一二三四五",
-                     "一个数字５", "是 @ 别人", "甲\n乙", "甲\u200b乙", "图 <b>呀", "试试表情😀",
-                     "是 abcdefgh", "写在这里 " + example, "名片叫雪团", "字"*161, 2, False):
+        for text in ("", " QQ", "新的私密称呼", "这次私密 称呼",
+                     "一个数字５", "甲\n乙", "甲\u200b乙", "图 <b>呀", "试试表情😀",
+                     "abcdefg", "字"*161, 2, False):
             with self.subTest(text=text):
                 self.assertFalse(w.checked_copy(dict(COPY,text=text), ["私密称呼"]))
+        for text in ("写在这里 "+example,"是 @ 别人","本次延时调整到 25 秒","新增 Web 端入口"):
+            self.assertTrue(w.checked_copy(dict(COPY,text=text), []))
         self.assertFalse(w.checked_copy(dict(COPY,extra="unknown"), []))
-        self.assertFalse(w.checked_copy(dict(label="新口",text="令为雪团"), []))
+        self.assertTrue(w.checked_copy(dict(label="延时调整",text="每隔一百二十秒更新一次。"), []))
         self.assertFalse(w.checked_copy(dict(label="小小私密",text="称呼不能写"), ["私密称呼"]))
 
     def test_feature_terms_need_context(self):
@@ -73,13 +81,24 @@ class Privacy(unittest.TestCase):
                 self.assertEqual(json.loads(review.call_args.args[0].removeprefix(w.REVIEW))["draft"],draft)
                 review.return_value = dict(OK,privacy="body_identity")
                 self.assertEqual(w.review_copy(draft,brief,[],w.audit.Trail(),lambda:True),"rewrite")
-        with patch.object(c,"ask") as model:
+        with patch.object(c,"ask",return_value=dict(OK,privacy="body_identity")) as model:
             unsafe = dict(label="结果截图里的昵称",text="叫雪团。")
             self.assertEqual(w.review_copy(unsafe,brief,[],w.audit.Trail(),lambda:True),"rewrite")
-            self.assertFalse(w.public_excerpt("昵称叫雪团",[]))
+            model.assert_called_once()
+            self.assertIn(unsafe["text"],model.call_args.args[0])
+            self.assertEqual(w.public_excerpt("昵称叫雪团",[]),"昵称叫雪团")
             self.assertFalse(w.public_excerpt("截图里的雪团",["雪团"]))
-            self.assertFalse(w.public_excerpt("echo("+"z"*1300+"管理员密码"+"x"*1000+")",[]))
-            model.assert_not_called()
+            self.assertFalse(w.public_excerpt("bearer "+"x"*16,[]))
+
+    def test_numbers_and_account_statements_need_a_review(self):
+        brief=dict(primary=["提示"],changes=[],support=[],segmented=False)
+        for text in ("账号是可选项。","最多显示一百二十条。","名片叫法可以调整。"):
+            draft=dict(COPY,text=text)
+            with patch.object(c,"ask",return_value=OK) as model:
+                self.assertEqual(w.review_copy(draft,brief,[],w.audit.Trail(),lambda:True),"maintenance")
+                self.assertIn(text,model.call_args.args[0])
+                model.return_value=dict(OK,privacy="uncertain")
+                self.assertEqual(w.review_copy(draft,brief,[],w.audit.Trail(),lambda:True),"rewrite")
 
     def test_context_not_literal_words(self):
         brief = dict(primary=[w.NOTES],support=[],segmented=False,changes=[])
@@ -436,7 +455,7 @@ class Delivery(unittest.TestCase):
         self.assertIn("已写入", c.command(c.read(c.STATE), "/维护 同步", print))
         self.ask.assert_not_called()
         self.assertEqual({p:fingerprint(p) for p in before}, before)
-        self.assertEqual(set(self.folder.iterdir()), {old, latest, self.marker(latest)})
+        self.assertEqual(set(self.folder.iterdir()), {old, latest, self.marker(latest), self.marker(latest).with_suffix(".review")})
         self.assertEqual(self.marker(latest).read_bytes(), b"maintenance")
 
     @staticmethod
@@ -452,6 +471,9 @@ class Delivery(unittest.TestCase):
         self.assertEqual(set(c.read(note)), {"date","label","text"})
         marker = self.marker(note)
         self.assertEqual(marker.read_text(), expected)
+        proof = marker.with_suffix(".review")
+        self.assertEqual(proof.read_text(),"context-v1:"+expected)
+        self.assertEqual(proof.stat().st_mode & 0o077,0)
         self.assertEqual(marker.stat().st_mode & 0o077, 0)
         for call in self.ask.call_args_list:
             schema = call.kwargs["output"]
@@ -483,7 +505,7 @@ class Delivery(unittest.TestCase):
         self.assertIn("已写入工房", c.publish_active())
         self.assertEqual(self.ask.call_count,4)
         self.assertEqual(self.marker(self.files()[0]).read_bytes(),b"maintenance")
-        self.assertEqual(len(list(self.folder.iterdir())),2)
+        self.assertEqual(len(list(self.folder.iterdir())),3)
 
     def test_writer_extra_field_rejected(self):
         self.ask.side_effect=[dict(COPY,kind="milestone",extra="unexpected")]
@@ -495,6 +517,42 @@ class Delivery(unittest.TestCase):
         self.ask.side_effect=[dict(COPY,kind="milestone"),dict(OK,kind="unexpected")]
         self.assertIn("未通过审核格式检查",c.publish_active())
         self.assertFalse(list(self.folder.iterdir()))
+
+    def test_review_stays_bound_to_new_original(self):
+        copy=dict(label="账号是可选项",text="每隔一百二十秒刷新一次，超时后最多重试 3 次。")
+        self.ask.side_effect=[copy,OK]
+        self.assertIn("已写入工房",c.publish_active())
+        note,=self.files()
+        proof=self.marker(note).with_suffix(".review")
+        self.assertEqual(proof.read_bytes(),b"context-v1:maintenance")
+        old=proof.stat().st_mtime_ns
+        self.assertIn("已写入工房",c.publish_active())
+        self.assertEqual(proof.stat().st_mtime_ns,old)
+        proof.unlink()
+        self.assertIn("已写入工房",c.publish_active())
+        self.assertFalse(proof.exists())
+        with self.assertRaises(FileExistsError):
+            w.write_once(self.folder,note.stem,c.read(note),reviewed=True)
+        self.assertFalse(proof.exists())
+
+    def test_review_conflict_never_overwrites(self):
+        event=dict(date=self.state["publication"]["note"]["date"],**COPY)
+        path=self.folder/(self.start+".json")
+        with patch.object(w,"install_once",side_effect=[None,OSError("stop")]) as save:
+            self.assertRaises(OSError,w.write_once,self.folder,self.start,event,reviewed=True)
+        self.assertFalse(path.exists())
+        proof,value=save.call_args_list[1].args
+        self.assertEqual(value,b"context-v1:maintenance")
+        proof.symlink_to(self.cfg)
+        self.assertRaises(FileExistsError,w.write_once,self.folder,self.start,event,reviewed=True)
+        self.assertFalse(path.exists())
+        proof.unlink()
+        proof.write_bytes(b"context-v1:milestone")
+        self.assertRaises(FileExistsError,w.write_once,self.folder,self.start,event,reviewed=True)
+        self.assertFalse(path.exists())
+        proof.write_bytes(value)
+        w.write_once(self.folder,self.start,event,reviewed=True)
+        self.assertEqual(c.read(path),event)
 
     def test_marker_retry_and_conflict(self):
         event=dict(date=self.state["publication"]["note"]["date"], **COPY)
@@ -526,7 +584,8 @@ class Delivery(unittest.TestCase):
         self.ask.assert_not_called()
 
     def test_draft_rejected_before_review(self):
-        rejected=dict(COPY,label="截图里有编号一二三")
+        p.private_literals.return_value=["测试保护词"]
+        rejected=dict(COPY,label="截图里有测试保护词")
         self.ask.side_effect=[rejected,rejected]
         self.assertIn("未通过隐私",c.publish_active())
         self.assertIn("未通过隐私",c.publish_active())
@@ -544,6 +603,7 @@ class Delivery(unittest.TestCase):
         self.assertFalse(self.files())
 
     def test_author_again_from_public_evidence_only(self):
+        p.private_literals.return_value=["雪团"]
         rejected=dict(COPY,label="名片叫雪团")
         self.ask.side_effect=[rejected,COPY,OK]
         self.assertIn("已写入",c.publish_active())
@@ -597,6 +657,7 @@ class Delivery(unittest.TestCase):
         self.assertFalse(self.files())
 
     def test_no_second_first_draft_after_reconnecting(self):
+        p.private_literals.return_value=["雪团"]
         unsafe=dict(COPY,label="昵称叫雪团")
         self.ask.side_effect=[unsafe,unsafe,COPY,OK]
         self.visible.side_effect=[True,False,True,True]

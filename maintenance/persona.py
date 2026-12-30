@@ -31,7 +31,7 @@ def source():
             value = repo.git("cat-file","blob",oid).replace("\r\n","\n")
             c.require(value.strip() and not any(ord(x)<32 and x not in "\n\t" for x in value),
                       "人设文件包含空白或异常字符")
-            pub.scan(value, denied)
+            pub.screen_unreviewed(value, denied)
             files[name] = value
         return head, files
 

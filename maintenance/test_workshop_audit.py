@@ -161,6 +161,7 @@ class Report(unittest.TestCase):
 
     def test_local_guard_before_reviewer(self):
         f=self.f
+        w.p.private_literals.return_value=["雪团"]
         bad=dict(self.draft,label="昵称叫雪团")
         f.ask.side_effect=[bad,fixture.COPY,w.APPROVAL]
         self.assertIn("已写入",c.publish_active())

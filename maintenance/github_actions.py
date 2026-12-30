@@ -68,7 +68,7 @@ def safe(text):
         r"[@#<>\[\]\\]|\bwww\.|\b(?:[a-z0-9-]+\.)+(?:com|net|org|cn|io|dev|top|xyz)\b"
         r"|(?:^|\n)\s*/|(?:\d[\s._-]*){5,}|(?:密码|私钥|验证码|家庭地址|真实姓名|聊天记录|手机号|身份证|群号|账号|密钥|口令)", norm, re.I), "privacy")
     try:
-        p.scan(text, p.private_literals())
+        p.screen_unreviewed(text, p.private_literals())
     except p.Blocked:
         raise gh.Unavailable("privacy") from None
 

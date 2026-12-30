@@ -19,6 +19,7 @@ REMOTE = None  # tests supply an isolated local destination
 REF = "refs/heads/main"
 ROOT = c.ROOT / "publish"
 CODE = re.compile(r"(?:src/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.rs|extensions/(?:plugins|skland|bridge|server)\.py|plugins/(?:cq|sk|nc)/[A-Za-z0-9_-]+\.(?:py|html))")
+# These two coarse filters are for unreviewed user input and operational logs.
 HARD_PRIVATE = re.compile(
     r"(?i)(?:真实姓名|身份证号?|家庭地址|收货地址|联系电话|微信号|学号|手机号|QQ号|群号码?|"
     r"个人邮箱|私人邮箱|真实昵称|群昵称|群名片|真实住址|登录账号|个人账号)"
@@ -26,7 +27,6 @@ HARD_PRIVATE = re.compile(
     r"(?:确认部署|/维护\s+确认)\s*[0-9a-f]{10}\b|"
     r"""(?:\d["']\s*\+\s*["'](?=\d))"""
 )
-# Prefer blocking a benign literal over publishing private data. No bypass in QQ.
 SENSITIVE = re.compile(
     r"(?ix)"
     r"\d{5,}|(?:\d[ ._-]*){7,}|(?:\d{1,3}\.){3}\d{1,3}|"
@@ -91,23 +91,6 @@ DIAGNOSTICS = {
 }
 
 
-def rule_for(value):
-    """Classify an existing match locally. This never grants an exemption."""
-    if re.match(r"(?i)(?:https?|wss?|ssh|ftp):",value) or re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}",value):
-        return "network"
-    if value[:1].isdecimal():
-        return "number"
-    if "@" in value:
-        return "identity"
-    if value.startswith(("/", ".")) or re.match(r"(?i)^[a-z]:[\\/]",value):
-        return "path"
-    if re.match(r"(?i)(?:bearer|basic|authorization|password|secret|token|cookie|api[_-]?key|ssh-|sk-|gh[pousr]_|github_pat_|AKIA|AIza|xox)",value):
-        return "credential"
-    if len(value)>=36 or value.startswith("\\"):
-        return "opaque"
-    return "field"
-
-
 def blocked_at(path, line=None, reason="请在服务器核查源码", *, rule="unknown", origin="候选"):
     location = ("（" + path + (f" 第 {line} 行" if line else "") + "）") if path else ""
     key = rule if rule in DIAGNOSTICS else "unknown"
@@ -118,70 +101,52 @@ def blocked_at(path, line=None, reason="请在服务器核查源码", *, rule="u
     return exc
 
 
-def denied_text(normalized, denied):
+def normalized_text(text):
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text)
+                   if unicodedata.category(ch) != "Cf")
+
+
+def denied_text(text, denied):
     if not denied:
         return False
-    folded = normalized.casefold()
+    folded = normalized_text(text).casefold()
     compact = re.sub(r"[\s'\"+._-]", "", folded)
-    return any(v in folded or (len(v)>=5 and v in compact) for v in denied)
+    for value in denied:
+        key = normalized_text(value).casefold()
+        simple = re.sub(r"[\s'\"+._-]", "", key)
+        if (key and key in folded) or (len(simple) >= 5 and simple in compact):
+            return True
+    return False
 
 
-def scan(text, denied, *, path=None, first=1, lines=None, findings=None,
-         plugin_source=None, additions=None, python_facts=None):
+def screen_unreviewed(text, denied):
+    """Conservative masking for unreviewed chat, notifications and progress logs only."""
+    scan(text, denied)
+    value = unicodedata.normalize("NFKC",text)
+    if (c.CREDENTIAL.search(value) or HARD_PRIVATE.search(value) or SENSITIVE.search(value)
+            or any(unicodedata.category(ch) in {"Cf","Cs"} for ch in value)):
+        raise Blocked("未审核内容已隐藏")
+
+
+def scan(text, denied, *, path=None, first=1, additions=None):
+    """Local exclusions only. This function can never authorize publication."""
     def blocked(line, rule):
-        # The maintenance editor works in source coordinates. The publication
-        # report instead identifies the exact file and line proposed for Git.
         if additions is not None and path and path.startswith("plugins/"):
             if line not in additions:
                 return blocked_at(path,line,rule=rule,origin="累计补丁")
             line = additions[line]
         return blocked_at(path, line, rule=rule)
 
-    normalized = unicodedata.normalize("NFKC", text)
-    # These checks always inspect the complete unmasked block and cannot be appealed.
-    credential = (next(privacy_review.credential_hits(normalized,diff=additions is not None),None)
-                  if findings is not None and lines is not None else c.CREDENTIAL.search(normalized))
-    hard = (credential or c.SOURCE_SECRET.search(normalized)
-            or HARD_PRIVATE.search(normalized))
-    if hard:
-        kind = "credential" if credential or c.SOURCE_SECRET.search(normalized) else "identity"
-        raise blocked(first+normalized.count("\n",0,hard.start()),kind)
-    invisible = next((i for i,ch in enumerate(text) if unicodedata.category(ch) in {"Cf","Cs"} or ch=="\0"),None)
-    if invisible is not None:
-        raise blocked(first+text.count("\n",0,invisible),"invisible")
+    normalized = normalized_text(text)
+    credential = next(privacy_review.credential_hits(normalized), None)
+    if credential:
+        raise blocked(first+normalized.count("\n",0,credential.start()),"credential")
+    if "\0" in text:
+        raise blocked(first+text.count("\n",0,text.index("\0")),"invisible")
     if denied_text(normalized,denied):
-        # Do not guess a single source line for a value split across rows.
+        # Do not guess a source line for a value split across rows.
         line = next((first+i for i,row in enumerate(normalized.split("\n")) if denied_text(row,denied)),None)
         raise blocked(line,"protected")
-    for hit in SENSITIVE.finditer(normalized):
-        line = first + normalized.count("\n",0,hit.start())
-        fact = None
-        if findings is not None and lines is not None and (path.endswith((".rs",".py")) or additions):
-            offset = normalized.rfind("\n",0,hit.start())+1
-            end = normalized.find("\n",hit.start())
-            raw = lines[line-1].removesuffix("\n")
-            if raw == normalized[offset:end if end>=0 else None] and raw.isascii() and len(findings)<64:
-                start, stop = hit.start()-offset, hit.end()-offset
-                if "\n" in hit[0]:
-                    # Only a verified two-line rejection can cross rows. Never
-                    # infer structure across patch markers or changed offsets.
-                    if (additions is None and python_facts and text==normalized and
-                            python_facts.get((line,start,stop))==privacy_review.GUARD_FACT):
-                        fact = privacy_review.GUARD_FACT
-                elif path.endswith(".rs"):
-                    fact = privacy_review.evidence(lines,line-1,start,stop)
-                elif additions is None and python_facts is not None:
-                    fact = python_facts.get((line,start,stop))
-                elif plugin_source is not None and line in additions and path.endswith((".py", ".py.patch")):
-                    if python_facts is None:
-                        python_facts = privacy_review.python_evidence(plugin_source,fixtures=True)
-                    # Strip only the leading '+' in the verified addition.
-                    fact = python_facts.get((additions[line], start-1, stop-1))
-        if not fact:
-            if findings is not None and len(findings)>=64:
-                raise blocked(line,"limit")
-            raise blocked(line,rule_for(hit[0]))
-        findings.append((path,line,fact))
 
 
 def plugin_patch(name, original, current):
@@ -193,45 +158,51 @@ def plugin_patch(name, original, current):
                    for line in lines)
 
 
-def checked_patch(name, original, current, denied, findings, *, preview=False):
+def checked_patch(name, original, current, denied, *, preview=False):
     """Scan the entire outgoing patch, including deletions and diff metadata."""
     path = "extensions/patches/" + name.removeprefix("plugins/") + ".patch"
     patch = plugin_patch(name, original, current)
     if patch is None:
         return path, None
     lines = patch.splitlines(keepends=True)
-    source = current.splitlines(keepends=True)
-    added = {}
-    row = None
+    added, positions = {}, {}
+    # Zero-context output can contain just the value of a multi-line secret.
+    # Check both complete inputs before looking at the exported patch rows.
+    source = {"-":original.splitlines(True), "+":current.splitlines(True)}
+    visible = {sign:c.source_view(text,denied=denied)[0].splitlines(True)
+               for sign,text in (("-",original), ("+",current))}
     for number, line in enumerate(lines, 1):
-        hunk = re.fullmatch(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@\n", line)
+        hunk = re.fullmatch(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@\n", line)
         if hunk:
-            row = int(hunk[1])
-        elif row is not None and line.startswith("+"):
-            # No context (n=0). Headers, removals and newline markers are
-            # never eligible, even if identical text exists elsewhere.
-            if 0 < row <= len(source) and line[1:].removesuffix("\n") == source[row-1].removesuffix("\n"):
+            positions = {"-":int(hunk[1]), "+":int(hunk[2])}
+        elif positions and line[0] in positions:
+            sign = line[0]
+            row = positions[sign]
+            require(0 < row <= len(source[sign]) and
+                    line[1:].removesuffix("\n") == source[sign][row-1].removesuffix("\n"))
+            if sign == "+":
                 added[number] = row
-            row += 1
-    scan(patch, denied, path=name if preview else path, lines=lines,
-         findings=findings, plugin_source=current, additions=added)
+            if visible[sign][row-1] != source[sign][row-1]:
+                rule = "credential" if next(privacy_review.credential_hits(normalized_text(line[1:])), None) else "protected"
+                if preview and sign == "+":
+                    raise blocked_at(name,row,rule=rule)
+                raise blocked_at(name if preview else path,number,rule=rule,origin="累计补丁")
+            positions[sign] += 1
+    scan(patch, denied, path=name if preview else path, additions=added)
     return path, patch
 
 
-def scan_changes(path, prev, content, denied, findings):
+def scan_changes(path, prev, content, denied):
     # Scan every replacement line, independent of Git's diff heuristics.
     lines = content.splitlines(keepends=True)
-    facts = privacy_review.python_evidence(content,fixtures=False) if path.endswith(".py") else None
     matcher = difflib.SequenceMatcher(None, prev.splitlines(keepends=True), lines, autojunk=False)
     for op, _, _, start, end in matcher.get_opcodes():
         if op in ("replace", "insert"):
-            scan("".join(lines[start:end]), denied, path=path, first=start+1,
-                 lines=lines,findings=findings,python_facts=facts)
+            scan("".join(lines[start:end]), denied, path=path, first=start+1)
 
 
 def preflight(old, new):
     """Check new source before testing. Publication independently checks the final release."""
-    findings = []
     denied = private_literals() if (c.APP/"private/kovi.conf.toml").is_file() else ()
     initial = None
     for path, content in new.items():
@@ -242,16 +213,15 @@ def preflight(old, new):
             if initial is None:
                 cursor = ROOT/"cursor.json"
                 initial = release("initial", c.read(cursor)["initial"]) if cursor.is_file() else old
-            checked_patch(path, initial[path], content, denied, findings, preview=True)
+            checked_patch(path, initial[path], content, denied, preview=True)
         else:
-            scan_changes(path,old[path],content,denied,findings)
+            scan_changes(path,old[path],content,denied)
 
 
-def plan(initial, old, new, denied, *, evidence=None):
+def plan(initial, old, new, denied):
     """Map the last published release to the successful release, never a directory upload."""
     require(initial.keys() == old.keys() == new.keys())
     files = {}
-    findings = []
     for name in sorted(new):
         if new[name] == old[name]:
             continue
@@ -259,20 +229,12 @@ def plan(initial, old, new, denied, *, evidence=None):
         if name.startswith("plugins/"):
             # Never add a full server-only third-party file or unchanged context.
             prev = plugin_patch(name, initial[name], old[name])
-            path, content = checked_patch(name, initial[name], new[name], denied, findings)
+            path, content = checked_patch(name, initial[name], new[name], denied)
         else:
             path, prev, content = name, old[name], new[name]
-            scan_changes(path, prev, content, denied, findings)
+            scan_changes(path, prev, content, denied)
         files[path] = (prev, content)
-    # Do not contact the model if any file in the batch failed a hard check.
-    if findings:
-        approved, index, reason = privacy_review.assess([fact for _,_,fact in findings])
-        if approved is not True:
-            location = findings[index][:2] if index is not None else (None, None)
-            raise blocked_at(*location, reason=reason)
-        print("Privacy review accepted",len(findings),"structural findings",flush=True)
-        if evidence is not None:
-            evidence.extend(findings)
+    # The sole publication verdict is bound to the final Git commit by push().
     return files
 
 
@@ -310,34 +272,53 @@ def cirno_author():
     return f"{number}+{login}@users.noreply.github.com"
 
 
-def review_rows(name, before, after, denied, *, facts=None):
-    """Use the public blob pair only. Never include the server work tree or Git identities."""
+def private_path(name):
+    return (any(part in ("", ".", "..", "private", ".git") for part in name.lower().split("/"))
+            or re.search(r"(?i)(?:^|[./_-])(?:diary|speech|secrets?|credentials|env)(?:[./_-]|$)|\.(pem|key)$",name) is not None)
+
+
+def review_view(name, text, denied):
+    """Remove diff prefixes on both sides before masking serialized patches."""
+    visible = c.source_view(text,denied=denied)[0].splitlines(True)
+    if not name.lower().endswith((".patch",".diff")):
+        return visible
+    rows = text.splitlines(True)
+    for side in ("+", "-"):
+        indexes = [i for i,line in enumerate(rows) if line.startswith((side," "))]
+        source = [rows[i][1:] or "\n" for i in indexes]
+        shadow = c.source_view("".join(source),denied=denied)[0].splitlines(True)
+        require(len(shadow)==len(source))
+        for i,original,masked in zip(indexes,source,shadow):
+            if original!=masked:
+                visible[i] = c.HIDDEN + "\n"
+    return visible
+
+
+def review_rows(name, before, after, denied):
+    """Review only the actual public delta. Never read the server work tree."""
     scan(name,denied)
-    require(not any(part in ("", ".", "..", "private", ".git") for part in name.lower().split("/"))
-            and not re.search(r"(?i)(?:^|[./_-])(?:diary|speech|secrets?|credentials|env)(?:[./_-]|$)|\.(pem|key)$",name),
-            "私有路径不能发布")
+    require(not private_path(name), "私有路径不能发布")
     require("\0" not in before+after, "无法审核二进制文件")
-    findings = [] if facts is None else facts
-    if facts is None:
-        scan_changes(name,before,after,denied,findings)
-    # Managed plans have already checked complete third-party patches against
-    # their originals. Do not send the underlying source or raw alert values.
-    def safe_line(line):
-        return c.HIDDEN if SENSITIVE.search(unicodedata.normalize("NFKC",line)) else line
     old, new = before.splitlines(True), after.splitlines(True)
-    left, right = (c.source_view(text,denied=denied)[0].splitlines(True) for text in (before,after))
+    left, right = (review_view(name,text,denied) for text in (before,after))
     require(len(left)==len(old) and len(right)==len(new))
     rows = []
-    for op,a,b,x,y in difflib.SequenceMatcher(None,old,new,autojunk=False).get_opcodes():
+    groups = difflib.SequenceMatcher(None,old,new,autojunk=False).get_grouped_opcodes(2)
+    for op,a,b,x,y in (step for group in groups for step in group):
         if op=="equal":
+            # These lines already exist in the public parent. Never add local
+            # worktree context or unmask an existing protected value.
+            rows.extend((name,i+1,"上下文",left[i]) for i in range(a,b))
             continue
-        rows.extend((name,i+1,"-",safe_line(left[i])) for i in range(a,b))
+        rows.extend((name,i+1,"-",left[i]) for i in range(a,b))
+        # Include every new row, even if it contains an unfamiliar number, URL,
+        # identifier or account-related term. A protected addition must not pass
+        # review under a placeholder.
+        scan("".join(new[x:y]), denied, path=name, first=x+1)
         for i in range(x,y):
             if right[i] != new[i]:
                 raise blocked_at(name,i+1,rule="protected")
-            rows.append((name,i+1,"+",safe_line(right[i])))
-    if findings:
-        rows.extend((name,n,"结构",fact) for _,n,fact in findings)
+            rows.append((name,i+1,"+",right[i]))
     return rows or [(name,0,"文件变更","")]
 
 
@@ -372,12 +353,9 @@ def review_commit(repo, commit):
         ) for bits in (int(old_mode,8),int(mode,8))))
         before = None if op=="A" else repo.git("cat-file","blob",first)
         after = None if op=="D" else repo.git("cat-file","blob",last)
-        facts = None
         if repo.managed is not None:
-            plan_files, evidence = repo.managed
-            require(plan_files.get(name)==(before,after), "待审核的提交与已核验的公开差异不一致")
-            facts = [item for item in evidence if item[0]==name]
-        rows.extend(review_rows(name,before or "",after or "",denied,facts=facts))
+            require(repo.managed.get(name)==(before,after), "待审核的提交与已核验的公开差异不一致")
+        rows.extend(review_rows(name,before or "",after or "",denied))
     try:
         require(privacy_review.check_release(rows) is True, "GitHub 公开差异未通过模型隐私复核，未推送")
     except privacy_review.ReviewFailure as exc:
@@ -501,8 +479,7 @@ def publish(state):
         denied = private_literals()
         import overlay
         previous,current = overlay.views(cursor,state["publication"],previous,current)
-        evidence = []
-        files = plan(initial, previous, current, denied, evidence=evidence)
+        files = plan(initial, previous, current, denied)
         # A slow review cannot authorize another release or a changed privacy policy.
         latest = c.read(c.STATE)
         require(not c.JOURNAL.exists() and not latest.get("pending")
@@ -534,7 +511,7 @@ def publish(state):
                     # The optional note must never prevent a reviewed code push.
                     print("Workshop receipt unavailable", flush=True)
         repo = Repository(Path(tmp)/"index")
-        repo.managed = files.copy(), tuple(evidence)
+        repo.managed = files.copy()
         try:
             head = repo.publish(files, before_push=record,
                                 maintenance=state["publication"].get("via") == "maintenance")

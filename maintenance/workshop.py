@@ -20,14 +20,9 @@ import workshop_audit as audit
 LOCAL = timezone(timedelta(hours=8))
 OID = re.compile(r"[a-f0-9]{40}")
 PATCH = re.compile(r"extensions/patches/(?:cq|nc|sk)/[A-Za-z0-9_-]+\.(?:py|html)\.patch")
-WORDS = {"QQ", "Bot", "GIF", "AI", "Rust", "B", "CLI", "Codex", "GitHub"}
-# Only value-shaped disclosures belong here. The reviewer sees both the
-# feature description and its public evidence, including references to media.
-VALUE_RISK = re.compile(
-    r"(?:密码|口令|令牌|凭据|密钥|私钥|公钥|验证码|确认码|群号|号码|账号|帐号|网名|真名|昵称|名片|"
-    r"手机号|手机号码|电话|邮箱|地址|住址|姓名|学号|寝室|宿舍|身份证|域名)"
-    r"\s*(?:是(?!否)|为|叫|等于|[:=：])\s*\S|"
-    r"[零〇一二三四五六七八九十百千万亿两幺壹贰叁肆伍陆柒捌玖拾]{3,}")
+# The workshop reader expects a short Chinese title and a plain text body.
+# This format agreement is separate from the independent privacy verdict.
+PLAIN_TEXT = re.compile(r"[一-鿿A-Za-z0-9 ，。！？、…（）「」《》“”·—：；％.,!?:;/_+#%&=~()\[\]@-]+")
 STATUS = {
     "waiting": "制作手记待核验",
     "posted": "制作手记已写入工房",
@@ -72,7 +67,7 @@ REVIEW = """你是独立出版审核员。先只看全部证据，独立判断�
 privacy 仅在完全没有真实或可疑个人身份、别名、群信息、私人消息、隐私细节、内部路径、密钥、账号及其变体时选 safe。
 隐私项逐一检查待发表的 draft.label、draft.text 及两者组合。changes 仅用于核实事实、发现照抄或可识别的指代；证据里有身份处理逻辑并不代表稿件披露了身份。
 区分功能和对象。作者、共同作者、管理员等通用职责本身不指向具体身份。若稿件点名、含可识别的外号或能组合定位具体人或群，仍须拒绝，无法排除风险也拒绝。
-结合公开增量判断语境。提到截图、日志、账号、昵称或密码等功能用语本身不构成泄露。描述结果截图的发送条件可以通过，披露画面中的个人信息、对话原文或可定位的细节必须拒绝。
+结合公开增量判断语境。区分数字用量与实际编号、网址功能与真实链接、字段名称与具体取值。核对标题和正文中的组合、谐音、拆字和隐藏字符。提到截图、日志、账号、昵称或密码等功能用语本身不构成泄露。描述结果截图的发送条件可以通过，披露画面中的个人信息、对话原文或可定位的细节必须拒绝。
 即使源码里出现过，也不允许写出这些数据。不得照抄代码、指令、独特的原话或未公开信息。
 facts 仅在手记具体内容确有代码依据，无虚构情节、效果、个人经历、引战或无关信息时选 supported。
 focus 仅在标题和正文突出本次主要功能或关键修复时选 primary。只写配套细节、含糊其辞看不出做了什么，即使内容属实也不通过。
@@ -194,23 +189,19 @@ def copy_issue(obj, denied):
             return part+"_length"
         if s!=s.strip():
             return part+"_whitespace"
-        if not re.fullmatch(r"[一-鿿A-Za-z ，。！？、…（）「」《》“”·—]+", s):
+        if not PLAIN_TEXT.fullmatch(s):
             return part+"_characters"
-        if not re.search("[一-鿿]", s) or not set(re.findall("[A-Za-z]+",s)) <= WORDS:
+        if not re.search("[一-鿿]", s):
             return part+"_words"
     both = obj["label"] + obj["text"]
     # Keep the combined scan: a protected value can straddle the two fields.
     for part,s in (("title",obj["label"]),("body",obj["text"]),("both",both)):
-        compact = re.sub("[^一-鿿A-Za-z]", "", unicodedata.normalize("NFKC", s))
-        if VALUE_RISK.search(compact):
-            return part+"_unsafe"
-        if not set(re.findall("[A-Za-z]+",s)) <= WORDS:
-            return part+"_words"
+        compact = re.sub("[^一-鿿A-Za-z0-9]", "", unicodedata.normalize("NFKC", s))
         try:
             p.scan(s, denied)
             p.scan(compact, denied)
         except p.Blocked:
-            return part+"_denied"
+            return part+"_unsafe"
     return ""
 
 
@@ -237,7 +228,19 @@ def install_once(target, raw):
         Path(name).unlink(missing_ok=True)
 
 
-def write_once(folder, sha, event, kind="maintenance"):
+def install_marker(marker, value):
+    """An interrupted publication may resume with the same bytes only."""
+    try:
+        install_once(marker, value)
+    except FileExistsError:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            raise
+        with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            if f.read(len(value)+1) != value:
+                raise
+
+
+def write_once(folder, sha, event, kind="maintenance", *, reviewed=False):
     """Publish the original three-field document last, so old readers and rollbacks work."""
     if not OID.fullmatch(sha) or type(kind) is not str or kind not in KINDS:
         raise ValueError("invalid note key or kind")
@@ -248,15 +251,11 @@ def write_once(folder, sha, event, kind="maintenance"):
     # A partial write cannot classify another draft or a later edit of this file.
     marker = folder/(sha+"."+hashlib.sha256(raw).hexdigest()+".kind")
     value = kind.encode("ascii")
-    try:
-        install_once(marker, value)
-    except FileExistsError:
-        # A retry may finish publishing exactly the same reviewed note.
-        if not stat.S_ISREG(marker.lstat().st_mode):
-            raise
-        with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
-            if f.read(len(value)+1) != value:
-                raise
+    install_marker(marker, value)
+    if reviewed:
+        # The trusted publisher directory supplies provenance. Preserve old votes
+        # and never mint a review sidecar for a file already in the directory.
+        install_marker(marker.with_suffix(".review"), b"context-v1:" + value)
     install_once(target, raw)
 
 
@@ -281,8 +280,13 @@ def runtime_rust(text):
             indent = None
 
 
-def evidence_delta(name, old, new):
+def evidence_delta(name, old, new, denied=()):
     difference = delta(old,new)
+    # Deletions can include credential continuations with no field name.
+    # Exclude protected lines before picking individual excerpts.
+    visible = delta(*(c.source_view(text,denied=denied)[0] for text in (old,new)))
+    for sign in ("+", "-"):
+        difference[sign] &= visible[sign]
     if name.endswith(".rs"):
         # A test line may also be a real production line. Require both the full
         # deployment delta and the runtime-only delta to agree on its direction.
@@ -372,8 +376,6 @@ def excerpt(source, lines):
 
 def public_excerpt(line, denied):
     """Keep only the structural prefix of attribution code, never its value."""
-    if VALUE_RISK.search(unicodedata.normalize("NFKC", line)):
-        return ""
     try:
         p.scan(line, denied)
         # Code can include escaped newlines immediately before a trailer.
@@ -381,8 +383,8 @@ def public_excerpt(line, denied):
         if header:
             line = line[:header.end()]
             p.scan(line, denied)
-        # Interpolated addresses can evade a scan for complete mail literals.
-        if re.search(r"\S@\S|(?i:\bGIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)\b)", line):
+        # Commit attribution is outside the body of the public change.
+        if re.search(r"(?i)@users\.noreply\.github\.com|\bGIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)\b",line):
             return ""
         return line
     except p.Blocked:
@@ -417,7 +419,7 @@ def changes(repo, receipt, note, ticket, denied):
         if name.endswith(".rs") and ("tests" in Path(name).parts or Path(name).stem in {"tests", "test"}):
             continue
         source = dict(area=area(name),language=name.rsplit(".",1)[-1])
-        budget = evidence_delta(name,*pair)
+        budget = evidence_delta(name,*pair,denied=denied)
         diff = repo.git("diff","--no-ext-diff","--no-textconv","--no-renames","--no-color",
                         "--unified=0",parent,sha,"--",path)
         lines = {"+":[], "-":[]}
@@ -710,7 +712,7 @@ def produce(ticket, trail=None):
         return "disabled"
     if not current(ticket,cursor,receipt) or folder != public_folder():
         return refuse("changed", "skipped")
-    write_once(folder,sha,dict(date=note["date"],label=draft["label"],text=draft["text"]), result)
+    write_once(folder,sha,dict(date=note["date"],label=draft["label"],text=draft["text"]), result, reviewed=True)
     return "posted"
 
 

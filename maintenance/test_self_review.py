@@ -222,7 +222,7 @@ class Autonomy(tc.School):
     def test_risk_excluded_before_review(self):
         with sr.authorized(dict(text="同意",natural=True)):
             key=sr.begin(self.state,None,None)
-            for text in ("is_admin(user)","std::process::Command", "access_token", "owner_qq", "secret",
+            for text in ("is_admin(user)","std::process::Command", "owner_qq", "secret",
                          "std::fs::write", "allowlist", "send_group_msg()"):
                 changed={"src/label.rs":"// "+text+"\n"}
                 if text=="secret":
@@ -231,6 +231,16 @@ class Autonomy(tc.School):
             self.ask.assert_not_called()
         self.manual(self.explicit("修改权限校验"))
         self.ask.assert_not_called()
+
+    def test_authentication_terms_are_reviewed_in_context(self):
+        with sr.authorized(dict(text="同意",natural=True)):
+            key=sr.begin(self.state,None,None)
+            code="let token = config.access_token; // 对密码框提示 "+ "https"+"://example.invalid/help\n"
+            changed={"src/label.rs":code}
+            self.ask.return_value=dict(YES,safe=False)
+            self.assertFalse(sr.inspect(key,self.state,TASK,None,BEFORE,changed,True))
+            self.ask.assert_called_once()
+            self.assertIn("config.access_token",self.ask.call_args.args[0])
 
     def test_tests_fail_before_review(self):
         self.apis["verify"].side_effect=c.Failure("已拒绝此次测试")

@@ -507,6 +507,7 @@ class Progress(unittest.TestCase):
 
     def test_retry_after_reads(self):
         marker = str(2 ** 26)
+        self.enterContext(patch("privacy_fix.policy",return_value=[marker]))
         bad = change('let block_size = ' + marker + ';')
         bad["summary"] = "不可信摘要"
         steps = [read_line(1), bad, read_line(2), bad, read_line(3), bad, change()]
@@ -516,7 +517,7 @@ class Progress(unittest.TestCase):
         for pos in (2, 3, 4, 5):
             message = ask.call_args_list[pos].args[0]
             self.assertIn("候选 src/main.rs 第 1 行", message)
-            self.assertIn("较长数字或疑似编号", message)
+            self.assertIn("受保护的内容", message)
             self.assertIn(f"（{pos//2}/3）", message)
             self.assertIn("不要还原", message)
         state = c.read(c.STATE)
@@ -524,7 +525,7 @@ class Progress(unittest.TestCase):
         self.assertTrue(result.startswith("本次维护未完成"))
         self.assertIn("连续 3 份", result)
         self.assertIn("已停止生成", self.out[-1])
-        self.assertIn("确认数值用途", self.out[-1])
+        self.assertIn("已有安全配置", self.out[-1])
         self.assertEqual(state["active"], "base")
         self.assertNotIn("pending", state)
         self.assertNotIn("paused", state)
@@ -538,6 +539,7 @@ class Progress(unittest.TestCase):
 
     def test_privacy_after_test_error(self):
         # A usable, independently validated candidate starts a fresh streak.
+        self.enterContext(patch('privacy_fix.policy',return_value=[str(2 ** 27)]))
         bad = change('let block_size = ' + str(2 ** 27) + ';')
         (c.ROOT/"rust.log").write_text("error")
         c.verify.side_effect=[c.Failure("步骤未通过：rust"),("img","id")]

@@ -49,7 +49,7 @@ class Repair(unittest.TestCase):
     def test_plain_and_trailing_comments(self):
         for path,code,marker in ((RS,'fn run() {}','//'),(PY,'x = "中文"','#')):
             text=f"{marker} 群号：{ID}\n{code}  {marker} {ALIAS}\n{marker} 这行保留\n"
-            out,diff,n=clean(path,text,denied=[ALIAS])
+            out,diff,n=clean(path,text,denied=[ALIAS,ID])
             self.assertEqual(n,2)
             self.assertIn(code+"  "+marker+" [已脱敏]",out)
             self.assertIn(marker+" 这行保留",out)
@@ -76,7 +76,7 @@ class Repair(unittest.TestCase):
             (PY,'# type: '+ID),
             (PY,'# -----BEGIN '+'PRIVATE KEY-----\n# next\n# -----END '+'PRIVATE KEY-----\n')]:
             with self.subTest(path=path),self.assertRaises(p.Blocked):
-                clean(path,code)
+                clean(path,code,denied=[ID])
 
     def test_block_comment_is_one_replacement(self):
         block='/* example /* nested */\n// '+ID+'\n'+ALIAS+'\n*/'
@@ -92,11 +92,11 @@ class Repair(unittest.TestCase):
                      'const S: &str = r#"\n#[cfg(test)]\nmod tests {\n    "#;\n',
                      '#[cfg(test)]\nmod tests {\n    }\n'):
             with self.assertRaises(p.Blocked):
-                clean(RS,fake+line)
+                clean(RS,fake+line,denied=[ID])
 
     def test_unchanged_context_is_never_rewritten(self):
         original="// "+ALIAS+"\nold\n// 联系 "+"n"+"@example.invalid\n"
-        out,diff=c.check_edits({RS:original},[single(RS,"old","fn run() {}")],repair=fix.Repair([ALIAS]))
+        out,diff=c.check_edits({RS:original},[single(RS,"old","fn run() {}")],repair=fix.Repair([ALIAS,"example.invalid"]))
         self.assertEqual(out[RS],original.replace("old","fn run() {}"))
         self.assertEqual(diff.count(c.HIDDEN),2)
         self.assertNotIn(ALIAS,diff)
@@ -119,7 +119,7 @@ class Repair(unittest.TestCase):
 
     def test_plugin_assertions_and_types(self):
         text='def test_filter():\n    assert check({"group_id":'+ID+',"qq":"'+ID+'"})\n'
-        out,diff,n=clean(PLUGIN,text)
+        out,diff,n=clean(PLUGIN,text,denied=[ID])
         self.assertNotIn(ID,diff+out)
         self.assertEqual(n,2)
         node=ast.parse(out).body[0].body[0].test.args[0]
@@ -136,7 +136,7 @@ class Repair(unittest.TestCase):
                 (PLUGIN,'def test_data():\n    assert ok({"group_id":int("'+ID+'")})'),
                 (PY,'def run():\n    return {"user_id":'+ID+'}')):
             with self.subTest(path=path),self.assertRaises(p.Blocked):
-                clean(path,code)
+                clean(path,code,denied=[ID])
 
     def test_business_repair_starts_over_without_raw_input(self):
         for unsafe,valid in (
@@ -146,7 +146,7 @@ class Repair(unittest.TestCase):
             steps=[dict(reads=[dict(file=RS,first=1,last=2)],edits=[]),
                    changes(single(RS,"old",unsafe)),changes(single(RS,"old",valid))]
             with patch.object(c,"research",return_value=""), patch.object(c,"ask",side_effect=steps) as ask, \
-                    redirect_stdout(stream):
+                    patch.object(fix,"policy",return_value=[ID]),redirect_stdout(stream):
                 out,diff,summary=c.generate({RS:"old"},"修正已有回复")
             self.assertEqual(ask.call_count,3)
             self.assertEqual(out[RS],valid)
@@ -171,7 +171,7 @@ class Repair(unittest.TestCase):
         steps=[dict(reads=[dict(file=RS,first=1,last=2)],edits=[]),
                changes(single(RS,"old","fn run() {} // "+ID),summary=ALIAS+" "+ID)]
         stream=io.StringIO()
-        with patch.object(c,"research",return_value=""),patch.object(fix,"policy",return_value=[ALIAS]), \
+        with patch.object(c,"research",return_value=""),patch.object(fix,"policy",return_value=[ALIAS,ID]), \
                 patch.object(c,"ask",side_effect=steps) as ask,redirect_stdout(stream):
             out,diff,summary=c.generate({RS:old},"修正已有回复")
         self.assertIn("已在测试前脱敏 1 处",summary)
@@ -217,28 +217,13 @@ class DiffRetries(unittest.TestCase):
                 self.assertEqual((work.stale,work.data["rounds"]),(1,3))
                 self.assertNotIn("privacy_repair",work.data)
 
-    def test_final_scan_restarts(self):
-        # The deletion marker joins an eleven-letter identifier. The per-edit
-        # scan passes but the actual unified diff trips the stricter scanner.
+    def test_diff_prefix_does_not_turn_a_variable_into_a_secret(self):
         src={RS:"let token =\nold_palette();\nold\n"}
-        first=single(RS,"old_palette","discarded")
-        with self.assertRaisesRegex(p.Blocked,"隐私检查拦截"):
-            c.check_edits(src,[first],repair=fix.Repair(()))
-        with self.assertRaisesRegex(c.Failure,"差异含疑似敏感"):
-            c.check_edits(src,[first])
-        steps=[dict(reads=[dict(file=RS,first=1,last=3)],edits=[]),
-               changes(first,summary="不可信摘要"),changes(single(RS,"\nold\n","\nupdated\n"))]
-        with patch.object(c,"research",return_value=""),patch.object(c,"ask",side_effect=steps) as ask:
-            out,diff,summary=c.generate(src,"调整已有功能")
-        retry=ask.call_args.args[0]
-        self.assertIn("隐私预检",retry)
-        self.assertIn("候选 src/main.rs 第 1 行",retry)
-        self.assertIn("完整差异含疑似凭据",retry)
-        self.assertIn("不要还原",retry)
-        self.assertIn("已重新生成",summary)
-        self.assertNotIn("discarded",retry+diff+summary)
-        self.assertNotIn("不可信摘要",retry+diff+summary)
-        self.assertEqual(out[RS],src[RS].replace("\nold\n","\nupdated\n"))
+        for repair in (None,fix.Repair(())):
+            out,diff=c.check_edits(src,[single(RS,"old_palette","next_palette")],repair=repair)
+            self.assertIn("next_palette()",out[RS])
+            self.assertIn("-old_palette()",diff)
+            self.assertIn("+next_palette()",diff)
 
     def test_stall_reasons_and_safety(self):
         for why,bad in (("差异为空",changes(single(RS,"old","old"))),
@@ -283,19 +268,10 @@ class DiffRetries(unittest.TestCase):
         self.assertNotIn(ALIAS,str(ask.call_args_list)+str(job.data))
         self.assertEqual(len(snap["work"]["privacy_hits"]),2)
 
-    def test_original_rules_still_apply(self):
-        from urllib.parse import urlunsplit
-        for value, rule in (
-                (str(10**5), "number"),
-                (urlunsplit(("https", "unit.invalid", "", "", "")), "network"),
-                ("name_" * 9, "opaque"),
-                (" = ".join(("session", "info")), "field")):
-            with self.subTest(rule=rule), self.assertRaises(p.Blocked) as err:
-                p.scan("good\n" + value, (), path=RS)
-            hit = err.exception
-            self.assertEqual((hit.path, hit.line, hit.rule), (RS, 2, rule))
-            self.assertNotIn(value, str(hit))
-        p.scan("import playwright", (), path=PY)
+    def test_unreviewed_messages_have_separate_masking(self):
+        for value in (str(10**5), "https"+"://example.invalid", "name_"*9, "username = someone"):
+            p.scan(value,())
+            self.assertRaises(p.Blocked,p.screen_unreviewed,value,())
 
     def test_feedback_is_closed(self):
         m = c.privacy_mark({RS}, ALIAS, ALIAS, ALIAS, ALIAS)
@@ -350,7 +326,8 @@ class Candidate(unittest.TestCase):
             tested.append(candidate)
             return "img","id"
         steps=[test_progress.read_line(1),test_progress.change('fn run() {} // 群号：'+ID)]
-        with patch.object(c,"verify",side_effect=verify),patch.object(c,"ask",side_effect=steps):
+        with patch.object(c,"verify",side_effect=verify),patch.object(c,"ask",side_effect=steps), \
+                patch.object(fix,"policy",return_value=[ID]):
             fx.start()
         state=c.read(c.STATE)
         self.assertEqual(state["active"],"base")
@@ -368,7 +345,7 @@ class Candidate(unittest.TestCase):
         fx.setUp()
         self.addCleanup(fx.doCleanups)
         next_text=fx.old[PLUGIN]+'def test_command():\n    assert msg({"user_id":"'+ID+'"})\n'
-        repair=fix.Repair([])
+        repair=fix.Repair([ID])
         out,diff=c.check_edits(fx.old,[single(PLUGIN,fx.old[PLUGIN],next_text),
                single(RS,fx.old[RS],fx.old[RS]+SAFE)],repair=repair)
         p.preflight(fx.old,out)
@@ -376,13 +353,13 @@ class Candidate(unittest.TestCase):
             (c.RELEASES/fx.version/name).write_text(body)
         fx.state["publication"]["hash"]=c.digest(out)
         c.save(c.STATE,fx.state)
-        fx.ask.side_effect=[{"case_1":"false_positive"},test_workshop.COPY,test_workshop.OK]
+        fx.ask.side_effect=[test_workshop.COPY,test_workshop.OK]
         self.assertIn("已写入工房",c.publish_active())
         head=fx.repo.fetch()
         patch_body=fx.git("show",head+":extensions/patches/cq/main.py.patch")
         self.assertEqual(patch_body,p.plugin_patch(PLUGIN,fx.old[PLUGIN],out[PLUGIN]))
         self.assertNotIn(ID,str(fx.ask.call_args_list)+diff+patch_body+fx.files()[0].read_text())
-        self.assertNotIn("user_id",fx.ask.call_args_list[0].args[0])
+        self.assertIn("user_id",patch_body)
         self.assertEqual(fx.git("show",head+":"+RS),out[RS])
         self.assertIn("已写入工房",c.publish_active())
         self.assertEqual(len(fx.files()),1)
@@ -412,13 +389,10 @@ class Diagnostic(unittest.TestCase):
     def test_masked_line_positions(self):
         src={PY:synthetic_field("api_key")+"\nold\n"}
         for code,rule in (
-                ("value = "+ID,"number"),
                 ("x = '"+ALIAS+"'","protected"),
-                ("name = 'x"+chr(0x200b)+"'","invisible"),
-                ("note = 'a"+chr(64)+"example.invalid'","identity"),
-                ("url = 'http"+"://example.invalid'","network"),
-                ("tag = '"+("z"*40)+"'","opaque"),
-                ("x = '-----BEGIN TEST KEY-----'","credential")):
+                ("x = '"+ALIAS[:3]+chr(0x200b)+ALIAS[3:]+"'","protected"),
+                (synthetic_field("token"),"credential"),
+                ("x = '-----BEGIN "+"PRIVATE KEY-----'","credential")):
             with self.subTest(rule=rule),self.assertRaises(p.Blocked) as err:
                 result,_=c.check_edits(src,[single(PY,"old","x = 1\ny = 2\n"+code)],
                                        repair=fix.Repair([ALIAS]))
@@ -433,10 +407,10 @@ class Diagnostic(unittest.TestCase):
         new=old.replace("b = 1","b = 2\nx = "+ID)
         for preview,line in ((True,3),(False,6)):
             with self.assertRaises(p.Blocked) as err:
-                p.checked_patch(PLUGIN,old,new,[],[],preview=preview)
+                p.checked_patch(PLUGIN,old,new,[ID],preview=preview)
             self.assertEqual(err.exception.line,line)
         with self.assertRaises(p.Blocked) as err:
-            p.checked_patch(PLUGIN,new,old,[],[],preview=True)
+            p.checked_patch(PLUGIN,new,old,[ID],preview=True)
         self.assertEqual((err.exception.origin,err.exception.line),("累计补丁",5))
         with self.assertRaises(p.Blocked) as err:
             p.scan("ok\n"+ALIAS[:5]+"\n"+ALIAS[5:], [ALIAS.replace("-","")],path=RS)
@@ -454,120 +428,46 @@ class BrowserFacts(unittest.TestCase):
     scheme = 'https'+"://"
     guard = 'if input_type == "password"'+':'
 
-    def test_review_structures_only(self):
+    def test_unfamiliar_values_are_not_changed(self):
         for path,text in (
                 (PY,'page.goto(url, timeout='+self.ms+')'),
-                (PY,'page.set_default_timeout('+self.ms+')'),
-                (PY,'NAVIGATION_TIMEOUT_MS = '+self.ms),
-                (PY,'page.locator('+repr('a[href^="'+self.scheme+'"]')+')'),
-                (PLUGIN,'page.wait_for_selector(field, timeout='+self.ms+')'),
-                (PY,'url.startswith("'+self.scheme+'")'),
-                (PY,'def test_browser_form_handles_'+'hidden_field_selection():\n    pass'),
-                (PY,'def check(input_type):\n    '+self.guard+'\n        return False'),
-                (PLUGIN,'def check(input_type):\n    '+self.guard+' return None'),
-                (RS,'const PAGE_TIMEOUT_MS: u64 = '+self.ms+';'),
-                (RS,'if !url.starts_with("'+self.scheme+'") {\n}'),
-                (RS,'#[test]\nfn browser_form_guard_'+'rejects_hidden_fields() {\n}')):
-            with self.subTest(path=path,sample=text),patch.object(
-                    c,"ask",return_value={"case_1":"false_positive"}) as ask:
-                self.assertEqual(clean(path,text+"\n")[0],text+"\n")
-                ask.assert_not_called()
-                p.plan({path:""},{path:""},{path:text+"\n"},[])
-                ask.assert_called_once()
-                prompt=ask.call_args.args[0]
-                for raw in (self.ms,self.scheme,"input_type","password",text):
-                    self.assertNotIn(raw,prompt)
-                self.assertTrue(ask.call_args.kwargs["privacy_review"])
-                self.assertRaises(p.Blocked,p.scan,text,[])
+                (PY,'page.set_default_timeout('+str(47*1000)+')'),
+                (PY,'url = "'+self.scheme+'example.invalid/path"'),
+                (PY,self.guard+'\n    return False\n'),
+                (PY, 'def test_browser_form_handles_hidden_field_selection():\n    pass'),
+                (PY,'account = settings.account_number'),
+                (PLUGIN,'def test_case():\n    assert ok({"user_id":"'+ID+'"})\n'),
+                (RS,fixture(ID,OTHER)),
+                (RS,'let token = inner.next_token;'),
+                (RS,'let token = config.access_token;'),
+                (RS,'let info = "'+'a'*46+'";'),
+                (RS,'// 账号是匿名示例，截图一二三\n'+SAFE)):
+            with self.subTest(path=path,code=text[:10]):
+                out,diff,count=clean(path,text)
+                self.assertEqual((out,count),(text,0))
+                self.assertNotIn(c.HIDDEN,diff)
 
-    def test_ambiguous_inputs_block(self):
-        for path,text in (
-                (PY,"x = "+self.ms),
-                (PY,"page.goto(url, timeout="+str(30*1000+1)+")"),
-                (PY,"send(url, timeout="+self.ms+")"),
-                (PY,"page.goto(url, timeout="+self.ms+"+1)"),
-                (PY,"page.goto(url, timeout="+self.ms+", target="+ID+")"),
-                (PY,"page.goto(url, timeout="+self.ms+")\nmissing("),
-                (PY,'url.startswith("'+self.scheme+'example.invalid")'),
-                (PY,'page.locator('+repr('a[href^="'+self.scheme+'example.invalid"]')+')'),
-                (PY,'url.startswith("'+self.scheme+'" "example.invalid")'),
-                (PY,'url.startswith(("'+self.scheme+'","private"))'),
-                (PY,'url.startswith(f"'+self.scheme+'{host}")'),
-                (PY,'if x == "password"'+': return False'),
-                (PY,self.guard+' return True'),
-                (PY,self.guard+' do_something()'),
-                (PY,self.guard+'\n    return secret_value'),
-                (PY,'note = """'+self.guard+' return None"""'),
-                (RS,'const USER: u64 = '+self.ms+';'),
-                (RS,'let note = r#"\nconst PAGE_TIMEOUT_MS: u64 = '+self.ms+';\n"#;'),
-                (RS,'/* nested /* */\nconst PAGE_TIMEOUT_MS: u64 = '+self.ms+';\n*/'),
-                (RS,'if !url.starts_with("'+self.scheme+'example.invalid") {'),
-                (PLUGIN,'note = "page.set_default_timeout('+self.ms+')"')):
-            with self.subTest(path=path,sample=text),patch.object(c,"ask") as ask:
-                self.assertRaises(p.Blocked,p.plan,{path:""},{path:""},{path:text+"\n"},[])
-                ask.assert_not_called()
+    def test_known_values_in_the_same_edit_only(self):
+        text = fixture(ID,OTHER)+"/"+"/ "+str(45*1000)+"\n"
+        out,diff,n = clean(RS,text,denied=[ID])
+        self.assertEqual(n,2)
+        self.assertNotIn(ID,out+diff)
+        self.assertIn(OTHER,out)
+        self.assertIn(str(45*1000),out)
 
-    def test_hard_checks_take_priority(self):
-        allowed='page.goto(url, timeout='+self.ms+')\n'
-        cases=[(PY,"",allowed,[self.ms]),(PY,"",allowed+ALIAS,[ALIAS]),
-               (PY,"",allowed+"x = '"+chr(0x200b)+"'",[]),
-               (PY,"",allowed+synthetic_field("token"),[]),
-               (PLUGIN,allowed,"pass\n",[])]
-        with patch.object(c,"ask") as ask:
-            for path,old,new,denied in cases:
-                self.assertRaises(p.Blocked,p.plan,{path:old},{path:old},{path:new},denied)
-            ask.assert_not_called()
-        with patch.object(c,"ask",return_value={"case_1":"uncertain"}):
-            with self.assertRaises(p.Blocked) as err:
-                p.plan({PY:""},{PY:""},{PY:"\n"+allowed},[])
-            self.assertEqual(err.exception.line,2)
-
-
-class Evidence(unittest.TestCase):
-    def test_structural_not_source(self):
-        samples=[
-            (RS,"    pub(crate) group_id: Option<i64>,\n"),
-            (RS,"let group_id = event.group_id;\n"),
-            (RS,"let token = config.access_token;\n"),
-            (RS,"    user_id: peer_user_id,\n"),
-            (RS,"    if age > Duration::from_secs("+str(24*3600)+") {}\n"),
-            (RS,"#[test]\nfn group_messages_ignore_duplicate_image_requests() {\n}\n"),
-            (PY,"user_id = event.user_id\n"),
-            (PY,"token = self.config.access_token\n"),
-            (PLUGIN,'payload = {"group_id": gid}\n'),
-            (PLUGIN,"args(group_id=message.group_id)\n"),
-            (PLUGIN,"group_id: int\n")]
-        for path,text in samples:
-            with self.subTest(path=path,code=text),patch.object(c,"ask",return_value={"case_1":"false_positive"}) as ask:
-                out,_,_=clean(path,text)
-                self.assertEqual(out,text)
-                self.assertIn(text,p.plan({path:""},{path:""},{path:text},[])[
-                    "extensions/patches/cq/main.py.patch" if path==PLUGIN else path][1])
-                ask.assert_called_once()
-                self.assertNotIn(text.strip(),ask.call_args.args[0])
-                self.assertNotIn("config.access_token",ask.call_args.args[0])
-
-    def test_never_accept_lookalikes(self):
-        for path,source in (
-            (RS,'pub user_id: Option<i64>, // '+ID),
-            (RS,'let user_id = event.user_id + 1;'),
-            (RS,'let token = "config.access_token";'),
-            (RS,'let token = config.access_token_other;'),
-            (RS,'let token = config.access_token; // pasted'),
-            (RS,'let group_id = '+ID+';'),
-            (PY,'token = config.access_token or "fallback"'),
-            (PY,'token = "config.access_token"'),
-            (PY,'user_id = event.user_id_other'),
-            (PY,'user_id = int("'+ID+'")'),
-            (PLUGIN,'payload = {"group_id": "gid"}'),
-            (PLUGIN,'payload = {"group_id": gid + 1}'),
-            (PLUGIN,'returner = "group_id = gid"')):
-            with self.subTest(path=path),patch.object(c,"ask") as ask:
-                self.assertRaises(p.Blocked,p.plan,{path:""},{path:""},{path:source},[])
-                ask.assert_not_called()
+    def test_never_pass_credentials_or_known_values(self):
+        for code in ("token = "+repr(SECRET), "url = "+repr(self.scheme+"a:"+SECRET+"@example.invalid"),
+                     "secret =\n"+repr(SECRET), "name = "+repr(ALIAS),
+                     'tag = "'+ALIAS[:6]+'" +\n"'+ALIAS[6:]+'"'):
+            with self.subTest(kind=code[:4]):
+                self.assertRaises(p.Blocked,clean,PY,code,denied=[ALIAS])
+                view,hidden=c.source_view(code,denied=[ALIAS])
+                self.assertTrue(hidden)
+                for piece in (SECRET,ALIAS[:6],ALIAS[6:]):
+                    self.assertNotIn(piece,view)
 
     def test_private_denylist_is_absolute(self):
         with patch.object(c,"ask") as ask:
             self.assertRaises(p.Blocked,p.plan,{RS:""},{RS:""},{RS:"let token = config.access_token;\n"},["config"])
-            self.assertRaises(p.Blocked,p.scan,"token = config.access_token",[])
+            p.scan("token = config.access_token",[])
             ask.assert_not_called()

@@ -4,7 +4,6 @@ import bisect
 import io
 import re
 import tokenize
-import unicodedata
 
 import controller as c
 import privacy_review as review
@@ -13,6 +12,41 @@ import publisher as p
 
 def policy():
     return p.private_literals() if (c.APP/"private/kovi.conf.toml").is_file() else ()
+
+
+def editor_view(active, files):
+    """Never disclose a server-only overlay, even in indexes or test feedback."""
+    import overlay
+    marker, index = p.ROOT/"protected.json", p.ROOT/"cursor.json"
+    try:
+        p.require(not index.is_symlink() and not marker.is_symlink())
+        cursor = c.read(index) if index.is_file() else {}
+        if not cursor.get("protected"):
+            p.require(not marker.exists())
+            return files
+        previous = p.release(cursor["version"],cursor["hash"])
+        before, visible = overlay.views(cursor,dict(base=active,version="untested"),previous,files)
+        p.require(before==visible and files.keys()==visible.keys())
+        return visible
+    except (p.Blocked,OSError,KeyError,TypeError,ValueError) as exc:
+        raise c.Failure("无法核实维护源码与公开基准，未提交给写码模型") from exc
+
+
+def restore_private(files, visible, revised, denied):
+    """The reviewed patch must map both ways, or no candidate can be tested."""
+    if files is visible or files==visible:
+        return revised
+    import overlay
+    try:
+        restored = overlay.project(files,visible,revised)
+        p.require(overlay.project(visible,files,restored)==revised)
+        for path in files:
+            if files[path]!=visible[path] and files[path]!=restored[path]:
+                p.require(c.source_view(files[path],denied=denied)[1] ==
+                          c.source_view(restored[path],denied=denied)[1])
+        return restored
+    except p.Blocked:
+        raise p.blocked_at(None,rule="protected") from None
 
 
 def sensitive(text, denied):
@@ -24,19 +58,33 @@ def sensitive(text, denied):
 
 
 def protected_rows(text, denied):
-    """Hide existing identifiable data in reads, adjacent diff lines and test feedback."""
-    for i,line in enumerate(text.splitlines()):
-        clean=unicodedata.normalize("NFKC",line)
-        if clean.strip()==review.FINGERPRINT and not p.denied_text(clean,denied):
-            continue
-        if (p.HARD_PRIVATE.search(clean) or re.search(
-                r"""(?ix)[\w.+-]+@[\w.-]+\.\w+|(?:\d[ ._-]*){7,}|["']\d{5,}"""
-                r"""|(?:user_id|group_id|owner_qq|qq|account|username|email|phone|"""
-                r"""群号|房间号|寝室号|学号|昵称|真实姓名|家庭地址|手机号|住址|账号|帐号)"""
-                r"""["'\s]*(?:[:=：]|是)\s*(?:["'](?!\d{1,2}["'])|\[?\d{3})""",clean)
-                or any(unicodedata.category(ch) in {"Cf","Cs"} for ch in line)
-                or p.denied_text(clean,denied)):
-            yield i
+    """Map a known value or normalized credential to every row it occupies."""
+    normalized = p.normalized_text(text)
+    if normalized != text:
+        for hit in review.credential_hits(normalized):
+            first = normalized.count("\n", 0, hit.start())
+            yield from range(first, first + hit[0].count("\n") + 1)
+    if not denied or not p.denied_text(normalized, denied):
+        return
+    # Preserve row numbers even if a known value was split across source lines.
+    segments = normalized.casefold().splitlines(keepends=True)
+    for compact in (False, True):
+        def form(s):
+            return re.sub(r"[\s'\"+._-]", "", s) if compact else s
+        flat = "".join(form(row) for row in segments)
+        ends, pos = [], 0
+        for row in segments:
+            pos += len(form(row))
+            ends.append(pos)
+        for item in denied:
+            key = form(p.normalized_text(item).casefold())
+            if not key or (compact and len(key)<5):
+                continue
+            pos = flat.find(key)
+            while pos >= 0:
+                yield from range(bisect.bisect_right(ends,pos),
+                                 bisect.bisect_left(ends,pos+len(key))+1)
+                pos = flat.find(key,pos+1)
 
 
 def boundary_block(path, candidate, expected, updated, denied):
@@ -51,18 +99,8 @@ def boundary_block(path, candidate, expected, updated, denied):
     if (pos is None or len(a)!=len(b) or len(rows)!=len(b) or not b[pos].startswith(c.HIDDEN)
             or any(not line.endswith("\n") for line in rows[:pos])):
         return p.blocked_at(path,rule="protected")
-    row = unicodedata.normalize("NFKC",rows[pos])
-    key = "protected"
-    if any(unicodedata.category(ch) in {"Cf","Cs"} for ch in row):
-        key = "invisible"
-    elif p.denied_text(row,denied):
-        key = "protected"
-    elif p.HARD_PRIVATE.search(row) or "@" in row:
-        key = "identity"
-    elif c.SOURCE_SECRET.search(row) or c.PRIVATE_BLOCK.search(row):
-        key = "credential"
-    elif hit := p.SENSITIVE.search(row):
-        key = p.rule_for(hit[0])
+    row = p.normalized_text(rows[pos])
+    key = "credential" if next(review.credential_hits(row), None) else "protected"
     return p.blocked_at(path,pos+1,rule=key)
 
 
@@ -160,7 +198,7 @@ def python_ids(source, starts, rows):
                 if not isinstance(obj,ast.Dict):
                     continue
                 for key,val in zip(obj.keys,obj.values):
-                    if (not isinstance(key,ast.Constant) or key.value not in review.ID_KEYS
+                    if (not isinstance(key,ast.Constant) or key.value not in ("user_id","group_id","qq")
                             or not isinstance(val,ast.Constant) or type(val.value) not in (str,int)):
                         continue
                     field=row[key.col_offset:val.end_col_offset]
@@ -234,8 +272,8 @@ class Repair:
 
     def clean(self,path,before,old,new):
         """Substitute only complete, changed spans inside a proposed replacement."""
-        header = re.search(r"(?i)-----\s*(?:BEGIN|END)\b|\0",new)
-        if not header and not sensitive(new,self.denied) and not re.search(r"\d{3,}",new):
+        header = review.PRIVATE_KEY.search(new) or re.search(r"\0",new)
+        if not header and not sensitive(new,self.denied):
             return new
         start=before.index(old)
         stop=start+len(new)
@@ -275,7 +313,7 @@ class Repair:
         else:
             ids=()
         for a,b in ids:
-            if start<=a<b<=stop:
+            if start<=a<b<=stop and p.denied_text(source[a:b],self.denied):
                 replacements.append((a,b,self.sample(source[a:b],path,bisect.bisect_right(starts,a))))
         boundary=stop
         for a,b,value in sorted(replacements,reverse=True):

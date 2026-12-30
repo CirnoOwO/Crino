@@ -44,9 +44,9 @@ def redacted(diff):
     import publisher
     denied = publisher.private_literals()
     lines = []
-    for line in c.source_view(diff)[0].splitlines():
+    for line in c.source_view(diff, denied=denied)[0].splitlines():
         try:
-            publisher.scan(line, denied)
+            publisher.screen_unreviewed(line, denied)
             lines.append(line)
         except publisher.Blocked:
             lines.append("[隐私检查已隐藏此行]")

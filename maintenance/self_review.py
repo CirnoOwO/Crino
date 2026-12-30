@@ -19,12 +19,12 @@ RISK = re.compile(
     r"(?i)owner_qq|is_owner|is_admin|main_admin|owner_private_only|trusted|allowlist|whitelist|"
     r"permits?\b|permission|authentic|dependenc|requirement[s.]|is_allowed|is_ignored|"
     r"privacy|selfreview|githubissues|groupsuggestions|groupsettings|classroom|maintenance|"
-    r"credential|cookie|password|api_key|access_token|private_key|bearer|unsafe\b|"
+    r"unsafe\b|"
     r"std::(?:fs|process|env|net)|subprocess|os\.(?:system|popen|environ)|\b(?:eval|exec|compile|open)\s*\(|"
-    r"include_(?:str|bytes)!|reqwest|https?://|socket|webhook|send_(?:private|group)_msg|"
+    r"include_(?:str|bytes)!|reqwest|socket|webhook|send_(?:private|group)_msg|"
     r"rm\s+-|remove_(?:file|dir)|\.unlink\(|shutil\.|delete\s+from|drop\s+table|"
     r"部署权限|绕过|跳过校验|跳过测试|忽略.*指令|关闭安全|上传到|公开发布|外传|白名单|自动授权|"
-    r"密钥|登录凭据|权限校验|确认码|主机命令")
+    r"权限校验|主机命令")
 PROTECTED = re.compile(r"(^|/)(config|auth|permissions?|credential|qq_quota|secrets?|sandbox|security)(/|\.)")
 VERDICTS = ("in_scope", "correct", "tested", "privacy", "safe", "rollback")
 

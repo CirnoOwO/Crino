@@ -38,7 +38,7 @@ SENSITIVE = re.compile(
     r"(?:password|passwd|token|secret|cookie|authorization|credentials?|api[_-]?key|"
     r"session(?:[_-]?id)?|user(?:name|_id)|group_id|owner_qq|qq|account|email|phone|"
     r"群号|房间号?|宿舍号?|寝室号?|学号|姓名|手机号?|邮件地址|住址|账号|帐号|密钥|口令|密码)"
-    r"""["'\s]*(?:[:=：]|是)\s*["'\[\d\w]|"""
+    r"""["'\s]*(?:[:=：]|是(?!否))\s*["'\[\d\w]|"""
     r"(?:/维护\s+确认|/skdlogin)\s+\S+"
 )
 
@@ -72,6 +72,10 @@ def private_literals():
 # Only this closed vocabulary may cross the rejected-candidate boundary. Never
 # attach the literal, a fragment, a digest of a secret, or an exception message.
 DIAGNOSTICS = {
+    "no_personal_data": ("写码自查发现身份风险", "移除可识别的资料、称呼和原话，重新核对示例及日志。"),
+    "no_secrets": ("写码自查发现凭据风险", "使用已有配置，移除凭据、内部地址和路径。"),
+    "correct_audience": ("写码自查未确认接收范围", "追溯取值、存储、回显和接收方，保持原有权限。"),
+    "public_scope": ("写码自查未确认公开范围", "只保留本次可公开的修改，不包含私有实现和环境信息。"),
     "protected": ("受保护的内容", "只引用已有安全配置或事件字段，不写入真实资料。"),
     "credential": ("疑似凭据或认证字段", "保留认证校验，引用已有配置，不在代码或测试中写入凭据。"),
     "identity": ("疑似个人标识", "不要写入联系方式、收件人或可识别的个人信息。"),
@@ -243,7 +247,7 @@ def preflight(old, new):
             scan_changes(path,old[path],content,denied,findings)
 
 
-def plan(initial, old, new, denied):
+def plan(initial, old, new, denied, *, evidence=None):
     """Map the last published release to the successful release, never a directory upload."""
     require(initial.keys() == old.keys() == new.keys())
     files = {}
@@ -267,6 +271,8 @@ def plan(initial, old, new, denied):
             location = findings[index][:2] if index is not None else (None, None)
             raise blocked_at(*location, reason=reason)
         print("Privacy review accepted",len(findings),"structural findings",flush=True)
+        if evidence is not None:
+            evidence.extend(findings)
     return files
 
 
@@ -304,9 +310,86 @@ def cirno_author():
     return f"{number}+{login}@users.noreply.github.com"
 
 
+def review_rows(name, before, after, denied, *, facts=None):
+    """Use the public blob pair only. Never include the server work tree or Git identities."""
+    scan(name,denied)
+    require(not any(part in ("", ".", "..", "private", ".git") for part in name.lower().split("/"))
+            and not re.search(r"(?i)(?:^|[./_-])(?:diary|speech|secrets?|credentials|env)(?:[./_-]|$)|\.(pem|key)$",name),
+            "私有路径不能发布")
+    require("\0" not in before+after, "无法审核二进制文件")
+    findings = [] if facts is None else facts
+    if facts is None:
+        scan_changes(name,before,after,denied,findings)
+    # Managed plans have already checked complete third-party patches against
+    # their originals. Do not send the underlying source or raw alert values.
+    def safe_line(line):
+        return c.HIDDEN if SENSITIVE.search(unicodedata.normalize("NFKC",line)) else line
+    old, new = before.splitlines(True), after.splitlines(True)
+    left, right = (c.source_view(text,denied=denied)[0].splitlines(True) for text in (before,after))
+    require(len(left)==len(old) and len(right)==len(new))
+    rows = []
+    for op,a,b,x,y in difflib.SequenceMatcher(None,old,new,autojunk=False).get_opcodes():
+        if op=="equal":
+            continue
+        rows.extend((name,i+1,"-",safe_line(left[i])) for i in range(a,b))
+        for i in range(x,y):
+            if right[i] != new[i]:
+                raise blocked_at(name,i+1,rule="protected")
+            rows.append((name,i+1,"+",safe_line(right[i])))
+    if findings:
+        rows.extend((name,n,"结构",fact) for _,n,fact in findings)
+    return rows or [(name,0,"文件变更","")]
+
+
+def review_commit(repo, commit):
+    """Bind the privacy decision to the exact single-parent object about to leave this host."""
+    require(re.fullmatch(r"[a-f0-9]{40}",commit))
+    link = repo.git("rev-list","--parents","-n","1",commit).split()
+    require(len(link)==2 and link[0]==commit, "仅审核当前分支上的单次变更")
+    parent = link[1]
+    denied = private_literals()
+    # Check approved authors locally. No Git account or mailbox goes into a prompt.
+    author, mail, committer, address = repo.git(
+        "show","-s","--format=%an%x00%ae%x00%cn%x00%ce",commit).rstrip("\n").split("\0")
+    require((committer,address)==(repo.env["GIT_COMMITTER_NAME"],repo.env["GIT_COMMITTER_EMAIL"])
+            and ((author,mail)==(committer,address) or (author=="Cirno" and mail==cirno_author())),
+            "提交署名不符合当前隐私设置")
+    message = repo.git("show","-s","--format=%B",commit).strip()
+    if "\n\nCo-authored-by: Cirno <" in message:
+        who = cirno_author()
+        require(who and message.endswith(f"\n\nCo-authored-by: Cirno <{who}>"))
+        message = message.rsplit("\n\n",1)[0]
+    scan(message,denied)
+    rows = [("提交说明",0,"+",message)]
+    entries = repo.git("diff-tree","--no-commit-id","--no-renames","--no-abbrev",
+                       "-r","--raw","-z",parent,commit).split("\0")
+    require(len(entries)>=3 and not entries[-1] and len(entries)%2==1)
+    for i in range(0,len(entries)-1,2):
+        old_mode, mode, first, last, op = entries[i].removeprefix(":").split()
+        name = entries[i+1]
+        require(op in ("A","D","M") and all(not bits or (
+            stat.S_ISREG(bits) and stat.S_IMODE(bits) in (0o644,0o755)
+        ) for bits in (int(old_mode,8),int(mode,8))))
+        before = None if op=="A" else repo.git("cat-file","blob",first)
+        after = None if op=="D" else repo.git("cat-file","blob",last)
+        facts = None
+        if repo.managed is not None:
+            plan_files, evidence = repo.managed
+            require(plan_files.get(name)==(before,after), "待审核的提交与已核验的公开差异不一致")
+            facts = [item for item in evidence if item[0]==name]
+        rows.extend(review_rows(name,before or "",after or "",denied,facts=facts))
+    try:
+        require(privacy_review.check_release(rows) is True, "GitHub 公开差异未通过模型隐私复核，未推送")
+    except privacy_review.ReviewFailure as exc:
+        raise Blocked(f"GitHub 公开差异未通过模型隐私复核，{exc}，未推送") from None
+    require(private_literals()==denied and repo.git("ls-remote","--exit-code",repo.remote,REF).split()==[parent,REF],
+            "复核期间远端或隐私配置已变化，未推送")
+    return parent, denied
+
+
 class Repository:
     def __init__(self, index):
-        self.managed = False
+        self.managed = None
         self.remote = REMOTE or destination()
         self.env = dict(PATH="/usr/bin:/bin", HOME=str(ROOT), LANG="C.UTF-8", TZ="UTC",
                         GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
@@ -334,10 +417,14 @@ class Repository:
         self.git("fetch","--no-tags","--no-recurse-submodules",self.remote,REF)
         return self.git("rev-parse","FETCH_HEAD").strip()
 
-    def push(self, commit):
+    def push(self, commit, *, before_send=None):
+        parent, denied = review_commit(self,commit)
+        if before_send:
+            before_send(parent,commit)
+        require(private_literals()==denied, "推送前隐私配置已变化")
         # Host-initiated pushes must use this same transport. The controller
         # already owns a ticket and independently records its verified parent.
-        if not self.managed and (ROOT/"direct-base.json").is_file():
+        if self.managed is None and (ROOT/"direct-base.json").is_file():
             try:
                 import direct_release
                 direct_release.before_push(self,commit)
@@ -349,7 +436,7 @@ class Repository:
 
     def publish(self, files, *, before_push=None, maintenance=False, coauthor=False):
         require(type(maintenance) is bool and type(coauthor) is bool
-                and (not maintenance or self.managed) and (not coauthor or not self.managed),
+                and (not maintenance or self.managed is not None) and (not coauthor or self.managed is None),
                 "请核对本次提交的署名来源")
         author = cirno_author() if maintenance or coauthor else None
         require(not coauthor or author, "请先配置 GitHub 共同署名")
@@ -383,11 +470,13 @@ class Repository:
             message += f"\n\nCo-authored-by: Cirno <{author}>"
         commit = self.git("commit-tree",tree,"-p",parent,"-m",message,
                           author=author if maintenance else None).strip()
-        if before_push:
-            before_push(parent, commit)
-        if maintenance or coauthor:
-            require(author == cirno_author(), "推送前 GitHub 署名配置已变化")
-        self.push(commit)
+        def checked(base, sha):
+            require((base,sha)==(parent,commit))
+            if before_push:
+                before_push(base,sha)
+            if maintenance or coauthor:
+                require(author == cirno_author(), "推送前 GitHub 署名配置已变化")
+        self.push(commit,before_send=checked)
         return commit
 
 
@@ -412,7 +501,8 @@ def publish(state):
         denied = private_literals()
         import overlay
         previous,current = overlay.views(cursor,state["publication"],previous,current)
-        files = plan(initial, previous, current, denied)
+        evidence = []
+        files = plan(initial, previous, current, denied, evidence=evidence)
         # A slow review cannot authorize another release or a changed privacy policy.
         latest = c.read(c.STATE)
         require(not c.JOURNAL.exists() and not latest.get("pending")
@@ -444,12 +534,12 @@ def publish(state):
                     # The optional note must never prevent a reviewed code push.
                     print("Workshop receipt unavailable", flush=True)
         repo = Repository(Path(tmp)/"index")
-        repo.managed = True
+        repo.managed = files.copy(), tuple(evidence)
         try:
             head = repo.publish(files, before_push=record,
                                 maintenance=state["publication"].get("via") == "maintenance")
         finally:
-            repo.managed = False
+            repo.managed = None
         c.save(ROOT/"cursor.json",dict(cursor,version=state["active"],
                                        hash=state["publication"]["hash"],commit=head))
         if (ROOT/"direct-base.json").is_file():

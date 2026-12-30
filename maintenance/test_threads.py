@@ -62,6 +62,8 @@ class Threads(unittest.TestCase):
             self.assertIn("sleep", args)
             self.assertGreater(int(args[-1]), c.REUSE_FOR + 60*60)
             self.assertTrue(all(args[i+1].endswith(":ro") for i,v in enumerate(args) if v=="-v"))
+            self.assertIn(f"{c.ROOT}/author-check.json:/author-check:ro",args)
+            self.assertEqual(c.read(c.ROOT/"author-check.json"),c.AUTHOR_SCHEMA)
             self.active[name] = [str(uuid.uuid4()), 0]
             return "ready"
         if action == "rm":
@@ -88,6 +90,10 @@ class Threads(unittest.TestCase):
             self.assertNotIn("resume", args)
             self.assertIn("--no-read-memories", args)
             self.assertIn("--no-subagents", args)
+        if args[args.index("--output-schema")+1]=="/author-check":
+            self.assertGreater(count,0)
+            self.assertIsNone(kw["follow"])
+            self.assertTrue(kw["stdin"].startswith(c.AUTHOR_PROMPT))
         self.active[name][1] += 1
         self.calls.append(kw["stdin"])
         answer = self.answers.pop(0)
@@ -96,6 +102,28 @@ class Threads(unittest.TestCase):
         if callable(answer):
             return answer(tid)
         return events(tid, answer, count+1)
+
+    def test_author_resumes_final_edit(self):
+        allow = dict.fromkeys(c.AUTHOR_FIELDS,True)
+        for reply in (allow,dict(allow,no_personal_data=False),dict(allow,no_secrets=1),
+                      dict(allow,extra=True),{},None,lambda tid:events(str(uuid.uuid4()),allow,3)):
+            thread = c.EditThread()
+            self.answers = [read(1),change(),reply]
+            try:
+                result, diff, summary = c.generate(PROJECT,"fix",work=c.Work(),thread=thread)
+                self.assertIn("+updated",diff)
+                if reply==allow and type(reply.get("no_secrets")) is bool:
+                    self.assertIsNone(c.author_check(thread,diff,summary,()))
+                elif type(reply) is dict and reply.get("no_personal_data") is False:
+                    self.assertEqual(c.author_check(thread,diff,summary,()),"no_personal_data")
+                else:
+                    self.assertRaises(c.Failure,c.author_check,thread,diff,summary,())
+                visible=json.loads(self.calls[-1].removeprefix(c.AUTHOR_PROMPT))
+                self.assertEqual(visible,dict(diff=diff,summary=summary))
+            finally:
+                thread.close()
+            self.assertEqual(self.started,self.closed)
+            self.assertRaises(c.Failure,c.author_check,thread,diff,summary,())
 
     def test_incremental_and_isolated(self):
         for plan in ("first task", "other task"):

@@ -41,7 +41,7 @@ def setup(case):
     for name,value in (("production","same"),("verify",("image","id")),("inspect","id"),
                        ("track_candidate",None),("run","id"),("health",None),("render","new"),
                        ("switch",None),("retain_images",None),("publish_active",None),
-                       ("workshop_ticket",{}),("generate",(AFTER,"clean patch","修改提示"))):
+                       ("author_check",None),("workshop_ticket",{}),("generate",(AFTER,"clean patch","修改提示"))):
         case.apis[name]=case.enterContext(patch.object(c,name,return_value=value))
     case.enterContext(patch.object(c.panel,"transition",return_value=None))
     case.enterContext(patch.object(c,"ACTIVE_JOB",None))
@@ -235,7 +235,44 @@ class Autonomy(tc.School):
     def test_tests_fail_before_review(self):
         self.apis["verify"].side_effect=c.Failure("已拒绝此次测试")
         self.assertNotIn("pending",self.explicit())
+        self.apis["author_check"].assert_not_called()
         self.ask.assert_not_called()
+        self.apis["switch"].assert_not_called()
+
+    def test_redo_requires_new_tests(self):
+        order=[]
+        rejected = "fictional first attempt"
+        self.apis["generate"].side_effect = [
+            ({"src/label.rs":rejected},"draft","first"),
+            (AFTER,"tested diff","second")]
+        def verify(tree, rust, **kw):
+            order.append((tree/"src/label.rs").read_text())
+            return "image","id"
+        def author(thread,diff,summary,denied):
+            order.append(diff)
+            return "public_scope" if diff=="draft" else None
+        self.apis["verify"].side_effect=verify
+        self.apis["author_check"].side_effect=author
+        self.ask.side_effect=lambda *a,**kw:order.append("independent") or YES
+        self.assertNotEqual(self.explicit()["active"],self.state["active"],self.sent)
+        self.assertEqual(order,[rejected,"draft",AFTER["src/label.rs"],"tested diff","independent"])
+        self.assertNotIn(rejected,str(self.ask.call_args)+str(self.sent))
+        self.apis["publish_active"].assert_called_once()
+
+    def test_author_veto_is_bounded(self):
+        self.apis["author_check"].return_value="correct_audience"
+        state=self.explicit()
+        self.assertNotIn("pending",state)
+        self.assertEqual(self.apis["verify"].call_count,c.PRIVACY_LIMIT)
+        self.ask.assert_not_called()
+        self.apis["switch"].assert_not_called()
+        self.apis["publish_active"].assert_not_called()
+
+    def test_author_change_rejected(self):
+        def tamper(*args):
+            c.APP.joinpath("private/publish-deny.txt").write_text("fixture-change")
+        self.apis["author_check"].side_effect=tamper
+        self.assertNotIn("pending",self.explicit())
         self.apis["switch"].assert_not_called()
 
     def test_book_changes_during_review(self):

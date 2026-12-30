@@ -41,6 +41,8 @@ class Progress(unittest.TestCase):
             self.addCleanup(ctx.stop)
         c.save(c.STATE,dict(active="base",seen=[],status="idle"))
         self.out=[]
+        # Progress fixtures replace the writer with dictionaries, without a CLI thread.
+        self.author=self.enterContext(patch.object(c,"author_check",return_value=None))
         self.n=0
 
     def send(self,text,group=55):
@@ -61,6 +63,15 @@ class Progress(unittest.TestCase):
         ref["sender"]["user_id"] = ref["user_id"] = sender
         req = listener.request(event,11,22,when,55,True)
         return listener.resolve_reply(req,ref,22)
+
+    def test_cancel_during_author_check(self):
+        def cancel(*args):
+            c.ACTIVE_JOB.cancelled=True
+        self.author.side_effect=cancel
+        with patch.object(c,"ask",side_effect=[read_line(1),change()]):
+            self.start()
+        self.author.assert_called_once()
+        self.assertNotIn("pending",c.read(c.STATE))
 
     def test_unlimited_watchdog_and_cancel(self):
         work=c.Work(55)

@@ -210,9 +210,11 @@ class Local(unittest.TestCase):
         direct.startup()
         wrong=dict(label="主题更新",text="工房页面先看看有没有指定的主题。")
         correct=dict(label="从博客后台打开机器人管理台",text="博客后台也有管理台入口了。")
-        f.ask.side_effect=[wrong,correct,support.OK]
+        f.ask.side_effect=[wrong,dict(support.OK,scope="misplaced"),correct,support.OK]
         self.assertIn("已写入",c.publish_active())
-        first,rewrite,review=f.ask.call_args_list
+        first,rejected,rewrite,review=f.ask.call_args_list
+        self.assertIn("scope_hint",rejected.args[0])
+        self.assertTrue(rejected.kwargs["privacy_review"])
         brief=json.loads(first.args[0].removeprefix(w.WRITER))
         self.assertEqual(brief["primary"],[w.PORTAL])
         self.assertCountEqual(brief["support"],[w.STYLE,w.RELEASE])
@@ -409,7 +411,7 @@ class Local(unittest.TestCase):
     def test_rewrite_limit_across_boot(self):
         f=self.fx
         self.publish()
-        rejected=dict(label="秘密",text="姓名不可公开")
+        rejected=dict(label="秘密",text="昵称叫雪团")
         f.ask.side_effect=[rejected,rejected]
         self.assertIn("未通过",c.publish_active())
         direct.startup()
@@ -479,7 +481,7 @@ class Local(unittest.TestCase):
 
     def large_change(self):
         code=("def large(): return True\n"*1200 + "print('last_note')\n" +
-              "echo("+"z"*1300+"管理员密码"+ "x"*1000+")\n")
+              "print('支持重设管理员密码')\n")
         path=direct.paths()["access/controls.py"]
         path.write_text(code)
         self.files["access/controls.py"]=(None,code)
@@ -490,7 +492,6 @@ class Local(unittest.TestCase):
         head=self.large_change()
         original=f.ask.side_effect
         def answer(text,**kw):
-            self.assertNotIn("管理员密码",text)
             if kw.get("output")==w.PICKS:
                 f.prompts.append(text)
                 group=json.loads(text.removeprefix(w.EXTRACT))
@@ -502,6 +503,7 @@ class Local(unittest.TestCase):
         for prompt in f.prompts[-2:]:
             self.assertIn("const snow",prompt)
             self.assertIn("last_note",prompt)
+            self.assertIn("支持重设管理员密码",prompt)
             self.assertIn("def large",prompt)
             self.assertNotIn("number",prompt)
         self.assertEqual([f.folder/(head+".json")],f.files())

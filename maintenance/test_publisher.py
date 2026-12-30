@@ -11,6 +11,10 @@ import publisher as p
 import privacy_review as review
 
 
+check_release = review.check_release
+SAFE_REVIEW = dict.fromkeys(review.RELEASE_CHECKS,"safe")
+
+
 TEST_SOURCE = "#[test]\nfn rejects_ambiguous_commands_from_groups() {\n}\n"
 TEST_JSON = """#[cfg(test)]
 mod tests {
@@ -328,7 +332,10 @@ class Sync(unittest.TestCase):
                 blob=self.git("hash-object","-w","--stdin",data=content.encode()).strip()
                 self.git("update-index","--add","--cacheinfo","100644",blob,name)
         self.start=self.git("commit-tree",self.git("write-tree").strip(),"-m","base").strip()
-        self.repo.push(self.start)
+        # Seed only this disposable remote. The production transport requires
+        # a single new child of an existing public parent.
+        subprocess.run(["git","-C",root/"remote","fetch","-q",root/"git",self.start+":"+p.REF],check=True)
+        self.delivery = self.enterContext(patch.object(review,"check_release",return_value=True))
         self.version="abcdef"*2
         self.new={"src/main.rs":"fn main() { return; }\n","extensions/plugins.py":"x = 1\n",
                   "plugins/cq/main.py":"unchanged\nnew\n"}
@@ -341,6 +348,69 @@ class Sync(unittest.TestCase):
         self.state=dict(active=self.version,seen=[],status="部署成功",publication=dict(
             version=self.version,hash=c.digest(self.new),message="GitHub 等待同步",done=False))
         c.save(c.STATE,self.state)
+
+    def test_review_actual_public_diff(self):
+        self.delivery.side_effect = check_release
+        with patch.object(c,"ask",return_value=SAFE_REVIEW) as model:
+            self.assertIn("已同步",c.publish_active())
+            model.assert_called_once()
+            prompt = model.call_args.args[0]
+            self.assertIn("fn main() { return; }",prompt)
+            self.assertIn("extensions/patches/cq/main.py.patch",prompt)
+            self.assertNotIn("unchanged",prompt)
+            self.assertNotIn("noreply",prompt)
+            self.assertTrue(model.call_args.kwargs["privacy_review"])
+            self.assertFalse(model.call_args.kwargs["web"])
+            self.assertNotEqual(self.start,self.repo.fetch())
+            self.assertEqual(p.publish(self.state),self.repo.fetch()[:12])
+            model.assert_called_once()
+
+    def test_veto_stops_sync(self):
+        self.delivery.side_effect = check_release
+        change = {"src/main.rs": (self.old["src/main.rs"],self.new["src/main.rs"])}
+        for response in (None, {}, dict(SAFE_REVIEW,extra="safe"), dict(SAFE_REVIEW,identity="sensitive"),
+                         dict(SAFE_REVIEW,data_flow="uncertain"), dict(SAFE_REVIEW,identity=True),TimeoutError()):
+            with self.subTest(response=response),patch.object(c,"ask",side_effect=[response]) as model:
+                self.assertRaises(p.Blocked,self.repo.publish,change)
+                model.assert_called_once()
+                self.assertEqual(self.repo.fetch(),self.start)
+        with patch.object(c,"ask",return_value=dict(SAFE_REVIEW,private_material="sensitive")):
+            result = c.publish_active()
+            self.assertIn("未确认",result)
+            self.assertIn("私有内容存在风险",result)
+            self.assertEqual(self.repo.fetch(),self.start)
+            self.assertFalse(c.read(c.STATE)["publication"]["done"])
+
+    def test_filter_before_release(self):
+        for path,content in (("docs/note.md","private-fixture"),("src/entry.rs","9"*9),
+                             ("private/config.toml","test"),(".env","test"),("sample.bin","\0")):
+            with self.subTest(path=path):
+                self.assertRaises(p.Blocked,self.repo.publish,{path:(None,content)})
+                self.delivery.assert_not_called()
+                self.assertEqual(self.repo.fetch(),self.start)
+        rows=p.review_rows("demo.txt","private-fixture\n","replaced\n",["private-fixture"])
+        self.assertIn(c.HIDDEN,str(rows))
+        self.assertNotIn("private-fixture",str(rows))
+
+    def test_policy_change_after_model(self):
+        def changed(rows):
+            p.private_literals.return_value = ["changed"]
+            return True
+        self.delivery.side_effect=changed
+        change = {"src/main.rs": (self.old["src/main.rs"],self.new["src/main.rs"])}
+        self.assertRaises(p.Blocked,self.repo.publish,change)
+        self.assertEqual(self.repo.fetch(),self.start)
+
+    def test_check_all_parts(self):
+        rows=[("notes",i,"+","雪"*40+str(i)) for i in range(6)]
+        with patch.object(review,"RELEASE_WINDOW",120),patch.object(c,"ask",return_value=SAFE_REVIEW) as ask:
+            self.assertTrue(check_release(rows))
+            self.assertGreater(ask.call_count,1)
+            for row in rows:
+                self.assertTrue(any(row[-1] in call.args[0] for call in ask.call_args_list))
+            ask.side_effect=[SAFE_REVIEW,dict(SAFE_REVIEW,identity="uncertain")]
+            self.assertRaisesRegex(review.ReviewFailure,"身份资料无法确认",check_release,rows)
+            self.assertFalse(check_release([]))
 
     def test_push_and_retry(self):
         with patch.object(self.repo,"push",side_effect=p.Blocked("模拟网络失败")):

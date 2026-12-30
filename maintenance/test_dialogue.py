@@ -33,6 +33,7 @@ class Dialogue(unittest.TestCase):
         self.replies=[]
         self.ask=self.mock(d,"classify",dict(intent="propose",plan="给电费插件加七天趋势。"))
         self.generate=self.mock(c,"generate",({"src/main.rs":"new"},"diff-text","完成"))
+        self.mock(c,"author_check",None)
         self.deploy=self.mock(c,"deploy",None)
 
     def test_spoken_choice(self):

@@ -70,7 +70,8 @@ class Maintenance(unittest.TestCase):
             (root/"base/src").mkdir(parents=True)
             (root/"base/src/main.rs").write_text("old")
             c.save(statefile,dict(active="base",seen=[],status="空闲"))
-            with patch.multiple(c, STATE=statefile,ROOT=root,RELEASES=root), patch.object(daemon,"STATE",statefile), patch.object(c,"production",return_value="live"), patch.object(c,"generate",return_value=({"src/main.rs":"new"},"diff-text","摘要")), patch.object(c,"verify",return_value=("image","id")), patch.object(c,"deploy") as deploy:
+            with patch.object(c,"author_check",return_value=None), \
+                 patch.multiple(c, STATE=statefile,ROOT=root,RELEASES=root), patch.object(daemon,"STATE",statefile), patch.object(c,"production",return_value="live"), patch.object(c,"generate",return_value=({"src/main.rs":"new"},"diff-text","摘要")), patch.object(c,"verify",return_value=("image","id")), patch.object(c,"deploy") as deploy:
                 out=[]
                 def send(mid,cmd):
                     req=listener.request(group_message("/维护 "+cmd)|dict(message_id=mid),11,22,105,55)
@@ -124,6 +125,7 @@ class Maintenance(unittest.TestCase):
             with patch.multiple(c, STATE=statefile,ROOT=Path(root),RELEASES=Path(root)), \
                  patch.object(daemon,"STATE",statefile), patch.object(c,"production",return_value="live"), \
                  patch.object(c,"generate",return_value=({"src/main.rs":"new"},"diff","摘要")) as gen, \
+                 patch.object(c,"author_check",return_value=None), \
                  patch.object(c,"verify",return_value=("image","id")), patch.object(c,"deploy") as deploy:
                 (Path(root)/"base/src").mkdir(parents=True)
                 (Path(root)/"base/src/main.rs").write_text("old")

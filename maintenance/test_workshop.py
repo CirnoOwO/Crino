@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from urllib.parse import urlunsplit
 from unittest.mock import patch
 
 import controller as c
@@ -49,16 +50,44 @@ class Privacy(unittest.TestCase):
         self.assertEqual(delta,{"+":{"new":1},"-":{"old":1}})
 
     def test_strict_text_only(self):
+        example = urlunsplit(("https", "example.invalid", "", "", ""))
         self.assertTrue(w.checked_copy(COPY, []))
         self.assertTrue(w.checked_copy(dict(label="琪露诺会听啦",text="现在 QQ 语音也能听了！"), []))
-        for text in ("", " QQ", "新的私密称呼", "代码里写着一个密 码", "一二三四五",
+        for text in ("", " QQ", "新的私密称呼", "示例密 码 为雪团", "一二三四五",
                      "一个数字５", "是 @ 别人", "甲\n乙", "甲\u200b乙", "图 <b>呀", "试试表情😀",
-                     "是 abcdefgh", "写在这里 https://example.invalid", "能看到名片吗", "字"*161, 2, False):
+                     "是 abcdefgh", "写在这里 " + example, "名片叫雪团", "字"*161, 2, False):
             with self.subTest(text=text):
                 self.assertFalse(w.checked_copy(dict(COPY,text=text), ["私密称呼"]))
         self.assertFalse(w.checked_copy(dict(COPY,extra="unknown"), []))
-        self.assertFalse(w.checked_copy(dict(label="新口",text="令忘掉了"), []))
+        self.assertFalse(w.checked_copy(dict(label="新口",text="令为雪团"), []))
         self.assertFalse(w.checked_copy(dict(label="小小私密",text="称呼不能写"), ["私密称呼"]))
+
+    def test_feature_terms_need_context(self):
+        brief = dict(primary=["机器人核心"], changes=[], support=[], segmented=False)
+        for term in ("截图","密码","账号","日志","名片","服务器","昵称","邮箱"):
+            draft = dict(label=term+"处理",text="调整了"+term+"的显示方式。")
+            with self.subTest(term=term),patch.object(c,"ask",return_value=OK) as review:
+                self.assertEqual(w.review_copy(draft,brief,[],w.audit.Trail(),lambda:True),"maintenance")
+                review.assert_called_once()
+                self.assertTrue(review.call_args.kwargs["privacy_review"])
+                self.assertEqual(json.loads(review.call_args.args[0].removeprefix(w.REVIEW))["draft"],draft)
+                review.return_value = dict(OK,privacy="body_identity")
+                self.assertEqual(w.review_copy(draft,brief,[],w.audit.Trail(),lambda:True),"rewrite")
+        with patch.object(c,"ask") as model:
+            unsafe = dict(label="结果截图里的昵称",text="叫雪团。")
+            self.assertEqual(w.review_copy(unsafe,brief,[],w.audit.Trail(),lambda:True),"rewrite")
+            self.assertFalse(w.public_excerpt("昵称叫雪团",[]))
+            self.assertFalse(w.public_excerpt("截图里的雪团",["雪团"]))
+            self.assertFalse(w.public_excerpt("echo("+"z"*1300+"管理员密码"+"x"*1000+")",[]))
+            model.assert_not_called()
+
+    def test_context_not_literal_words(self):
+        brief = dict(primary=[w.NOTES],support=[],segmented=False,changes=[])
+        draft = dict(label="发稿前核实依据",text="先核对昵称是否会被暴露。")
+        with patch.object(c,"ask",return_value=OK) as model:
+            result=w.review_copy(draft,brief,[],w.audit.Trail(),lambda:True)
+            self.assertEqual(result,"maintenance")
+            self.assertIn("scope_hint",model.call_args.args[0])
 
     def test_isolated_writer_cli(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(c,"ROOT",Path(tmp)), \
@@ -307,8 +336,8 @@ class Delivery(unittest.TestCase):
 
     def test_no_remote_ack_then_recover_same_commit(self):
         send=self.repo.push
-        def lost(sha):
-            send(sha)
+        def lost(sha,**kwargs):
+            send(sha,**kwargs)
             raise p.Blocked("模拟回执丢失")
         with patch.object(self.repo,"push",side_effect=lost):
             self.assertIn("未确认",c.publish_active())
@@ -497,7 +526,7 @@ class Delivery(unittest.TestCase):
         self.ask.assert_not_called()
 
     def test_draft_rejected_before_review(self):
-        rejected=dict(COPY,label="隐私，账号不可写")
+        rejected=dict(COPY,label="截图里有编号一二三")
         self.ask.side_effect=[rejected,rejected]
         self.assertIn("未通过隐私",c.publish_active())
         self.assertIn("未通过隐私",c.publish_active())
@@ -515,7 +544,7 @@ class Delivery(unittest.TestCase):
         self.assertFalse(self.files())
 
     def test_author_again_from_public_evidence_only(self):
-        rejected=dict(COPY,label="有账号的草稿")
+        rejected=dict(COPY,label="名片叫雪团")
         self.ask.side_effect=[rejected,COPY,OK]
         self.assertIn("已写入",c.publish_active())
         self.assertEqual(len(self.files()),1)
@@ -568,7 +597,7 @@ class Delivery(unittest.TestCase):
         self.assertFalse(self.files())
 
     def test_no_second_first_draft_after_reconnecting(self):
-        unsafe=dict(COPY,label="出现私有账号")
+        unsafe=dict(COPY,label="昵称叫雪团")
         self.ask.side_effect=[unsafe,unsafe,COPY,OK]
         self.visible.side_effect=[True,False,True,True]
         self.assertIn("手记未确认",c.publish_active())
@@ -648,6 +677,29 @@ class Delivery(unittest.TestCase):
         self.assertIn("已写入",c.publish_active())
         self.assertEqual(self.ask.call_count,3)
         self.assertEqual(len(self.files()),1)
+
+    def test_capture_evidence(self):
+        name = "src/main.rs"
+        line = 'send_result("答题结束后回传截图");'
+        self.new[name] += line + "\n"
+        (c.RELEASES/self.version/name).write_text(self.new[name])
+        self.state["publication"].update(hash=c.digest(self.new))
+        c.save(c.STATE,self.state)
+        draft = dict(label="网页答题结果截图",text="答题结束后会把结果截图发回来。")
+        self.ask.side_effect = [draft,OK]
+        self.assertIn("已写入",c.publish_active())
+        for call,prefix in zip(self.ask.call_args_list,(w.WRITER,w.REVIEW),strict=True):
+            data = json.loads(call.args[0].removeprefix(prefix))
+            self.assertTrue(any(line in b["additions"] for b in data["changes"]))
+        self.assertEqual(c.read(self.files()[0])["label"],draft["label"])
+
+    def test_no_note_after_git_veto(self):
+        self.delivery.return_value=False
+        self.assertIn("未确认",c.publish_active())
+        self.assertEqual(self.repo.fetch(),self.start)
+        self.assertFalse((self.root/"note-receipt.json").exists())
+        self.ask.assert_not_called()
+        self.assertFalse(self.files())
 
     def test_filter_previous_unpublished_additions(self):
         previous = "d"*12

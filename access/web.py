@@ -710,6 +710,32 @@ def nc_accounts(data,body):
                     reports=reply["reports"],ownerNotify=reply["ownerNotify"])
 
 
+def feed_probe(kind,address,read):
+    # This dedicated socket serves only public-feed validation and text previews.
+    try:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+            conn.settimeout(16 if read else 3)
+            conn.connect("/feed-ipc/preview.sock")
+            conn.sendall(json.dumps(dict(kind=kind,address=address,read=read)).encode()+b"\n")
+            with conn.makefile("rb") as stream:
+                reply=json.loads(stream.readline(8192))
+        if not isinstance(reply,dict):
+            raise ValueError
+    except (ValueError,OSError,AttributeError):
+        raise Problem(503,"暂时联系不上订阅读取器，请稍后再试")
+    if reply.get("error")=="address":
+        raise Problem(400,"地址不可用，请使用公开 HTTPS 订阅源或支持的 RSSHub 路由，勿带凭据")
+    if reply.get("error")=="busy":
+        raise Problem(503,"订阅读取器繁忙，请稍后再试")
+    if not read and reply=={"ok":True}:
+        return reply
+    if read and isinstance(reply.get("entries"),list) and len(reply["entries"])<=3 and all(
+            isinstance(e,dict) and set(e)=={"title","summary"}
+            and all(isinstance(x,str) for x in e.values()) for e in reply["entries"]):
+        return dict(entries=reply["entries"])
+    raise Problem(502,"未读到有效订阅，请检查来源、网络或站点访问限制")
+
+
 def periodic(data,body):
     if body.get("op") in ("getAccounts","setAccount"):
         return nc_accounts(data,body)
@@ -1091,6 +1117,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path=="/api/workbench":
             return self.reply(200,submit(body,ip,config,recheck))
         data=contacts(self.path in ("/api/save","/api/features") or body.get("op") in ("setPeriodic","setAccount") or body.get("refresh") is True)
+        if self.path=="/api/features" and body.get("op") in controls.FEED_OPS:
+            try:
+                with LOCK:
+                    if recheck()!=(remember,until):
+                        raise Problem(401,"请重新登录")
+                    if body["op"]!="feedPreview":
+                        return self.reply(200,controls.feeds(POLICY.with_name("subscriptions.json"),data,body,feed_probe))
+                result=controls.feeds(POLICY.with_name("subscriptions.json"),data,body,feed_probe)
+                with LOCK:
+                    if recheck()!=(remember,until):
+                        raise Problem(401,"请重新登录")
+                return self.reply(200,result)
+            except controls.Invalid as exc:
+                raise Problem(exc.status,str(exc))
         with LOCK:
             if recheck()!=(remember,until):
                 raise Problem(401,"请重新登录")

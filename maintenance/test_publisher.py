@@ -437,6 +437,34 @@ class Sync(unittest.TestCase):
                     check_release(rows + [("c.py",1,"+","x"*190)])
                 ask.assert_not_called()
 
+    def test_release_groups_cross_file_authority_without_rewriting_lines(self):
+        rows = [(name, n, "+", "readSetting" + str(n) + "x"*32)
+                for name in ("panel.py", "transport.py", "client.rs") for n in range(2)]
+        with patch.object(review,"RELEASE_WINDOW",200):
+            pages = review.review_pages(rows)
+            self.assertEqual(len(pages),3)
+            self.assertEqual(review.review_groups(pages),["".join(pages)])
+            with patch.object(c,"ask",return_value=SAFE_REVIEW) as ask:
+                self.assertTrue(check_release(rows))
+                ask.assert_called_once()
+                self.assertTrue(ask.call_args.args[0].endswith("".join(pages)))
+                self.assertTrue(ask.call_args.kwargs["privacy_review"])
+                self.assertFalse(ask.call_args.kwargs["web"])
+
+    def test_large_release_never_drops_a_page_or_a_rejection(self):
+        pages = ["readSetting " + "a"*90, "冬"*38, "雨"*38, "readSetting " + "d"*90]
+        with patch.object(review,"RELEASE_WINDOW",80):
+            bundles = review.review_groups(pages)
+            self.assertIn(pages[0]+pages[3],bundles)
+            self.assertTrue(all(len(b.encode()) <= 240 for b in bundles))
+            for page in pages:
+                self.assertTrue(any(page in b for b in bundles))
+            with patch.object(review,"review_pages",return_value=pages), patch.object(
+                    c,"ask",side_effect=[SAFE_REVIEW,dict(SAFE_REVIEW,data_flow="uncertain")]) as ask:
+                with self.assertRaisesRegex(review.ReviewFailure,"数据去向无法确认"):
+                    check_release([])
+                self.assertEqual(ask.call_count,2)
+
     def test_check_all_parts(self):
         rows=[("notes",i,"+","雪"*40+str(i)) for i in range(6)]
         with patch.object(review,"RELEASE_WINDOW",120),patch.object(c,"ask",return_value=SAFE_REVIEW) as ask:

@@ -98,8 +98,43 @@ def review_pages(rows):
     return parts
 
 
+def review_groups(parts):
+    """Keep exact reviewed rows together across files, including IPC boundaries.
+
+    Pages still bound single lines, preserve file labels and overlap long
+    files. Combine complete pages only. Budget the joined input in UTF-8
+    bytes, so non-ASCII content cannot make a batch unexpectedly large.
+    """
+    sizes = [len(part.encode("utf-8")) for part in parts]
+    budget = 3 * RELEASE_WINDOW
+    if len(parts) < 2:
+        return parts
+    if sum(sizes) <= budget:
+        return ["".join(parts)]
+
+    # Large releases retain a full review of every page. Give each one
+    # additional context from the pages sharing the most code identifiers
+    # (e.g. a settings key or a protocol field), then nearby pages. No
+    # text outside the already screened diff enters this calculation.
+    words = [set(re.findall(r"[A-Za-z_][A-Za-z_0-9]{5,63}", p)) for p in parts]
+    seen = set()
+    result = []
+    for focus, size in enumerate(sizes):
+        batch = [focus]
+        nearby = (i for i in range(len(parts)) if i != focus and sizes[i] + size <= budget)
+        for i in sorted(nearby, key=lambda i: (-len(words[focus] & words[i]), abs(focus-i), i)):
+            if size + sizes[i] <= budget:
+                batch.append(i)
+                size += sizes[i]
+        key = tuple(sorted(batch))
+        if key not in seen:
+            result.append("".join(parts[i] for i in key))
+            seen.add(key)
+    return result
+
+
 def check_release(rows):
-    parts = review_pages(rows)
+    parts = review_groups(review_pages(rows))
     if not parts:
         return False
     for index, part in enumerate(parts,1):

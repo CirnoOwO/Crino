@@ -1,6 +1,5 @@
 // A page can describe questions, never prescribe an action or selector.
-// Return short plain text plus local element handles. Nothing on this page
-// chooses a network location for the reader.
+// Return short plain text plus local element handles, never website scripts.
 () => {
   const clean = s => String(s || "").replace(/\s+/g, " ").trim();
   const visible = el => {
@@ -21,9 +20,12 @@
   const privacy = /真实姓名|身份证|家庭地址|账户|收货地址|手机号|验证码|手机号码|电话号码|邮箱|密码|银行卡|信用卡|登录凭证|QQ号码?|密码|签名|your (?:full name|address)|e[- ]?mail|passw(?:or)?d|credit card|phone number|social security/i;
   const questionBox = "fieldset,[role=radiogroup],[role=group],[data-question],.question,.quiz-question,.question-item,.form-group,.quiz-item";
   const heading = "legend,h1,h2,h3,h4,h5,h6,.question-title,.prompt,[data-title],[role=heading]";
+  const nickname = el => el.matches("input[type=text],input:not([type])")
+    && /^(?:上榜昵称|昵称|排行榜昵称|展示昵称|nickname|displayname)(?:（选填）|\(optional\))?$/i.test(short(label(el)))
+    && !/email|account|username|password/i.test([el.name,el.id,el.autocomplete].join(" "));
   const controls = Array.from(document.querySelectorAll(
-    "input,select,textarea,[contenteditable=true],[role=radio],[role=checkbox],button.option,button.choice,button[data-answer],[data-option],[role=option]"
-  ));
+    "input,select,textarea,[contenteditable=true],[role=radio],[role=checkbox],button.option,button.choice,button[data-answer],[data-option],[role=option],.quiz-match,[data-matching]"
+  )).filter(el => !nickname(el));
   const actions = Array.from(document.querySelectorAll("a[href],button,[role=button],input[type=button],input[type=submit]"))
     .filter(visible);
   const name = el => short(label(el) || el.value);
@@ -34,25 +36,42 @@
 
   const records = [], groups = new Map();
   for (const el of controls) {
+    if (el.matches(".quiz-match,[data-matching]") && visible(el)) {
+      const columns = Array.from(el.children).map(div => Array.from(div.querySelectorAll("button[type=button]"))
+        .filter(x => visible(x) && !x.disabled)).filter(col => col.length);
+      if (!columns.length) continue;
+      if (columns.length !== 2 || columns[0].length !== columns[1].length || columns[0].length < 2) return blocked();
+      const [left,right] = columns;
+      const prompt = text(el.closest(questionBox)?.querySelector(heading));
+      const title = prompt + " 左列依次为 " + left.map(text).join("、");
+      if (!prompt || title.length > 240 || privacy.test(title) || !left.every(x => text(x))) return blocked();
+      records.push({data:{title,kind:"match",options:right.map(text)},targets:left,inputs:right,indices:[]});
+      continue;
+    }
     if (el.matches("input[type=hidden],input[type=button],input[type=reset],input[type=submit],option") ||
         el.matches(":disabled,[aria-disabled=true],[readonly]") || el.querySelector("input,select,textarea")) continue;
-    const target = visible(el) ? el : el.labels?.[0];
+    const target = (el.type === "radio" || el.type === "checkbox") && visible(el.labels?.[0])
+      ? el.labels[0] : visible(el) ? el : el.labels?.[0];
     if (!visible(target)) continue;
     let kind = el.matches("textarea,input[type=text],input:not([type])") ? "text" :
       el.matches("select") ? "select" : el.matches("input[type=checkbox],[role=checkbox]") ? "many" : "one";
     if ((el.matches("input") && !["radio","checkbox","text"].includes(el.type)) ||
         el.matches("select[multiple],button[type=submit]") || (el.tagName === "BUTTON" && el.form && el.type === "submit")) return blocked();
     const box = el.closest(questionBox);
+    const blanks = kind === "text" && el.closest(".quiz-blanks,[data-blanks]");
+    if (blanks) kind = "blanks";
     const standalone = kind === "text" || kind === "select";
-    const key = standalone ? el : el.name && kind === "one" ? el.name : (box || el.closest(".options,.choices") || document);
+    const key = blanks || (standalone ? el : el.name && kind === "one" ? el.name : (box || el.closest(".options,.choices") || document));
     if (!groups.has(key)) {
-      const title = clean((standalone && label(el) && !el.matches("select") && label(el)) ||
+      let title = clean(text(box?.querySelector(heading)) || (standalone && label(el) && !el.matches("select") && label(el)) ||
         (standalone && text(el.labels?.[0])) || text(box?.querySelector(heading)) ||
         box?.getAttribute("aria-label") || text(Array.from(document.querySelectorAll(heading))
           .filter(h => visible(h) && h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING).pop()) ||
         (standalone && el.getAttribute("placeholder")));
+      const diagram = box?.querySelector(".quiz-exposure[aria-label],figure[aria-label],[role=img][aria-label]");
+      if (diagram && visible(diagram)) title += " " + clean(diagram.getAttribute("aria-label"));
       if (!title || title.length > 240 || privacy.test(title) ||
-          (standalone && privacy.test([el.name,el.id,el.placeholder,el.getAttribute("aria-label")].join(" ")))) return blocked();
+          ((standalone || blanks) && privacy.test([label(el),el.name,el.id,el.placeholder,el.getAttribute("aria-label")].join(" ")))) return blocked();
       const rec = {data: {title, kind, options: []}, targets: [], inputs: [], indices: []};
       groups.set(key,rec);
       records.push(rec);
@@ -69,7 +88,8 @@
       }
     } else if (kind !== "text") {
       const after = el.nextSibling;
-      const val = label(el) || (after?.nodeType === Node.TEXT_NODE && clean(after.textContent));
+      const val = label(el) || (after?.nodeType === Node.TEXT_NODE && clean(after.textContent)) ||
+        (kind === "blanks" && "第 " + r.inputs.length + " 空");
       if (!val) return blocked();
       r.data.options.push(val);
     }
@@ -110,7 +130,8 @@
         /加载|计算中|请稍候|请等待|正在生成|等待结果|尚未|请先|广告|(?:^loading|^calculating)|^[.。…—\s-]+$/i.test(result)) result = "";
   }
   const exposed = result && clean(document.body.innerText);
-  const sensitive = !!exposed && (privacy.test(exposed) ||
+  const sensitive = Array.from(document.querySelectorAll("[data-private]")).some(visible) ||
+    !!exposed && (privacy.test(exposed) ||
     /(?:\d[\s-]*){7}|[\w.+-]+@[\w.-]+|密码|私钥|聊天记录|群号|授权码|口令|访问令牌|Bearer\s|https?:\/\/|\[CQ:/i.test(exposed));
   const view = {questions: records.map(r => r.data), next: !!nav,
     canNext: allowed(nav, next), start: allowed(begin, start), finish: !!pick(finish),

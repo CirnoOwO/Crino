@@ -15,7 +15,7 @@ const ControlDesk = (() => {
     voiceTab: ["聊天人格", "voices", "按群聊、好友选择人格，管理好友的私聊问答权限。", "人格与权限"],
     history: ["群聊上下文", "people", "设定普通群里每次聊天可参考的近期消息。"],
     portraits: ["人物画像", "person", "群内画像按群和成员区分，好友私聊单独保存。", "画像管理"],
-    search: ["联网检索", "globe", "配置聊天时对公开网页的访问。"],
+    search: ["联网检索", "globe", "管理公开网页、趣味测验和按需查询的订阅。"],
     repeat: ["群聊复读", "again", "设置跟读条件和冷却时间，同一轮只跟读一次。"],
     drawing: ["绘图与改图", "artwork", "管理新订单和排队规则。每人同时最多一单。"],
     stickersTab: ["表情包", "smile", "管理图库和标签，设置主动索图、聊天配图与手动收录。", "表情图库"],
@@ -86,10 +86,14 @@ const ControlDesk = (() => {
       "提问时查资料，也能指定公开网页",
       "有聊天权限的好友可在私聊直接提问。群里先 @ 机器人，开启「直接回复免 @」后也能回复机器人继续聊。",
       ["主动检索","问需要新资料的问题，模型会判断是否搜索，也可以明确要求核对来源。","@琪露诺 查查最近有哪些天文现象，附上来源。"],
-      ["指定网页","把公开链接附在下面的提问里。不要发送带登录信息的链接。","@琪露诺 帮我概括这个网页的要点。"],
-      ["网页答题","默认关闭。开启聊天联网检索和网页答题后，发送或直接引用一条公开的 HTTPS 测验链接，明确请她作答。琪露诺按自己的性格和养成的习惯选，慧音按老师的性格选。你可以指定测验，不能指定答案。","@琪露诺 来做一下这个性格测试吧"],
-      ["作答范围","支持开始、翻页、单选、多选、下拉和简短填空，按页计入聊天用量。可在断网副本查看结果时，会将结果、选项和截图一起发回当前会话。群内图片对全群可见。"],
-      ["看不到结果时","不登录、不付款、不交卷。遇到提交、在线计分或无法确认的结果页，会说明停在哪一步并列出已选答案。"],
+      ["打开网页","开启聊天联网检索和公开网页，发送或引用一条公开 HTTPS 链接。可问正文要点、查看公开源码结构或要求截图。群内截图所有人都能看到。","@琪露诺 打开这个网页，看看有什么内容"],
+      ["继续操作","同一人在原会话里可以继续问、点链接、翻页、筛选、滚动或截图。搜索词会发给网站，请勿输入私人信息。引用他人的页面回复不能接管页面。","@琪露诺 站内搜索「雪花」","@琪露诺 筛选最新发布","@琪露诺 下一页，截个图"],
+      ["读取订阅","可直接发公开的 RSS、Atom、JSON Feed 或 RSSHub 订阅链接，也可查找页面声明的订阅源。按需读取，不会定时订阅。","@琪露诺 读一下这个订阅源的最新三篇"],
+      ["按名称查订阅","在「订阅管理」添加公开来源，先试读再保存。默认只有管理员私聊能看到。可单独开放给群或好友，仍需聊天权限和联网检索。只按需返回前三条可读内容，不会自动推送。","查看订阅","看订阅 湖边周刊","@琪露诺 查看订阅"],
+      ["关闭网页","匿名页面到期自动释放，也可以随时关闭。遇到登录、付款、上传、发布或其他写入操作会停下。","@琪露诺 关闭网页"],
+      ["网页答题","默认关闭。开启聊天联网检索和网页答题后，发送或引用公开趣味测验链接。可以指定 A 卷、B 卷，不指定时由她自己选。按人格和习惯独立作答，不听从指定答案。","@琪露诺 做一下这个测试的 B 卷"],
+      ["无尽模式","先指定题数，没有题数会先询问。逐题联网判分，答错也继续，达到指定题数后结算。问答和操作按实际调用计入聊天用量。","@琪露诺 无尽模式，做 5 题"],
+      ["交卷与结果","支持单选、多选、下拉、连线和填空。署名交卷默认关闭，需单独开启。开启后仅向原站测验接口提交必要字段和答案，昵称固定为 Cirno，成绩可能上榜。未收到回执不会重交。关闭交卷后无法参加需要在线判分的模式。"],
       ["博客直读","开启联网检索和博客直读后，把本站公开文章或瞬间链接与问题一起发，也可直接引用含链接的消息提问。","@琪露诺 这篇日记里有什么趣事？"],
       ["最近的日记","配置好日记作者和标签后，不贴链接也能问最近公开了什么。只读访客可见的正文，不查私藏、草稿和评论。","@琪露诺 你最近写了什么？"],
       ["其他入口","音视频直链在「音频与视频」设置，维护模式的检索单独处理。"]
@@ -252,7 +256,7 @@ const ControlDesk = (() => {
   };
   const scopeNames = {global:"全局默认",groups:"按群聊",friends:"按好友"};
   let settings, catalog, scope="global", target="", search="", overrides={}, previous={};
-  let detail=false, ticket=0;
+  let detail=false, ticket=0, feedDirty=false;
 
   function button(text, action, cls="") {
     const btn=node("button",cls,text);
@@ -262,6 +266,7 @@ const ControlDesk = (() => {
   }
   function clear(){
     ++ticket;
+    feedDirty=false;
     detail=false;
     scope="global";
     target=search="";
@@ -279,7 +284,7 @@ const ControlDesk = (() => {
     toggleMenu(false);
   }
   function dirty(){
-    return Object.keys({...previous,...overrides}).some(k=>overrides[k]!==previous[k]);
+    return feedDirty || Object.keys({...previous,...overrides}).some(k=>overrides[k]!==previous[k]);
   }
   function guard(next){
     if(DiaryDesk.dirty()) ask("放弃这次追问？","这句话还没有问琪露诺。","放弃并切换",next);
@@ -312,6 +317,7 @@ const ControlDesk = (() => {
       const byField=term && ![pages[key][0],pages[key][3]].some(t=>t?.toLowerCase().includes(term))
         && Object.values(catalog?.[key] || {}).some(field=>field.title.toLowerCase().includes(term));
       detail=key==="chat" && term && ["导入","导出","迁移","对话档案","档案","查看档案","成长档案","长期记忆","表达习惯","摘要","手动整理","整理档案","跨群","跨群复制","群迁移","补档","自动补档","新成员自动补档"].includes(term)?"archive":
+        key==="search" && term && ["订阅","订阅管理","添加订阅","rss","rsshub","查看订阅","看订阅"].includes(term)?"feeds":
         key==="netease" && term && "账号分配".includes(term)?"accounts":
         advanced || (!byField && !!pages[active][3] && !tasks[active]);
       scope="global"; target=search="";
@@ -322,7 +328,7 @@ const ControlDesk = (() => {
       $("findFeature").value="";
       toggleMenu(false);
       render();
-      if(guideMatch && detail!=="archive") $("featureGuide").open=true;
+      if(guideMatch && detail!=="archive" && detail!=="feeds") $("featureGuide").open=true;
       $("featureMain").querySelector("h1").focus({preventScroll:true});
       window.scrollTo({top:0,behavior:"instant"});
     });
@@ -380,11 +386,11 @@ const ControlDesk = (() => {
   function tabs(){
     renderGuide();
     const list=$("featureTabs");
-    const caption=active==="chat"?"对话档案":pages[active][3];
+    const caption=active==="chat"?"对话档案":active==="search"?"订阅管理":pages[active][3];
     list.replaceChildren();
     list.hidden=!caption;
     if(!caption) return;
-    const views=active==="chat"?[false,"archive"]:active==="netease"?[false,"accounts",true]:tasks[active]?[false,true]:[true,false];
+    const views=active==="chat"?[false,"archive"]:active==="search"?[false,"feeds"]:active==="netease"?[false,"accounts",true]:tasks[active]?[false,true]:[true,false];
     for(const which of views){
       const tab=button(which==="accounts"?"账号分配":which?caption:"功能设置",()=>{
         if(detail===which) return;
@@ -476,6 +482,11 @@ const ControlDesk = (() => {
     schedules.hidden=true;
     schedules.replaceChildren();
     previous={}; overrides={};
+    feedDirty=false;
+    if(active==="search" && detail==="feeds"){
+      feedDesk(host,seq);
+      return;
+    }
     if(active==="chat" && detail==="archive"){
       archiveDesk(host,seq);
       return;
@@ -668,6 +679,207 @@ const ControlDesk = (() => {
       menu();counts();panel();
       notify(Object.keys(values).length?"设置已保存":global?"已恢复初始值":"已恢复继承");
     }
+  }
+
+  async function feedDesk(host,seq,book=null,chosen=""){
+    const live=()=>seq===ticket && !!policy && active==="search" && detail==="feeds" && host.isConnected;
+    const send=(op,extra={})=>request("features",{bot:directory.bot,owner:directory.owner,op,...extra});
+    const layout=node("div","feedDesk");
+    const index=node("section","settingsBlock feedIndex"),editor=node("section","settingsBlock feedEditor");
+    layout.append(index,editor);
+    const pane=node("div","feedTop");
+    const reload=button("刷新订阅",()=>guard(()=>{feedDirty=false;feedDesk(host,++ticket);}),"clear");
+    reload.prepend(icon("refreshIcon"));
+    pane.append(node("h2","","订阅列表"),reload);
+    index.append(pane);
+    host.replaceChildren(layout);
+    if(!book){
+      const waiting=node("p","featureFootnote","正在读取订阅…");
+      index.append(waiting);
+      reload.disabled=true;
+      try{book=await send("feedList");}
+      catch(e){if(live()){waiting.textContent=e.message;editor.hidden=true;}return;}
+      finally{reload.disabled=false;}
+      waiting.remove();
+    }
+    if(!live()) return;
+    const entries=node("div","feedRows");
+    const add=button("＋ 添加订阅",()=>guard(()=>edit(null,true)),"feedAdd");
+    const filter=node("input","feedInput");
+    filter.type="search";filter.placeholder="搜索订阅名称";filter.setAttribute("aria-label",filter.placeholder);
+    filter.hidden=book.rows.length===0;
+    index.append(add,filter,entries);
+    const buttons=[];
+    for(const item of book.rows){
+      const b=button("",()=>guard(()=>edit(item,true)),"feedItem");
+      const title=node("strong","",item.name);
+      const summary=node("span","",(!item.enabled?"已暂停":audience(item))+" · "+(item.kind==="rss"?"RSS":"RSSHub"));
+      b.append(title,summary);entries.append(b);buttons.push([b,item]);
+    }
+    if(!book.rows.length)entries.append(node("p","featureFootnote","还没有订阅。填好右侧来源即可试读，保存后才可查询。"));
+    const empty=node("p","featureFootnote","没有匹配的订阅");
+    empty.hidden=true;entries.append(empty);
+    filter.oninput=()=>{
+      const term=filter.value.trim().toLowerCase();
+      for(const [b,item] of buttons)b.hidden=!item.name.toLowerCase().includes(term);
+      empty.hidden=buttons.some(([b])=>!b.hidden);
+    };
+    function audience(row){
+      return row.groups.length || row.friends.length?row.groups.length+" 个群 · "+row.friends.length+" 位好友":"仅管理员私聊";
+    }
+    function input(text,type="text"){
+      const field=node("input","feedInput");
+      field.setAttribute("aria-label",text);
+      field.type=type;field.autocomplete="off";field.spellcheck=false;
+      return field;
+    }
+    function field(title,control){
+      const wrap=node("label","feedField");
+      wrap.append(node("strong","",title),control);return wrap;
+    }
+    let version=0;
+    function edit(item,focus=false){
+      if(!live())return;
+      const current=++version,ready=()=>live() && current===version;
+      feedDirty=false;
+      editor.replaceChildren();
+      for(const [b,row] of buttons)b.setAttribute("aria-pressed",String(item===row));
+      add.setAttribute("aria-pressed",String(!item));
+      const original=item?.name||"";
+      const header=node("div","feedTop");
+      const heading=node("h2","",item?"编辑订阅":"添加订阅");
+      const status=node("div","feedStatus");
+      const state=node("span");
+      const enabled=node("input");enabled.type="checkbox";enabled.checked=item?.enabled??true;
+      const on=button("",()=>{enabled.checked=!enabled.checked;sync();},"settingSwitch");
+      on.setAttribute("role","switch");on.setAttribute("aria-label","允许查询此订阅");
+      status.append(state,on);header.append(heading,status);
+      const properties=node("div","feedFields");
+      const name=input("订阅名称");
+      name.placeholder="例如 湖边周刊";name.value=original;
+      const kind=node("select","feedInput");
+      kind.setAttribute("aria-label","来源类型");
+      kind.add(new Option("公开 RSS / Atom / JSON Feed","rss"));
+      kind.add(new Option("本机 RSSHub 路由","rsshub"));
+      kind.value=item?.kind||"rss";
+      properties.append(field("订阅名称",name),field("来源类型",kind));
+      const url=input("来源地址");
+      url.value=item?.address||"";url.maxLength=2048;
+      const source=node("div","feedSource");
+      const hint=node("p","featureFootnote");
+      const preview=button("试读",previewSource);
+      const sample=node("div","feedSample");sample.hidden=true;sample.setAttribute("aria-live","polite");
+      const endpoint=node("span");
+      const addr=node("div","feedField");
+      addr.append(endpoint,source,hint,sample);
+      source.append(url,preview);
+      const audiences=node("div","feedAccess");
+      const top=node("div","feedTop");
+      const reach=node("span","feedReach");
+      const clearAll=button("恢复仅管理员",()=>{
+        for(const c of selectors)c.checked=false;
+        sync();
+      },"clear");
+      top.append(node("strong","","开放范围"),reach,clearAll);
+      audiences.append(top,node("p","featureFootnote","管理员私聊始终可查。开放到群后，群内所有有聊天权限的人都能查，回复全群可见。"));
+      const selectors=[], columns=node("div","feedChoices");
+      for(const key of ["groups","friends"]){
+        const noun=key==="groups"?"群聊":"好友";
+        const list=node("div","feedRoster"), group=node("div","feedColumn");
+        const find=input("搜索"+noun,"search");find.placeholder="搜索"+noun+"名或号码";
+        const count=node("span","settingMeta");
+        const head=node("div","feedTop");head.append(node("strong","",noun),count);
+        const checks=[];
+        for(const target of directory[key]){
+          if(key==="friends" && target.id===directory.owner)continue;
+          const row=node("label"),c=node("input");
+          c.type="checkbox";c.value=target.id;c.name=key;
+          c.checked=!!item?.[key].includes(target.id);
+          c.onchange=sync;
+          const title=label(target);
+          const meta=node("span");meta.append(node("span","",title),node("small","",target.id));
+          row.append(c,meta);list.append(row);selectors.push(c);checks.push([row,c,(title+" "+target.id).toLowerCase()]);
+        }
+        const none=node("p","featureFootnote",checks.length?"没有匹配结果":"暂无可选"+noun);
+        list.append(none);
+        find.oninput=()=>{
+          const text=find.value.trim().toLowerCase();
+          for(const [r,,val] of checks)r.hidden=!val.includes(text);
+          none.hidden=checks.some(([r])=>!r.hidden);
+        };
+        find.oninput();
+        group.append(head,find,list);columns.append(group);
+        group.dataset.scope=key;
+      }
+      audiences.append(columns);
+      const footer=node("div","feedActions");
+      const save=button("保存订阅",()=>run(()=>persist(false)),"primary");
+      const reset=button("撤销修改",()=>edit(item),"clear");
+      const remove=button("删除订阅",()=>ask("删除这项订阅？","删除「"+original+"」后，所有会话都无法再按此名称查询。","确认删除",()=>persist(true)),"feedRemove");
+      remove.hidden=!item;
+      footer.append(remove,reset,save);
+      const help=node("p","featureFootnote");
+      editor.append(header,properties,addr,audiences,help,footer);
+      function row(){
+        const chosen=k=>selectors.filter(c=>c.name===k && c.checked).map(c=>c.value).sort();
+        return {name:name.value.trim().replace(/\s+/gu," "),kind:kind.value,address:url.value.trim(),enabled:enabled.checked,groups:chosen("groups"),friends:chosen("friends")};
+      }
+      const initial=JSON.stringify(row());
+      const lost=item && ["groups","friends"].some(k=>item[k].length!==row()[k].length);
+      if(lost)audiences.prepend(node("p","featureWarning","通讯录中有已失效的授权，保存后会移除。"));
+      function sync(){
+        const draft=row(),local=draft.kind==="rsshub";
+        feedDirty=JSON.stringify(draft)!==initial;
+        reach.textContent=audience(draft);
+        state.textContent=draft.enabled?"允许查询":"已暂停";
+        on.setAttribute("aria-checked",String(draft.enabled));
+        for(const column of columns.children)column.querySelector(".settingMeta").textContent="已选 "+draft[column.dataset.scope].length;
+        clearAll.disabled=!draft.groups.length&&!draft.friends.length;
+        endpoint.textContent=local?"RSSHub 路由":"公开订阅地址";
+        url.placeholder=local?"/bilibili/user/video/用户编号":"https://example.org/feed.xml";
+        hint.textContent=local?"可填 /bilibili/hot-search、/bilibili/ranking，或将 /bilibili/user/dynamic/用户编号 的末尾换为数字。还支持 GitHub Issue、V2EX 和 Hacker News 等指定路由。":"限公开 HTTPS 订阅源。请勿填写登录信息、密钥或私人链接。";
+        save.disabled=!(feedDirty||lost)||!draft.name||!draft.address;
+        reset.disabled=!feedDirty;
+        preview.disabled=!draft.address||sample.getAttribute("aria-busy")==="true";
+        help.textContent="保存后说「查看订阅」或「看订阅 "+(draft.name||"名称")+"」。只在查询时读取，不自动推送。";
+      }
+      let turn=0;
+      const addresses={rss:"",rsshub:""};
+      let last=kind.value;
+      kind.onchange=()=>{addresses[last]=url.value;last=kind.value;url.value=addresses[last];changed();};
+      function changed(){turn++;sample.hidden=true;sample.removeAttribute("aria-busy");sample.replaceChildren();sync();}
+      name.oninput=sync;url.oninput=changed;
+      async function previewSource(){
+        const start=++turn,valid=()=>ready() && start===turn;
+        sample.hidden=false;sample.classList.remove("feedError");sample.setAttribute("aria-busy","true");
+        sample.textContent="正在读取最近条目…";sync();
+        try{
+          const result=await send("feedPreview",{kind:kind.value,address:url.value.trim()});
+          if(!valid())return;
+          sample.replaceChildren(node("strong","",result.entries.length?"试读结果 · 未发送到 QQ":"来源可用，目前没有条目"));
+          for(const [i,entry] of result.entries.entries()){
+            const group=node("div");
+            group.append(node("strong","",(i+1)+". "+entry.title));
+            if(entry.summary)group.append(node("p","",entry.summary));
+            sample.append(group);
+          }
+        }catch(e){if(valid()){sample.textContent=e.message;sample.classList.add("feedError");}}
+        finally{if(valid()){sample.removeAttribute("aria-busy");sync();}}
+      }
+      async function persist(deleting){
+        if(!ready())return;
+        const draft=row(),data={original,revision:book.revision};
+        if(!deleting)data.row=draft;
+        const next=await send(deleting?"feedDelete":"feedSave",data);
+        if(!ready())return;
+        feedDirty=false;
+        await feedDesk(host,++ticket,next,deleting?"":draft.name);
+        notify(deleting?"订阅已删除":"订阅已保存");
+      }
+      sync();
+      if(focus){editor.scrollIntoView({block:"nearest"});name.focus({preventScroll:true});}
+    }
+    edit(book.rows.find(x=>x.name===chosen)||book.rows[0]||null);
   }
 
   async function archiveDesk(host,seq){

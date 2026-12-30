@@ -1,4 +1,4 @@
-"""One fresh, offline Chromium instance per quiz. No per-page fetch API."""
+"""Offline Chromium. Legacy snapshots and capability-limited visitor turns."""
 
 import asyncio
 import json
@@ -35,12 +35,13 @@ class Stop(Exception):
 def valid(q, values):
     if not isinstance(values, list) or not values:
         return False
-    if q["kind"] == "text":
-        return (len(values) == 1 and isinstance(values[0], str)
-                and bool(re.fullmatch(r"[\w \u3000，。！？、：；“”‘’（）…—,.!?'’-]{1,80}", values[0]))
-                and bool(values[0].strip()))
+    if q["kind"] in ("text", "blanks"):
+        return (len(values) == (1 if q["kind"] == "text" else len(q["options"]))
+                and all(isinstance(v, str) and re.fullmatch(r"[\w \u3000，。！？、：；“”‘’（）…—,.!?'’-]{1,80}", v)
+                        and v.strip() for v in values))
     return (all(type(n) is int and 1 <= n <= len(q["options"]) for n in values)
-            and len(values) == len(set(values)) and (len(values) == 1 or q["kind"] == "many"))
+            and len(values) == len(set(values)) and
+            (len(values) == len(q["options"]) if q["kind"] == "match" else len(values) == 1 or q["kind"] == "many"))
 
 
 async def prop(item, *keys):
@@ -56,10 +57,20 @@ async def apply(items, questions, answers):
     for pos, (q, choices) in enumerate(zip(questions, answers)):
         record = await prop(items, "records", pos)
         target = (await prop(record, "targets", 0)).as_element()
-        if q["kind"] == "text":
-            await target.fill(choices[0])
-            if await target.input_value() != choices[0]:
-                raise Stop("invalid")
+        if q["kind"] in ("text", "blanks"):
+            for i, value in enumerate(choices):
+                target = (await prop(record, "targets", i)).as_element()
+                await target.fill(value)
+                if await target.input_value() != value:
+                    raise Stop("invalid")
+        elif q["kind"] == "match":
+            for i, pair in enumerate(choices):
+                left = (await prop(record, "targets", i)).as_element()
+                right = (await prop(record, "inputs", pair-1)).as_element()
+                await left.click()
+                await right.click()
+                if await left.get_attribute("data-linked") == "false":
+                    raise Stop("invalid")
         elif q["kind"] == "select":
             index = await (await prop(record, "indices", choices[0]-1)).json_value()
             await target.select_option(index=index)
@@ -107,6 +118,23 @@ async def snapshot(page, old, state, wait=4.0):
         await asyncio.sleep(.12)
 
 
+async def public_viewport(page):
+    """Never include form values or editable regions in a QQ screenshot."""
+    private = page.locator("[data-private]:visible,input[type=password]:visible,"
+                           "input[type=email]:visible,input[type=tel]:visible,"
+                           "input[autocomplete=one-time-code]:visible,input[type=file]:visible")
+    if await private.count():
+        raise Stop("unsafe")
+    mask = page.locator("input:visible,textarea:visible,select:visible,"
+                        "[contenteditable]:visible,[role=textbox]:visible,"
+                        "[role=searchbox]:visible,[data-private]:visible,iframe:visible")
+    png = await page.screenshot(type="png", animations="disabled", timeout=3600,
+                                mask=[mask], mask_color="#283545")
+    if await private.count():
+        raise Stop("unsafe")
+    return png
+
+
 async def capture(page, state, refs, view):
     """One viewport of the actual result. Never return a question or an interim frame."""
     if view["sensitive"]:
@@ -131,7 +159,7 @@ async def capture(page, state, refs, view):
                     0 <= box["y"] and box["y"] + box["height"] <= 720):
                 raise Stop("screenshot")
             if step == "before":
-                png = await page.screenshot(type="png", animations="disabled", timeout=3200)
+                png = await public_viewport(page)
         if state["denied"]:
             raise Stop("network")
         if not png or len(png) > SHOT_LIMIT:
@@ -279,11 +307,23 @@ async def render(playwright, bundle, exchange):
 
 
 async def serve(reader, writer):
-    async def exchange(event):
+    lock = asyncio.Lock()
+
+    async def transfer(event):
         writer.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
         await writer.drain()
-        if "questions" in event:
+        if "resource" in event:
+            size, = struct.unpack(">I", await asyncio.wait_for(reader.readexactly(4), 22))
+            if not 0 < size <= 2 * 1024 * 1024 + 128:
+                raise Stop("size")
+            mime, raw = (await asyncio.wait_for(reader.readexactly(size), 5)).split(b"\n", 1)
+            return mime.decode("ascii"), raw
+        if "questions" in event or "view" in event or "modes" in event:
             return json.loads(await asyncio.wait_for(reader.readline(), 46))
+
+    async def exchange(event):
+        async with lock:
+            return await transfer(event)
 
     async def run():
         size, = struct.unpack(">I", await asyncio.wait_for(reader.readexactly(4), 26))
@@ -300,6 +340,9 @@ async def serve(reader, writer):
         except TimeoutError:
             return "busy"
         try:
+            if set(data) == {"web"}:
+                from visitor import visit
+                return await visit(data["web"], exchange)
             async with async_playwright() as pw:
                 return await render(pw, data, exchange)
         finally:
@@ -314,7 +357,9 @@ async def serve(reader, writer):
             reason = "timeout"
         except Exception:
             reason = "unsupported"
-        if isinstance(reason, Result):
+        if isinstance(reason, Result) and not reason.png:
+            await exchange({"grade_text": reason.title})
+        elif isinstance(reason, Result):
             # The final header is followed by exactly one bounded binary PNG.
             await exchange({"result": {"title": reason.title, "size": len(reason.png)}})
             writer.write(reason.png)
@@ -343,4 +388,6 @@ async def main():
 
 
 if __name__ == "__main__":
+    # Share one protocol module with the visitor helpers when run as a script.
+    sys.modules["worker"] = sys.modules[__name__]
     asyncio.run(main())

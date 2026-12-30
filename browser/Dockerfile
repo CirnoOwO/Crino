@@ -7,5 +7,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 font
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 USER 1000:1000
-COPY --chmod=444 worker.py dom.js ./
+COPY --chmod=444 worker.py dom.js exam.py visitor.py reader.js ./
 ENTRYPOINT ["python3", "-B", "/app/worker.py"]

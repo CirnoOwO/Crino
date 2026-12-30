@@ -121,7 +121,8 @@ def media_url(raw, domains=()):
     return u
 
 
-def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, visitor=False, quiz_type=None):
+def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, visitor=False,
+               quiz_type=None, web_kind=None, answer=None):
     """Pin connections to checked numeric addresses and validate every hop."""
     import http.client
     import re
@@ -143,6 +144,13 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, 
             headers.update({"Accept": "text/html", "Cache-Control": "no-cache"})
         if referer:
             headers["Referer"] = referer
+        body = None
+        if answer is not None:
+            if web_kind != "grade" or u.scheme != "https":
+                raise ValueError
+            mime, body = answer
+            headers.update({"Origin": "https://" + host, "Content-Type": mime,
+                            "Accept": "application/json, text/html"})
         if span is not None:
             start, stop = span
             if not 0 <= start < stop <= limit:
@@ -173,9 +181,17 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, 
             target = quote(u.path or "/", safe="/%:@!$&'()*+,;=-._~")
             if u.query:
                 target += "?" + quote(u.query, safe="/?%:@!$&'()*+,;=-._~")
-            conn.request("GET", target, headers=headers)
+            if body is None:
+                conn.request("GET", target, headers=headers)
+            else:
+                conn.request("POST", target, body=body, headers=headers)
             with conn.getresponse() as r:
                 if r.status in (301, 302, 303, 307, 308) and r.getheader("Location"):
+                    if web_kind:
+                        if body is not None:
+                            raise ValueError
+                        guard = "document" if web_kind == "subscription" else web_kind
+                        return "redirect", web_address(urljoin(raw, r.getheader("Location")), host, guard).encode()
                     if visitor or quiz_type:
                         raise ValueError
                     new = urljoin(raw, r.getheader("Location"))
@@ -217,6 +233,9 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, 
                 if len(data) > limit:
                     raise MediaTooLarge
                 if data:
+                    if web_kind:
+                        mime = r.getheader("Content-Type", "").split(";")[0].strip().lower()
+                        return public_content(mime, data, web_kind, raw)
                     return data
                 raise MediaFormat
         finally:
@@ -224,8 +243,7 @@ def public_get(raw, limit, domains=(), *, referer=None, short=False, span=None, 
     raise ValueError
 
 
-# Collect a visitor snapshot before starting any script. The browser gets a
-# one-way bundle. It has no way to add requests, including after a selection.
+# Legacy snapshot protocol. It cannot request more resources or opt into submission.
 QUIZ_SOCKET = Path("/quiz/worker.sock")
 QUIZ_SLOTS = asyncio.Semaphore(1)
 QUIZ_BYTES = 6 * 1024 * 1024
@@ -480,6 +498,793 @@ async def send_quiz(reader, writer):
         except MediaTooLarge:
             status = "size"
         except ValueError:
+            status = "unavailable"
+        except Exception:
+            status = "offline"
+        finally:
+            QUIZ_SLOTS.release()
+    writer.write(json.dumps({"end": status}).encode() + b"\n")
+    await writer.drain()
+
+
+# Anonymous web reader. The renderer has no network interface. Every connection
+# is independently pinned by public_get in a disposable, empty-environment
+# child. Never forward a browser's cookies, headers, referrer or arbitrary body.
+WEB_TABS = {}
+WEB_BUDGET = 14 * MIB
+WEB_RESOURCE = 2 * MIB
+WEB_QUERIES = ("q", "query", "search", "keyword", "keywords", "s", "wd", "term", "text")
+WEB_RESOURCE_TYPES = ("document", "script", "stylesheet", "data", "image")
+WEB_JSON = "application/json"
+WEB_FORM = "application/x-www-form-urlencoded"
+
+
+def web_address(raw, origin=None, kind="document"):
+    import re
+    from urllib.parse import parse_qsl, unquote, urlunsplit
+    u = media_url(raw)
+    if (u.scheme != "https" or not re.fullmatch(r"[a-z0-9.-]+", u.hostname)
+            or (origin and u.hostname != origin) or u.fragment or len(raw) > 2048
+            or u.netloc.lower() not in (u.hostname, u.hostname + ":443")
+            or kind not in (*WEB_RESOURCE_TYPES, "grade")):
+        raise ValueError
+    path = unquote(u.path or "/", errors="strict")
+    if (any(c in path for c in ("%", "\\", "?", "#", ";", "@", ":"))
+            or any(c in (".", "..") for c in path.split("/"))
+            or any(not c.isprintable() for c in path)
+            or re.search(r"(?i)(?:^|[./_-])(?:auth|authorize|oauth|sso|sign[-_]?(?:in|out|up)|log[-_]?(?:in|out)|"
+                         r"verify|reset|purchase|pay(?:ment)?|cart|checkout|orders?|invite|delete|create|remove|"
+                         r"unsubscribe|subscribe|follow|like|star|redeem|activate|confirm|upload|edit|save|send|"
+                         r"vote|register|admin|console|account|profile|preview|private|secret|settings|dashboard|"
+                         r"callback|webhook|credentials?|download|session|tokens?|password|authorize|graphql)(?:[./_-]|$)", path)
+            or re.search(r"(?i)\.(?:mp[34]|m4a|aac|flac|wav|ogg|m3u8|zip|exe|dmg|pdf|docx?|xlsx?)$", path)):
+        raise ValueError
+    if kind == "grade":
+        # Only dedicated quiz endpoints, no query, proxy or arbitrary form target.
+        if (u.query or not re.fullmatch(
+                r"/(?:[\w-]+/)*(?:(?:quiz|trivia|fun-test|quiz-submit|submit-quiz)(?:/(?:submit|grade|answer|finish|result))?)/?",
+                path, re.I | re.ASCII)):
+            raise ValueError
+    elif re.search(r"(?i)(?:^|[./_-])(?:finish|submit|answer|add|post[-_]?(?:new|comment)|mutate|update|"
+                   r"comment[-_]?(?:add|reply)|action|join|publish|invite|donate|check[-_]?in|unfollow|"
+                   r"unlike|dispatch|destroy|toggle|cancel|approve|reject|accept|commit|refund|execute|"
+                   r"start[-_]?(?:job|task)|revoke|reply|buy|sign|bind|unblock|dismiss|discard)(?:[./_-]|$)", path):
+        raise ValueError
+    if kind in ("script", "stylesheet", "image"):
+        valid = {"script": (".js", ".mjs"), "stylesheet": (".css",),
+                 "image": (".png", ".jpeg", ".jpg", ".webp", ".gif", ".avif")}
+        if not path.lower().endswith(valid[kind]):
+            raise ValueError
+    if kind == "data":
+        # Page-initiated fetch/XHR has no user gesture. Restrict it to recognizable
+        # public data paths, never a generic RPC endpoint or tracking request.
+        if (re.search(r"(?i)(?:^|[./_-])(?:analytics|tracking|track|telemetry|stats|collect|beacon|report|metrics|logs?|ping|music)(?:[./_-]|$)", path)
+                or not re.search(r"(?i)\.json$|/(?:list|index|search|filter|data|docs?|feeds?|public|contents?|"
+                                 r"posts?|articles?|items?|entries|results?|questions?|quiz|topics?|categories|tags?|products?|pages?)(?:/[\w.-]+)*/?$", path)):
+            raise ValueError
+    seen = set()
+    for name, value in parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=12):
+        key = name.lower()
+        if key in seen or not re.fullmatch(r"[a-z][\w-]{0,28}", key, re.ASCII):
+            raise ValueError
+        seen.add(key)
+        if key in WEB_QUERIES:
+            if not public_term(value):
+                raise ValueError
+        elif key in ("page", "p", "id", "step", "start", "offset", "limit", "size", "per_page", "year", "month", "count"):
+            if not re.fullmatch(r"[0-9]{1,10}", value):
+                raise ValueError
+        elif key in ("lang", "language", "locale", "v", "ver", "version", "type", "format", "sort", "order",
+                     "filter", "tag", "category", "cat", "topic", "tab", "section", "view", "from", "theme",
+                     "series", "date", "mode", "dir", "owner", "path", "branch"):
+            if not re.fullmatch(r"[\w .,+-]{1,64}", value):
+                raise ValueError
+        else:
+            raise ValueError
+    return urlunsplit(("https", u.hostname, u.path or "/", u.query, ""))
+
+
+def public_term(text):
+    import re
+    return (isinstance(text, str) and text == text.strip() and bool(text)
+            and bool(re.fullmatch(r"[\w .,+#'‘’“”《》、·-]{1,80}", text))
+            and not re.search(r"(?i)(?:\d[ -]*){7}|[a-z\d_-]{32}|密码|口令|验证码|私钥|密钥|账号|群号|"
+                              r"access[_ -]?key|bearer|secret|password|cookie|token|sk-", text))
+
+
+def feed_page(data, url, *, digest=False):
+    """Convert public RSS/Atom (including RSSHub) or JSON Feed into inert text and links."""
+    import html
+    import re
+    import xml.etree.ElementTree as XML
+    from html.parser import HTMLParser
+    from urllib.parse import urljoin, urldefrag
+
+    class Text(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.parts = []
+            self.skip = 0
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ("script", "style", "iframe", "form", "object"):
+                self.skip += 1
+
+        def handle_endtag(self, tag):
+            if tag in ("script", "style", "iframe", "form", "object") and self.skip:
+                self.skip -= 1
+
+        def handle_data(self, chunk):
+            if not self.skip:
+                self.parts.append(chunk)
+
+    def plain(s, n):
+        if not isinstance(s, str):
+            return ""
+        t = Text()
+        t.feed(s[:16384])
+        t.close()
+        return html.escape(" ".join(" ".join(t.parts).split())[:n])
+
+    body = data.decode("utf-8-sig")
+    items = []
+    if body.lstrip().startswith("{"):
+        obj = json.loads(body)
+        if not (isinstance(obj, dict) and isinstance(obj.get("items"), list)
+                and "jsonfeed.org/version/" in str(obj.get("version", ""))):
+            raise ValueError
+        title = obj.get("title")
+        for e in obj["items"][:100]:
+            if isinstance(e, dict):
+                items.append((e.get("title"), e.get("url"), e.get("date_published"),
+                              e.get("summary") or e.get("content_text") or e.get("content_html")))
+    else:
+        if re.search(r"<!\s*(?:DOCTYPE|ENTITY)|\x00", body, re.I):
+            raise ValueError
+        doc = XML.fromstring(body)
+        local = lambda e: e.tag.rsplit("}", 1)[-1].lower()
+        if local(doc) not in ("feed", "rss", "rdf"):
+            raise ValueError
+
+        def find(el, *labels):
+            for k in labels:
+                for child in el:
+                    if local(child) == k:
+                        if k == "link" and child.get("rel", "alternate") not in ("alternate", ""):
+                            continue
+                        return child.get("href") if k == "link" and child.get("href") else "".join(child.itertext())
+            return ""
+
+        channel = next((x for x in doc if local(x) == "channel"), doc)
+        title = find(channel, "title")
+        for e in (doc if local(doc) == "rdf" else channel):
+            if local(e) in ("entry", "item"):
+                items.append((find(e, "title"), find(e, "link"), find(e, "pubdate", "published", "updated"),
+                              find(e, "description", "summary", "content", "encoded")))
+                if len(items) >= 100:
+                    break
+    if digest:
+        # A named subscription is a text-only capability. Neither source,
+        # navigation links nor markup go into QQ, the browser or a model.
+        import unicodedata
+
+        def snippet(text, size):
+            clean = unicodedata.normalize("NFKC", html.unescape(plain(text, 1024)))
+            clean = "".join(c for c in clean if not unicodedata.category(c).startswith("C"))
+            clean = re.sub(re.escape(url), "", clean, flags=re.I)
+            clean = re.sub(r"(?i)(?:\b[a-z][\w+.-]*:)?//\S+|\bwww\.\S+|\[cq:[^\]]*\]", "", clean)
+            clean = " ".join(clean.replace("⚙", "").split())
+            # Drop a whole field containing contact details, even when the
+            # sensitive portion would be beyond the preview cutoff.
+            if re.search(r"(?i)(?:\d[ -]*){7}|@|密码|口令|验证码|密钥|私钥|凭据|群号|手机号|"
+                         r"聊天记录|bearer|token|secret|password|cookie|access[ _-]?key|sk-|"
+                         r"[a-z0-9_-]{31,}|[<>\\]|://|www\.", clean):
+                return ""
+            return clean[:size].rstrip() + ("…" if len(clean) > size else "")
+
+        entries = []
+        for name, _, date, desc in items:
+            text, note = snippet(name, 100), snippet(desc, 120)
+            if text or note:
+                entries.append(dict(title=text or note, summary=note if text and note != text else ""))
+            if len(entries) == 3:
+                break
+        return dict(entries=entries)
+    caption = plain(title, 150) or "公开订阅"
+    out = [f"<!doctype html><meta charset=utf-8><title>{caption}</title>",
+           "<style>body{font:18px/1.65 sans-serif;max-width:52em;margin:2em auto}article{border-top:1px solid #ddd}a{color:#1457ba}h2{margin-bottom:0}</style>",
+           f"<main><h1>{caption}</h1><p>公开订阅 · 按源顺序，最多展示前 100 项</p>"]
+    for name, link, date, desc in items:
+        label = plain(name, 160) or "无标题"
+        if isinstance(link, str) and link:
+            try:
+                href = web_address(urldefrag(urljoin(url, link.strip()))[0])
+                label = f'<a href="{html.escape(href, quote=True)}">{label}</a>'
+            except ValueError:
+                pass
+        out.append(f"<article><h2>{label}</h2><time>{plain(date, 50)}</time><p>{plain(desc, 640)}</p></article>")
+    if not items:
+        out.append("<p>当前没有公开条目。</p>")
+    return "".join(out + ["</main>"]).encode()
+
+
+def public_content(mime, data, kind, url):
+    if kind == "subscription":
+        return "digest", json.dumps(feed_page(data, url, digest=True), ensure_ascii=False).encode()
+    if kind == "document" and mime in (
+            "application/rss+xml", "application/atom+xml", "text/xml", "application/xml",
+            "application/feed+json", WEB_JSON):
+        return "feed", feed_page(data, url)
+    accepted = {"document": ("text/html", "application/xhtml+xml", "text/plain"),
+                "data": (WEB_JSON, "text/plain", "text/html", "text/x-component"),
+                "script": QUIZ_MIME["js"], "stylesheet": QUIZ_MIME["css"],
+                "image": ("image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"),
+                "grade": ("text/html", WEB_JSON)}
+    if mime not in accepted[kind]:
+        raise ValueError
+    if kind != "image":
+        data.decode("utf-8-sig")
+    return mime, data
+
+
+def feed_target(kind, address):
+    """Only fixed-origin RSSHub routes. Never accept transform, proxy or user-defined hosts."""
+    import re
+    if not isinstance(address, str) or not 0 < len(address) <= 2048:
+        raise ValueError
+    if kind == "rss":
+        url = web_address(address)
+        host = media_url(url).hostname
+        if "." not in host or host.replace(".", "").isdigit():
+            raise ValueError
+        return url
+    if kind == "rsshub" and re.fullmatch(
+            r"/(?:bilibili/(?:user/(?:article|dynamic|video)/[1-9][0-9]*|bangumi/media/[1-9][0-9]*|"
+            r"ranking(?:/[0-9]+)?|hot-search)|v2ex/(?:topics/(?:latest|hot)|tab/[a-z]+)|"
+            r"github/(?:issue|pull)/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9._-]*|"
+            r"hackernews(?:/(?:best|newest|ask|show|jobs))?)", address):
+        return address
+    raise ValueError
+
+
+def subscription_digest(kind, address):
+    import http.client
+    target = feed_target(kind, address)
+    if kind == "rsshub":
+        conn = http.client.HTTPConnection("rsshub", 1200, timeout=10)
+        try:
+            conn.request("GET", target, headers={"Accept-Encoding": "identity", "Connection": "close"})
+            with conn.getresponse() as response:
+                if response.status != 200 or response.getheader("Content-Encoding", "identity") != "identity":
+                    raise ValueError
+                raw = response.read(WEB_RESOURCE + 1)
+                if len(raw) > WEB_RESOURCE:
+                    raise MediaTooLarge
+                return feed_page(raw, target, digest=True)
+        finally:
+            conn.close()
+    for _ in range(5):
+        mime, data = public_get(target, WEB_RESOURCE, web_kind="subscription")
+        if mime == "digest":
+            return json.loads(data)
+        if mime != "redirect":
+            raise ValueError
+        target = web_address(data.decode(), media_url(target).hostname)
+    raise ValueError
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--subscription"]:
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (224 * MIB,) * 2)
+    resource.setrlimit(resource.RLIMIT_CPU, (4, 5))
+    try:
+        target = json.loads(sys.stdin.buffer.read(16384))
+        digest = subscription_digest(**target)
+        sys.stdout.buffer.write(json.dumps(digest, ensure_ascii=False).encode())
+    except Exception:
+        sys.exit(2)
+    sys.exit(0)
+
+
+FEED_PREVIEW = Path("/feed-ipc/preview.sock")
+FEED_READER = Path("/ipc/public-feed.sock")
+FEED_SLOTS = asyncio.Semaphore(3)
+
+
+async def feed_packet(line):
+    packet = json.loads(line)
+    if not isinstance(packet, dict) or set(packet) != {"kind", "address", "read"} or type(packet["read"]) is not bool:
+        raise ValueError
+    target = dict(kind=packet["kind"], address=packet["address"])
+    try:
+        feed_target(**target)
+    except ValueError:
+        return {"error": "address"}
+    if not packet["read"]:
+        return {"ok": True}
+    if FEED_SLOTS.locked():
+        return {"error": "busy"}
+    async with FEED_SLOTS:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-B", __file__, "--subscription", env={}, cwd="/tmp",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            data, _ = await asyncio.wait_for(proc.communicate(json.dumps(target).encode()), 13)
+            if proc.returncode or not 0 < len(data) <= 8192:
+                return {"error": "unavailable"}
+            return json.loads(data)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+
+async def serve_feed(reader, writer):
+    """Stateless public URL reader. No access to the subscription book.
+
+    Only the core bot can mount the private read endpoint as a client. It
+    resolves names and validates the audience in named_feed before and after
+    fetching. The other endpoint is reserved for authenticated admin previews.
+    Neither accepts a subscriber name, QQ account or delivery destination.
+    """
+    try:
+        try:
+            import socket
+            sock = writer.get_extra_info("socket")
+            if (sock is None or sock.family != socket.AF_UNIX or
+                    struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != os.getuid()):
+                raise ValueError
+            line = await asyncio.wait_for(reader.readline(), 3)
+            if len(line) > 16384:
+                raise ValueError
+            result = await feed_packet(line)
+        except Exception:
+            result = {"error": "unavailable"}
+        writer.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
+        await asyncio.wait_for(writer.drain(), 2)
+    finally:
+        writer.close()
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--web-request"]:
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (224 * MIB,) * 2)
+    resource.setrlimit(resource.RLIMIT_CPU, (4, 5))
+    try:
+        url, kind, budget, body = json.loads(sys.stdin.buffer.read(48 * 1024))
+        answer = None if body is None else (body[0], body[1].encode())
+        mime, raw = public_get(web_address(url, kind=kind), min(WEB_RESOURCE, budget), web_kind=kind, answer=answer)
+        if len(raw) > min(WEB_RESOURCE, budget):
+            raise MediaTooLarge
+    except MediaTooLarge:
+        sys.exit(3)
+    except TimeoutError:
+        sys.exit(4)
+    except Exception:
+        sys.exit(2)
+    sys.stdout.buffer.write(mime.encode() + b"\n" + raw)
+    sys.exit(0)
+
+
+async def web_fetch(url, kind, limit, answer):
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-B", __file__, "--web-request", env={}, cwd="/tmp",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        async with asyncio.timeout(12):
+            packet = json.dumps([url, kind, limit, answer], ensure_ascii=False).encode()
+            if len(packet) > 48 * 1024:
+                raise ValueError
+            data, _ = await proc.communicate(packet)
+        if proc.returncode == 3:
+            raise MediaTooLarge
+        if proc.returncode == 4:
+            raise TimeoutError
+        typ, sep, body = data.partition(b"\n")
+        if proc.returncode or not sep or not 0 < len(body) <= min(limit, WEB_RESOURCE):
+            raise ValueError
+        return typ.decode(), body
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+def web_options(data):
+    import re
+    if not isinstance(data, dict) or set(data) != {
+            "op", "key", "binding", "url", "paper", "count", "submit", "shot", "source", "rss", "query", "idle"}:
+        raise ValueError
+    if (data["op"] not in ("open", "resume", "close", "quiz")
+            or not re.fullmatch("[a-f0-9]{32}", data["key"])
+            or not re.fullmatch("[a-f0-9]{32}", data["binding"]) or data["key"] == data["binding"]
+            or data["paper"] not in ("auto", "A", "B", "endless")
+            or type(data["count"]) is not int or not 0 <= data["count"] < 2**63
+            or type(data["idle"]) is not int or not 1 <= data["idle"] <= 15
+            or not all(type(data[k]) is bool for k in ("submit", "shot", "source", "rss"))
+            or (data["query"] != "" and not public_term(data["query"]))):
+        raise ValueError
+    if data["op"] == "quiz":
+        if data["query"] or data["source"] or data["rss"]:
+            raise ValueError
+    elif data["submit"] or data["paper"] != "auto" or data["count"]:
+        raise ValueError
+    if data["op"] in ("open", "quiz"):
+        data["url"] = web_address(data["url"])
+    elif data["url"] != "":
+        raise ValueError
+    return data
+
+
+def quiz_values(questions, picked):
+    """Derive wire values only from the choices accepted by the QQ process."""
+    import re
+    if not isinstance(picked, list) or not questions or len(questions) != len(picked):
+        raise ValueError
+    result = []
+    for question, row in zip(questions, picked):
+        kind = question["kind"]
+        n = len(question["options"])
+        if not isinstance(row, list) or not row:
+            raise ValueError
+        if kind in ("text", "blanks"):
+            if (len(row) != (1 if kind == "text" else n)
+                    or not all(isinstance(x, str) and re.fullmatch(r"[\w ，。！？、：；“”‘’（）…—,.!?'’-]{1,80}", x)
+                               and x.strip() and not re.search(r"(?:\d[ -]*){7}|密码|口令|验证码", x) for x in row)):
+                raise ValueError
+            result.append((row, "literal"))
+        else:
+            if (kind not in ("one", "many", "select", "match")
+                    or not all(type(i) is int and 1 <= i <= n for i in row)
+                    or len(set(row)) != len(row)
+                    or (kind == "match" and len(row) != n)
+                    or (kind in ("one", "select") and len(row) != 1)):
+                raise ValueError
+            result.append((sorted(row) if kind == "many" else row, "index"))
+    return result
+
+
+def approved_rows(rows, values):
+    if not isinstance(rows, list) or len(rows) != len(values):
+        return False
+    for row, (items, kind) in zip(rows, values):
+        actual = row if isinstance(row, list) else [row]
+        variants = [items]
+        if kind == "index":
+            variants.append([str(n) for n in items])
+            if max(items) <= 26:
+                variants.append([chr(64+n) for n in items])
+        if not any(actual == v and all(type(x) is type(y) for x, y in zip(actual, v)) for v in variants):
+            return False
+    return True
+
+
+def strict_json(raw):
+    def unique(pairs):
+        d = dict(pairs)
+        if len(d) != len(pairs):
+            raise ValueError
+        return d
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+class WebTurn:
+    """One turn. GETs do not confer write permission. Commit gates are single use."""
+
+    def __init__(self, options, fetch=web_fetch):
+        self.opts = web_options(options)
+        self.fetch = fetch
+        self.quiz = options["op"] == "quiz"
+        self.mode = options["paper"]
+        self.count = options["count"]
+        self.key = options["key"]
+        self.host = media_url(options["url"]).hostname if options["url"] else None
+        self.link = None
+        self.keywords = {options["query"]} if options["query"] else set()
+        self.questions = None
+        self.pending = None
+        self.applied = []
+        self.chosen = False
+        self.attempted = False
+        self.finish = False
+        self.graded = False
+        self.turns = 0
+        self.series = None
+        self.ticket = None
+        self.post_url = None
+        self.answering = False
+        self.requests = 0
+        self.remaining = WEB_BUDGET
+        self.awaiting_link = False
+        self.done = False
+        self.queries(options["url"])
+        self.binding = options["binding"]
+        for k, (_, expiry, _, _) in list(WEB_TABS.items()):
+            if expiry <= time.monotonic():
+                WEB_TABS.pop(k, None)
+        if self.key in WEB_TABS and WEB_TABS[self.key][3] != self.binding:
+            raise ValueError
+        if options["op"] == "resume" and self.key in WEB_TABS:
+            self.host, _, old_queries, _ = WEB_TABS.pop(self.key)
+            self.keywords.update(old_queries)
+        else:
+            WEB_TABS.pop(self.key, None)
+
+    def queries(self, url):
+        from urllib.parse import parse_qsl
+        if url:
+            self.keywords.update(v for k, v in parse_qsl(media_url(url).query) if k.lower() in WEB_QUERIES)
+
+    def keep(self):
+        if self.host and self.done and not self.quiz:
+            while len(WEB_TABS) >= 8:
+                WEB_TABS.pop(next(iter(WEB_TABS)))
+            WEB_TABS[self.key] = (self.host, time.monotonic() + self.opts["idle"] * 60,
+                                  tuple(sorted(self.keywords)[-16:]), self.binding)
+
+    def stage(self, mime, text):
+        """Reject extra fields. Re-encode validated input instead of forwarding request bytes."""
+        import re
+        from urllib.parse import parse_qsl, urlencode
+        if (not self.quiz or not self.opts["submit"] or self.finish or self.attempted
+                or self.pending is not None or not isinstance(text, str) or len(text) > 12288):
+            raise ValueError
+        if mime == WEB_FORM and self.mode != "endless":
+            fields = parse_qsl(text, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=128)
+            obj = dict(fields)
+            if len(obj) != len(fields) or not self.applied:
+                raise ValueError
+            names = set(obj) & {"name", "nickname", "nick"}
+            if len(names) != 1 or obj[names.pop()] != "Cirno":
+                raise ValueError
+            keys = [k for k in obj if k not in ("name", "nickname", "nick")]
+            if (not all(re.fullmatch(r"(?:q|answer|question)[_-]?\d{1,4}", k, re.I) for k in keys)
+                    or not approved_rows([obj[k] for k in keys], self.applied)):
+                raise ValueError
+            return "finish", urlencode(fields)
+        if mime != WEB_JSON:
+            raise ValueError
+        obj = strict_json(text)
+        if not isinstance(obj, dict):
+            raise ValueError
+        action = obj.get("action", "finish")
+        paper = obj.get("paper")
+        if self.mode == "endless":
+            if not self.count or not isinstance(paper, str) or not re.fullmatch(
+                    r"endless(?:[-_][a-z0-9]{1,16}){0,14}", paper):
+                raise ValueError
+            if action == "start":
+                if self.series or self.applied or set(obj) != {"paper", "action"}:
+                    raise ValueError
+            elif self.series != paper or self.ticket is None or obj.get("token") != self.ticket:
+                raise ValueError
+            elif action == "answer":
+                if (set(obj) != {"paper", "action", "answer", "token"}
+                        or self.turns >= self.count or len(self.applied) != self.turns + 1
+                        or not approved_rows([obj["answer"]], self.applied[-1:])):
+                    raise ValueError
+            elif action == "finish":
+                if (set(obj) != {"paper", "action", "name", "token"} or obj["name"] != "Cirno"
+                        or self.turns != self.count or len(self.applied) != self.count):
+                    raise ValueError
+            else:
+                raise ValueError
+        else:
+            name = "nickname" if "nickname" in obj else "name"
+            fields = {name, "answers"}
+            if (set(obj) not in (fields, fields | {"paper"}) or obj.get(name) != "Cirno"
+                    or not self.applied or not approved_rows(obj["answers"], self.applied)
+                    or ("paper" in obj and (self.mode not in ("A", "B") or paper != self.mode))):
+                raise ValueError
+        return action, json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+    def receipt(self, stage, body, mime, data):
+        import re
+        obj = strict_json(data) if mime == WEB_JSON else None
+        if stage == "finish":
+            self.finish = True
+            if isinstance(obj, dict) and not obj.get("error") and obj.get("success") is not False:
+                if self.mode == "endless":
+                    self.graded = ("standing" in obj or obj.get("answered") == self.turns or obj.get("success") is True)
+                else:
+                    self.graded = any(type(obj.get(k)) in (int, float) for k in ("score", "points")) or obj.get("success") is True
+            # HTML forms need a visible new result too.
+            return
+        if not isinstance(obj, dict):
+            raise ValueError
+        turn = obj if stage == "start" else obj.get("turn")
+        index = self.turns + int(stage == "answer")
+        if (not isinstance(turn, dict) or turn.get("id") != strict_json(body)["paper"]
+                or not isinstance(turn.get("token"), str) or not re.fullmatch(r"[\w.~-]{1,6144}", turn["token"], re.ASCII)
+                or turn.get("answered") != index or not isinstance(turn.get("question"), dict)):
+            raise ValueError
+        self.turns, self.series, self.ticket = index, turn["id"], turn["token"]
+        self.attempted = False
+
+    async def resource(self, req, gate):
+        from urllib.parse import parse_qsl
+        if not self.host or self.done and self.quiz or self.requests >= 96 or self.remaining <= 0:
+            raise MediaTooLarge
+        self.requests += 1
+        kind = req["kind"]
+        answer = None
+        if kind == "grade":
+            if set(req) != {"kind", "url", "mime", "body"}:
+                raise ValueError
+            url = web_address(req["url"], self.host, kind)
+            if self.post_url and url != self.post_url:
+                raise ValueError
+            stage, body = self.stage(req["mime"], req["body"])
+            self.post_url = url
+            self.attempted = True
+            await gate(stage)
+            answer = (req["mime"], body)
+        else:
+            if kind not in WEB_RESOURCE_TYPES or set(req) != {"kind", "url"}:
+                raise ValueError
+            url = web_address(req["url"], kind=kind)
+            if kind == "document" and self.link and url == self.link:
+                next_host = media_url(url).hostname
+                if next_host != self.host and (self.quiz or self.keywords or self.opts["query"]):
+                    raise ValueError
+                self.host, self.link = next_host, None
+                self.queries(url)
+            if media_url(url).hostname != self.host:
+                raise ValueError
+            if any(k.lower() in WEB_QUERIES and v not in self.keywords for k, v in parse_qsl(media_url(url).query)):
+                raise ValueError
+            # Even choosing between two preloaded links could signal an
+            # answer. After the first question only the grade channel may exit.
+            if self.quiz and self.answering:
+                raise ValueError
+        mime, data = await self.fetch(url, kind, self.remaining, answer)
+        self.remaining -= len(data)
+        if kind == "grade":
+            self.receipt(stage, body, mime, data)
+        return mime, data
+
+    async def decide(self, event, ask):
+        if self.done or self.finish:
+            raise ValueError
+        if not self.quiz:
+            if self.awaiting_link and set(event) == {"follow"}:
+                self.awaiting_link = False
+                self.link = web_address(event["follow"])
+                return None
+            if self.awaiting_link or set(event) != {"view"}:
+                raise ValueError
+            view = event["view"]
+            if (not isinstance(view, dict) or not isinstance(view.get("controls"), list)
+                    or not set(view) <= {"title","text","controls","truncated","source","headlines"}
+                    or any(set(c) != {"kind","label"} for c in view["controls"])):
+                raise ValueError
+            reply = await ask({"view": view})
+            if type(reply) is not int or not 0 <= reply <= len(view["controls"]):
+                raise ValueError
+            self.done = reply == 0
+            self.link = None
+            self.awaiting_link = bool(reply and view["controls"][reply - 1]["kind"] == "link")
+            return reply
+        if set(event) == {"modes"} and not self.chosen and not self.answering:
+            modes = event["modes"]
+            if not isinstance(modes, list) or not modes or any(m not in ("A", "B", "endless") for m in modes):
+                raise ValueError
+            mode = await ask(event)
+            if mode not in modes or self.mode not in ("auto", mode):
+                raise ValueError
+            self.mode, self.chosen = mode, True
+            return mode
+        if set(event) == {"questions"} and self.pending is None:
+            if (self.mode == "endless" and (not self.series or self.turns >= self.count
+                    or len(event["questions"]) != 1 or self.turns != len(self.applied))):
+                raise ValueError
+            self.answering = True
+            picked = await ask(event)
+            self.pending = quiz_values(event["questions"], picked)
+            return picked
+        if event == {"applied": True} and self.pending is not None:
+            self.applied.extend(self.pending)
+            self.pending = None
+            await ask(event, False)
+            return None
+        raise ValueError
+
+
+async def web_exchange(reader, writer, fetch=web_fetch):
+    opts = json.loads(await quiz_line(reader, 4))
+    turn = WebTurn(opts, fetch)
+
+    async def notify(value, reply=True):
+        line = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+        if len(line) >= 24 * 1024:
+            raise MediaTooLarge
+        writer.write(line)
+        await writer.drain()
+        if reply:
+            return json.loads(await quiz_line(reader, 46))
+
+    async def gate(stage):
+        # Validate the exact same-site destination and progress against the
+        # active QQ turn without forwarding a ticket or any user text.
+        if await notify({"authorize": {"stage": stage, "url":turn.post_url,
+                                       "answers":len(turn.applied)}}) is not True:
+            raise ValueError
+
+    if opts["op"] == "resume" and not turn.host:
+        return await notify({"end": "expired"}, False)
+    incoming, outgoing = await asyncio.open_unix_connection(QUIZ_SOCKET, limit=100 * 1024)
+    try:
+        body = json.dumps({"web": opts}, ensure_ascii=False, separators=(",", ":")).encode()
+        outgoing.write(struct.pack(">I", len(body)) + body)
+        await outgoing.drain()
+        while True:
+            line = await asyncio.wait_for(incoming.readline(), 32)
+            if not line or len(line) > 96 * 1024:
+                raise ValueError
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError
+            if set(event) == {"resource"}:
+                req = event["resource"]
+                try:
+                    mime, raw = await turn.resource(req, gate)
+                except MediaTooLarge:
+                    mime, raw = "size", b""
+                except TimeoutError:
+                    mime, raw = "timeout", b""
+                except (KeyError, ValueError, IndexError, TypeError, OSError):
+                    mime, raw = "blocked", b""
+                else:
+                    if req["kind"] == "grade":
+                        state = ("graded" if turn.graded else "sent") if turn.finish else (
+                            "progress" if turn.turns else "started")
+                        await notify({"receipt": state}, False)
+                data = mime.encode() + b"\n" + raw
+                outgoing.write(struct.pack(">I", len(data)) + data)
+            elif set(event) == {"grade_text"}:
+                if (not turn.quiz or opts["shot"] or not turn.applied or turn.pending is not None
+                        or not isinstance(event["grade_text"], str) or not 0 < len(event["grade_text"]) <= 80):
+                    raise ValueError
+                return await notify(event, False)
+            elif set(event) == {"result"}:
+                if not opts["shot"] or await notify({"capture":turn.binding}) is not True:
+                    raise ValueError
+                if turn.quiz:
+                    if not turn.applied or turn.pending is not None:
+                        raise ValueError
+                elif not turn.done:
+                    raise ValueError
+                await relay_result(event["result"], incoming, writer)
+                turn.keep()
+                return
+            elif set(event) == {"end"}:
+                if event["end"] == "read" and turn.done:
+                    turn.keep()
+                return await notify(event, False)
+            else:
+                response = await turn.decide(event, notify)
+                if response is not None:
+                    outgoing.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
+            await outgoing.drain()
+    finally:
+        outgoing.close()
+
+
+async def send_web(reader, writer):
+    try:
+        async with asyncio.timeout(.5):
+            await QUIZ_SLOTS.acquire()
+    except TimeoutError:
+        status = "busy"
+    else:
+        try:
+            await asyncio.wait_for(web_exchange(reader, writer), 240)
+            return
+        except TimeoutError:
+            status = "timeout"
+        except MediaTooLarge:
+            status = "size"
+        except (ValueError, TypeError, KeyError):
             status = "unavailable"
         except Exception:
             status = "offline"
@@ -1267,6 +2072,9 @@ async def serve(app,reader,writer):
         if line == b"public-quiz-v1\n":
             await send_quiz(reader, writer)
             return
+        if line == b"public-web-v2\n":
+            await send_web(reader, writer)
+            return
         if line == b"public-blog-v1\n":
             await send_blog(reader, writer)
             return
@@ -1406,8 +2214,17 @@ async def main():
     for sig in (signal.SIGTERM,signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig,stop.set)
     app=Plugins()
+    preview=None
+    feed_reader=None
     try:
         await app.start()
+        FEED_READER.unlink(missing_ok=True)
+        feed_reader=await asyncio.start_unix_server(serve_feed,path=FEED_READER,limit=16384)
+        FEED_READER.chmod(0o600)
+        if FEED_PREVIEW.parent.is_dir():
+            FEED_PREVIEW.unlink(missing_ok=True)
+            preview=await asyncio.start_unix_server(serve_feed,path=FEED_PREVIEW,limit=16384)
+            FEED_PREVIEW.chmod(0o600)
         SOCKET.unlink(missing_ok=True)
         async with await asyncio.start_unix_server(
                 lambda r,w: serve(app,r,w),path=SOCKET,limit=32768):
@@ -1423,6 +2240,14 @@ async def main():
                     pass
     finally:
         SOCKET.unlink(missing_ok=True)
+        if feed_reader is not None:
+            feed_reader.close()
+            await feed_reader.wait_closed()
+            FEED_READER.unlink(missing_ok=True)
+        if preview is not None:
+            preview.close()
+            await preview.wait_closed()
+            FEED_PREVIEW.unlink(missing_ok=True)
         await app.close()
 
 

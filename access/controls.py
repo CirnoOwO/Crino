@@ -61,7 +61,11 @@ PAGES = {
     },
     "search": {
         "search": flag("聊天联网检索", "允许聊天模型搜索和读取公开网页。音视频直链、维护检索另行处理。"),
-        "webQuiz": flag("网页答题", "需开启聊天联网检索。按当前人格独立作答，在原会话回复答案与可核实的结果截图。群内图片对全群可见。仅离线查看结果，不向网站交卷。", default=False),
+        "webBrowse": flag("公开网页与订阅源", "需开启聊天联网检索。支持阅读、点击、站内搜索、筛选、翻页、截图和 RSS。公开内容与提问会交给模型，不登录，不提交普通表单。"),
+        "namedFeeds": flag("按名称查询订阅", "需开启聊天联网检索。仅能读取「订阅管理」中向本会话开放的来源，不定时推送。"),
+        "webIdle": number("页面空闲保留", "分钟", 5, 1, 15, hint="仅本人在同一会话继续。为限制浏览器内存，最长保留 15 分钟，繁忙时可能提前释放。"),
+        "webQuiz": flag("网页答题", "需开启聊天联网检索。仅明确要求才按当前人格作答，支持指定卷别和无尽模式。群内结果和截图对全群可见。", default=False),
+        "webQuizSubmit": flag("趣味测验署名交卷", "默认关闭。开启网页答题并允许交卷后，向原站提交答案，交卷时署名 Cirno，昵称和成绩可能公开。关闭后仅在页面内作答。", default=False),
         "blogDirect": flag("博客公开内容直读", "需开启聊天联网检索并配置站点。支持直接发送或引用公开文章、瞬间链接。配置日记作者和标签后，也能直接问最近公开了什么。"),
     },
     "voiceTab": {
@@ -303,17 +307,122 @@ def preferences(path, data):
 
 
 def update(path, data, body):
+    return locked_update(path, _update, data, body)
+
+
+def locked_update(path, action, data, body):
     # The web process and the trusted host share the same directory inode
     # even across atomic replacement of features.json. Check revision inside.
     if os.name != "posix":
-        return _update(path, data, body)
+        return action(path, data, body)
     import fcntl
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return _update(path, data, body)
+        return action(path, data, body)
     finally:
         os.close(fd)
+
+
+FEED_OPS = ("feedList", "feedPreview", "feedSave", "feedDelete")
+
+
+def feed_row(row):
+    if (not isinstance(row, dict) or set(row) != {"name", "kind", "address", "enabled", "groups", "friends"}
+            or type(row["enabled"]) is not bool
+            or not isinstance(row["name"], str) or not re.fullmatch(r"[\w一-鿿][\w一-鿿 ·-]{0,47}", row["name"])
+            or row["name"] != " ".join(row["name"].split())):
+        raise Invalid("名称请用文字、数字、空格、中点、横线或下划线，最多 48 个字符")
+    feed_address(row)
+    for key in ("groups", "friends"):
+        entries = row[key]
+        if (not isinstance(entries, list)
+                or not all(isinstance(i, str) and re.fullmatch(r"[1-9][0-9]*", i) for i in entries)
+                or len(set(entries)) != len(entries)):
+            raise Invalid("请检查开放范围")
+    return row
+
+
+def feed_address(row):
+    address = row.get("address")
+    if (row.get("kind") not in ("rss", "rsshub") or not isinstance(address, str)
+            or not address.startswith("https://" if row["kind"] == "rss" else "/")
+            or not 1 < len(address) <= 2048 or not address.isprintable() or any(c.isspace() for c in address)):
+        raise Invalid("请填写公开 HTTPS 订阅地址或支持的本机路由")
+
+
+def feed_key(name):
+    return unicodedata.normalize("NFKC", name).casefold()
+
+
+def feed_book(path, data):
+    if not path.exists() and not path.is_symlink():
+        return dict(version=1, revision=0, bot=data["bot"], owner=data["owner"], rows=[])
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+            raise ValueError
+        book = json.loads(path.read_bytes())
+        if (not isinstance(book, dict) or set(book) != {"version", "revision", "bot", "owner", "rows"}
+                or type(book["version"]) is not int or book["version"] != 1
+                or type(book["revision"]) is not int or not 0 <= book["revision"] < MAX_SAFE_INTEGER
+                or not isinstance(book["rows"], list)
+                or len({feed_key(feed_row(row)["name"]) for row in book["rows"]}) != len(book["rows"])):
+            raise ValueError
+    except (Invalid, TypeError, OSError, ValueError, RecursionError) as err:
+        raise Invalid("订阅配置不可用，已保留原文件", 503) from err
+    if (book["bot"], book["owner"]) != (data["bot"], data["owner"]):
+        raise Invalid("订阅所属账号已变化，请先核对", 409)
+    return book
+
+
+def feeds(path, data, body, probe):
+    if body.get("bot") != data["bot"] or body.get("owner") != data["owner"]:
+        raise Invalid("身份已变化，请刷新", 409)
+    base = {"op", "bot", "owner"}
+    op = body.get("op")
+    if op == "feedList" and set(body) == base:
+        return feed_book(path, data)
+    if op == "feedPreview" and set(body) == base | {"kind", "address"}:
+        feed_address(body)
+        return probe(body["kind"], body["address"], True)
+    keys = base | {"revision", "original"}
+    if (op not in ("feedSave", "feedDelete") or not isinstance(body.get("original"), str)
+            or type(body.get("revision")) is not int
+            or set(body) != (keys | {"row"} if op == "feedSave" else keys)):
+        raise Invalid("请先核对订阅和版本")
+    if op == "feedSave":
+        row = feed_row(body["row"])
+        # Validate against the reader's route list without contacting the source.
+        old = next((x for x in feed_book(path, data)["rows"] if x["name"] == body["original"]), None)
+        if not old or any(row[k] != old[k] for k in ("kind", "address")):
+            probe(row["kind"], row["address"], False)
+    return locked_update(path, _save_feed, data, body)
+
+
+def _save_feed(path, data, body):
+    book = feed_book(path, data)
+    if book["revision"] != body["revision"]:
+        raise Invalid("订阅已被修改，请刷新订阅后重试", 409)
+    rows = book["rows"]
+    index = next((i for i, r in enumerate(rows) if r["name"] == body["original"]), None)
+    if index is None and (body["original"] or body["op"] == "feedDelete"):
+        raise Invalid("找不到原订阅，请刷新订阅", 409)
+    if body["op"] == "feedDelete":
+        rows.pop(index)
+    else:
+        row = body["row"]
+        if any(feed_key(r["name"]) == feed_key(row["name"]) and i != index for i, r in enumerate(rows)):
+            raise Invalid("已有同名订阅，请更换名称", 409)
+        for kind in ("groups", "friends"):
+            if not set(row[kind]).issubset({item["id"] for item in data[kind]}):
+                raise Invalid("只能选择当前好友或群聊，请刷新名单", 403)
+        if index is None:
+            rows.append(row)
+        else:
+            rows[index] = row
+    book["revision"] += 1
+    write(path, book)
+    return book
 
 
 def _update(path, data, body):

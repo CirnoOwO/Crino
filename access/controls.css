@@ -1,3 +1,55 @@
+.feedDesk{display:grid;grid-template-columns:minmax(190px,26%) minmax(0,1fr);gap:16px;align-items:start;overflow-wrap:anywhere}
+.feedDesk .settingsBlock{min-width:0;padding:19px 22px}
+.feedDesk .feedIndex{padding-inline:16px}
+.feedTop,.feedStatus,.feedSource,.feedActions{display:flex;align-items:center;gap:10px}
+.feedTop{justify-content:space-between}
+.feedDesk h2{font-size:17px}
+.feedDesk .clear{font-size:13px;color:var(--blue);padding:0;border:none;background:none;height:30px}
+.feedStatus,.feedReach,.feedItem span,.feedRoster small{font-size:12px;color:var(--muted)}
+.feedAdd,.feedInput,.feedItem,.feedRoster label{width:100%}
+.feedAdd{margin:14px 0;color:var(--blue);height:38px}
+.feedInput{border:1px solid var(--edge,#d7e0ee);background:var(--well,#f9fbfe);border-radius:8px;padding:0 11px;height:39px;min-width:0;font:inherit;color:inherit}
+.feedInput:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.feedRows,.feedRoster{overflow:auto;scrollbar-width:thin}
+.feedRows{max-height:540px;margin-top:12px}
+.feedItem{align-items:start;text-align:left;gap:3px;height:auto;padding:10px 12px;flex-direction:column;white-space:normal;border-color:transparent;font-weight:400;line-height:1.6}
+.feedItem+.feedItem{margin-top:4px}
+.feedItem[aria-pressed=true],.feedAdd[aria-pressed=true]{color:var(--blue);border-color:var(--blue);background:var(--wash,#edf4ff)}
+.feedFields,.feedChoices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.feedFields{margin-top:19px}
+.feedField,.feedColumn{display:flex;flex-direction:column;gap:7px;min-width:0}
+.feedEditor>.feedField,.feedAccess{margin-top:17px}
+.feedField>span,.feedField>strong,.feedColumn strong{font-size:13px;font-weight:600}
+.feedSource button{flex:none;color:var(--blue)}
+.feedDesk .featureFootnote{margin:0;font-size:13px}
+.feedAccess{border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:14px 0;margin-bottom:12px}
+.feedReach{margin-right:auto}
+.feedChoices{margin-top:14px}
+.feedRoster{max-height:175px}
+.feedRoster label{display:flex;gap:10px;padding:7px 10px;align-items:center;cursor:pointer;border-radius:8px;font-size:13px;line-height:1.45}
+.feedRoster label:hover,.feedRoster label:has(:checked){background:var(--wash,#edf4ff)}
+.feedRoster input{accent-color:var(--blue);height:16px;width:16px;flex:none}
+.feedRoster small{display:block}
+.feedActions{margin-top:19px;justify-content:flex-end;flex-wrap:wrap;gap:16px}
+.feedActions .feedRemove{margin-right:auto;font-size:13px;height:36px;padding:0 9px;color:var(--bad,#b73948)}
+.feedSample{color:var(--soft,#415574);line-height:1.65;border:1px solid var(--line);background:var(--well,#f7faff);padding:14px;font-size:13px;border-radius:10px}
+.feedSample>strong{color:var(--blue)}
+.feedSample>div{margin-top:9px}
+.feedSample p{margin:0;color:var(--muted)}
+.feedSample.feedError{color:var(--bad,#ab3040)}
+@media(max-width:1060px){
+  .feedDesk{grid-template-columns:minmax(0,1fr)}
+  .feedRows{max-height:190px}
+  .feedDesk .settingsBlock{padding:16px}
+}
+@media(max-width:600px){
+  .feedFields,.feedChoices{grid-template-columns:minmax(0,1fr)}
+  .feedDesk .settingsBlock{padding:14px}
+  .feedTop{flex-wrap:wrap;gap:6px}
+  .feedActions{gap:10px}
+  .feedActions .primary{padding:0 10px}
+  .feedRoster{max-height:140px}
+}
 /* Keep the workbench in its existing single-column layout. */
 #console .wrap{width:min(1392px,95%)}
 #maintenance{max-width:1110px;margin:auto}

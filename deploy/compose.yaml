@@ -86,7 +86,37 @@ services:
       options:
         max-size: "3m"
         max-file: "2"
+  rsshub:
+    image: diygod/rsshub@sha256:31793e619100a6e0e2493934f6ed55e9b870153f8490a23a8ebc11871096adfe
+    networks: [feeds]
+    entrypoint: ["node", "dist/index.mjs"]
+    user: "1000:1000"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      NODE_ENV: production
+      HOME: /tmp
+      CACHE_TYPE: memory
+      ALLOW_USER_SUPPLY_UNSAFE_DOMAIN: "false"
+      DISALLOW_ROBOT: "true"
+      LOGGER_LEVEL: error
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777"]
+    pids_limit: 96
+    mem_limit: 512m
+    cpus: 1
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:1200/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: none
   plugins:
+    networks: [default, feeds]
     image: ${CIRNO_PLUGIN_IMAGE:-local/cirno-plugins:runtime}
     container_name: cirno-plugins
     entrypoint: ["python3", "-B", "-u", "/runtime/server.py"]
@@ -109,6 +139,7 @@ services:
       - ./addons/data:/state
       - ./addons/ipc:/ipc
       - ./browser/ipc:/quiz:ro
+      - ./addons/feed-ipc:/feed-ipc
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=256m,mode=1777
     shm_size: 256m
@@ -149,6 +180,7 @@ services:
       - ./data/state/profile-ipc:/profiles:ro
       - ./access/sessions:/sessions
       - ./access/emoji:/emoji-admin:ro
+      - ./addons/feed-ipc:/feed-ipc:ro
       # Optional Halo console. Only this dedicated socket directory is shared.
       # - ${CIRNO_PORTAL_DIR:?set dedicated console IPC directory}:/portal
 
@@ -236,6 +268,7 @@ services:
       - ./private/qq-web/proxy.py:/proxy.py:ro
 
 networks:
+  feeds: {}
   catalog:
     external: true
     name: ${CIRNO_EMOJI_NETWORK:?set catalog network}

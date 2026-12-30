@@ -4099,6 +4099,9 @@ mod features {
             self.on("chat") && self.on("search")
                 && self.item("webQuiz").and_then(Value::as_bool) == Some(true)
         }
+        pub(super) fn web_submission(&self) -> bool {
+            self.web_quiz() && self.item("webQuizSubmit").and_then(Value::as_bool) == Some(true)
+        }
         pub(super) fn proposals(&self) -> bool {
             self.on("chat") && self.on("maintenance") && self.on("groupSuggestions")
                 && self.item("githubIssues").and_then(Value::as_bool) == Some(true)
@@ -4118,6 +4121,17 @@ mod features {
 
     #[test]
     fn quiz_is_opt_in_and_scoped() {
+        // Existing read-only grants must never authorize an external submission.
+        let mut r = Rules { target:"2".into(), scope:"groups", ..Rules::default() };
+        r.values = Arc::new(serde_json::json!({
+            "defaults":{"webQuiz":true},
+            "groups":{"3":{"webQuizSubmit":true},"4":{"search":false,"webQuizSubmit":true}}
+        }));
+        assert!(r.web_quiz() && !r.web_submission());
+        r.target = "3".into();
+        assert!(r.web_submission());
+        r.target = "4".into();
+        assert!(!r.web_submission());
         let mut rules = Rules { target: "2".into(), scope: "groups", ..Rules::default() };
         assert!(!rules.web_quiz());
         rules.values = Arc::new(serde_json::json!({

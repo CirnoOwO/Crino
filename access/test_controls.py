@@ -11,6 +11,72 @@ import controls
 import web
 
 
+class FeedSettings(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path=Path(self.tmp.name)/"subscriptions.json"
+        self.data=dict(bot="1",owner="2",friends=[dict(id="3")],groups=[dict(id="4")])
+        self.who=dict(bot="1",owner="2")
+        self.row=dict(name="湖边",kind="rss",address="https://news.invalid/feed",enabled=True,groups=[],friends=[])
+        self.calls=[]
+
+    def rpc(self,op,**fields):
+        def reader(kind,address,read):
+            self.calls.append((kind,read))
+            return dict(entries=[]) if read else dict(ok=True)
+        return controls.feeds(self.path,self.data,dict(self.who,op=op,**fields),reader)
+
+    def save(self,name="",revision=0,**changes):
+        return self.rpc("feedSave",original=name,revision=revision,row=dict(self.row,**changes))
+
+    def test_preview_does_not_persist_and_save_does_not_load(self):
+        self.assertEqual(self.rpc("feedList")["rows"],[])
+        self.assertEqual(self.rpc("feedPreview",kind="rsshub",address="/bilibili/ranking"),dict(entries=[]))
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.save()["rows"],[self.row])
+        self.assertEqual(self.calls,[("rsshub",True),("rss",False)])
+        if os.name=="posix":
+            self.assertEqual(self.path.stat().st_mode&0o077,0)
+        self.assertFalse((self.path.parent/"features.json").exists())
+
+    def test_grants_pause_rename_delete_and_stale_edits(self):
+        self.save()
+        row=self.save("湖边",1,groups=["4"],friends=["3"],enabled=False)["rows"][0]
+        self.assertFalse(row["enabled"])
+        self.assertEqual(row["groups"],["4"])
+        with self.assertRaises(controls.Invalid):
+            self.rpc("feedDelete",original="湖边",revision=1)
+        self.assertEqual(self.rpc("feedList")["rows"],[row])
+        result=self.rpc("feedSave",original="湖边",revision=2,row=dict(self.row,name="冰湖"))
+        self.assertEqual(result["rows"][0]["friends"],[])
+        self.assertEqual(self.rpc("feedDelete",original="冰湖",revision=3)["rows"],[])
+
+    def test_fail_closed_for_invalid_targets_or_duplicate_names(self):
+        self.save()
+        before=self.path.read_bytes()
+        for change in (dict(groups=["3"]),dict(friends=["4"]),dict(friends=["3","3"]),dict(owner="2"),
+                       dict(kind="raw"),dict(address="http://news.invalid"),dict(enabled=1),dict(groups="4")):
+            with self.assertRaises(controls.Invalid):
+                self.save("湖边",1,**change)
+        for title in ("湖边","/route","@管理员","a\nb","https://news.invalid"):
+            with self.assertRaises(controls.Invalid):
+                self.rpc("feedSave",original="",revision=1,row=dict(self.row,name=title))
+        self.assertEqual(before,self.path.read_bytes())
+        with self.assertRaises(controls.Invalid):
+            self.rpc("feedList",bot="4")
+        self.data["bot"]=self.who["bot"]="5"
+        with self.assertRaises(controls.Invalid):
+            self.rpc("feedList")
+        self.assertEqual(before,self.path.read_bytes())
+
+    def test_bad_file_is_preserved(self):
+        self.path.write_bytes(b"{")
+        with self.assertRaises(controls.Invalid):
+            self.save()
+        self.assertEqual(self.path.read_bytes(),b"{")
+
+
 class AccountSettings(unittest.TestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
@@ -222,6 +288,32 @@ class FeatureTests(unittest.TestCase):
         saved = controls.read(self.path, self.data)
         self.assertNotIn("4", saved["friends"])
         self.assertEqual(saved["defaults"]["webQuiz"], True)
+
+    def test_public_web(self):
+        fields = controls.PAGES["search"]
+        self.assertIs(fields["webBrowse"]["default"], True)
+        self.assertEqual(fields["webIdle"]["default"], 5)
+        self.assertIs(fields["webQuizSubmit"]["default"], False)
+        self.save(page="search", values=dict(webBrowse=False, webIdle=12, webQuiz=True, webQuizSubmit=False))
+        self.save(page="search", scope="groups", id="4", values=dict(webBrowse=True, webIdle=1))
+        self.save(page="search", scope="friends", id="4", values=dict(webQuizSubmit=True, webIdle=15))
+        saved = controls.read(self.path, self.data)
+        self.assertEqual(saved["defaults"]["webIdle"], 12)
+        self.assertFalse(saved["defaults"]["webQuizSubmit"])
+        self.assertTrue(saved["friends"]["4"]["webQuizSubmit"])
+        self.assertEqual(saved["groups"]["4"], dict(webBrowse=True, webIdle=1))
+        for value in [False, 0, 16, 2.5]:
+            with self.assertRaises(controls.Invalid):
+                self.save(page="search", values=dict(webIdle=value))
+        for key in ["webBrowse", "webQuizSubmit"]:
+            with self.assertRaises(controls.Invalid):
+                self.save(page="search", values={key: 1})
+        self.save(page="search", scope="groups", id="4")
+        self.save(page="search", scope="friends", id="4")
+        restored = controls.read(self.path, self.data)
+        self.assertEqual(restored["defaults"], saved["defaults"])
+        self.assertNotIn("4", restored["groups"])
+        self.assertNotIn("4", restored["friends"])
 
     def test_blog_read_scope(self):
         self.assertIs(controls.PAGES["search"]["blogDirect"]["default"], True)

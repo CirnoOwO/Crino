@@ -5,6 +5,7 @@ from functools import partial
 import json
 import os
 import socket
+import sys
 import struct
 import threading
 import dialogue
@@ -455,6 +456,33 @@ def restore(reply):
             time.sleep(30)
 
 
+def start_config_reload(submit):
+    # An optional private .env is watched on the host. Coalesce editor saves,
+    # validate the generated settings, then apply only changed files and
+    # services. Hot readers need no restart. Failed checks restore old files.
+    folder = ROOT / "reload"
+    if not folder.exists():
+        return
+    try:
+        import controller
+        from listener import aliases
+        operator = ROOT / "operator"
+        for path in (ROOT, folder, operator, operator / "deploy"):
+            if (not path.is_dir() or path.resolve() != path or path.stat().st_uid != os.getuid()
+                    or path.stat().st_mode & 0o077):
+                raise PermissionError
+        sys.path.insert(0, str(operator))
+        try:
+            from deploy import config_reload
+            if Path(config_reload.__file__).resolve() != operator / "deploy/config_reload.py":
+                raise PermissionError
+        finally:
+            sys.path.pop(0)
+        config_reload.start(controller, aliases, submit)
+    except Exception:
+        print("Cirno config reload unavailable", flush=True)
+
+
 def main():
     with (ROOT / "lock").open("a") as lock, concurrent.futures.ThreadPoolExecutor(1) as pool:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -494,6 +522,7 @@ def main():
             decisions.desk.submit = submit_side_task
         hub = workbench.Hub(pool, running, execute, restore, decisions.group if decisions else None)
         workbench.start(hub)
+        start_config_reload(submit_side_task)
 
         def watch_publication():
             while True:

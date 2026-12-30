@@ -1,6 +1,6 @@
 # 从私有 ENV 文件准备机器人配置
 
-在仓库根目录使用 Python 3.11 或以上版本。生成器只读本项目的 `.env` 和你指定的输入文件。它会生成现有程序能读的 TOML、JSON 和 Compose 文件，运行中的机器人不会自动重载。
+在仓库根目录使用 Python 3.11 或以上版本。生成器只读本项目的 `.env` 和你指定的输入文件。它会生成现有程序能读的 TOML、JSON 和 Compose 文件。预览与[线上自动重载](#已启用的服务自动重载)相互独立。
 
 ## 第一次使用
 
@@ -42,6 +42,38 @@ python -B deploy/configure.py render --standalone --out .local/native-a
 - `CIRNO_CHANNEL_BACKEND` 默认为 `qq_onebot`。选 `telegram` 时只输出 `cirno.toml`，留空 QQ 连接项。选 `both` 时需要两套渠道配置。
 - Telegram 使用 `TELEGRAM_BOT_TOKEN_FILE` 和英文逗号分隔的 `CIRNO_TG_OWNER_IDS`，保留白名单。单独打开 `CIRNO_TELEGRAM_ENABLED` 时同样核验。
 - `CIRNO_MODEL_BACKEND` 可选 `codex_app_server`、`agy_acp`、`claude_acp`、`openai_api` 或 `claude_api`。HTTP 后端需要相应密钥文件或原 TOML 中的密钥。更多参数通过 `CIRNO_BOT_FILE` 保留。
+
+## 已启用的服务自动重载
+
+在已登记的 Linux 部署上编辑部署目录的 `private/.env`，保留文件属主和 `0600` 权限。仓库里的示例、桌面预览、面板用于插值的精简文件和 `*_FILE` 指向的原件都不会触发自动部署。保存稳定两秒后，宿主机维护服务会校验整份输入，合并同一批改动。只改空白、注释或等效值不会重启服务。
+
+| 修改项 | 生效方式 |
+| --- | --- |
+| `CIRNO_BLOG_HOST` | 下次读取公开博客时生效 |
+| `CIRNO_MAINT_ALIASES` | 同步提及别名，只重建维护监听器 |
+| `CIRNO_WEB_PORT` | 仅重启管理台，之后请用新端口访问 |
+| `CIRNO_QQ_WEB_PORT` | 更新面板文件对应的端口，只重建已启用的管理页转发服务 |
+| `CODEX_MODEL`、`CIRNO_OWNER_NAME`、`CIRNO_TIMEOUT_SECS`、`CIRNO_STREAM_IDLE_TIMEOUT_SECS`、`CIRNO_DEBOUNCE_TEXT_MS`、`CIRNO_DEBOUNCE_MAX_MS`、`CIRNO_SOUL_REFRESH_TURNS` | 主程序启动时读取，等绘图队列空闲后只重建主容器 |
+
+维护任务、待确认的部署、发布和手记处理期间会延后应用。切换时沿用现有镜像和数据卷，禁止拉取镜像和启动依赖。权限、身份、密钥及其目标、外部网络、登录卷、镜像、发布目标和其他表外项目需要单独迁移。清空已登记字段或将它们与普通参数一起改动会保留整批原值。
+
+维护目录的 `reload/status.json` 只显示状态、字段名、涉及的服务和时间。遇到 `invalid` 或 `migration_required`，请检查格式和变更范围，再保存完整的私有文件。服务检查失败会恢复原文件，并只恢复已经尝试切换的服务。看到 `recovery_required` 时，先检查服务和挂载，再用正确的私有文件重试。保留 `pending.json` 用于故障恢复，该文件可能含有待回退的原始配置，禁止上传。恢复上次参数时直接将相应值改回并保存。
+
+### 受信服务首次登记
+
+先备份配置并在隔离目录验证生成结果。把本版配置工具、对应模板和服务示例按仓库结构安装到维护目录的 `operator`，与受信程序分开。以维护用户创建权限为 `0700` 的 `reload` 目录，确保维护、工具与配置目录均仅本人可访问。维护空闲且服务已停止时，从受信程序所在目录执行下面的登记，再启动维护服务。登记会核对现有配置，不覆盖已有记录。
+
+```sh
+python3 -EsB - <<'PY'
+import sys, controller, listener
+sys.path.insert(0, str(controller.ROOT / "operator"))
+from deploy.config_reload import Installation, Transaction
+current = Installation(controller, listener.aliases)
+print(Transaction(current, controller.ROOT / "reload").enroll())
+PY
+```
+
+停用自动重载时，在维护空闲、没有未恢复事务时停止维护服务，将 `reload` 移到受保护的备份位置，再启动维护服务。手工迁移后核实当前配置和服务，再按首次登记步骤建立新基准。
 
 ## 填写规则和迁移边界
 

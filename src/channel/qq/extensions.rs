@@ -230,12 +230,12 @@ pub(super) mod speech {
         if !gate.lock().unwrap_or_else(|e| e.into_inner()).admit(key, event.user_id, now) { return; }
         let Some(input) = input else {
             send_as(event, "咱只能读 80 字以内的普通文本哦！请引用不含链接、长号码或敏感信息的内容。",
-                    "请引用 80 字以内的普通文本，老师无法朗读含链接、长号码或敏感信息的内容。");
+                    "请引用 80 字以内的普通文本，老师无法朗读含链接、长号码或敏感信息的内容。").await;
             return;
         };
         let Ok(_permit) = SLOT.try_acquire() else {
             send_as(event, "咱还在忙上一条语音呢，稍后再试吧！",
-                    "老师还在处理上一条语音，请稍后再试。");
+                    "老师还在处理上一条语音，请稍后再试。").await;
             return;
         };
         let result = tokio::time::timeout(Duration::from_secs(35), synthesize(input)).await;
@@ -253,7 +253,7 @@ pub(super) mod speech {
         if recalled || !memory::manual_speech(&ctx.cfg, event) { return; }
         let Ok(Some(SpeechResult::Audio(encoded))) = result else {
             send_as(event, "呜哇，咱没能读出这句。换句短点的中文、日语或英语试试吧！",
-                    "老师没能朗读这句话，请换一句短些的中文、日语或英语试试。");
+                    "老师没能朗读这句话，请换一句短些的中文、日语或英语试试。").await;
             return;
         };
         send_record(bot, event, encoded).await;
@@ -1214,11 +1214,7 @@ pub(super) mod intents {
                     return true;
                 }
                 if !owner_dm {
-                    send_as(
-                        event,
-                        "这份汇总要单独问咱哦，私聊发「网易记录」吧！",
-                        "这份汇总仅在管理员私聊查询，请私聊发送「网易记录」。",
-                    );
+                    workshop_reply(event, "这份汇总仅在管理员私聊查询，请私聊发送「网易记录」。");
                     return true;
                 }
                 ("netease", nc_private::admin_request(event, read))
@@ -1247,6 +1243,24 @@ pub(super) mod intents {
             let _ = send_plugin_parts(bot, sender, &[json!({"type":"text","data":{"text":status}})]).await;
         }
         true
+    }
+
+    // Exclusions follow the authorised adapter even for denials and help.
+    fn local_plugin(kind: Kind) -> bool {
+        use Kind::*;
+        private_read(kind).is_some() || matches!(kind, MusicSign | SkySign | Sign | SkyAccount)
+    }
+
+    #[test]
+    fn local_copy_includes_all_sign_and_power_paths() {
+        use Kind::*;
+        for kind in [Sky, SkySign, SkyAccount, Sign, Music, MusicSign, MusicLog,
+                     Power, Detail, History, Month, Previous, Period] {
+            assert!(local_plugin(kind));
+        }
+        for kind in [Balance, Paper, Progress, Profile, Archive, Help, Persona, Diary, Issue, Restart] {
+            assert!(!local_plugin(kind));
+        }
     }
 
     fn hint(kind: Kind, admin_dm: bool) -> Option<&'static str> {
@@ -1300,7 +1314,7 @@ pub(super) mod intents {
             return true;
         }
         if matches!(decision, Decision::LocalGuide) {
-            send_as(event, "咱没执行操作哦！请只说要用的功能，或私聊发「/9 help」看看用法。", "没有执行操作。请只说明需要的功能，或私聊发送「/9 help」查看用法。");
+            send_as(event, "咱没执行操作哦！请只说要用的功能，或私聊发「/9 help」看看用法。", "没有执行操作。请只说明需要的功能，或私聊发送「/9 help」查看用法。").await;
             return true;
         }
         let Decision::Chosen(answer) = decision else {
@@ -1330,11 +1344,16 @@ pub(super) mod intents {
             hint(kind, admin_dm)
         };
         if let Some(guide) = guide {
-            send_as(
-                event,
-                &format!("咱还没动手哦！{guide}"),
-                &format!("老师先说明一下用法。{guide}"),
-            );
+            if local_plugin(kind) {
+                workshop_reply(event, &format!("未执行操作。{guide}"));
+            } else {
+                let a = format!("咱还没动手哦！{guide}");
+                let b = format!("老师先说明一下用法。{guide}");
+                let target = notices::Target::event(event);
+                let original = target.tone().pick(&a, &b);
+                let line = target.with_body(notices::NoticeScene::Instructions, guide, original).await;
+                if !is_cancelled(cancel) { local_notice(event, &line); }
+            }
             return true;
         }
         // The model may request a personal lookup. Only an explicit QQ
@@ -1343,11 +1362,14 @@ pub(super) mod intents {
             let private_only = answer.scope == Scope::Private;
             if !mine || !may_deliver(answer, text, !private_only)
                 || !(text.contains(['我','咱','俺']) || text.contains("本人")) {
-                send_as(event, "咱没查询哦。私聊发「/9 help」就能看用法啦！", "没有查询记录。私聊发送「/9 help」可查看用法。");
+                send_as(event, "咱没查询哦。私聊发「/9 help」就能看用法啦！", "没有查询记录。私聊发送「/9 help」可查看用法。").await;
                 return true;
             }
             let Some(&owner) = cfg.owner_qq.iter().next() else { return true };
             let sender = event.user_id;
+            // A disabled profile has its own private explanation. Never turn it
+            // into a suggestion to disclose information in the group.
+            let profiles_on = features::get(event).on("profiles");
             let permitted = || {
                 let rules = features::get(event);
                 !is_cancelled(cancel) && sender > 0 && sender != event.self_id
@@ -1355,7 +1377,7 @@ pub(super) mod intents {
                     && match kind {
                         Balance => rules.on("balance"),
                         Paper => rules.on("artBalance"),
-                        Profile => memory::enabled(cfg),
+                        Profile => memory::enabled(cfg) && rules.on("profiles") == profiles_on,
                         Progress => true,
                         _ => false,
                     }
@@ -1363,20 +1385,25 @@ pub(super) mod intents {
                     && plugin_access(event.self_id, owner)
                         .is_some_and(|(_,live)| current_friend(&live, sender, now_unix_secs()))
             };
-            if permitted() {
-                let tone = Tone::target(event.self_id, sender, None);
-                let body = match kind {
+            // Group lookups remain private. Bind the verified sender before the
+            // wait, then read only that account's result after rechecking access.
+            let target = notices::Target::new(event.self_id, sender, None);
+            let reply = target.query(notices::NoticeScene::Result, &permitted, |tone| {
+                match kind {
                     Balance => Some(read_quota_text(ctx, event, tone)),
                     Paper => Some(drawing::balance_text(cfg, event, tone)),
                     Progress => Some(drawing::progress_text(sender, tone)),
-                    Profile => memory::Scope::new(cfg, event).sender_profile(event),
+                    Profile => memory::Scope::new(cfg, event).sender_profile(event).map(|s| tone.system(&s)),
                     _ => None,
-                };
-                if let Some(reply) = body && permitted()
-                    && send_plugin_parts(bot, sender, &[json!({"type":"text","data":{"text":reply}})]).await
-                {
-                    return true;
                 }
+            }).await;
+            if let Some(line) = reply && permitted()
+                && private_parts(bot, sender, json!({"user_id":sender,
+                    "message":[{"type":"text","data":{"text":line}}]})).await {
+                return true;
+            }
+            if kind == Profile && features::get(event).on("profiles") != profiles_on {
+                return true;
             }
             if !is_cancelled(cancel) {
                 let command = match kind {
@@ -1384,7 +1411,7 @@ pub(super) mod intents {
                     Progress => "绘图进度", Profile => "查看画像", _ => return true,
                 };
                 send_as(event, &format!("咱没法确认私信送达。要在本群展示结果，请明确发「{command}」，全群都会看到哦！"),
-                    &format!("老师未能确认私信送达。「{command}」会把结果展示在群里，请确认后再发。"));
+                    &format!("老师未能确认私信送达。「{command}」会把结果展示在群里，请确认后再发。")).await;
             }
             return true;
         }
@@ -1392,21 +1419,26 @@ pub(super) mod intents {
             // Refused personal queries are terminal. Do not retry the same
             // words through ordinary chat, media, or a second classifier.
             if private_read(kind).is_some() || matches!(kind, Balance | Paper | Progress | Profile | Feeds | Feed) {
-                send_as(event, "咱没查询哦。私聊发「/9 help」就能看用法啦！", "没有查询记录。私聊发送「/9 help」可查看用法。");
+                let a = "咱没查询哦。私聊发「/9 help」就能看用法啦！";
+                let b = "没有查询记录。私聊发送「/9 help」可查看用法。";
+                if local_plugin(kind) { workshop_reply(event, b); } else { send_as(event, a, b).await; }
                 return true;
             }
             return false;
         }
         match kind {
             Balance | Paper | Progress | Profile if event.group_id.is_some() || event.is_group() => return true,
-            Balance => quota_reply(ctx, event, "查询额度"),
-            Paper => drawing::balance(cfg, event),
-            Progress => drawing::control(event, "绘图进度"),
+            Balance => quota_reply(ctx, event, "查询额度", cancel).await,
+            Paper => drawing::balance(cfg, event, cancel).await,
+            Progress => drawing::control(cfg, event, "绘图进度", cancel).await,
             Profile if memory::enabled(cfg) => {
-                if let Some(reply) = memory::Scope::new(cfg, event).sender_profile(event)
-                    && !is_cancelled(cancel)
-                {
-                    send_reply(event, &reply);
+                let allowed = || !is_cancelled(cancel) && features::get(event).intent_text(&cfg.owner_qq)
+                    && memory::Scope::new(cfg, event).authentic(event);
+                if let Some(line) = notices::Target::event(event).query(
+                    notices::NoticeScene::Result, allowed,
+                    |tone| memory::Scope::new(cfg, event).sender_profile(event).map(|text| tone.system(&text))
+                ).await {
+                    local_notice(event, &line);
                 }
             }
             Feeds | Feed => {
@@ -1418,13 +1450,13 @@ pub(super) mod intents {
                     && cfg.owner_qq.len() == 1
                     && let Some(&owner) = cfg.owner_qq.iter().next()
                 {
-                    show_friend_help(cfg, event, owner);
+                    show_friend_help(cfg, event, owner).await;
                 } else {
                     send_as(
                         event,
                         "咱能聊天、看图、查额度！发「查询额度」「绘图进度」「查看订阅」就行，私聊「/9 help」看更多用法。",
                         "可以聊天、看图，或发送「查询额度」「绘图进度」「查看订阅」。好友私聊发「/9 help」可查看更多指令。",
-                    );
+                    ).await;
                 }
             }
             _ => return private_lookup(ctx, bot, event, kind, cancel).await,
@@ -1723,12 +1755,12 @@ pub async fn classroom(event: &MsgEvent, text: &str, owner: bool) -> bool {
     if let Ok(Some(value)) = result {
         match value.get("notice") {
             Some(Value::String(msg)) if msg.is_empty() => return false,
-            Some(Value::String(msg)) => send_reply(event, msg),
+            Some(Value::String(msg)) => send_reply(event, msg).await,
             Some(Value::Null) => {}, // Duplicate of an already claimed receipt.
             _ => return false,
         }
     } else {
-        send_as(event,"咱没核实到处理结果，先别重复操作哦！","老师还未核实处理结果，请先不要重复操作。");
+        send_as(event,"咱没核实到处理结果，先别重复操作哦！","老师还未核实处理结果，请先不要重复操作。").await;
     }
     true
 }
@@ -2081,7 +2113,12 @@ pub(crate) mod restart {
         }
     }
 
-    async fn deliver(bot: &RuntimeBot, (api, params): Notice) -> bool {
+    async fn deliver(bot: &RuntimeBot, (api, mut params): Notice) -> bool {
+        let target = notices::Target::new(0, params["user_id"].as_i64().unwrap_or_default(),
+                                          params["group_id"].as_i64());
+        let Some(text) = params["message"][0]["data"]["text"].as_str() else { return false };
+        let copy = target.render(text, notices::NoticeScene::Info).await;
+        params["message"][0]["data"]["text"] = Value::String(copy);
         let result = tokio::time::timeout(
             Duration::from_secs(15), bot.send_api_return(api, params),
         ).await;
@@ -2374,13 +2411,13 @@ pub(super) mod drawing {
         assert_eq!(portrait_prompt(input,&msg,1),None);
     }
 
-    fn check_limit(cfg: &AppConfig, event: &MsgEvent) -> Option<art_limit::Permit> {
+    async fn check_limit(cfg: &AppConfig, event: &MsgEvent) -> Option<art_limit::Permit> {
         use art_limit::{Admission, Mark};
         match art_limit::admit_for(&cfg.state_dir, Mark::from_event(event), now_unix_secs(), Tone::event(event)) {
             Ok(Admission::Ready(permit)) => return Some(permit),
-            Ok(Admission::Limit(reason)) => send_notice(event, &reason),
+            Ok(Admission::Limit(reason)) => send_in(event, notices::NoticeScene::Limit, &reason).await,
             Ok(Admission::Duplicate) => {}
-            Err(reason) => drawing_reply(event, reason),
+            Err(reason) => drawing_reply(event, reason).await,
         }
         None
     }
@@ -2846,8 +2883,8 @@ pub(super) mod drawing {
         }
     }
 
-    fn drawing_reply(event: &MsgEvent, text: &str) {
-        send_notice(event, wording(Tone::event(event), text));
+    async fn drawing_reply(event: &MsgEvent, text: &str) {
+        send_in(event, notices::NoticeScene::Drawing, wording(Tone::event(event), text)).await;
     }
     static QUEUE: OnceLock<Queue> = OnceLock::new();
 
@@ -2952,7 +2989,15 @@ pub(super) mod drawing {
         }
 
         async fn line(&self, bot: &RuntimeBot, text: &str) -> bool {
-            let line = notices::marked(wording(self.tone(), text));
+            let target = notices::Target::new(self.me, self.uid, self.room);
+            let line = match text {
+                START | DONE => {
+                    let scene = if text == START { notices::NoticeScene::Starting } else { notices::NoticeScene::Finished };
+                    target.phrase(scene, self.tone()).await.map(|s| notices::marked(&s))
+                        .unwrap_or_else(|| notices::marked(wording(self.tone(), text)))
+                }
+                _ => target.render(wording(self.tone(), text), notices::NoticeScene::Drawing).await,
+            };
             self.send(bot, json!({"type":"text","data":{"text":line}})).await
         }
 
@@ -3183,25 +3228,32 @@ pub(super) mod drawing {
         }
     }
 
-    pub(super) fn balance(cfg: &AppConfig, event: &MsgEvent) {
-        if !features::get(event).on("artBalance") { return; }
-        send_notice(event, &balance_text(cfg, event, Tone::event(event)));
+    pub(super) async fn balance(cfg: &AppConfig, event: &MsgEvent, cancel: &watch::Receiver<bool>) {
+        let allowed = || !is_cancelled(cancel) && features::get(event).on("artBalance")
+            && memory::Scope::new(cfg, event).authentic(event);
+        let reply = notices::Target::event(event).query(notices::NoticeScene::Limit, allowed,
+            |tone| Some(balance_text(cfg, event, tone))).await;
+        if let Some(result) = reply && allowed() { local_notice(event, &result); }
     }
 
     pub(super) fn progress_text(sender: i64, tone: Tone) -> String {
         QUEUE.get().map_or_else(|| wording(tone, OFFLINE).into(), |q| q.progress(sender, tone))
     }
 
-    pub(in super::super) fn control(event: &MsgEvent, cmd: &str) {
-        let Some(q) = QUEUE.get() else { drawing_reply(event, OFFLINE); return };
+    pub(in super::super) async fn control(cfg: &AppConfig, event: &MsgEvent, cmd: &str, cancel: &watch::Receiver<bool>) {
+        let allowed = || !is_cancelled(cancel) && memory::Scope::new(cfg, event).authentic(event);
+        if !allowed() { return; }
+        let Some(q) = QUEUE.get() else { drawing_reply(event, OFFLINE).await; return };
         if cmd == "取消绘图" {
             let msg = match q.cancel(|o| o.uid == event.user_id && o.me == event.self_id) {
                 Ok(_) => "好啦，已经帮你取消绘图，这次不扣画纸！",
                 Err(e) => e,
             };
-            drawing_reply(event, msg);
+            drawing_reply(event, msg).await;
         } else {
-            send_notice(event, &q.progress(event.user_id, Tone::event(event)));
+            let reply = notices::Target::event(event).query(notices::NoticeScene::Progress, allowed,
+                |tone| Some(q.progress(event.user_id, tone))).await;
+            if let Some(result) = reply && allowed() { local_notice(event, &result); }
         }
     }
 
@@ -3360,7 +3412,7 @@ pub(super) mod drawing {
                 }
                 image
             } else { None };
-            if !o.line(bot, START).await { return; }
+            if !o.line(bot, START).await || !o.permitted(cfg) { return; }
             let src = crate::runtime::usage::Source {
                 dir: cfg.state_dir.clone(), bot: o.me, gid: o.room, uid: o.uid,
             };
@@ -3368,7 +3420,7 @@ pub(super) mod drawing {
                 generate(&o.prompt, &src, reference.as_ref(), &cast)).await;
             let Ok(Some(data)) = image else { o.line(bot, FAILED).await; return; };
             if !o.permitted(cfg) { return; }
-            if !o.line(bot, DONE).await { return; }
+            if !o.line(bot, DONE).await || !o.permitted(cfg) { return; }
             // Commit the uncertain-send barrier before handing the image to QQ.
             // A crash here must not lead to a second image or a second debit.
             if let Err(e) = self.begin_send(item) {
@@ -3434,7 +3486,7 @@ pub(super) mod drawing {
         // has verified it. A later mention of the same author is intentional.
         let owner = cfg.is_owner(event.user_id);
         if matches!(text, "查询绘图额度" | "绘图额度" | "查询画图额度" | "画图额度") {
-            balance(cfg, event);
+            balance(cfg, event, cancel).await;
             return true;
         }
         let named = if event.is_group() && text.contains("[at:") {
@@ -3470,7 +3522,7 @@ pub(super) mod drawing {
             intents::Decision::Unavailable => {
                 if !requested && !pointed { return false; }
                 send_as(event, "咱还没判断清楚要画什么，先不动笔，稍后再试试吧！",
-                    "老师暂时无法核实绘图意图，没有提交任务，请稍后再试。");
+                    "老师暂时无法核实绘图意图，没有提交任务，请稍后再试。").await;
                 return true;
             }
         };
@@ -3478,13 +3530,13 @@ pub(super) mod drawing {
         if !prefs.on("draw") { return requested || pointed; }
         if (named.is_some() || photo) && !prefs.on("portraitDraw") { return true; }
         if !prefs.on("edit") && possible_edit && (images > 0 || failed_quote) { return true; }
-        if !owner && requested && check_limit(cfg, event).is_none() { return true; }
+        if !owner && requested && check_limit(cfg, event).await.is_none() { return true; }
         let folded = text.to_ascii_lowercase();
         if folded.contains("[at:") || folded.contains("[cq:at")
             || (photo && text.contains(['@','＠'])) {
             if requested || art {
                 send_as(event, "点名画画要在群里用 QQ 的 @ 逐个选人哦，别直接给咱贴名字或账号！",
-                    "请在群里用 QQ 的 @ 逐个选人，老师无法凭名字或账号确认要画谁。");
+                    "请在群里用 QQ 的 @ 逐个选人，老师无法凭名字或账号确认要画谁。").await;
                 return true;
             }
             return false;
@@ -3492,7 +3544,7 @@ pub(super) mod drawing {
         if text.chars().count() > 1800 {
             if requested || pointed {
                 send_as(event, "画面描述太长啦，帮咱说短一点吧！",
-                    "画面描述有点长，请把重点简短地告诉老师。");
+                    "画面描述有点长，请把重点简短地告诉老师。").await;
                 return true;
             }
             return false;
@@ -3503,7 +3555,7 @@ pub(super) mod drawing {
         {
             if requested || pointed {
                 send_as(event, "先把可能涉及隐私的内容去掉，再告诉咱想画什么吧！",
-                    "请先去掉可能涉及隐私的内容，再告诉老师想画什么。");
+                    "请先去掉可能涉及隐私的内容，再告诉老师想画什么。").await;
                 return true;
             }
             return false;
@@ -3546,7 +3598,7 @@ pub(super) mod drawing {
                 None if requested || pointed => {
                     if !is_cancelled(cancel) {
                         send_as(event, "没判断清楚这次要画什么，等会儿再问咱一次吧！",
-                    "老师暂时没能判断这次要画什么，请稍后再试。");
+                    "老师暂时没能判断这次要画什么，请稍后再试。").await;
                     }
                     return true;
                 }
@@ -3560,21 +3612,21 @@ pub(super) mod drawing {
             && ["群友","群里","大家","咱们","我们几个"].iter().any(|s| text.contains(s))
         {
             send_as(event, "没看到实际点名的群友哦。用 QQ 的 @ 逐个选人，咱就能把大家画在一起啦！",
-                    "老师还没收到具体的成员名单。请用 QQ 的 @ 逐个选人，老师再画合照。");
+                    "老师还没收到具体的成员名单。请用 QQ 的 @ 逐个选人，老师再画合照。").await;
             return true;
         }
         if failed_quote || (edit && images != 1) {
             if images > 1 {
                 send_as(event, "一次只改一张哦。把要改的那张单独发给咱，再说说怎么改吧！",
-                    "老师一次只能修改一张图片，请单独发送要改的图和修改要求。");
+                    "老师一次只能修改一张图片，请单独发送要改的图和修改要求。").await;
             } else {
                 send_as(event, "咱没读到这次要改的图。请带一张图和改法一起发，或者直接引用本会话里的原图哦！",
-                    "老师没读到原图。请把原图和修改要求一起发来，或者引用本会话里的原图。");
+                    "老师没读到原图。请把原图和修改要求一起发来，或者引用本会话里的原图。").await;
             }
             return true;
         }
-        if !owner && !requested && check_limit(cfg, event).is_none() { return true; }
-        let Some(queue) = QUEUE.get() else { drawing_reply(event, OFFLINE); return true; };
+        if !owner && !requested && check_limit(cfg, event).await.is_none() { return true; }
+        let Some(queue) = QUEUE.get() else { drawing_reply(event, OFFLINE).await; return true; };
         let (picture, image_data) = if !edit {
             (None, None)
         } else if direct == 1 {
@@ -3598,9 +3650,12 @@ pub(super) mod drawing {
                 let msg = Tone::event(event).line(
                     &format!("已经给你排好啦，前面还有 {n} 人。发「绘图进度」或「取消绘图」就能找咱哦！"),
                     &format!("老师已为你排好队，前面还有 {n} 人。可以发「绘图进度」或「取消绘图」。"));
-                event.reply(prepend_reply_segment(build_qq_message(&msg, event.is_group()), event.message_id));
+                let msg = notices::Target::event(event).render(&msg, notices::NoticeScene::Drawing).await;
+                if !is_cancelled(cancel) {
+                    event.reply(prepend_reply_segment(build_qq_message(&msg, event.is_group()), event.message_id));
+                }
             }
-            Err(e) => drawing_reply(event, e),
+            Err(e) => drawing_reply(event, e).await,
         }
         true
     }
@@ -3971,7 +4026,20 @@ pub(super) mod quiz {
                 event,
                 "咱还没听清是哪一份，发「查看订阅」再用「看订阅 名称」吧！",
                 "老师无法确定唯一的订阅，请先发「查看订阅」，再发「看订阅 名称」。",
-            );
+            ).await;
+        }
+    }
+
+    async fn show_feed(
+        cfg: &AppConfig, event: &MsgEvent, cancel: &watch::Receiver<bool>,
+        scope: &[Feed], original: &str, details: &str,
+    ) {
+        let target = notices::Target::event(event);
+        let line = target.with_body(notices::NoticeScene::Result, details, original).await;
+        // The administrator can withdraw a subscription while the intro is
+        // being written. Recheck both the recipient and the allowed sources.
+        if !is_cancelled(cancel) && available(cfg, event).as_deref() == Some(scope) {
+            local_notice(event, &line);
         }
     }
 
@@ -3981,19 +4049,19 @@ pub(super) mod quiz {
         query: &str,
         cancel: &mut watch::Receiver<bool>,
     ) {
-        let denied = || {
+        let denied = || async {
             send_as(
                 event,
                 "咱在这里找不到能看的订阅哦，试试「查看订阅」吧！",
                 "当前会话没有这项订阅。请用「查看订阅」核对名称。",
-            )
+            ).await
         };
         let Some(rows) = available(cfg, event) else {
             send_as(
                 event,
                 "咱这里暂时不能查订阅哦。",
                 "老师这里暂时无法查询订阅。",
-            );
+            ).await;
             return;
         };
         if query.is_empty() {
@@ -4002,7 +4070,7 @@ pub(super) mod quiz {
                     event,
                     "这里还没有给咱看的订阅呀！",
                     "这里暂时没有开放的订阅。",
-                );
+                ).await;
                 return;
             }
             let names = rows
@@ -4010,18 +4078,20 @@ pub(super) mod quiz {
                 .map(|f| format!("· {}", f.name))
                 .collect::<Vec<_>>()
                 .join("\n");
-            send_as(
-                event,
-                &format!("咱在这里能翻这些订阅！\n{names}\n想看哪份就说「看订阅 名称」吧。"),
-                &format!("这是本会话可查阅的订阅。\n{names}\n请用「看订阅 名称」阅读。"),
-            );
+            let original = if Tone::event(event) == Tone::Keine {
+                format!("这是本会话可查阅的订阅。\n{names}\n请用「看订阅 名称」阅读。")
+            } else {
+                format!("咱在这里能翻这些订阅！\n{names}\n想看哪份就说「看订阅 名称」吧。")
+            };
+            let details = original.split_once('\n').map_or(original.as_str(), |(_, body)| body);
+            show_feed(cfg, event, cancel, &rows, &original, details).await;
             return;
         }
         let Some(row) = rows
             .iter()
             .find(|r| r.name.to_lowercase() == query.to_lowercase())
         else {
-            return denied();
+            return denied().await;
         };
         let value = tokio::select! {
             biased;
@@ -4032,23 +4102,21 @@ pub(super) mod quiz {
             return;
         }
         if !available(cfg, event).is_some_and(|fresh| fresh.contains(row)) {
-            return denied();
+            return denied().await;
         }
         let Some(digest) = value else {
             send_as(
                 event,
                 "咱这次没读到订阅，等一会儿再来看看吧！",
                 "订阅源暂时无法读取，请稍后再试。",
-            );
+            ).await;
             return;
         };
         let name = &row.name;
         if digest.entries.is_empty() {
-            send_as(
-                event,
-                &format!("咱翻过「{name}」了，里面还空着呢！"),
-                &format!("「{name}」目前没有可读条目。"),
-            );
+            let empty = format!("「{name}」目前没有可读条目。");
+            let cirno = format!("咱翻过「{name}」了，里面还空着呢！");
+            show_feed(cfg, event, cancel, &rows, Tone::event(event).pick(&cirno, &empty), &empty).await;
             return;
         }
         let mut items = String::new();
@@ -4058,11 +4126,12 @@ pub(super) mod quiz {
                 items.push_str(&format!("\n   {}", e.summary));
             }
         }
-        send_as(
-            event,
-            &format!("咱把「{name}」排在最前面的几条带来啦！{items}"),
-            &format!("老师按「{name}」的顺序列出了这些条目。{items}"),
-        );
+        let original = if Tone::event(event) == Tone::Keine {
+            format!("老师按「{name}」的顺序列出了这些条目。{items}")
+        } else {
+            format!("咱把「{name}」排在最前面的几条带来啦！{items}")
+        };
+        show_feed(cfg, event, cancel, &rows, &original, &format!("「{name}」{items}")).await;
     }
 
     #[test]
@@ -5904,6 +5973,7 @@ pub(super) mod quiz {
         event: &MsgEvent,
         body: &str,
         card: Option<&Card>,
+        still_allowed: impl Fn() -> bool,
     ) -> Option<i64> {
         if event.is_group() != event.group_id.is_some() {
             return None;
@@ -5912,7 +5982,9 @@ pub(super) mod quiz {
         if event.is_group() {
             msg.push(json!({"type":"reply","data":{"id":event.message_id.to_string()}}));
         }
-        msg.push(json!({"type":"text","data":{"text":notices::marked(body)}}));
+        let text = notices::Target::event(event).render(body, notices::NoticeScene::Web).await;
+        if !still_allowed() { return None; }
+        msg.push(json!({"type":"text","data":{"text":text}}));
         if let Some(card) = card.filter(|c| !c.png.is_empty()) {
             let file = format!("base64://{}", STANDARD.encode(&card.png));
             msg.push(json!({"type":"image","data":{"file":file}}));
@@ -6759,13 +6831,13 @@ pub(super) mod quiz {
             Err(error) => {
                 let (a, b) = error.message();
                 if matches!(error, End::Count) && let Some(old) = old.as_ref() {
-                    if let Some(sent) = send_web(bot, event, if scope.3 { b } else { a }, None).await
+                    if let Some(sent) = send_web(bot, event, if scope.3 { b } else { a }, None, || !is_cancelled(cancel) && memory::Scope::new(cfg, event).authentic(event)).await
                         && !is_cancelled(cancel)
                     {
                         remember_prompt(scope, old, sent);
                     }
                 } else {
-                    send_as(event, a, b);
+                    send_as(event, a, b).await;
                 }
                 return true;
             }
@@ -6774,7 +6846,7 @@ pub(super) mod quiz {
         let closing = request.op == "close";
         if closing && old.is_none() {
             let (a, b) = End::Expired.message();
-            send_as(event, a, b);
+            send_as(event, a, b).await;
             return true;
         }
         if !closing
@@ -6791,13 +6863,13 @@ pub(super) mod quiz {
                     event,
                     "咱这里还没开启网页答题呢！",
                     "老师这里尚未开启网页答题。",
-                );
+                ).await;
             } else {
                 send_as(
                     event,
                     "咱这里还没开启网页浏览呢！",
                     "老师这里尚未开启网页浏览。",
-                );
+                ).await;
             }
             return true;
         }
@@ -6847,7 +6919,9 @@ pub(super) mod quiz {
         }
         let teacher = Tone::event(event) == Tone::Keine;
         let body = state.describe(teacher, end.as_ref(), card.as_ref());
-        let sent = send_web(bot, event, &body, card.as_ref()).await;
+        let sent = send_web(bot, event, &body, card.as_ref(), || {
+            !is_cancelled(cancel) && (session.active() || matches!(end, Some(End::Changed)))
+        }).await;
         if let Some(reply) = sent {
             if retain && session.active() && !is_cancelled(cancel) {
                 keep_page(
@@ -6881,7 +6955,7 @@ pub(super) mod quiz {
                 event,
                 &state.describe(false, Some(&reason), None),
                 &state.describe(true, Some(&reason), None),
-            );
+            ).await;
         }
         true
     }
@@ -7546,7 +7620,7 @@ pub(super) mod blog {
     }
 
     impl Failure {
-        pub(in crate::channel::qq) fn notify(&self, event: &MsgEvent) {
+        pub(in crate::channel::qq) async fn notify(&self, event: &MsgEvent) {
             let (ice, teacher) = match self {
                 Self::NotPublic => (
                     "咱只看公开的文章和瞬间哦！给咱一条不带预览或登录信息的公开链接吧。",
@@ -7569,7 +7643,7 @@ pub(super) mod blog {
                     "老师暂时无法读取博客正文，请稍后再试。",
                 ),
             };
-            send_as(event, ice, teacher);
+            send_as(event, ice, teacher).await;
         }
     }
 
@@ -9331,7 +9405,7 @@ pub(super) mod emoji {
                 .await
         }
 
-        fn opening(event: &MsgEvent, ask: &Want, n: usize, partial: bool) -> Message {
+        async fn opening(event: &MsgEvent, ask: &Want, n: usize, partial: bool) -> Message {
             let text = if partial {
                 format!("咱这会儿先给你挑 {n} 张，等会儿再来翻咱的收藏吧！")
             } else if !ask.topic.is_empty() && n == 1 {
@@ -9342,7 +9416,14 @@ pub(super) mod emoji {
                 format!("咱挑了 {n} 张压箱底的，接好啦！")
             };
             let mut msg = Message::new();
-            msg.push_text(notices::marked(Tone::event(event).pick(&text, "老师这边暂时不发表情。")));
+            let target = notices::Target::event(event);
+            let intro = if n == 1 && !partial {
+                target.phrase(notices::NoticeScene::Sticker, target.tone()).await
+                    .map(|line| notices::marked(&line)).unwrap_or_else(|| notices::marked(&text))
+            } else {
+                target.render(&text, notices::NoticeScene::Sticker).await
+            };
+            msg.push_text(intro);
             if event.is_group() { prepend_reply_segment(msg, event.message_id) } else { msg }
         }
 
@@ -9369,17 +9450,17 @@ pub(super) mod emoji {
             match allowed(cfg, event) {
                 Some(true) => {}
                 Some(false) => {
-                    send_as(event, "咱等会儿再给你挑哦！", "老师这边不发表情包，我们接着聊吧。");
+                    send_as(event, "咱等会儿再给你挑哦！", "老师这边不发表情包，我们接着聊吧。").await;
                     return true;
                 }
                 None => return true,
             }
             if !memory::safe(text) || (!ask.topic.is_empty() && !memory::safe(&ask.topic)) {
-                send_as(event, "只告诉咱想要什么表情就行，别带私人信息哦！", "请只描述表情，别附带个人信息。");
+                send_as(event, "只告诉咱想要什么表情就行，别带私人信息哦！", "请只描述表情，别附带个人信息。").await;
                 return true;
             }
             let Some(_turn) = Turn::start(key) else {
-                send_as(event, "咱还在翻表情包，稍等一下嘛！", "老师还在处理上一次请求，请稍候。");
+                send_as(event, "咱还在翻表情包，稍等一下嘛！", "老师还在处理上一次请求，请稍候。").await;
                 return true;
             };
             let rate = REQUESTS.get_or_init(Default::default);
@@ -9391,7 +9472,7 @@ pub(super) mod emoji {
                         event,
                         &format!("咱的表情包得歇一歇，再等 {wait} 秒就能拿啦！"),
                         &format!("请等 {wait} 秒再试。"),
-                    );
+                    ).await;
                 }
                 return true;
             }
@@ -9401,12 +9482,12 @@ pub(super) mod emoji {
                 return true;
             }
             let Some(items) = list.as_ref().and_then(|x| x["items"].as_array()) else {
-                send_as(event, "咱暂时翻不开表情库，等会儿再来试试吧！", "老师暂时无法打开表情库。");
+                send_as(event, "咱暂时翻不开表情库，等会儿再来试试吧！", "老师暂时无法打开表情库。").await;
                 return true;
             };
             let (choices, model) = candidates(items, &ask.topic, seed);
             if choices.is_empty() {
-                send_as(event, "咱的表情库里还没能发的图呢！", "表情库暂时没有可用图片。");
+                send_as(event, "咱的表情库里还没能发的图呢！", "表情库暂时没有可用图片。").await;
                 return true;
             }
             let n = room.min(ask.count).min(choices.len());
@@ -9425,10 +9506,10 @@ pub(super) mod emoji {
                     Err(AgentError::Cancelled) => return true,
                     Err(AgentError::Failed(reason)) => {
                         if let Some(message) = runtime::qq_quota_notice(&reason) {
-                            send_notice(
-                                event,
+                            send_in(
+                                event, notices::NoticeScene::Limit,
                                 &runtime::qq_quota::limit_text(message, Tone::event(event) == Tone::Keine),
-                            );
+                            ).await;
                             return true;
                         }
                         None
@@ -9438,14 +9519,14 @@ pub(super) mod emoji {
                 Some((0..n).collect())
             };
             if let Some(message) = quota.as_deref() {
-                send_notice(event, &runtime::qq_quota::limit_text(message, Tone::event(event) == Tone::Keine));
+                send_in(event, notices::NoticeScene::Limit, &runtime::qq_quota::limit_text(message, Tone::event(event) == Tone::Keine)).await;
             }
             let Some(indices) = selected else {
-                send_as(event, "咱这次没挑出来，换个表情名或标签试试吧！", "请换个表情名称或标签。");
+                send_as(event, "咱这次没挑出来，换个表情名或标签试试吧！", "请换个表情名称或标签。").await;
                 return true;
             };
             if indices.is_empty() {
-                send_as(event, "咱翻了一圈，没找到合适的表情，换个说法试试？", "暂时没有找到匹配的表情。");
+                send_as(event, "咱翻了一圈，没找到合适的表情，换个说法试试？", "暂时没有找到匹配的表情。").await;
                 return true;
             }
             let total = indices.len();
@@ -9458,11 +9539,12 @@ pub(super) mod emoji {
                     return true;
                 }
                 let Some(msg) = result.as_ref().and_then(sticker_message) else {
-                    send_as(event, "咱没取到这张图，换一张试试吧！", "这张图暂时无法读取。");
+                    send_as(event, "咱没取到这张图，换一张试试吧！", "这张图暂时无法读取。").await;
                     return true;
                 };
                 if i == 0 {
-                    let intro = opening(event, &ask, total, room < ask.count);
+                    let intro = opening(event, &ask, total, room < ask.count).await;
+                    if !active(cancel) || Tone::event(event) == Tone::Keine { return true; }
                     if send(bot, key, intro).await != Some(0) {
                         return true;
                     }
@@ -9481,13 +9563,13 @@ pub(super) mod emoji {
                             r.release(key, slot)
                         }
                         if active(cancel) {
-                            send_as(event, "这张没发出去，咱先把次数还给你啦！", "图片发送失败，次数已退回。")
+                            send_as(event, "这张没发出去，咱先把次数还给你啦！", "图片发送失败，次数已退回。").await
                         }
                         return true;
                     }
                     None => {
                         if active(cancel) {
-                            send_as(event, "咱没等到发图回执，先不重复发啦。", "图片发送结果未确认，暂不重发。")
+                            send_as(event, "咱没等到发图回执，先不重复发啦。", "图片发送结果未确认，暂不重发。").await
                         }
                         return true;
                     }
@@ -9764,19 +9846,19 @@ pub(super) mod emoji {
     }
 
     impl Notice {
-        fn send(self, event: &MsgEvent) {
+        async fn send(self, event: &MsgEvent) {
             let (cirno, keine) = match self {
                 Self::Cancelled => return,
-                Self::Text(text) => return send_reply(event, text),
+                Self::Text(text) => return send_reply(event, text).await,
                 Self::Named(name) => return send_as(event,
                     &format!("咱给它取名叫「{name}」啦！已公开发布到博客表情库，聊天时就能用啦！"),
-                    &format!("老师把它命名为「{name}」，已公开发布到博客表情库，聊天时也可以使用了。")),
+                    &format!("老师把它命名为「{name}」，已公开发布到博客表情库，聊天时也可以使用了。")).await,
                 Self::Disabled => return send_as(event,
                     "咱这边的「QQ 添加表情」关着呢，未发布。去管理台的「表情包 → 功能设置」开启吧！",
-                    "老师查过了，这个会话的「QQ 添加表情」已关闭，未发布。请在管理台「表情包 → 功能设置」中开启。"),
+                    "老师查过了，这个会话的「QQ 添加表情」已关闭，未发布。请在管理台「表情包 → 功能设置」中开启。").await,
                 Self::Invalid => return send_as(event,
                     "咱读不了这张图，未发布。检查一下图片格式、尺寸和附带的元数据，再换一张试试吧！",
-                    "老师没能解码这张图，未发布。请检查图片格式、尺寸及附带的元数据后重试。"),
+                    "老师没能解码这张图，未发布。请检查图片格式、尺寸及附带的元数据后重试。").await,
                 Self::Unclear => ("咱没看清这张图，想不出合适的名字，未发布。", "老师没看清画面，暂时无法为它取名，未发布。"),
                 Self::Privacy => ("咱怕这张图或名字会暴露隐私，未发布。先检查一下图里有没有私人信息哦！",
                                   "老师发现图片或名称可能涉及隐私，未发布。请先确认画面和名称都适合公开。"),
@@ -9785,7 +9867,7 @@ pub(super) mod emoji {
             };
             send_as(event,
                 &format!("{cirno}可以重试，或私聊咱，随图写「公开添加表情：标题」。"),
-                &format!("{keine}可以重试，或私聊老师，随图写「公开添加表情：标题」。"));
+                &format!("{keine}可以重试，或私聊老师，随图写「公开添加表情：标题」。")).await;
         }
     }
 
@@ -9968,7 +10050,7 @@ pub(super) mod emoji {
         group_command(body) || (!group && (body.starts_with("公开添加表情") || body.starts_with("发布表情")))
     }
 
-    fn selection(cfg: &AppConfig, event: &MsgEvent, incoming: &IncomingParsed,
+    async fn selection(cfg: &AppConfig, event: &MsgEvent, incoming: &IncomingParsed,
                  verified: Option<&QuotedMessage>) -> Option<Source> {
         let raw = &event.original_json;
         if json_i64(raw.get("user_id")) != Some(event.user_id)
@@ -9982,19 +10064,19 @@ pub(super) mod emoji {
             if verified.is_some() && group_command(incoming.text.trim()) {
                 send_as(event,
                     "咱没发布哦！存到博客要明确 @ 咱，再发「存表情包」。",
-                    "老师没有发布。公开收录需要在引用图片时明确 @ 老师并发送「存表情包」。");
+                    "老师没有发布。公开收录需要在引用图片时明确 @ 老师并发送「存表情包」。").await;
             }
             return None;
         }
         if !features::get(event).on("collect") {
-            Notice::Disabled.send(event);
+            Notice::Disabled.send(event).await;
             return None;
         }
         let policy = if event.is_group() {
             let Some(policy) = mention_policy() else {
                 send_as(event,
                     "咱暂时没法核对群设置，未发布。等一会儿再试吧！",
-                    "老师暂时无法核实群设置，未发布。请稍后再试。");
+                    "老师暂时无法核实群设置，未发布。请稍后再试。").await;
                 return None;
             };
             Some(policy)
@@ -10003,11 +10085,11 @@ pub(super) mod emoji {
             if !event.is_group() && event.sub_type == "friend" && event.group_id.is_none() {
                 send_as(event,
                     "咱还没存哦！请在同一条私聊消息里带一张图，写「公开添加表情」或「公开添加表情：标题」（1–80 字），图片会公开到博客。",
-                    "老师还没有发布。请在同一条私聊消息里附一张图片，写「公开添加表情」或「公开添加表情：标题」（1–80 字）。收录后图片会公开到博客。");
+                    "老师还没有发布。请在同一条私聊消息里附一张图片，写「公开添加表情」或「公开添加表情：标题」（1–80 字）。收录后图片会公开到博客。").await;
             } else if event.is_group() {
                 send_as(event,
                     "咱还没存哦！请引用本群的一张表情，只 @ 咱发「存表情包」。收录后会公开到博客。",
-                    "老师还没有收录。请引用本群的一张表情，只 @ 老师并发送「存表情包」。收录后会公开到博客。");
+                    "老师还没有收录。请引用本群的一张表情，只 @ 老师并发送「存表情包」。收录后会公开到博客。").await;
             }
             return None;
         };
@@ -10023,9 +10105,9 @@ pub(super) mod emoji {
         incoming: &IncomingParsed, verified: Option<&QuotedMessage>, cancel: &watch::Receiver<bool>) -> bool {
         if !command(event.is_group(), &incoming.text) { return false; }
         if cfg.owner_qq.len() != 1 || !cfg.is_owner(event.user_id) || is_cancelled(cancel) { return true; }
-        let Some(source) = selection(cfg, event, incoming, verified) else { return true; };
+        let Some(source) = selection(cfg, event, incoming, verified).await else { return true; };
         let result = publish(cfg, bot, event, source, verified, cancel).await;
-        if !is_cancelled(cancel) { result.send(event); }
+        if !is_cancelled(cancel) { result.send(event).await; }
         true
     }
 
@@ -10837,14 +10919,10 @@ mod personal_sign {
             ];
             assert_eq!(payload(&card, 1, 2, "reply", true).unwrap().len(), 2);
             assert!(payload(&card, 1, 2, "reply", false).is_err());
-            for tone in [Tone::Cirno, Tone::Keine] {
-                let message =
-                    plugin_payload(2, &payload(&card, 1, 2, "reply", true).unwrap(), tone);
-                let text = message["message"][0]["data"]["text"].as_str().unwrap();
-                assert!(text.starts_with("⚙ ") && text.matches('⚙').count() == 1);
-                assert_eq!(text.contains("老师"), tone == Tone::Keine);
-                assert_eq!(message["message"][1]["type"], "image");
-            }
+            let message = plugin_payload(2, &payload(&card, 1, 2, "reply", true).unwrap());
+            let text = message["message"][0]["data"]["text"].as_str().unwrap();
+            assert_eq!(text, "⚙ 由河童工坊代为发送🔧\n森空岛个人绑定");
+            assert_eq!(message["message"][1]["type"], "image");
         }
     }
 }
@@ -11296,7 +11374,7 @@ fn friend_menu(dm: bool, granted: impl Fn(&str) -> bool, on: impl Fn(&str) -> bo
     lines.join("\n")
 }
 
-fn show_friend_help(cfg: &AppConfig, event: &MsgEvent, owner: i64) {
+async fn show_friend_help(cfg: &AppConfig, event: &MsgEvent, owner: i64) {
     let actor = event.user_id;
     let Some((policy, live)) = plugin_access(event.self_id, owner) else {
         return;
@@ -11319,14 +11397,14 @@ fn show_friend_help(cfg: &AppConfig, event: &MsgEvent, owner: i64) {
             event,
             "咱查过啦，现在还没有给你开放的私聊指令哦。",
             "老师查过了，你目前没有可用的私聊指令。",
-        );
+        ).await;
     } else {
         let text = Tone::event(event).details(
             "咱帮你挑好啦！这些指令可以在私聊里用哦。",
             "老师把你在私聊中能用的指令列在下面了。",
             &body,
         );
-        send_notice(event, &text);
+        send_notice(event, &text).await;
     }
 }
 
@@ -11411,7 +11489,7 @@ fn power_peers(rule: &Value, live: &Value, me: i64, owner: i64, now: u64,
     peers
 }
 
-const POWER_WARNING: &str = "⚡寝室电费不足10元啦！快去交电费，不然咱们要摸黑过夜啦！";
+const POWER_WARNING: &str = "⚡寝室电费不足10元，请及时缴费。";
 
 pub async fn shared_plugin(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent) -> bool {
     let Some(&owner) = cfg.owner_qq.iter().next() else { return false; };
@@ -11453,7 +11531,7 @@ pub async fn shared_plugin(cfg: &AppConfig, bot: &RuntimeBot, event: &MsgEvent) 
         let named = public_body(text);
         if let Some(rest) = named { text = rest; }
         if sender != owner && friend_help_request(text) {
-            show_friend_help(cfg, event, owner);
+            show_friend_help(cfg, event, owner).await;
             return true;
         }
         if quoted && !at && named.is_none() { return false; }
@@ -11525,24 +11603,33 @@ fn plugin_segment(item: &Value) -> Result<Value, ()> {
         Ok(segment)
 }
 
-fn plugin_payload(uid: i64, segments: &[Value], tone: Tone) -> Value {
+// Sign-in and electricity notices are local service messages. Select this
+// sender by adapter, never by searching arbitrary content for a plugin name.
+const WORKSHOP: &str = "由河童工坊代为发送🔧\n";
+
+fn workshop_message(text: &str) -> String {
+    let text = text.trim_start_matches(notices::MARK).trim_start_matches(WORKSHOP);
+    if text.trim().is_empty() { return String::new(); }
+    let body = match text.strip_prefix("琪露诺的私聊指令\n") {
+        Some(commands) => format!("私聊指令\n{commands}"),
+        None => text.to_owned(),
+    };
+    notices::marked(&format!("{WORKSHOP}{body}"))
+}
+
+pub(super) fn workshop_reply(event: &MsgEvent, text: &str) {
+    local_notice(event, &workshop_message(text));
+}
+
+fn plugin_payload(uid: i64, segments: &[Value]) -> Value {
     let mut data = serde_json::json!({"user_id": uid, "message":segments});
     if let Some(parts) = data["message"].as_array_mut() {
         for part in parts {
             if part["type"] != "text" { continue; }
             let Some(text) = part["data"]["text"].as_str() else { continue };
-            let notice = if text.starts_with("森空岛个人绑定") {
-                tone.details("咱给你备好专属的码啦，只能自己扫哦！", "老师提醒你，请先看清授权说明，只扫描本人申请的码。", text)
-            } else if text.starts_with("还没有绑定你的森空岛") {
-                tone.details("咱还没见到你的签到本呢！", "老师查过了，你还没有绑定。", text)
-            } else if text.starts_with("森空岛已绑定到你本人") {
-                tone.details("嘿嘿，你的签到本咱收好啦！", "老师已经为你单独登记好了。", text)
-            } else if text == POWER_WARNING {
-                tone.line(POWER_WARNING, "寝室电费不足10元了，老师提醒你及时缴费，别耽误用电。")
-            } else {
-                tone.report(text)
-            };
-            part["data"]["text"] = Value::String(notice);
+            if text.trim().is_empty() { continue; }
+            part["data"]["text"] = Value::String(workshop_message(text));
+            break;
         }
     }
     data
@@ -11551,32 +11638,40 @@ fn plugin_payload(uid: i64, segments: &[Value], tone: Tone) -> Value {
 #[test]
 fn report_preserves_payload() {
     let image = plugin_segment(&serde_json::json!({"image":"YWJj"})).unwrap();
-    let mut parts = vec![image.clone()];
-    let texts = ["电费剩余 7.00 元", "森空岛签到成功 1 次，失败 0 次", "网易签到失败，登录已失效"];
-    for s in texts {
-        parts.push(plugin_segment(&serde_json::json!({"text":s})).unwrap());
-    }
-    parts.push(plugin_segment(&serde_json::json!({"text":POWER_WARNING})).unwrap());
-    for tone in [Tone::Cirno, Tone::Keine] {
-        let data = plugin_payload(3, &parts, tone);
+    let parts = [image.clone()];
+    assert_eq!(plugin_payload(3, &parts)["message"][0], image);
+    let texts = ["电费剩余 7.00 元", "森空岛签到成功 1 次，失败 0 次", "网易签到失败，登录已失效", POWER_WARNING];
+    for original in texts {
+        let part = plugin_segment(&serde_json::json!({"text":original})).unwrap();
+        let data = plugin_payload(3, &[image.clone(), part.clone(), part.clone()]);
         assert_eq!(data["user_id"], 3);
         assert!(data.get("group_id").is_none());
         assert_eq!(data["message"][0], image);
-        for (i, original) in texts.iter().enumerate() {
-            let text = data["message"][i+1]["data"]["text"].as_str().unwrap();
-            assert!(text.starts_with(notices::MARK) && text.ends_with(original));
-            assert!(text.contains(tone.pick("咱","老师")));
-        }
-        let warning = data["message"][4]["data"]["text"].as_str().unwrap();
-        assert!(warning.starts_with(notices::MARK) && warning.contains("不足10元"));
-        assert_eq!(warning.contains("老师"), tone == Tone::Keine);
-        assert_eq!(warning.contains("咱们"), tone == Tone::Cirno);
+        let text = data["message"][1]["data"]["text"].as_str().unwrap();
+        assert_eq!(text, format!("⚙ 由河童工坊代为发送🔧\n{original}"));
+        assert_eq!(workshop_message(text), text);
+        assert_eq!(data["message"][2], part);
+        assert!(!text.contains("咱") && !text.contains("老师"));
     }
+    assert!(POWER_WARNING.contains("不足10元"));
+}
+
+#[test]
+fn workshop_help_and_errors_use_a_single_service_header() {
+    assert_eq!(workshop_message(""), "");
+    assert_eq!(workshop_message("琪露诺的私聊指令\n/9 skd\n/9 电费"),
+               "⚙ 由河童工坊代为发送🔧\n私聊指令\n/9 skd\n/9 电费");
+    assert_eq!(workshop_message("⚙ 未执行操作。"), "⚙ 由河童工坊代为发送🔧\n未执行操作。");
 }
 
 async fn send_plugin_parts(bot: &RuntimeBot, uid: i64, segments: &[Value]) -> bool {
     if uid <= 0 { return false; }
-    let data = plugin_payload(uid, segments, Tone::target(0, uid, None));
+    let data = plugin_payload(uid, segments);
+    private_parts(bot, uid, data).await
+}
+
+async fn private_parts(bot: &RuntimeBot, uid: i64, data: Value) -> bool {
+    if uid <= 0 { return false; }
     if data["user_id"].as_i64() != Some(uid) || data.get("group_id").is_some() { return false; }
     let result = tokio::time::timeout(Duration::from_secs(15),
         bot.send_api_return("send_private_msg",data)).await;
@@ -11705,7 +11800,7 @@ pub async fn command(bot: &RuntimeBot, event: &MsgEvent, cmd: &str) {
         exchange(bot,event.user_id,request)).await;
     if !matches!(result,Ok(Ok(()))) {
         report_fault("plugins");
-        send_reply(event,"插件暂时无法确认处理结果，请先查状态，避免重复提交。");
+        workshop_reply(event, "插件暂时无法确认处理结果，请先查状态，避免重复提交。");
     }
 }
 

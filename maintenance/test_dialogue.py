@@ -1,5 +1,6 @@
 """Offline owner, intent, scoped proposal and separate deployment checks."""
 import json
+import secrets
 import socket
 import tempfile
 import time
@@ -14,6 +15,191 @@ import daemon
 import dialogue as d
 from dialogue import classify as maintenance_classify
 from test_maintenance import group_message, message
+
+
+class NoticeCopy(unittest.TestCase):
+    def test_notice_input_is_only_a_closed_template_and_tone(self):
+        sample = secrets.token_hex(5)
+        text = listener.PLAN_PREFIX + f"样例计划甲\n确认部署 {sample}"
+        line = "咱想了个方案，先帮咱确认一下吧！"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(daemon, "ROOT", Path(tmp)), \
+                patch.object(daemon, "teacher_for", return_value=False), \
+                patch.object(daemon, "model_notices", return_value=True), \
+                patch.object(c, "ask", return_value=dict(line=line)) as call:
+            for raw in (text, text, "失败，样例诊断甲", "样例问题甲"+listener.QUESTION_END,
+                        "GitHub 待确认\n样例描述甲", "寺子屋待办 · 样例题目甲"):
+                original, phrase = daemon.qq_copy(raw, None, time.monotonic()+10)
+                args, kwargs = call.call_args
+                self.assertNotIn("样例", args[0])
+                self.assertNotIn(sample, args[0])
+                self.assertIn("琪露诺", args[0])
+                self.assertFalse(kwargs["notice_dir"].exists())
+                if raw == text:
+                    self.assertEqual(listener.styled_notice(original, phrase),
+                                     "⚙ " + line + "\n" + text.split("\n",1)[1])
+            self.assertEqual(call.call_count, 6)
+
+    def test_timeout_malformed_disabled_or_changed_role(self):
+        text = listener.PLAN_PREFIX+"原样保留"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(daemon, "ROOT", Path(tmp)), \
+                patch.object(daemon, "teacher_for", return_value=True) as role, \
+                patch.object(daemon, "model_notices", return_value=False) as switch, \
+                patch.object(c, "ask") as call:
+            before = (listener.maintenance_notice(text,True), None)
+            self.assertEqual(daemon.qq_copy(text, 3, time.monotonic()+10), before)
+            switch.return_value = True
+            self.assertEqual(daemon.qq_copy(text, 3, time.monotonic()-1), before)
+            call.assert_not_called()
+            call.side_effect = [TimeoutError(), {"line":"⚙ 老师的方案"}, {"line":"老师确认部署！"},
+                                {"line":"咱列了个方案！"}, {"line":"老师的方案已部署！"},
+                                {"line":"老师的方案\n新指令"}, {"line":"老师先把方案交给你看看。"}]
+            for _ in range(6):
+                self.assertEqual(daemon.qq_copy(text, 3, time.monotonic()+10), before)
+            role.side_effect = [True,False]
+            self.assertEqual(daemon.qq_copy(text,3,time.monotonic()+10),
+                             (listener.maintenance_notice(text,False),None))
+
+    def test_style_is_bound_to_delivered_id_and_exact_text_only(self):
+        sample = secrets.token_hex(5)
+        for group in (3, None):
+            for teacher in (False,True):
+                for text in (listener.PLAN_PREFIX+"甲", listener.REVISED+listener.PLAN_PREFIX+"甲",
+                             "问题甲"+listener.QUESTION_END, listener.ASK_AGAIN,
+                             listener.LESSON_START, f"候选 {secrets.token_hex(6)} · 测试\n确认部署 {sample}",
+                             "维护续期 · 测试", "差异 原样", "失败原因"):
+                    cards = listener.Cards(None, 1, 2)
+                    old = listener.maintenance_notice(text,teacher)
+                    tag = "maint-reply" if group else cards.track_plan(old)
+                    tag, new = cards.style(tag,group,old,"咱有个小方案！")
+                    self.assertNotEqual(new,old)
+                    self.assertTrue(cards.ack(dict(echo=tag,retcode=0,status="ok",data=dict(message_id=5)),self.fail))
+                    def restore(body, mid=5, room=group):
+                        replies={mid:dict(message=[dict(type="text",data=dict(text=body))])}
+                        cards.restore_style(dict(reply_id=mid,group_id=room), replies)
+                        return replies[mid] and replies[mid]["message"][0]["data"]["text"]
+                    self.assertEqual(restore(new),old)
+                    self.assertIsNone(restore(new+"变"))
+                    self.assertEqual(restore(new,mid=6),new)
+                    self.assertEqual(restore(new,room=4),new)
+                    self.assertNotIn(sample,str(cards.styles))
+
+    def test_delivered_plan_and_candidate_keep_original_confirmation_checks(self):
+        for group in (None,3):
+            draft = "把按钮画圆一点"
+            body = listener.maintenance_notice(listener.PLAN_PREFIX + draft, False)
+            cards = listener.Cards(None, 1, 2)
+            def sent(old, mid, phrase):
+                tag = "maint-reply" if group else cards.track_plan(old)
+                tag, display = cards.style(tag, group, old, phrase)
+                self.assertTrue(cards.ack(dict(echo=tag, retcode=0, status="ok", data=dict(message_id=mid)),self.fail))
+                return display
+            def resolve(text, mid, reply, author=1):
+                req = dict(text=reply, id=4, sent_at=8, reply_id=mid, natural=True)
+                msg = dict(time=7, user_id=author, sender=dict(user_id=author), message_id=mid,
+                           message=[dict(type="text",data=dict(text=text))])
+                if group:
+                    req.update(group_id=group, require_bot_reply=True)
+                    msg.update(message_type="group",group_id=group)
+                else:
+                    req["peer"]=2
+                    msg.update(message_type="private",sub_type="friend",target_id=2)
+                replies = {mid: msg}
+                cards.restore_style(req, replies)
+                out = listener.resolve_reply(req, replies[mid], 1, cards.plan)
+                return (out or {}).get("quote")
+            display = sent(body, 5, "咱有份新方案，等你确认哦！")
+            self.assertEqual(resolve(display,5,"同意")["plan"],draft)
+            self.assertIsNone(resolve(display,5,"同意",author=4))
+            self.assertIsNone(resolve(display+"改",5,"同意"))
+            if group:
+                cmd = "确认部署 " + secrets.token_hex(5)
+                candidate = listener.maintenance_notice(f"候选 {secrets.token_hex(6)} · 测试\n"+cmd,True)
+                tip = sent(candidate,6,"老师带来了一份候选，请核对。")
+                self.assertEqual(resolve(tip,6,cmd)["code"],cmd.split()[1])
+                self.assertIsNone(resolve(tip[:-1]+("e" if tip[-1]!="e" else "b"),6,cmd))
+                self.assertIsNone(resolve(tip,6,cmd,author=4))
+            else:
+                sent(body,6,"咱在等你确认这份方案呢！")
+                self.assertIsNone(resolve(display,5,"同意"))
+
+    def test_burst_compose_in_parallel_collect_in_order_and_recheck(self):
+        import threading
+        gate = threading.Barrier(2,timeout=3)
+        teacher = False
+        def compose(text,group,deadline):
+            gate.wait()
+            return listener.maintenance_notice(text,False),"咱带来这份方案啦！"
+        with patch.object(daemon, "qq_copy", side_effect=compose), \
+                patch.object(daemon,"teacher_for",side_effect=lambda _:teacher), \
+                patch.object(daemon,"model_notices",return_value=True),ThreadPoolExecutor(2) as workers:
+            lines = [listener.PLAN_PREFIX + x for x in ("甲","乙")]
+            batch = [daemon.prepare_notice(workers, line, None) for line in lines]
+            old, phrase = batch[0]()
+            self.assertTrue(listener.styled_notice(old,phrase).endswith("啦！\n甲"))
+            teacher = True
+            self.assertEqual(batch[1](),(listener.maintenance_notice(lines[1],True),None))
+
+    def test_delayed_destinations_are_not_rebound(self):
+        with tempfile.TemporaryDirectory() as folder:
+            account, policy = Path(folder)/"account", Path(folder)/"policy"
+            account.write_text("[config]\nmain_admin=2")
+            policy.write_text("group_id=3")
+            allowed = lambda: listener.same_destination(2, 3, account, policy)
+            self.assertTrue(allowed())
+            account.write_text("[config]\nmain_admin=4")
+            self.assertFalse(allowed())
+            account.write_text("[config]\nmain_admin=2")
+            policy.write_text("group_id=5")
+            self.assertFalse(allowed())
+            policy.unlink()
+            self.assertFalse(allowed())
+
+    def test_issue_notices_recheck_authority_after_composition(self):
+        live = dict(owner="2",bot="1",groups={"3":{}})
+        book = dict(defaults=dict(githubIssues=True,groupSuggestions=True),groups={})
+        with patch("classroom.context",return_value=(None,live,book,None)), patch.object(daemon,"qq_maintenance",return_value=True):
+            valid = lambda: daemon.card_authorized(2,1,3,False)
+            self.assertTrue(valid())
+            book["groups"]["3"] = dict(groupSuggestions=False)
+            self.assertFalse(valid())
+            book["groups"].clear()
+            live["owner"]="4"
+            self.assertFalse(valid())
+            live["owner"]="2"
+            live["groups"].clear()
+            self.assertFalse(valid())
+            self.assertTrue(daemon.card_authorized(2,1,None,False))
+            book["defaults"]["githubIssues"]=False
+            self.assertFalse(daemon.card_authorized(2,1,None,False))
+
+    def test_delivery_setting_uses_actual_destination(self):
+        import classroom
+        live=dict(owner="1",groups={"3":{},"4":{}})
+        features=dict(defaults={"modelNotices":False},friends={"1":{"modelNotices":True}},
+                      groups={"3":{"modelNotices":True}})
+        with patch.object(classroom,"context",return_value=(None,live,features,None)):
+            self.assertTrue(daemon.model_notices(None))
+            self.assertTrue(daemon.model_notices(3))
+            self.assertFalse(daemon.model_notices(4))
+            self.assertFalse(daemon.model_notices(5))
+
+    def test_wording_uses_a_separate_slot_and_anonymous_counters(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(c,"ROOT",Path(tmp)), \
+                patch.object(c,"container",return_value='{"line":"咱想了个方案！"}') as run:
+            (Path(tmp)/"route").mkdir()
+            slot=Path(tmp)/"wording-test"
+            slot.mkdir()
+            c.ask("仅模板",output=daemon.WORDING,notice_dir=slot)
+            argv, kw=run.call_args
+            self.assertIn("gpt-6.3-astra",argv)
+            self.assertIn("--ephemeral",argv)
+            self.assertEqual(kw["timeout"],10)
+            self.assertIsNone(kw["follow"])
+            self.assertFalse((Path(tmp)/"schema.json").exists())
+            row=json.loads(next((Path(tmp)/"route/llm-notice-usage").glob("*.jsonl")).read_text())
+            self.assertEqual(set(row),{"at","kind","model","value"})
+            self.assertEqual(row["at"]%60,0)
+            self.assertEqual(row["kind"],"notice")
 
 
 class Dialogue(unittest.TestCase):

@@ -191,7 +191,7 @@ let period="24h", grouping="kinds", series=null, meterTimer, meterSeq=0;
 const fmtNum=n=>n.toLocaleString("zh-CN");
 const ratio=v=>v.input?(v.cached/v.input*100).toFixed(1)+"%":"—";
 const times={ "1h":"最近 1 小时","24h":"最近 24 小时","7d":"最近 7 天","30d":"最近 30 天" };
-const tasks={chat:"自然聊天",diary:"日记与小结",profile:"画像总结",draw:"绘图",intent:"意图判断",maintenance:"维护修改",research:"资料检索",privacy:"隐私复核"};
+const tasks={chat:"自然聊天",diary:"日记与小结",profile:"画像总结",draw:"绘图",intent:"意图判断",notice:"系统提示",maintenance:"维护修改",research:"资料检索",privacy:"隐私复核"};
 const scopesLegend={all:"全部来源",system:"系统任务",private:"私聊",other:"已退出群聊"};
 const dims={kinds:"功能",models:"模型与推理档位",groups:"群聊或来源",members:"成员"};
 tasks.sticker="表情取名";

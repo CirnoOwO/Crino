@@ -192,7 +192,13 @@ class Confirm(tc.School):
             observed.append(event)
             writer.write((json.dumps(event)+"\n").encode())
         decisions=dialogue.Decisions(55)
+        def wording(body, teacher, budget):
+            self.assertGreater(budget, 0)
+            if "寺子屋上课" in body:
+                return "咱去寺子屋看看啦！"
+            return "请看老师刚带来的消息。" if teacher else "咱捎来一张待办！"
         with a, concurrent.futures.ThreadPoolExecutor(1) as pool, patch.object(daemon,"execute") as start, \
+                patch.object(daemon,"fresh_line",side_effect=wording), \
                 patch.object(daemon,"teacher_for",side_effect=lambda room:bool(room)):
             running=[pool.submit(lambda:None)]
             running[0].result()
@@ -212,7 +218,7 @@ class Confirm(tc.School):
                 parts=sent["params"]["message"]
                 self.assertEqual(sent["params"]["group_id"],3)
                 self.assertEqual(parts[0],dict(type="reply",data=dict(id="7")))
-                self.assertIn("老师",parts[-1]["data"]["text"])
+                self.assertTrue(parts[-1]["data"]["text"].startswith("⚙ 请看老师刚带来的消息。\n"))
                 self.assertEqual(sum(p["type"]=="at" for p in parts),int(bool(present)))
                 if present:
                     self.assertEqual(parts[1]["data"]["qq"],"11")
@@ -258,7 +264,7 @@ class Confirm(tc.School):
                 answer("寺子屋上课")
                 progress=await receive("send_private_msg")
                 self.assertEqual(progress["params"]["user_id"],11)
-                self.assertIn("咱去寺子屋",progress["params"]["message"][0]["data"]["text"])
+                self.assertIn("⚙ 咱去寺子屋看看啦！",progress["params"]["message"][0]["data"]["text"])
                 if "学" not in words:
                     await incoming.put(reply)
                 await incoming.put(None)

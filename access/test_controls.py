@@ -266,6 +266,21 @@ class FeatureTests(unittest.TestCase):
         book=self.save(values={"pluginIntent":True})
         self.assertNotIn("intentTextConsent",book["defaults"])
 
+    def test_notice_switch_is_independent_and_inheritable(self):
+        field = controls.PAGES["chat"]["modelNotices"]
+        self.assertEqual(field["scope"], "both")
+        self.assertIs(field["default"], True)
+        for text in ("电费", "网易云", "森空岛", "超时", "由河童工坊代为发送🔧", "不使用聊天人格"):
+            self.assertIn(text, field["hint"])
+        self.save(values={"modelNotices":False})
+        for scope in ("friends","groups"):
+            book = self.save(scope=scope,id="4",values={"modelNotices":True})
+            self.assertIs(book[scope]["4"]["modelNotices"], True)
+            with self.assertRaises(controls.Invalid):
+                self.save(scope=scope,id="4",values={"modelNotices":1})
+            self.assertNotIn("4", self.save(scope=scope,id="4",values={})[scope])
+        self.assertEqual(controls.read(self.path,self.data)["defaults"],{"modelNotices":False})
+
     def test_plugin_intent_scope(self):
         field = controls.PAGES["chat"]["pluginIntent"]
         self.assertIn("本轮脱敏文字",str(field))

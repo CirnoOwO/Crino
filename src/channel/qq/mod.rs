@@ -1259,8 +1259,39 @@ mod diary {
                 assert!(!literal_approval(wrong));
             }
         }
+        fn check_delivered_wording() {
+            let page = Edition { bot: 1, owner: 2, date: 3, rev: 4, version: 2, draft: draft() };
+            let old: Page = serde_json::from_value(serde_json::to_value(Page::default()).unwrap()).unwrap();
+            assert!(old.headings.is_empty());
+            for teacher in [true, false] {
+                for published in [true, false] {
+                    let style = LetterHeading { teacher, published, enabled: true, follow: false,
+                        phrase: Some(if teacher { "请看老师捎来的日记。" } else { "咱给你捎来日记啦！" }.into()) };
+                    let msg = style.render(&page.draft, 2);
+                    assert_eq!(msg.matches('⚙').count(), 1);
+                    assert!(msg.contains(&page.draft.body));
+                    let data = json!({"message_type":"private","target_id":2,"message_id":7,
+                        "sender":{"user_id":1},"message":[{"type":"text","data":{"text":msg}}]});
+                    let matches = |d: &Value, mid: i64| delivered_edition(d, 1, 2, mid, &page, Some(&style));
+                    assert!(matches(&data, 7));
+                    assert!(!matches(&data, 8));
+                    assert!(!matches_edition(&data, 1, 2, 7, &page));
+                    for changed in [msg.replacen("日记", "其他", 1), msg.replace(&page.draft.body,"另一篇"),
+                                    msg.replace("第2稿","第1稿"), format!("{msg}新指令")] {
+                        let mut fake = data.clone();
+                        fake["message"][0]["data"]["text"] = json!(changed);
+                        assert!(!matches(&fake, 7));
+                    }
+                    let mut recalled = data.clone();
+                    recalled["recalled"] = json!(true);
+                    assert!(!matches(&recalled, 7));
+                }
+            }
+        }
+
         #[test]
         fn quote_needs_verified_receipt() {
+            check_delivered_wording();
             let page = Edition {
                 bot: 1,
                 owner: 2,
@@ -1897,6 +1928,8 @@ mod diary {
         delivery: Delivery,
         // Local transport references only. Never serialize these into the UI or model's input.
         refs: Vec<(i64, u32)>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headings: BTreeMap<i64, LetterHeading>,
         #[serde(default)]
         publication: Publication,
         #[serde(default)]
@@ -2476,7 +2509,40 @@ mod diary {
         matches!(text.trim(), "公开" | "确认公开")
     }
 
+    // Per-receipt delivery metadata only. Reconstruct the whole message rather
+    // than accepting an arbitrary first line before a real draft.
+    #[derive(Clone, Serialize, Deserialize)]
+    struct LetterHeading {
+        teacher: bool,
+        published: bool,
+        enabled: bool,
+        follow: bool,
+        phrase: Option<String>,
+    }
+
+    impl LetterHeading {
+        fn render(&self, draft: &Draft, version: u32) -> String {
+            let tone = Tone::from_teacher(self.teacher);
+            let text = if self.published {
+                published_copy(tone, draft, version)
+            } else {
+                invitation(tone, draft, version, self.enabled, self.follow)
+            };
+            match &self.phrase {
+                None => text,
+                Some(line) if self.published => format!("{}\n{}", super::notices::marked(line),
+                                                        text.trim_start_matches(super::notices::MARK)),
+                Some(line) => format!("{}\n{}", super::notices::marked(line), text.split_once('\n').unwrap().1),
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn matches_edition(data: &Value, me: i64, owner: i64, mid: i64, page: &Edition) -> bool {
+        delivered_edition(data, me, owner, mid, page, None)
+    }
+
+    fn delivered_edition(data: &Value, me: i64, owner: i64, mid: i64, page: &Edition, heading: Option<&LetterHeading>) -> bool {
         if data["is_recalled"] == true
             || data["recalled"] == true
             || ["target_id", "peer_id"]
@@ -2485,6 +2551,10 @@ mod diary {
         {
             return false;
         }
+        if let Some(style) = heading {
+            return matches_receipt(data, me, owner, mid, &style.render(&page.draft, page.version));
+        }
+        // Older local pages have no generated heading.
         [Tone::Cirno, Tone::Keine].into_iter().any(|tone| {
             let original = legacy_letter(tone, &page.draft, page.version);
             matches_receipt(data, me, owner, mid, &original)
@@ -2571,13 +2641,13 @@ mod diary {
         )
     }
 
-    async fn verify_quote(store: &Store, bot: &RuntimeBot, mid: i64, page: &Edition) -> Result<()> {
+    async fn verify_quote(store: &Store, bot: &RuntimeBot, mid: i64, page: &Edition, heading: Option<&LetterHeading>) -> Result<()> {
         let receipt = tokio::time::timeout(
             Duration::from_secs(4),
             bot.send_api_return("get_msg", json!({"message_id":mid})),
         )
         .await;
-        if !matches!(receipt, Ok(Ok(r)) if r.retcode==0 && matches_edition(&r.data,store.me,store.owner,mid,page))
+        if !matches!(receipt, Ok(Ok(r)) if r.retcode==0 && delivered_edition(&r.data,store.me,store.owner,mid,page,heading))
         {
             return Err("未核实你引用的原稿，请发送「/日记」后直接引用最新稿");
         }
@@ -3060,20 +3130,28 @@ mod diary {
         version: u32,
         auto: bool,
         publication: Publication,
-    ) -> Option<(i64, bool)> {
+    ) -> Option<(i64, bool, Option<LetterHeading>)> {
         if !draft.valid() {
             return None;
         }
-        let tone = Tone::target(store.me, store.owner, None);
+        use super::notices::{NoticeScene, Target};
+        let target = Target::new(store.me, store.owner, None);
+        let tone = target.tone();
+        let mut heading = None;
         let message = match publication {
-            Publication::Private => invitation(
-                tone,
-                draft,
-                version,
-                publishing(store.me),
-                Policy::get(store.me).follow,
-            ),
-            Publication::Published => published_copy(tone, draft, version),
+            Publication::Private | Publication::Published => {
+                let published = publication == Publication::Published;
+                let scene = if published { NoticeScene::Info }
+                    else if version > 1 { NoticeScene::Revision } else { NoticeScene::Diary };
+                let phrase = target.phrase(scene, tone).await;
+                let style = LetterHeading {
+                    teacher: target.tone() == Tone::Keine, published,
+                    enabled: publishing(store.me), follow: Policy::get(store.me).follow, phrase,
+                };
+                let msg = style.render(draft, version);
+                heading = Some(style);
+                msg
+            }
             state => {
                 let note = if state == Publication::Withdrawn {
                     tone.pick(
@@ -3086,14 +3164,15 @@ mod diary {
                         "结果待核对，请在管理台选择「核对回执」。",
                     )
                 };
-                tone.details(
+                let fallback = tone.details(
                     note,
                     note,
                     &format!("\n《{}》 · 第{}稿\n{}", draft.title, version, draft.body),
-                )
+                );
+                target.render(&fallback, NoticeScene::Info).await
             }
         };
-        send_private(store, bot, message, auto).await
+        send_private(store, bot, message, auto).await.map(|(mid, checked)| (mid, checked, heading))
     }
     async fn feedback(store: &Store, bot: &RuntimeBot, text: &str, added: bool) {
         let _delivery = RECEIPTS.lock().await;
@@ -3115,6 +3194,9 @@ mod diary {
             tone.pick("咱想了想，这页就先这样！", "琪露诺这次想保留原稿。")
         };
         let message = tone.details(note, note, text);
+        let message = super::notices::Target::new(store.me, store.owner, None)
+            .render(&message, super::notices::NoticeScene::Info).await;
+        if !features::at(store.me, None, store.owner).on("diaryFollow") { return; }
         let _ = send_private(store, bot, message, false).await;
     }
 
@@ -3193,7 +3275,8 @@ mod diary {
             if p.version != version || p.delivery != Delivery::Sending {
                 return Err(STALE);
             }
-            p.delivery = if let Some((mid, verified)) = receipt {
+            p.delivery = if let Some((mid, verified, heading)) = receipt {
+                if let Some(style) = heading { p.headings.insert(mid, style); }
                 p.refs.push((mid, version));
                 if verified {
                     Delivery::Verified
@@ -3407,7 +3490,7 @@ mod diary {
                     event,
                     "咱没能翻开日记本，先不改。",
                     "老师暂时无法读取日记，原稿不变。",
-                );
+                ).await;
             }
             return named.is_some() || reply.is_some() || choice;
         };
@@ -3431,7 +3514,7 @@ mod diary {
                 event,
                 "发「/日记」再直接引用完整的最新稿吧，咱得先认准这一页！",
                 "请发送「/日记」，直接引用完整的最新稿后再作选择。",
-            );
+            ).await;
             return true;
         }
         if reply.is_some() && reference.is_none()
@@ -3455,7 +3538,7 @@ mod diary {
                 event,
                 "怎么写就交给咱吧！引用完整稿件问咱今天的事，或单独回「公开」「私密收藏」「撤稿」。",
                 "由琪露诺自己决定是否补写。请引用完整稿件追问当天的事，或单独回复「公开」「私密收藏」「撤稿」。",
-            );
+            ).await;
             return true;
         };
         let now = now_unix_secs();
@@ -3473,11 +3556,13 @@ mod diary {
         let p = b.pages.get(&date).cloned().unwrap_or_default();
         if action == "view" {
             if let Some(ref draft) = p.draft {
-                if let Some((mid, _)) =
+                if let Some((mid, _, heading)) =
                     send_draft(&store, bot, draft, p.version, false, p.publication).await
                 {
                     let _ = store.access(|b| {
                         let page = b.pages.get_mut(&date).ok_or(STALE)?;
+                        if page.version != p.version || page.publication != p.publication { return Err(STALE); }
+                        if let Some(style) = heading { page.headings.insert(mid, style); }
                         page.refs.push((mid, p.version));
                         Ok(())
                     });
@@ -3487,7 +3572,7 @@ mod diary {
                     event,
                     "咱还没交稿呢。私聊发「/日记 写一篇」可以催催咱。",
                     "还没有可读的稿件。私聊发「/日记 写一篇」可以邀请琪露诺提笔。",
-                );
+                ).await;
             }
             return true;
         }
@@ -3498,7 +3583,7 @@ mod diary {
                 event,
                 "这页对不上啦！发「/日记」再引用最新稿吧。",
                 "请发送「/日记」，引用最新稿件进行审阅。",
-            );
+            ).await;
             return true;
         }
         let raw_text = event
@@ -3529,7 +3614,7 @@ mod diary {
                     return Err("请直接引用完整稿件，单独回复你的选择");
                 }
                 let page = p.edition(&store, date, p.rev, p.version)?;
-                verify_quote(&store, bot, mid.into(), &page).await?;
+                verify_quote(&store, bot, mid.into(), &page, p.headings.get(&i64::from(mid))).await?;
                 let op = match (action, p.publication) {
                     (_, Publication::Checking | Publication::Withdrawing) => return Err(VERIFY),
                     (_, Publication::Withdrawn) => return Err(HIDDEN),
@@ -3590,12 +3675,12 @@ mod diary {
                         "已经请琪露诺挑题，今天没有合适的素材也可以留白。",
                     ),
                 };
-                super::send_as(event, c, k);
+                super::send_as(event, c, k).await;
             }
             Err(reason) => {
                 let notice =
                     Tone::event(event).details("咱先把这页留好。", "老师先保留这份稿件。", reason);
-                super::send_notice(event, &notice);
+                super::send_notice(event, &notice).await;
             }
         }
         true
@@ -3606,6 +3691,7 @@ mod notices {
     //! QQ operational notices only. Never send chat content, quotes, files or a
     //! model response through this formatter. Roles affect wording, not access.
     use super::{CTX, MsgEvent, memory};
+    pub(super) use super::wording::{NoticeScene, Target};
     use serde_json::Value;
     use std::path::PathBuf;
 
@@ -3729,24 +3815,6 @@ mod notices {
             }
         }
 
-        pub(super) fn report(self, text: &str) -> String {
-            if text.trim().is_empty() {
-                return String::new();
-            }
-            if let Some(body) = text.strip_prefix("琪露诺的私聊指令\n") {
-                return self.details("咱的私聊指令都在这儿啦！", "老师把私聊指令列在下面。", body);
-            }
-            let (cirno, keine) = if text.contains("帮助") || text.contains("指令") {
-                ("咱把用法列好啦！", "老师把用法整理在下面，按需选择就好。")
-            } else if text.contains("签到") || text.contains("森空岛") || text.contains("网易") {
-                ("咱把签到情况带来啦！", "老师把签到情况整理好了，请核对。")
-            } else if text.contains("电费") || text.contains("电量") {
-                ("电费这边，咱收到消息啦！", "关于用电情况，老师收到了以下消息。")
-            } else {
-                ("咱收到这条消息啦！", "请看老师收到的这条消息。")
-            };
-            self.details(cirno, keine, text)
-        }
     }
 
     pub(super) fn marked(text: &str) -> String {
@@ -3759,7 +3827,7 @@ mod notices {
         }
     }
 
-    fn presence_bot(admin: i64) -> Option<i64> {
+    pub(super) fn presence_bot(admin: i64) -> Option<i64> {
         let path = PathBuf::from(std::env::var_os("CIRNO_DECISION_SOCKET")?)
             .with_file_name("presence")
             .join("ids.json");
@@ -4012,9 +4080,6 @@ mod notices {
                 assert!(msg.starts_with(MARK) && msg.contains(voice) && msg.ends_with(raw));
                 assert_eq!(tone.system(&msg), msg);
                 assert_eq!(tone.system(""), "");
-                let help = tone.report("琪露诺的私聊指令\n森空岛状态 · 网易记录 · 电费");
-                assert!(help.contains(voice) && help.ends_with("森空岛状态 · 网易记录 · 电费"));
-                assert!(!help.contains("琪露诺的私聊指令"));
                 let mut bubbles = vec!["哼哼！".to_string(), "今天吃冰！".to_string()];
                 let raw_bubbles = bubbles.clone();
                 tone.attach(&mut bubbles, false, "", None);
@@ -4030,6 +4095,7 @@ mod notices {
         }
     }
 }
+mod wording;
 use notices::Tone;
 
 // Preferences narrow existing permissions. A group never consults the friend's
@@ -4102,6 +4168,9 @@ mod features {
                 && self.values["defaults"]["intentTextConsent"].as_bool() == Some(true)
                 && self.on("chat") && self.on("pluginIntent")
         }
+        pub(super) fn notice_enabled(&self, admin: i64) -> bool {
+            self.on("modelNotices") && (self.values.is_null() || self.values["owner"] == admin.to_string())
+        }
         pub(super) fn web_quiz(&self) -> bool {
             self.on("chat") && self.on("search")
                 && self.item("webQuiz").and_then(Value::as_bool) == Some(true)
@@ -4128,6 +4197,21 @@ mod features {
 
     #[test]
     fn quiz_and_intent_consent_are_opt_in_and_scoped() {
+        // Notice wording is independent of chat and web consent.
+        let mut rules=Rules {target:"3".into(),scope:"groups", ..Rules::default()};
+        assert!(rules.notice_enabled(2));
+        rules.values=Arc::new(serde_json::json!({"owner":"2","defaults":{"modelNotices":false},
+            "groups":{"3":{"modelNotices":true}}, "friends":{"4":{"modelNotices":true}}}));
+        assert!(rules.notice_enabled(2));
+        assert!(!rules.notice_enabled(1));
+        assert!(!rules.intent_text(&[2].into()));
+        rules.scope="friends";
+        assert!(!rules.notice_enabled(2));
+        rules.target="4".into();
+        assert!(rules.notice_enabled(2));
+        rules.blocked=true;
+        assert!(!rules.notice_enabled(2));
+
         // The administrator grants text processing globally. Individual scopes can only narrow it.
         let mut rules = Rules { target: "4".into(), scope: "groups", ..Rules::default() };
         assert!(!rules.intent_text(&[2].into()));
@@ -4817,6 +4901,12 @@ impl RecallTracker {
         } else {
             false
         }
+    }
+
+    fn was_recalled(&self, key: RecallKey) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired(&mut inner, Instant::now());
+        inner.recently_recalled.contains_key(&key)
     }
 
     fn unregister(&self, key: RecallKey, token: u64) {
@@ -8025,16 +8115,52 @@ fn dispatch_event_reply(event: &MsgEvent, msg: Message) {
 
 // Operational replies are plain text. Never parse a nickname, report or error
 // as an at, poke, file or sticker directive. Model chat has a separate sender.
-fn send_reply(event: &MsgEvent, text: &str) {
+async fn send_reply(event: &MsgEvent, text: &str) {
     if text.trim().is_empty() { return; }
-    send_notice(event, &Tone::event(event).system(text));
+    let target = notices::Target::event(event);
+    let tone = target.tone();
+    let copy = target.render(&tone.system(text), notices::NoticeScene::Info).await;
+    if target.tone() != tone {
+        local_reply(event, text);
+    } else {
+        local_notice(event, &copy);
+    }
 }
 
-fn send_as(event: &MsgEvent, cirno: &str, keine: &str) {
-    send_notice(event, Tone::event(event).pick(cirno, keine));
+async fn send_as(event: &MsgEvent, cirno: &str, keine: &str) {
+    let target = notices::Target::event(event);
+    let tone = target.tone();
+    let line = target.render(tone.pick(cirno, keine), notices::NoticeScene::Info).await;
+    if target.tone() != tone {
+        local_as(event, cirno, keine);
+    } else {
+        local_notice(event, &line);
+    }
 }
 
-fn send_notice(event: &MsgEvent, text: &str) {
+async fn send_notice(event: &MsgEvent, text: &str) {
+    send_in(event, notices::NoticeScene::Info, text).await;
+}
+
+async fn send_in(event: &MsgEvent, scene: notices::NoticeScene, text: &str) {
+    let target = notices::Target::event(event);
+    local_notice(event, &target.render(text, scene).await);
+}
+
+// Fallback if the destination switches persona during generation.
+fn local_reply(event: &MsgEvent, text: &str) {
+    local_notice(event, &Tone::event(event).system(text));
+}
+
+fn local_as(event: &MsgEvent, cirno: &str, keine: &str) {
+    local_notice(event, Tone::event(event).pick(cirno, keine));
+}
+
+fn local_notice(event: &MsgEvent, text: &str) {
+    // Use the original OneBot event for routing, including after a timeout.
+    if CTX.get().is_some_and(|ctx| ctx.recalls.was_recalled(recall_key_from_msg(event))) {
+        return;
+    }
     let is_group = event.is_group();
     let body = text.strip_prefix(notices::MARK).unwrap_or(text);
     for chunk in split_utf8_chunks(body, 3500 - notices::MARK.len()) {
@@ -8803,13 +8929,26 @@ fn strip_leaked_cot(text: &str) -> (String, bool) {
     (after_xml, xml_changed)
 }
 
-fn notify_owners(ctx: &AppCtx, bot: &RuntimeBot, text: &str) {
+async fn notify_owners(ctx: &AppCtx, bot: &RuntimeBot, text: &str) {
+    owner_notice(ctx, bot, || true, || text.to_owned()).await;
+}
+
+async fn owner_notice(
+    ctx: &AppCtx, bot: &RuntimeBot, current: impl Fn() -> bool, body: impl Fn() -> String,
+) {
     let mut owners: Vec<i64> = ctx.cfg.owner_qq.iter().copied().collect();
     owners.sort_unstable();
     for owner_id in owners {
-        let note = Tone::target(0, owner_id, None).details(
-            "咱这边有条新消息，快看看！", "老师收到一条通知，请你核对。", text);
-        bot.send_private_msg(owner_id, note.as_str());
+        // Only the fixed scene crosses the model boundary. Attach any private
+        // notice locally, to the same configured owner, after the wait.
+        let target = notices::Target::new(0, owner_id, None);
+        let allowed = || owner_id > 0 && ctx.cfg.is_owner(owner_id) && current();
+        let line = target.query(notices::NoticeScene::Contact, allowed, |tone| {
+            Some(tone.details("咱这边有条新消息，快看看！", "老师收到一条通知，请你核对。", &body()))
+        }).await;
+        if let Some(note) = line && allowed() {
+            bot.send_private_msg(owner_id, note.as_str());
+        }
     }
 }
 
@@ -9111,6 +9250,11 @@ mod friend_requests {
             Some(id)
         }
 
+        fn pending_notice(&self, id: u64, user: i64, now: u64) -> bool {
+            self.applications.iter().any(|a| a.id == id && a.user_id == user
+                && a.status == Status::Pending && a.valid_at(now))
+        }
+
         fn bind(&mut self, owner: i64, message_id: i32, id: u64) {
             // A reused message ID must never redirect an old reply to a new applicant.
             self.notices.entry(format!("{owner}:{message_id}"))
@@ -9213,10 +9357,9 @@ mod friend_requests {
         {
             return;
         }
-        let notify = features::at(bot_id,None,0).on("friendNotice");
+        let notify = || features::at(bot_id, None, 0).on("friendNotice") && !ctx.cfg.is_ignored_user(user_id);
         if flag.is_empty() || received == 0 {
-            if !notify { return; }
-            notify_owners(ctx, bot, &format!("收到 QQ {user_id} 的好友申请，但申请凭据或时间无效，未处理，请在 QQ 中查看。"));
+            owner_notice(ctx, bot, notify, || format!("收到 QQ {user_id} 的好友申请，但申请凭据或时间无效，未处理，请在 QQ 中查看。")).await;
             return;
         }
         let file = path(ctx, bot_id);
@@ -9224,8 +9367,7 @@ mod friend_requests {
             Ok(Some(id)) => id,
             Ok(None) => return,
             Err(_) => {
-                if !notify { return; }
-                notify_owners(ctx, bot, &format!("收到 QQ {user_id} 的好友申请，但保存失败，未处理，请在 QQ 中查看。"));
+                owner_notice(ctx, bot, notify, || format!("收到 QQ {user_id} 的好友申请，但保存失败，未处理，请在 QQ 中查看。")).await;
                 return;
             }
         };
@@ -9235,7 +9377,7 @@ mod friend_requests {
             map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(86400));
             map.insert(user_id, (comment.to_owned(), now));
         }
-        if !notify { return; }
+        if !notify() { return; }
         let nick = fetch_stranger_nickname(bot, user_id, false).await;
         let nick = display_field(nick.as_deref().unwrap_or("未知"), 80);
         let comment = display_field(comment, 500);
@@ -9243,8 +9385,13 @@ mod friend_requests {
             "好友申请 #{id}\n申请人：QQ {user_id}\n昵称：{nick}\n验证消息：{comment}\n\n要加为好友吗？请引用这条通知回复“同意”或“拒绝”。\n也可单独发送“同意好友 {id}”或“拒绝好友 {id}”。\n从收到申请起七天内有效，未回复不会自动通过。"
         );
         for owner in ctx.cfg.owner_qq.iter().copied().filter(|id| *id > 0 && *id != bot_id) {
-            let tone = Tone::target(bot_id, owner, None);
-            let text = tone.details("有人想加咱为好友，帮咱看一下吧！", "老师收到一份好友申请，请你核实。", &text);
+            let target = super::notices::Target::new(bot_id, owner, None);
+            let allowed = || ctx.cfg.is_owner(owner) && owner != bot_id && notify();
+            let pending = || allowed() && update(&file, |book, now| book.pending_notice(id, user_id, now)).unwrap_or(false);
+            let Some(text) = target.query(super::notices::NoticeScene::Friend, allowed, |tone| {
+                Some(tone.details("有人想加咱为好友，帮咱看一下吧！", "老师收到一份好友申请，请你核实。", &text))
+            }).await else { continue };
+            if !pending() { continue; }
             let payload = json!({
                 "user_id": owner,
                 "message": [{"type": "text", "data": {"text": text}}],
@@ -9258,12 +9405,13 @@ mod friend_requests {
                     if let Some(mid) = mid {
                         if update(&file, |book, _| book.bind(owner, mid, id)).is_ok() { continue; }
                     }
-                    let note = tone.alert(&format!("好友申请 #{id} 无法绑定引用，请单独发送“同意好友 {id}”或“拒绝好友 {id}”。"));
-                    bot.send_private_msg(owner, note.as_str());
+                    let note = target.tone().alert(&format!("好友申请 #{id} 无法绑定引用，请单独发送“同意好友 {id}”或“拒绝好友 {id}”。"));
+                    let note = target.render(&note, super::notices::NoticeScene::Problem).await;
+                    if pending() { bot.send_private_msg(owner, note.as_str()); }
                 }
                 _ => {
                     eprintln!("[friend] private notification failed for request #{id}");
-                    bot.send_private_msg(owner, text.as_str());
+                    if pending() { bot.send_private_msg(owner, text.as_str()); }
                 }
             }
         }
@@ -9332,18 +9480,18 @@ mod friend_requests {
             Ok(Ok(None)) => return false,
             Ok(Ok(Some(request))) => request,
             Ok(Err(note)) => {
-                if !cancelled() { send_reply(event, note); }
+                if !cancelled() { send_reply(event, note).await; }
                 return true;
             }
             Err(_) => {
-                if !cancelled() { send_reply(event, "好友申请记录读写失败，未提交操作。请稍后重试或在 QQ 中查看。"); }
+                if !cancelled() { send_reply(event, "好友申请记录读写失败，未提交操作。请稍后重试或在 QQ 中查看。").await; }
                 return true;
             }
         };
         let id = request.id;
         if cancelled() || !request.valid_at(now_unix_secs()) {
             let _ = update(&file, |book, _| book.finish(id, Status::Pending));
-            if !cancelled() { send_reply(event, "这条好友申请已过期，未执行操作。"); }
+            if !cancelled() { send_reply(event, "这条好友申请已过期，未执行操作。").await; }
             return true;
         }
         let response = tokio::time::timeout(
@@ -9368,7 +9516,7 @@ mod friend_requests {
         if update(&file, |book, _| book.finish(id, status)).is_err() {
             note.push_str("\n本地审批状态保存失败，请在 QQ 中核实，暂勿重复操作。");
         }
-        if !cancelled() { send_reply(event, &note); }
+        if !cancelled() { send_reply(event, &note).await; }
         true
     }
 
@@ -9411,6 +9559,10 @@ mod friend_requests {
             let mut book = Book::default();
             let a = book.add(100, "old", 1000).unwrap();
             let b = book.add(100, "new", 2000).unwrap();
+            // A delayed notice must still refer to the same live application.
+            assert!(book.pending_notice(a, 100, 2001));
+            assert!(!book.pending_notice(a, 101, 2001));
+            assert!(!book.pending_notice(a, 100, 1000 + TTL));
             book.bind(9, 1, a);
             book.bind(9, 2, b);
             let wrong = Decision { quote: Some(1), number: Some(b), approve: true };
@@ -9424,8 +9576,12 @@ mod friend_requests {
             assert!(book.claim(9, quoted(1, true), 1001 + TTL).is_err());
             let numbered = Decision { quote: None, number: Some(b), approve: false };
             assert_eq!(book.claim(9, numbered, 1001 + TTL).unwrap().unwrap().flag, "new");
+            assert!(!book.pending_notice(b, 100, 1001 + TTL));
             book.finish(b, Status::Pending);
+            assert!(book.pending_notice(b, 100, 1002 + TTL));
             assert!(book.claim(9, quoted(2, false), 1002 + TTL).unwrap().is_some());
+            book.finish(b, Status::Done(false));
+            assert!(!book.pending_notice(b, 100, 1002 + TTL));
         }
 
         #[test]
@@ -9495,7 +9651,7 @@ async fn handle_request(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<Reque
                         group_label = resolve_group_label(&bot, group_id).await;
                     }
                     let msg = format!("收到你拉我进群 {group_label} 的邀请啦，我已经点同意进去咯");
-                    notify_owners(&ctx, &bot, &msg);
+                    notify_owners(&ctx, &bot, &msg).await;
                 } else {
                     let group_label = resolve_group_label(&bot, group_id).await;
                     let user_label = resolve_user_label(&bot, user_id, None).await;
@@ -9515,7 +9671,7 @@ async fn handle_request(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<Reque
                     if !comment.is_empty() {
                         msg.push_str(&format!("\n附言：{comment}"));
                     }
-                    notify_owners(&ctx, &bot, &msg);
+                    notify_owners(&ctx, &bot, &msg).await;
                 }
             } else if sub_type == "add" {
                 if flag.is_empty() || comment.is_empty() {
@@ -9660,7 +9816,7 @@ async fn execute_group_join_action(
                 if !answer.is_empty() {
                     note.push_str(&format!("\n验证答案：{answer}"));
                 }
-                notify_owners(ctx, bot, &note);
+                notify_owners(ctx, bot, &note).await;
             }
         }
         Ok(Ok(api_ret)) => {
@@ -9758,7 +9914,7 @@ async fn process_group_add_request(
                 if !comment.is_empty() {
                     msg.push_str(&format!("\n验证信息：{comment}"));
                 }
-                notify_owners(ctx, bot, &msg);
+                notify_owners(ctx, bot, &msg).await;
             }
             true
         }
@@ -11050,6 +11206,11 @@ mod memory {
         owner: bool,
         friend_qa: bool,
     }
+    pub(super) enum ProfileReply {
+        Notice(String),
+        Read { uid: i64, name: Option<String> },
+    }
+
     pub(super) fn enabled(cfg: &AppConfig) -> bool {
         cfg.owner_private_only
             && cfg.owner_qq.len() == 1
@@ -12053,12 +12214,17 @@ mod memory {
     }
 
     #[cfg(unix)]
-    async fn card_notice(bot: &RuntimeBot, uid: i64, group: Option<i64>) -> bool {
+    async fn card_notice(bot: &RuntimeBot, uid: i64, group: Option<i64>, before: tokio::time::Instant) -> bool {
         use serde_json::json;
-        let tone = Tone::target(0, uid, group);
-        let mut text = tone.line(
+        let target = super::notices::Target::new(0, uid, group);
+        let tone = target.tone();
+        let original = tone.line(
             "锵锵！咱给你送来了一张重置卡！发「查询额度」查看，发「使用重置卡」恢复个人五小时额度。",
             "老师给你送来了一张重置卡。发「查询额度」可以查看，发「使用重置卡」可以恢复个人五小时额度。");
+        // Reserve the rest of the console RPC deadline for QQ and the ledger
+        // response, even if the wording model is busy.
+        let mut text = tokio::time::timeout_at(before, target.render(&original, super::notices::NoticeScene::Limit))
+            .await.unwrap_or(original);
         if group.is_some() {
             text.insert(0, ' ');
             text.push_str(tone.pick("群里记得先 @ 咱哦！⑨", "在群里使用时，请先 @ 老师。"));
@@ -12099,6 +12265,7 @@ mod memory {
             let cache = &mut cache;
             let root = dir.join("qq-memory");
             let live = live_path.clone();
+            let notice_until = tokio::time::Instant::now() + Duration::from_millis(3500);
             let _ = tokio::time::timeout(Duration::from_secs(8), async move {
                 let mut line = String::new();
                 BufReader::new((&mut conn).take(4096))
@@ -12142,7 +12309,7 @@ mod memory {
                 .unwrap_or_else(|e| serde_json::json!({"error":e}));
                 if let Some((uid, group)) = recipient && answer["ok"] == true {
                     let notify = web_id(&contact["bot"]).is_ok_and(|me| features::at(me,None,uid).on("cardNotice"));
-                    answer["notified"] = Value::Bool(notify && card_notice(bot, uid, group).await);
+                    answer["notified"] = Value::Bool(notify && card_notice(bot, uid, group, notice_until).await);
                     answer["silent"] = Value::Bool(!notify);
                 }
                 if let Some(group) = listing {
@@ -12852,6 +13019,11 @@ mod memory {
             })
         }
 
+        pub(super) fn read_for_notice(&self, uid: i64, name: Option<&str>) -> String {
+            // manage rechecks owner-only access to a different member, and the
+            // scope binds the lookup to the original group or private sender.
+            self.manage(uid, "查看画像", name).unwrap_or_else(str::to_string)
+        }
         pub(super) async fn profile_command(
             &self,
             bot: &RuntimeBot,
@@ -12859,7 +13031,8 @@ mod memory {
             body: &str,
             verified: Option<&QuotedMessage>,
             cancel: &watch::Receiver<bool>,
-        ) -> Option<String> {
+        ) -> Option<ProfileReply> {
+            let notice = |body: &str| Some(ProfileReply::Notice(body.to_owned()));
             let mut raw = body.trim().to_owned();
             for part in event.message.iter().filter(|s| s.kind == "at") {
                 if let Some(n) = json_i64(part.data.get("qq"))
@@ -12875,7 +13048,7 @@ mod memory {
                 .trim()
                 .trim_end_matches(['。', '！', '!']);
             if simple == "画像帮助" {
-                return Some("发「查看画像」查看自己在这里的画像，群内结果公开。仅机器人管理员可引用成员消息或同时 @ 该成员，发送「查看画像」「更正画像 称呼 小雪」或「删除画像」。".into());
+                return notice("发「查看画像」查看自己在这里的画像，群内结果公开。仅机器人管理员可引用成员消息或同时 @ 该成员，发送「查看画像」「更正画像 称呼 小雪」或「删除画像」。");
             }
             if !matches!(
                 simple,
@@ -12890,17 +13063,17 @@ mod memory {
             {
                 return None;
             }
-            if !features::get(event).on("profiles") { return Some("这里暂未开启人物画像。".into()); }
+            if !features::get(event).on("profiles") { return notice("这里暂未开启人物画像。"); }
             let invalid = "无法确认目标，请直接发送或只指定一位本群成员。";
             if !event
                 .message
                 .iter()
                 .all(|s| matches!(s.kind.as_str(), "text" | "reply" | "at"))
             {
-                return Some(invalid.into());
+                return notice(invalid);
             }
             if event.message.iter().filter(|s| s.kind == "reply").count() > 1 {
-                return Some(invalid.into());
+                return notice(invalid);
             }
             let qid = parse_incoming_segments(event).reply_msg_id;
             let fetched = if verified.is_none() && let (Some(id), Some(gid)) = (qid, self.group) {
@@ -12910,24 +13083,26 @@ mod memory {
             };
             let quote = verified.or(fetched.as_ref());
             let Ok(other) = target(event, quote) else {
-                return Some(invalid.into());
+                return notice(invalid);
             };
             if other.is_some() && matches!(simple, "我的画像" | "查看我的画像" | "删除我的画像")
             {
-                return Some(invalid.into());
+                return notice(invalid);
             }
             if is_cancelled(cancel) {
-                return Some(invalid.into());
-            }
-            if other.is_none() && matches!(simple, "我的画像" | "查看我的画像") {
-                return self.sender_profile(event);
+                return notice(invalid);
             }
             let uid = other.unwrap_or(self.sender);
             let name = self.group_name(uid, event, quote);
-            Some(
-                self.manage(uid, simple, name.as_deref())
-                    .unwrap_or_else(str::to_string),
-            )
+            if matches!(simple, "查看画像" | "我的画像" | "查看我的画像" | "查看人物画像") {
+                if !self.owner && uid != self.sender {
+                    return notice("只能查看自己的画像，更正和删除需要机器人管理员。");
+                }
+                return Some(ProfileReply::Read { uid, name });
+            }
+            Some(ProfileReply::Notice(
+                self.manage(uid, simple, name.as_deref()).unwrap_or_else(str::to_string)
+            ))
         }
         pub(super) fn profiles(
             &self,
@@ -13682,19 +13857,29 @@ fn read_quota_text(ctx: &AppCtx, event: &MsgEvent, tone: Tone) -> String {
     }
 }
 
-fn quota_reply(ctx: &AppCtx, event: &MsgEvent, text: &str) {
+async fn quota_reply(ctx: &AppCtx, event: &MsgEvent, text: &str, cancel: &watch::Receiver<bool>) {
     let redeem = text.trim() == "使用重置卡";
-    if !features::get(event).on(if redeem { "redeem" } else { "balance" }) { return; }
-    let tone = Tone::event(event);
+    let allowed = || !is_cancelled(cancel) && event.user_id > 0 && event.user_id != event.self_id
+        && features::get(event).on(if redeem { "redeem" } else { "balance" });
+    if !allowed() { return; }
+    let target = notices::Target::event(event);
     if !redeem || ctx.cfg.is_owner(event.user_id) {
-        send_notice(event, &read_quota_text(ctx, event, tone));
+        // The explicit command answers only in its authenticated originating
+        // chat. Group requests inferred from prose use a separate private route.
+        let line = target.query(notices::NoticeScene::Limit, allowed,
+            |tone| Some(read_quota_text(ctx, event, tone))).await;
+        if let Some(result) = line && allowed() { local_notice(event, &result); }
         return;
     }
+    // Redeem exactly once, never from a retry of the wording request.
+    let tone = target.tone();
     let result = crate::runtime::qq_quota::redeem_for(&ctx.cfg.state_dir, event.user_id, crate::runtime::usage::now(), tone == Tone::Keine);
-    match result {
-        Err(e) if e.starts_with("无法保存") => send_notice(event, &tone.alert(e)),
-        msg => send_notice(event, &msg.unwrap_or_else(str::to_owned)),
-    }
+    let message = match result {
+        Err(e) if e.starts_with("无法保存") => tone.alert(e),
+        msg => msg.unwrap_or_else(str::to_owned),
+    };
+    let line = target.render(&message, notices::NoticeScene::Limit).await;
+    if allowed() { local_notice(event, &line); }
 }
 
 async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEvent>) {
@@ -13718,7 +13903,8 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             && json_i64(raw.pointer("/sender/user_id")) == Some(event.user_id)
             && json_i64(raw.get("message_id")) == Some(i64::from(event.message_id))
         {
-            quota_reply(&ctx, &event, &parse_incoming_segments(&event).text);
+            let (cancel, _guard) = ctx.recalls.register(recall_key_from_msg(&event));
+            quota_reply(&ctx, &event, &parse_incoming_segments(&event).text, &cancel).await;
         }
         return;
     }
@@ -13874,7 +14060,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     if ctx.cfg.owner_private_only && let Some(target) = command_text.strip_prefix("切换人格") {
         if is_group && addressed && owner && prefs.on("switchRole") {
             let reply = memory::switch(&ctx.cfg, &event, target).unwrap_or_else(|e| e);
-            if !reply.is_empty() { send_reply(&event, reply); }
+            if !reply.is_empty() { send_reply(&event, reply).await; }
         }
         return;
     }
@@ -13889,7 +14075,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             && event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "reply")
                 || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id)))
         {
-            extensions::drawing::control(&event, command_text.trim());
+            extensions::drawing::control(&ctx.cfg, &event, command_text.trim(), &cancel_rx).await;
         }
         return;
     }
@@ -13898,7 +14084,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             && event.message.iter().all(|s| matches!(s.kind.as_str(), "text" | "reply")
                 || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(event.self_id)))
         {
-            quota_reply(&ctx, &event, command_text);
+            quota_reply(&ctx, &event, command_text, &cancel_rx).await;
         }
         return;
     }
@@ -13913,7 +14099,24 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
 
     if profiles_enabled && let Some(reply) = memory::Scope::new(&ctx.cfg, &event)
         .profile_command(&bot, &event, &incoming.text, direct_reply.as_ref(), &cancel_rx).await {
-        if !is_cancelled(&cancel_rx) { send_reply(&event, &reply); }
+        match reply {
+            memory::ProfileReply::Notice(text) => {
+                let result = notices::Target::event(&event).render(
+                    &Tone::event(&event).system(&text), notices::NoticeScene::Info).await;
+                if !is_cancelled(&cancel_rx) { local_notice(&event, &result); }
+            }
+            memory::ProfileReply::Read { uid, name } => {
+                let allowed = || !is_cancelled(&cancel_rx) && memory::enabled(&ctx.cfg)
+                    && features::get(&event).on("profiles")
+                    && memory::Scope::new(&ctx.cfg, &event).authentic(&event)
+                    && (uid == event.user_id || ctx.cfg.is_owner(event.user_id));
+                let line = notices::Target::event(&event).query(notices::NoticeScene::Result, allowed, |tone| {
+                    let profile = memory::Scope::new(&ctx.cfg, &event).read_for_notice(uid, name.as_deref());
+                    Some(tone.system(&profile))
+                }).await;
+                if let Some(result) = line && allowed() { local_notice(&event, &result); }
+            }
+        }
         return;
     }
     if profiles_enabled && (memory::plain(&event) || (addressed
@@ -13923,7 +14126,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         && memory::note_command(&incoming.text)
     {
         if !is_cancelled(&cancel_rx) {
-            send_reply(&event, memory::RETIRED);
+            send_reply(&event, memory::RETIRED).await;
         }
         return;
     }
@@ -13956,13 +14159,13 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         // Neither a confirmation code nor a failed opt-in belongs in chat.
         if extensions::setting_control(&incoming.text) {
             if owner {
-                send_as(&event, "咱没核实到本群调整，先检查原来的提示吧！", "未核实本群调整，请检查原提示。");
+                send_as(&event, "咱没核实到本群调整，先检查原来的提示吧！", "未核实本群调整，请检查原提示。").await;
             }
             return;
         }
         if !owner && extensions::suggestion_command(&incoming.text) {
             if prefs.on("chat") {
-                send_as(&event, "咱没拿到建议回执，先请管理员核对本群开关和提交结果吧！", "未取得建议回执，请管理员核对本群开关和提交结果。");
+                send_as(&event, "咱没拿到建议回执，先请管理员核对本群开关和提交结果吧！", "未取得建议回执，请管理员核对本群开关和提交结果。").await;
             }
             return;
         }
@@ -14095,7 +14298,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         match parsed_cmd.as_ref() {
             Some(Command::Help) => {
                 send_reply(&event, "琪露诺 Cirno · 群聊
-直接 @ 我或回复我的消息提问。发送 /9 new 开新会话，/9 stop 停止回复。");
+直接 @ 我或回复我的消息提问。发送 /9 new 开新会话，/9 stop 停止回复。").await;
                 return;
             }
             Some(Command::Ask(_) | Command::New(_) | Command::Stop(_)) => {}
@@ -14110,7 +14313,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     {
         if !is_cancelled(&cancel_rx) {
             send_as(&event, "咱就是琪露诺，才不会被一句话变走呢！聊聊那个角色倒是可以呀。",
-                "我还是慧音老师。想讨论这个角色，或者一起推敲台词，都可以。");
+                "我还是慧音老师。想讨论这个角色，或者一起推敲台词，都可以。").await;
         }
         return;
     }
@@ -14157,7 +14360,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                     return;
                 }
                 if !is_cancelled(&cancel_rx) {
-                    send_as(&event, "咱没查记录哦！私聊发「/9 help」看看可用的指令吧。", "未查询记录。请私聊发送「/9 help」查看可用指令。");
+                    extensions::workshop_reply(&event, "未查询记录。请私聊发送「/9 help」查看可用指令。");
                 }
                 return;
             }
@@ -14283,7 +14486,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     let (chat_key, voice) = if profiles_enabled {
         match memory::session(&ctx.cfg, &event, &chat_key) {
             Ok(pair) => pair,
-            Err(msg) => { send_reply(&event, msg); return; }
+            Err(msg) => { send_reply(&event, msg).await; return; }
         }
     } else { (chat_key, memory::Choice::default()) };
     let mut quoted_chain: Vec<QuotedMessage> = Vec::new();
@@ -14357,7 +14560,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 {prefix_hint} <问题> - 继续当前会话提问"
             );
             if !is_cancelled(&cancel_rx) {
-                send_reply(&event, &help);
+                send_reply(&event, &help).await;
             }
         }
         Command::Status => {
@@ -14410,12 +14613,12 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 }
                 None => "现在空闲着呢，没有正在进行中的任务～".to_string(),
             };
-            send_reply(&event, &reply);
+            send_reply(&event, &reply).await;
         }
         Command::Jobs => {
             if !has_full_access {
                 if !is_cancelled(&cancel_rx) {
-                    send_reply(&event, "后台任务组列表仅限管理员查看哦～");
+                    send_reply(&event, "后台任务组列表仅限管理员查看哦～").await;
                 }
                 return;
             }
@@ -14423,7 +14626,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 return;
             }
             let summary = format_bg_jobs_summary_in(&bg_jobs_dir());
-            send_reply(&event, &summary);
+            send_reply(&event, &summary).await;
         }
         Command::Stop(follow_up) => {
             let target_key = chat_key.clone();
@@ -14456,7 +14659,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                     .await;
                     drop(recall_guard);
                 } else {
-                    send_reply(&event, "当前没有正在进行中的任务哦～");
+                    send_reply(&event, "当前没有正在进行中的任务哦～").await;
                 }
                 return;
             };
@@ -14466,7 +14669,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 send_reply(
                     &event,
                     "刚才那轮是别的小伙伴发起的，只有本人或者管理员可以用 /a stop 直接叫停哦～",
-                );
+                ).await;
                 return;
             }
 
@@ -14508,7 +14711,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                         .await;
                         drop(recall_guard);
                     } else {
-                        send_reply(&event, "好啦，已经把刚才进行中的那轮停掉了～");
+                        send_reply(&event, "好啦，已经把刚才进行中的那轮停掉了～").await;
                     }
                 }
                 InterruptOutcome::SendingReply => {
@@ -14536,7 +14739,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                         .await;
                         drop(recall_guard);
                     } else {
-                        send_reply(&event, "刚才那轮刚好已经在发最后的消息了，就没强行掐断啦");
+                        send_reply(&event, "刚才那轮刚好已经在发最后的消息了，就没强行掐断啦").await;
                     }
                 }
                 InterruptOutcome::AlreadyInterrupted => {
@@ -14564,7 +14767,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                         .await;
                         drop(recall_guard);
                     } else {
-                        send_reply(&event, "刚才那轮已经正在停掉啦");
+                        send_reply(&event, "刚才那轮已经正在停掉啦").await;
                     }
                 }
                 InterruptOutcome::NoActiveTurn | InterruptOutcome::TurnMismatch => {
@@ -14592,7 +14795,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                         .await;
                         drop(recall_guard);
                     } else {
-                        send_reply(&event, "刚才那轮正好自己结束了哦～");
+                        send_reply(&event, "刚才那轮正好自己结束了哦～").await;
                     }
                 }
             }
@@ -14725,7 +14928,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 return;
             }
             if items.is_empty() {
-                send_reply(&event, "当前暂无会话记录，直接发 /a <问题> 即可开始。");
+                send_reply(&event, "当前暂无会话记录，直接发 /a <问题> 即可开始。").await;
                 return;
             }
             let mut lines = vec![format!("最近会话（{session_tag}）：")];
@@ -14741,7 +14944,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                     item.short_id, short_uuid, item.model, item.preview
                 ));
             }
-            send_reply(&event, &lines.join("\n"));
+            send_reply(&event, &lines.join("\n")).await;
         }
         Command::Switch(target) => {
             let res = {
@@ -14760,10 +14963,10 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                             "已切换至会话 #{} [{} | {}]: {}",
                             entry.short_id, short_uuid, entry.model, entry.preview
                         ),
-                    );
+                    ).await;
                 }
-                Ok(None) => send_reply(&event, &format!("未找到会话: {target}")),
-                Err(e) => send_reply(&event, &format!("切换失败: {e}")),
+                Ok(None) => send_reply(&event, &format!("未找到会话: {target}")).await,
+                Err(e) => send_reply(&event, &format!("切换失败: {e}")).await,
             }
         }
         Command::ModelInfo => {
@@ -14784,7 +14987,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                         send_reply(
                             &event,
                             &format!("当前模型: {cur_model}\n\n可用模型:\n{models}"),
-                        );
+                        ).await;
                     }
                 }
                 Err(AgentError::Cancelled) => {
@@ -14792,7 +14995,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 }
                 Err(AgentError::Failed(e)) => {
                     if !is_cancelled(&cancel_rx) {
-                        send_reply(&event, &format!("当前模型: {cur_model}\n查询模型列表失败: {e}"));
+                        send_reply(&event, &format!("当前模型: {cur_model}\n查询模型列表失败: {e}")).await;
                     }
                 }
             }
@@ -14806,8 +15009,8 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 return;
             }
             match res {
-                Ok(()) => send_reply(&event, &format!("已将当前聊天模型切换为: {model_name}")),
-                Err(e) => send_reply(&event, &format!("切换模型失败: {e}")),
+                Ok(()) => send_reply(&event, &format!("已将当前聊天模型切换为: {model_name}")).await,
+                Err(e) => send_reply(&event, &format!("切换模型失败: {e}")).await,
             }
         }
         Command::New(None) => {
@@ -14821,8 +15024,8 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 return;
             }
             match res {
-                Ok(()) => send_reply(&event, &format!("已开启新会话上下文（{session_tag}），下一条消息将创建新对话。")),
-                Err(e) => send_reply(&event, &format!("重置失败: {e}")),
+                Ok(()) => send_reply(&event, &format!("已开启新会话上下文（{session_tag}），下一条消息将创建新对话。")).await,
+                Err(e) => send_reply(&event, &format!("重置失败: {e}")).await,
             }
         }
         Command::New(Some(mut prompt)) => {
@@ -15762,7 +15965,7 @@ async fn dispatch_coalesced_batch(
         RaceOutcome::RouterFinished(Err(AgentError::Failed(err))) => {
             if let Some(message) = crate::runtime::qq_quota_notice(&err) {
                 if !is_cancelled(&cancel_rx) {
-                    send_notice(&event, &crate::runtime::qq_quota::limit_text(message, Tone::event(&event) == Tone::Keine));
+                    send_in(&event, notices::NoticeScene::Limit, &crate::runtime::qq_quota::limit_text(message, Tone::event(&event) == Tone::Keine)).await;
                 }
                 return;
             }
@@ -16205,14 +16408,24 @@ async fn run_ask_core(
             .unwrap_or_else(|e| e.into_inner())
             .insert(event.user_id);
         if should_notify {
-            let preview: String = prompt.chars().take(60).collect();
-            let notice = if let Some(temp_gid) = temp_session_group_id(&event) {
-                let group_label = resolve_group_label(&bot, temp_gid).await;
-                format!("对了，{sender_label} 刚刚从 {group_label} 发起临时会话来私聊找我了，发的是：{preview}")
+            let group = if let Some(temp_gid) = temp_session_group_id(&event) {
+                Some(resolve_group_label(&bot, temp_gid).await)
             } else {
-                format!("对了，{sender_label} 刚刚第一次来私聊找我了，发的是：{preview}")
+                None
             };
-            notify_owners(&ctx, &bot, &notice);
+            // The existing first-contact preview is for configured owners
+            // only. Build it locally *after* composition and cancellation checks.
+            let current = || !is_cancelled(&cancel_rx) && !ctx.cfg.owner_private_only
+                && !event.is_group() && !ctx.cfg.is_owner(event.user_id)
+                && !ctx.cfg.is_ignored_user(event.user_id);
+            owner_notice(&ctx, &bot, current, || {
+                let preview: String = prompt.chars().take(60).collect();
+                if let Some(group_label) = &group {
+                    format!("对了，{sender_label} 刚刚从 {group_label} 发起临时会话来私聊找我了，发的是：{preview}")
+                } else {
+                    format!("对了，{sender_label} 刚刚第一次来私聊找我了，发的是：{preview}")
+                }
+            }).await;
         }
     }
 
@@ -16239,7 +16452,7 @@ async fn run_ask_core(
         && let Some(reason) = crate::runtime::qq_quota::media_limit(&ctx.cfg.state_dir,uid,now_unix_secs())
     {
         if !is_cancelled(&cancel_rx) {
-            send_notice(&event, &crate::runtime::qq_quota::limit_text(&reason, Tone::event(&event) == Tone::Keine));
+            send_in(&event, notices::NoticeScene::Limit, &crate::runtime::qq_quota::limit_text(&reason, Tone::event(&event) == Tone::Keine)).await;
         }
         return;
     }
@@ -16316,7 +16529,7 @@ async fn run_ask_core(
                                     hb_active_turns.update_progress(&hb_chat_key, tid, msg.clone());
                                 }
                                 if !is_bg {
-                                    send_reply(&hb_event, &msg);
+                                    send_reply(&hb_event, &msg).await;
                                 }
                                 if heartbeat_secs > 0 {
                                     next_hb = Some(
@@ -16337,7 +16550,7 @@ async fn run_ask_core(
                                         _ => format!("已经过去 {mins} 分钟啦，咱还在盯着呢，有结果就告诉你！"),
                                     };
                                     send_as(&hb_event, &line,
-                                        &format!("这项任务已用时约 {mins} 分钟。老师还在处理，有结果会告诉你。"));
+                                        &format!("这项任务已用时约 {mins} 分钟。老师还在处理，有结果会告诉你。")).await;
                                     next_hb = Some(
                                         tokio::time::Instant::now()
                                             + Duration::from_secs(heartbeat_secs),
@@ -16599,13 +16812,14 @@ async fn run_ask_core(
     let tone = Tone::from_teacher(teacher);
     let playback_notice = tone.media(&playback.render(teacher, none_read));
     if none_read {
+        let playback_notice = notices::Target::event(&event).render(&playback_notice, notices::NoticeScene::Problem).await;
         if is_cancelled(&cancel_rx) { return; }
         #[cfg(unix)]
         if !teacher && !is_side_branch && !["只发文字", "文字回复", "静音", "别读", "不要语音"].iter().any(|v| prompt.contains(v))
             && extensions::speech::occasional(
                 &ctx.cfg, &bot, &event, "音视频", &playback_notice, Some(event.message_id), &mut cancel_rx,None,
             ).await { return; }
-        send_notice(&event, &playback_notice);
+        local_notice(&event, &playback_notice);
         return;
     }
     if let Some(scope) = &profile_scope {
@@ -16936,7 +17150,7 @@ async fn run_ask_core(
                 let current = features::get(&event);
                 if !current.on("search") || !current.on("blogDirect") || current.epoch() != bubble_rules.epoch() {
                     if let Some(task) = hb_handle.as_ref() { task.abort(); }
-                    send_as(&event, "咱这边的联网设置刚变啦，请再问一遍吧！", "联网设置刚有变动，请再提问一次。");
+                    send_as(&event, "咱这边的联网设置刚变啦，请再问一遍吧！", "联网设置刚有变动，请再提问一次。").await;
                     return;
                 }
                 model_prompt.push_str(crate::core::persona::QQ_EXTERNAL);
@@ -16946,7 +17160,7 @@ async fn run_ask_core(
             Ok(None) => false,
             Err(reason) => {
                 if let Some(task) = hb_handle.as_ref() { task.abort(); }
-                if !is_cancelled(&cancel_rx) { reason.notify(&event); }
+                if !is_cancelled(&cancel_rx) { reason.notify(&event).await; }
                 return;
             }
         }
@@ -17236,7 +17450,19 @@ async fn run_ask_core(
                     #[cfg(not(unix))]
                     let record=false;
                     let mut acknowledged=false;
-                    tone.attach(&mut bubbles, is_backgrounded, &playback_notice, limit.as_deref());
+                    // Format the attached notice separately. Never give the natural
+                    // reply to the notice renderer, including quoted user text.
+                    let mut footer = [String::new()];
+                    tone.attach(&mut footer, is_backgrounded, &playback_notice, limit.as_deref());
+                    if let Some(raw) = footer[0].strip_prefix("\n\n") && let Some(last) = bubbles.last_mut() {
+                        let scene = if limit.is_some() { notices::NoticeScene::Limit }
+                            else if !playback_notice.is_empty() { notices::NoticeScene::Media }
+                            else { notices::NoticeScene::Progress };
+                        let line = notices::Target::event(&event).render(raw, scene).await;
+                        if is_cancelled(&cancel_rx) { return; }
+                        last.push_str("\n\n");
+                        last.push_str(&line);
+                    }
                     #[cfg(unix)]
                     let paired = !teacher && !is_backgrounded && !is_side_branch
                         && !loop_guidance.strip_quote_and_at_sender && bubbles.len() == 1
@@ -17321,12 +17547,12 @@ async fn run_ask_core(
                 return;
             }
             if let Some(message) = crate::runtime::qq_quota_notice(&err) {
-                send_notice(&event, &crate::runtime::qq_quota::limit_text(message, Tone::event(&event) == Tone::Keine));
+                send_in(&event, notices::NoticeScene::Limit, &crate::runtime::qq_quota::limit_text(message, Tone::event(&event) == Tone::Keine)).await;
             } else {
                 let hide = ctx.cfg.owner_private_only && !full_access;
                 #[cfg(unix)]
                 if ctx.cfg.owner_private_only { extensions::report_fault("chat"); }
-                send_notice(&event, &Tone::event(&event).chat_error(&err, hide));
+                send_in(&event, notices::NoticeScene::Problem, &Tone::event(&event).chat_error(&err, hide)).await;
             }
         }
     }
@@ -17656,8 +17882,10 @@ async fn handle_wakeup_event(
                     let proactive = if is_autonomous {
                         cleaned.to_string()
                     } else {
-                        Tone::target(0, ev.target_qq.unwrap_or_default(), ev.group_id).details(
-                            "后台有新消息，咱给你带来啦！", "老师收到了后台任务的新消息，请查阅。", &cleaned)
+                        let target = notices::Target::new(0, ev.target_qq.unwrap_or_default(), ev.group_id);
+                        let note = target.tone().details(
+                            "后台有新消息，咱给你带来啦！", "老师收到了后台任务的新消息，请查阅。", &cleaned);
+                        target.render(&note, notices::NoticeScene::Contact).await
                     };
                     send_proactive_bubbles(
                         &bot,
@@ -17683,6 +17911,8 @@ async fn handle_wakeup_event(
                 let fallback = tone.line(
                     &format!("后台任务「{title}」跑完啦，咱没能汇总成功。发 /a jobs 或让咱查结果文件吧！"),
                     &format!("后台任务「{title}」已结束，老师暂时无法汇总。请发 /a jobs 或请老师查阅结果文件。"));
+                let fallback = notices::Target::new(0, ev.target_qq.unwrap_or_default(), ev.group_id)
+                    .render(&fallback, notices::NoticeScene::Problem).await;
                 let short_mode = ev
                     .target_qq
                     .is_some_and(|uid| ctx.cfg.prefers_short_bubbles(uid));

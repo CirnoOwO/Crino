@@ -4,6 +4,7 @@ import fcntl
 from functools import partial
 import json
 import os
+import tempfile
 import socket
 import sys
 import struct
@@ -16,7 +17,7 @@ import workbench
 import time
 import tomllib
 from pathlib import Path
-from listener import maintenance_notice
+from listener import maintenance_notice, notice_frame, styled_notice
 
 from controller import (DIFFICULTY, JOB_LOCK, JOURNAL, ROOT, STATE, Failure,
                         busy_control, command, complete_publication, production, publish_active, read, recover, run, save)
@@ -270,28 +271,158 @@ def teacher_for(group):
         return False
 
 
+def model_notices(group):
+    try:
+        import classroom
+        _, live, book, _ = classroom.context()
+        dest = str(group or live["owner"])
+        if group and dest not in live["groups"]:
+            return False
+        scoped = book["groups" if group else "friends"].get(dest, {})
+        return scoped.get("modelNotices", book["defaults"].get("modelNotices", True)) is True
+    except Exception:
+        return False
+
+
+WORDING = dict(type="object", additionalProperties=False, required=["line"],
+               properties={"line": {"type":"string"}})
+
+
+def fresh_line(original, teacher, remaining):
+    import controller
+    # notice_frame returns constants as its first element, never the body.
+    scene, _, tail = notice_frame(original)
+    who = "上白泽慧音，温和清楚，只自称老师，禁用咱和咱们" if teacher else "琪露诺，自称咱，活泼直率"
+    required = ["老师" if teacher else "咱"]
+    if "方案" in scene:
+        required.append("方案")
+    if tail:
+        required.extend(["补充", "确认"])
+    for word in ("不限时", "取消", "过期", "重新", "原会话", "保留", "没有", "暂停", "补充", "确认"):
+        if word in scene and word not in required:
+            required.append(word)
+    if "直接回复" in scene:
+        required.append("回复")
+    prompt = ("为机器人写一句自然的中文系统提示。只返回带 line 的 JSON。"
+              "用指定的自称，换个说法，保留原意。只用汉字和中文标点，十二到三十六字。"
+              "只写引导语，不写齿轮、编号、命令、具体细节，不增加事实、承诺或操作结果。\n"
+              f"人格：{who}\n场景与参考：{scene}\n必须逐字包含这些词：" + "、".join(required))
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix="wording-") as tmp:
+        result = controller.ask(prompt, output=WORDING, timeout=remaining, notice_dir=Path(tmp))
+    if not isinstance(result, dict) or set(result) != {"line"}:
+        return
+    line = result["line"]
+    if (styled_notice(original, line) == original or any(token not in line for token in required)
+            or any(x in line for x in ("咱" if teacher else "老师", "慧音", "琪露诺", "密码", "口令",
+                                        "验证码", "管理员", "授权", "权限", "发送", "回复同意", "已确认",
+                                        "已开始", "已通过", "成功", "已部署", "上线", "执行", "完成了",
+                                        "删除", "无需", "不用确认", "直接开工", "立刻开工", "已经开工"))):
+        return
+    if any(word in line and word not in scene for word in
+           ("不限时", "过期", "取消", "暂停", "开工了", "已开工", "已动手", "未通过", "已提交")):
+        return
+    if any(word in scene for word in ("没动手", "尚未动手", "不开工", "尚未开工")) and not any(
+            word in line for word in ("尚未", "没", "未动手", "不开工", "不动手", "未开工")):
+        return
+    if "直接回复" in scene and not ("回复" in line and ("没" in line or "未" in line)):
+        return
+    return line
+
+
+def qq_copy(text, group, deadline):
+    teacher = teacher_for(group)
+    original = maintenance_notice(text, teacher)
+    phrase = None
+    if model_notices(group):
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                phrase = fresh_line(original, teacher, remaining)
+        except Exception:
+            pass  # Fail back to the local wording, never include CLI diagnostics.
+        current = teacher_for(group)
+        if teacher != current or time.monotonic() > deadline or not model_notices(group):
+            return maintenance_notice(text, current), None
+    return original, phrase
+
+
+def prepare_notice(writers, text, group):
+    """Generate out of order, then collect in delivery order within one budget."""
+    deadline = time.monotonic() + 10
+    result = writers.submit(qq_copy, text, group, deadline)
+
+    def collect():
+        try:
+            old, phrase = result.result(timeout=max(0, deadline - time.monotonic()))
+        except Exception:
+            result.cancel()
+            old, phrase = None, None
+        # Another reply may have been slow. Always look up the recipient
+        # again at delivery, even for text rendered while the switch was off.
+        local = maintenance_notice(text, teacher_for(group))
+        if (old != local or not phrase or time.monotonic() > deadline
+                or not model_notices(group)):
+            return local, None
+        return local, phrase
+
+    return collect
+
+
+def card_authorized(owner, bot, room, auto):
+    """A queued public issue notice must still belong to this owner and this room."""
+    import classroom
+    try:
+        _, live, book, _ = classroom.context()
+        if (not qq_maintenance() or int(live["owner"]) != owner or int(live["bot"]) != bot
+                or book["defaults"].get("githubIssues") is not True
+                or classroom.enabled(book, "selfReview", default=False) != auto):
+            return False
+        if room is None:
+            return classroom.enabled(book, "faultIssues")
+        return str(room) in live["groups"] and classroom.enabled(book, "groupSuggestions", room)
+    except Exception:
+        return False
+
+
 def dispatch(conn, pool, running, decisions, hub=None):
     lock = threading.Lock()
     github = github_actions.Session()
     discussion = dialogue.Discussion()
-    with conn.makefile("r", encoding="utf8") as events:
-        def respond(text, *, group, preview=None):
+    # Keep slow model calls out of the reader, job lock and socket lock.
+    with (conn.makefile("r", encoding="utf8") as events,
+          concurrent.futures.ThreadPoolExecutor(3) as writers,
+          concurrent.futures.ThreadPoolExecutor(1) as outbox):
+        def deliver(collect, group, preview, enabled):
             try:
+                message, phrase = collect()
+                # Never redirect a queued message. The listener has a second
+                # recipient check on its original, authenticated QQ connection.
+                if enabled != qq_maintenance():
+                    return
+                if group is not None and (preview is not None or type(group) is not int or group <= 0):
+                    return
                 with lock:
-                    # Keep canonical status, diffs and the web feed intact. Reserve
-                    # the listener's remaining space for the presentation layer.
-                    message = maintenance_notice(text[:1800], teacher_for(group))
-                    if preview is not None and not group:
-                        payload = {"text": message, "github_preview": preview}
-                    elif group:
-                        payload = {"text": message}
+                    payload = {"text": message}
+                    if group:
                         payload["group_id"] = group
-                    else:
+                    elif preview is not None:
+                        payload["github_preview"] = preview
+                    if phrase:
+                        payload["phrase"] = phrase
+                    elif len(payload) == 1:
                         payload = message
                     conn.sendall((json.dumps(payload) + "\n").encode())
             except (ValueError, OSError):
                 feed.emit("add","error","QQ 连接已断开，回复未送达")
                 print("reply lost, check status", flush=True)
+
+        def respond(text, *, group, preview=None):
+            try:
+                enabled = qq_maintenance()
+                pending = prepare_notice(writers, text[:1800], group)
+                outbox.submit(deliver, pending, group, preview, enabled)
+            except RuntimeError:
+                feed.emit("add","error","QQ 连接已断开，回复未送达")
 
         def link_parts(packet):
             if qq_maintenance():
@@ -322,13 +453,25 @@ def dispatch(conn, pool, running, decisions, hub=None):
                        f"回复「同意」开工（默认 60 分钟），{advice}回复「同意，不限时」。"
                        + note + "进度发往管理员私聊和工作台。")
             summary = f"建议已登记 · 公开 Issue #{number}\n{title}\n已转交管理员选择是否开工。"
-            packet = dict(todo=number, room=room, origin=origin,
-                          direct=maintenance_notice(request, teacher_for(None)),
-                          mention=maintenance_notice(request, teacher_for(room)),
-                          summary=maintenance_notice(summary, teacher_for(room)))
-            decisions.desk.issued(number, room, owner, bot, auto=auto)
-            with lock:
-                conn.sendall((json.dumps(packet) + "\n").encode())
+            direct_copy = prepare_notice(writers, request, None)
+            room_copy = prepare_notice(writers, request, room) if room else None
+
+            def post():
+                direct = styled_notice(*direct_copy())
+                packet = dict(todo=number, room=room, origin=origin, direct=direct,
+                              mention=direct, summary=direct)
+                if room_copy:
+                    # The listener chooses exactly one of the two room variants
+                    # after verifying membership. Neither has the owner's tone.
+                    local, phrase = room_copy()
+                    packet["mention"] = styled_notice(local, phrase)
+                    packet["summary"] = styled_notice(maintenance_notice(summary, local == maintenance_notice(request, True)), phrase)
+                if (room is not None and room == decisions.group) or not card_authorized(owner, bot, room, auto):
+                    return
+                decisions.desk.issued(number, room, owner, bot, auto=auto)
+                with lock:
+                    conn.sendall((json.dumps(packet) + "\n").encode())
+            outbox.submit(post)
             return True
 
         def confirm_card(event, ticket, words, requirement, item, answer):

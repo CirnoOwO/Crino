@@ -1442,6 +1442,7 @@ pub(crate) mod usage {
     // Extra plugin classification is a system cost. Keep the counter separate
     // from Source and Record so it cannot carry a speaker, room or bot id.
     const INTENT_STORE: &str = "llm-intent-usage";
+    const NOTICE_STORE: &str = "llm-notice-usage";
     const INTENT_MODEL: &str = "gpt-6.3-astra";
 
     #[derive(Serialize, Deserialize)]
@@ -1453,16 +1454,20 @@ pub(crate) mod usage {
         value: Option<Usage>,
     }
     fn count_intent(state: &Path, value: Option<Usage>) -> std::io::Result<()> {
+        count_system(state, INTENT_STORE, "intent", value)
+    }
+
+    fn count_system(state: &Path, folder: &str, kind: &str, value: Option<Usage>) -> std::io::Result<()> {
         // The finest timeline in the console is five minutes. Rounding the
         // timestamp avoids recording the exact second a message arrived.
         let at = now() / 60 * 60;
         let sample = IntentCount {
             at,
-            kind: "intent".into(),
+            kind: kind.into(),
             model: INTENT_MODEL.into(),
             value,
         };
-        append_sample(&state.join(INTENT_STORE), at, &sample)
+        append_sample(&state.join(folder), at, &sample)
     }
 
     #[cfg(unix)]
@@ -1475,6 +1480,15 @@ pub(crate) mod usage {
             eprintln!("[usage] anonymous counters unavailable");
         }
         ok.then_some(text)
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn finish_notice(child: tokio::process::Child, state: &Path) -> Option<String> {
+        let (ok, text, value) = cli_output(child).await?;
+        if count_system(state, NOTICE_STORE, "notice", value).is_err() {
+            eprintln!("[usage] anonymous counters unavailable");
+        }
+        ok.then_some(text)?
     }
 
     #[derive(Serialize, Deserialize)]
@@ -1625,9 +1639,11 @@ pub(crate) mod usage {
     }
     impl Report {
         fn system_intents(&mut self, state: &Path, begin: u64, now: u64, step: u64) {
-            let dir = state.join(INTENT_STORE);
+            self.system_counts(&state.join(INTENT_STORE), "intent", begin, now, step);
+        }
+        fn system_counts(&mut self, dir: &Path, kind: &str, begin: u64, now: u64, step: u64) {
             for day in begin / DAY..=now / DAY {
-                let path = dayfile(&dir, day);
+                let path = dayfile(dir, day);
                 let file = match fs::File::open(path) {
                     Ok(f) => f,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1645,7 +1661,7 @@ pub(crate) mod usage {
                     if r.at <= begin || r.at > now {
                         continue;
                     }
-                    if r.kind != "intent" || r.model != INTENT_MODEL || r.at % 60 != 0
+                    if r.kind != kind || r.model != INTENT_MODEL || r.at % 60 != 0
                         || r.value.as_ref().is_some_and(|u| u.input == 0 || u.cached > u.input)
                     {
                         self.invalid += 1;
@@ -1655,7 +1671,7 @@ pub(crate) mod usage {
                     self.last = Some(self.last.map_or(r.at, |v| v.max(r.at)));
                     let count = |rollup: &mut Rollup| rollup.count(r.value.as_ref(), false);
                     count(&mut self.total);
-                    count(self.kinds.entry("intent".into()).or_default());
+                    count(self.kinds.entry(kind.into()).or_default());
                     count(self.models.entry(format!("{INTENT_MODEL} · low")).or_default());
                     count(self.groups.entry("system".into()).or_default());
                     count(self.timeline.entry((r.at - begin - 1) / step).or_default());
@@ -1692,6 +1708,9 @@ pub(crate) mod usage {
         let mut report = Report::default();
         if matches!(filter, "all" | "system") {
             report.system_intents(state, begin, at, step);
+            for dir in [state, route] {
+                report.system_counts(&dir.join(NOTICE_STORE), "notice", begin, at, step);
+            }
         }
         for (dir, system) in [(state.join(STORE), false), (route.join(STORE), true)] {
             for day in begin / DAY..=at / DAY {
@@ -1964,6 +1983,30 @@ pub(crate) mod usage {
             assert_eq!(report.total.calls, 1);
             assert!(report.members.is_empty());
             fs::remove_dir_all(dir).unwrap();
+        }
+        #[test]
+        fn notice_usage_combines_both_senders_without_personal_rows() {
+            let root = std::env::temp_dir().join(format!("notice-counts-{}",std::process::id()));
+            let route = root.join("route");
+            let usage = Usage { input: 4, cached: 1, output: 2 };
+            for dir in [&root, &route] {
+                count_system(dir, NOTICE_STORE, "notice", Some(usage.clone())).unwrap();
+                let line = fs::read_to_string(dayfile(&dir.join(NOTICE_STORE), now()/DAY)).unwrap();
+                let row: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(row.as_object().unwrap().len(), 4);
+                assert_eq!(row["at"].as_u64().unwrap()%60, 0);
+                assert_eq!(row["model"], INTENT_MODEL);
+                assert_eq!(row["kind"], "notice");
+                assert_eq!(row["value"]["input"], 4);
+            }
+            for (filter, calls) in [("all",2), ("system",2), ("private",0), ("3",0)] {
+                let r = report(&root, &route, 1, 2, &json!({"groups":["3"]}),
+                    &json!({"filter":filter,"period":"1h"})).unwrap()["report"].clone();
+                assert_eq!(r["members"],json!({}));
+                assert_eq!(r["total"]["calls"],calls);
+                if calls > 0 { assert_eq!(r["kinds"]["notice"],r["total"]); }
+            }
+            fs::remove_dir_all(root).unwrap();
         }
         #[test]
         fn legacy_chat_stays_separate() {

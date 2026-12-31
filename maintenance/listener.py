@@ -173,6 +173,77 @@ def maintenance_notice(text, teacher):
     return GEAR + lead[idx] + "\n" + text
 
 
+def notice_frame(body):
+    """Select only constants. The variable middle stays on this side of the model."""
+    plain = body.removeprefix(GEAR)
+    for idx in (0, 1):
+        # A plan or clarification must remain byte-for-byte quotable, including
+        # material that looks like another notice or like a model instruction.
+        revised = HEADINGS[-1][idx + 1]
+        prefix = revised if plain.startswith(revised) else ""
+        part = plain.removeprefix(prefix)
+        for original, cirno, keine in HEADINGS[:-1]:
+            head = (cirno, keine)[idx]
+            if part.startswith(head):
+                if original in (PLAN_PREFIX, ADVICE_PREFIX, "等待确认方案\n"):
+                    return "请对方先看下面的修改方案，等对方确认再动手", prefix + head, ""
+                if original in (MISSING_REPLY, STALE_REPLY):
+                    return "尚未开工，请直接回复下面的方案重新确认", prefix + head, ""
+                if original in ("正在离线测试 ", "维护进度 · "):
+                    return ("正在离线测试，下面是文件" if original.startswith("正在") else "请看下面的维护进度"), prefix + head, ""
+                return "简短引出维护状态", "", ""
+        for starts, cirno, keine in DETAILS:
+            head = (cirno, keine)[idx] + "\n"
+            if part.startswith(head) and part[len(head):].startswith(starts):
+                if starts[0] == "寺子屋待办":
+                    # One visible announcement in this room, whether the
+                    # listener ultimately mentions the owner or posts a summary.
+                    return "请看看下面这条建议的情况，不替对方决定是否开工", prefix + head, ""
+                return (cirno, keine)[idx], prefix + head, ""
+        if part.endswith(QUESTION_TAILS[idx]):
+            return "还需要补充信息，先问清楚再把方案交给对方确认，不开工", prefix, QUESTION_TAILS[idx]
+        # These short messages have no variable payload. Keep the exact
+        # wording as the fallback and require the appropriate state verb.
+        for key, template in (
+            ("已取消方案，没有开始修改。", "方案已取消，还没动手"),
+            ("方案已过期，未开始修改。请重新提出需求。", "方案已过期，尚未动手，请重新说明需求"),
+            ("请在原会话中确认维护方案。", "请回原会话确认方案"),
+            ("当前没有暂停的维护任务。", "目前没有暂停的维护任务"),
+            ("当前方案已保留，未开始修改。", "方案先保留，等你确认后才动手"),
+            ("还需补充具体需求。", "请补充具体需求"),
+        ):
+            if plain == LINES[key][idx]:
+                return template, LINES[key][idx], ""
+        if plain == LINES[ASK_AGAIN][idx]:
+            return "请对方说清楚想改什么，先拟方案再请对方确认", plain, ""
+        if plain in (LESSON_GREETINGS[idx], OPEN_GREETINGS[idx]):
+            return ("去寺子屋上课，检查完再汇报" + ("，本次不限时" if plain == OPEN_GREETINGS[idx] else "")), plain, ""
+    # Only replace known, fixed introductory phrases. Never interpolate the
+    # rest of a diagnostic, diff, confirmation, suggestion or plan.
+    for lead, scene in (
+        (("咱的维护指令都在这里啦！", "老师整理了管理员维护指令，请按需使用。"), "请看维护指令用法"),
+        (("咱先停在这一步啦。", "老师先把进度保留在这里。"), "请看暂停时的维护进度"),
+        (("这一步有点不对劲，咱把原因写在下面啦。", "这一步遇到了问题，老师把情况列在下面。"), "提醒这一步遇到了问题，请看具体情况"),
+        (("咱提醒你一下哦！", "老师提醒你留意这一点。"), "请对方留意接下来的维护提示"),
+    ):
+        for item in lead:
+            if plain.startswith(item + "\n"):
+                return scene, item + "\n", ""
+    return "请对方留意维护状态", "", ""
+
+
+def styled_notice(body, phrase):
+    """Decoration is incapable of changing a receipt, scope or protected payload."""
+    if not isinstance(phrase, str) or not re.fullmatch(r"[\u3400-\u9fff，。！？、～：]{4,42}", phrase):
+        return body
+    _, head, tail = notice_frame(body)
+    rest = body.removeprefix(GEAR).removeprefix(head).removesuffix(tail)
+    for old in HEADINGS[-1][1:]:
+        if head.startswith(old):
+            rest = old + rest
+    return GEAR + phrase + ("\n" + rest if rest else "")
+
+
 def canonical_notice(text):
     # No generic stripping of arbitrary first lines. Only accept exact formats
     # emitted here, after validating that the original sender was this bot.
@@ -583,11 +654,49 @@ def resolve_parts(req, replies, bot, sent, earliest):
 
 class Cards:
     """Route only freshly posted receipts. Approval belongs to the addressed owner."""
-    def __init__(self, ws, owner, bot):
+    def __init__(self, ws, owner, bot, *, current=None):
         self.ws, self.owner, self.bot = ws, owner, bot
+        self.current = current
         self.rooms, self.sent, self.acks, self.lookups = {}, {}, {}, {}
         self.plan_tag = self.plan = None
         self.origins, self.batches = {}, {}
+        self.pending_styles, self.styles = {}, {}
+
+    def style(self, echo, group, body, phrase):
+        display = styled_notice(body, phrase)
+        if display == body or len(display) > 2000:
+            return echo, body
+        self.prune()
+        if echo == "maint-reply":
+            echo = "styled-" + secrets.token_hex(12)
+        # No second copy of a plan, code, model phrase or user input. The
+        # reversible parts come from the constant tables above, never the model.
+        _, head, tail = notice_frame(body)
+        preserved = next((rev for rev in HEADINGS[-1][1:] if head.startswith(rev)), "")
+        self.pending_styles[echo] = (time.monotonic()+30, group,
+                                     hashlib.sha256(display.encode()).digest(), head, tail, preserved)
+        return echo, display
+
+    def restore_style(self, request, replies):
+        self.prune()
+        mid = request["reply_id"]
+        saved = self.styles.get((request.get("group_id"), mid))
+        raw = replies.get(mid)
+        if not saved or not isinstance(raw, dict) or not isinstance(raw.get("message"), list):
+            return
+        parts = raw["message"]
+        if not all(isinstance(x,dict) and x.get("type")=="text" and isinstance(x.get("data"),dict)
+                   and isinstance(x["data"].get("text"),str) for x in parts):
+            return
+        body = "".join(x["data"]["text"] for x in parts)
+        _, digest, head, tail, preserved = saved
+        if hashlib.sha256(body.encode()).digest() != digest:
+            replies[mid] = None
+            return
+        rest = body.partition("\n")[2]
+        original = GEAR + head + rest.removeprefix(preserved) + tail
+        # resolve_reply still verifies sender, channel, peer, time, id and plan.
+        replies[mid] = dict(raw, message=[dict(type="text", data=dict(text=original))])
 
     def link(self, packet):
         if not part_hint(packet):
@@ -621,7 +730,8 @@ class Cards:
 
     def prune(self):
         now = time.monotonic()
-        for rows in (self.rooms, self.sent, self.acks, self.origins, self.batches):
+        for rows in (self.rooms, self.sent, self.acks, self.origins, self.batches,
+                     self.pending_styles, self.styles):
             for key in [k for k, v in rows.items() if v[0] <= now]:
                 rows.pop(key, None)
 
@@ -636,6 +746,8 @@ class Cards:
             self.rooms[(event["group_id"], event["id"])] = (time.monotonic()+200,)
 
     async def send(self, group, text, source_id=None, mention=False, issue=None):
+        if self.current is not None and not self.current():
+            return
         params = {"group_id": group} if group else {"user_id": self.owner}
         items = []
         if group and source_id is not None:
@@ -694,6 +806,17 @@ class Cards:
                     for m in info))
             return True
         self.prune()
+        styled = self.pending_styles.pop(tag, None)
+        if styled:
+            mid = info.get("message_id") if isinstance(info, dict) else None
+            if ok and type(mid) is int and mid and -(2**31) <= mid < 2**31:
+                if len(self.styles) >= 512:
+                    self.styles.pop(next(iter(self.styles)))
+                self.styles[(styled[1], mid)] = (time.monotonic()+3600, *styled[2:])
+            if tag.startswith("styled-"):
+                if not ok:
+                    emit({"undelivered": True})
+                return True
         if tag not in self.acks:
             return False
         _, group, number, text = self.acks.pop(tag)
@@ -773,7 +896,7 @@ def verified_card(req, data, bot):
         return {k:v for k,v in req.items() if k not in ("expected", "reply_id")}
 
 
-async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natural=False):
+async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natural=False, current=None):
     await ws.send(json.dumps(dict(action="get_login_info", params={}, echo="maint-login")))
     async with asyncio.timeout(12):
         while True:
@@ -783,7 +906,7 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
                 if type(bot) is not int or bot <= 0 or bot == owner:
                     raise ValueError("login")
                 break
-    cards = Cards(ws, owner, bot)
+    cards = Cards(ws, owner, bot, current=current)
     emit({"ready": True, "group_enabled": bool(group)})
 
     async def forward():
@@ -796,6 +919,11 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
             if isinstance(reply, dict) and "todo" in reply:
                 await cards.deliver(reply)
                 continue
+            phrase = None
+            if isinstance(reply, dict) and "phrase" in reply:
+                phrase = reply.pop("phrase")
+                if set(reply) == {"text"}:
+                    reply = reply["text"]
             if isinstance(reply, str):
                 action, params, text = "send_private_msg", {"user_id": owner}, reply
                 echo = cards.track_plan(text)
@@ -808,6 +936,12 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
             else:
                 continue
             if isinstance(text, str) and 0 < len(text) <= 2000:
+                # Approval and preview replies cannot move to another account or
+                # group, even if configuration changed while composing the copy.
+                if current is not None and not current():
+                    continue
+                if phrase:
+                    echo, text = cards.style(echo, params.get("group_id"), text, phrase)
                 params["message"] = [dict(type="text", data=dict(text=text))]
                 await ws.send(json.dumps(dict(action=action, params=params, echo=echo)))
 
@@ -822,6 +956,7 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
         for key in batch["keys"]:
             lookups.pop(key, None)
         batch["timer"].cancel()
+        cards.restore_style(batch["request"], batch["results"])
         req = resolve_parts(batch["request"], batch["results"], bot, cards.plan, batch["earliest"])
         if req:
             cards.remember(req)
@@ -886,6 +1021,14 @@ async def serve(ws, owner, stream, group=None, names=PUBLIC_NAMES, *, emit, natu
         await asyncio.gather(task, return_exceptions=True)
 
 
+def same_destination(owner, group, account, policy):
+    try:
+        admin = tomllib.loads(account.read_text())["config"]["main_admin"]
+        return type(admin) is int and admin == owner and policy.is_file() and allowed_group(policy) == group
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 async def session(ready):
     import websockets
     config = tomllib.loads(Path("/kovi.toml").read_text())
@@ -905,8 +1048,10 @@ async def session(ready):
     try:
         async with websockets.connect("ws://127.0.0.1:3001/", extra_headers=headers,
                                       max_size=16*1024*1024, open_timeout=8, close_timeout=2) as ws:
-            await serve(ws, owner, stream, allowed_group(path), aliases(policy),
-                        emit=emit, natural=policy.get("natural") is True)
+            group = allowed_group(path)
+            await serve(ws, owner, stream, group, aliases(policy),
+                        emit=emit, natural=policy.get("natural") is True,
+                        current=lambda: same_destination(owner, group, Path("/kovi.toml"), path))
     finally:
         writer.close()
         await writer.wait_closed()

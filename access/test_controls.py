@@ -539,6 +539,29 @@ class FeatureTests(unittest.TestCase):
         self.assertTrue(reset["defaults"]["stickerRequests"])
         self.assertFalse(reset["defaults"]["emoji"])
 
+    def test_drawing_timers_inherit_and_allow_silent_progress(self):
+        fields = controls.PAGES["drawing"]
+        for key, default, low in (("drawTimeout",10,1),("drawProgress",2,0)):
+            self.assertEqual(fields[key]["default"], default)
+            self.assertEqual(fields[key]["min"], low)
+            self.assertEqual(fields[key]["scope"], "both")
+            self.assertNotIn("max", fields[key])
+            for bad in (low - 1, True, 1.5):
+                with self.assertRaises(controls.Invalid):
+                    self.save(page="drawing", values={key:bad})
+        general = dict(drawTimeout=30, drawProgress=7, queue=12)
+        self.save(page="drawing", values=general)
+        for scope, interval in (("groups",0),("friends",1 << 16)):
+            self.save(page="drawing", scope=scope, id="4",
+                      values=dict(drawTimeout=1 << 17, drawProgress=interval))
+        book = controls.read(self.path, self.data)
+        self.assertEqual(book["groups"]["4"]["drawProgress"], 0)
+        self.assertEqual(book["friends"]["4"]["drawProgress"], 1 << 16)
+        for scope in ("groups","friends"):
+            book = self.save(page="drawing", scope=scope, id="4")
+            self.assertNotIn("4", book[scope])
+            self.assertEqual(book["defaults"], general)
+
     def test_expandable_settings(self):
         defaults = dict(queue=10, gifFrames=12, clips=2, minutes=20, frames=24,
                         historyCount=20, bubbleCount=3, repeatGap=300, repeatCooldown=10,

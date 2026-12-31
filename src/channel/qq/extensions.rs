@@ -5607,6 +5607,36 @@ pub(super) mod drawing {
         }
 
         #[test]
+        fn progress_follows_generation_time_and_never_runs_at_timeout() {
+            let timing = DrawTiming::read(&features::Rules::default());
+            assert_eq!((timing.timeout, timing.interval), (10, 2));
+            let next = |s| timing.next(Duration::from_secs(s)).map(|t| t.as_secs());
+            assert_eq!(next(0), Some(120));
+            assert_eq!(next(119), Some(120));
+            assert_eq!(next(120), Some(240));
+            assert_eq!(next(261), Some(360));
+            assert_eq!(next(479), Some(480));
+            assert_eq!(next(480), None);
+            assert_eq!(next(600), None);
+            for interval in [0, 10, 11, u64::MAX] {
+                assert_eq!(DrawTiming { interval, ..timing }.next(Duration::ZERO), None);
+            }
+            let custom = DrawTiming { timeout: 30, interval: 7 };
+            assert_eq!(custom.next(Duration::from_secs(16 * 60)), Some(Duration::from_secs(21 * 60)));
+            assert_eq!(custom.next(Duration::from_secs(28 * 60)), None);
+        }
+
+        #[tokio::test]
+        async fn completion_and_timeout_stop_the_notification_loop() {
+            let timing = DrawTiming::read(&features::Rules::default());
+            let unexpected = |_| async { panic!("unexpected update") };
+            let result = timing.run(std::future::ready(7), unexpected).await;
+            assert_eq!(result.ok(), Some(7));
+            let expired = DrawTiming { timeout: 0, ..timing };
+            assert!(expired.run(std::future::pending::<()>(), unexpected).await.is_err());
+        }
+
+        #[test]
         fn restore_large_queue() {
             let dir = temp();
             let q = Queue::open(&dir).unwrap();
@@ -5699,6 +5729,87 @@ pub(super) mod drawing {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct DrawTiming {
+        timeout: u64,
+        interval: u64,
+    }
+
+    impl DrawTiming {
+        fn read(rules: &features::Rules) -> Self {
+            Self {
+                timeout: rules.count("drawTimeout", 10, 1) as u64,
+                interval: rules.count("drawProgress", 2, 0) as u64,
+            }
+        }
+
+        // Absolute minute boundaries. Skip missed ticks instead of sending
+        // multiple updates after a slow wording or delivery request.
+        fn next(self, elapsed: Duration) -> Option<Duration> {
+            let minutes = elapsed.as_secs() / 60;
+            let due = minutes.checked_div(self.interval)?.checked_add(1)?.checked_mul(self.interval)?;
+            (due < self.timeout).then(|| Duration::from_secs(due.saturating_mul(60)))
+        }
+
+        async fn run<T, F, P>(
+            self,
+            generation: impl std::future::Future<Output = T>,
+            mut notify: F,
+        ) -> Result<T, tokio::time::error::Elapsed>
+        where
+            F: FnMut(u64) -> P,
+            P: std::future::Future<Output = ()>,
+        {
+            let start = tokio::time::Instant::now();
+            let budget = Duration::from_secs(self.timeout.saturating_mul(60));
+            let work = tokio::time::timeout(budget, generation);
+            let updates = async {
+                while let Some(due) = self.next(start.elapsed()) {
+                    tokio::time::sleep(due.saturating_sub(start.elapsed())).await;
+                    let elapsed = start.elapsed();
+                    if elapsed >= budget { break; }
+                    notify(elapsed.as_secs() / 60).await;
+                }
+                std::future::pending::<()>().await
+            };
+            // No detached timer. Completion, timeout and the queue's cancellation
+            // path all drop a pending notification without delaying generation.
+            tokio::select! {
+                biased;
+                result = work => result,
+                _ = updates => unreachable!(),
+            }
+        }
+    }
+
+    impl Entry {
+        async fn timed_notice(&self, cfg: &AppConfig, bot: &RuntimeBot, minutes: u64, expired: bool) {
+            let o = &self.order;
+            let allowed = || {
+                if *self.stop.borrow() || !o.permitted(cfg) || social::muted(o.me, o.room) {
+                    return false;
+                }
+                if expired { return true; }
+                let prefs = features::at(o.me, o.room, o.uid);
+                prefs.on("draw") && DrawTiming::read(&prefs).interval != 0
+            };
+            let target = notices::Target::new(o.me, o.uid, o.room);
+            let scene = if expired { notices::NoticeScene::Problem } else { notices::NoticeScene::Progress };
+            let reply = target.query(scene, allowed, |tone| {
+                Some(if expired {
+                    tone.details("哎呀，咱碰到个问题。", "老师在这一步遇到了问题，请看具体原因。",
+                        &format!("绘图超时，已等了 {minutes} 分钟。这次没有扣绘图次数，可以稍后再试。"))
+                } else {
+                    tone.details("咱查了一下进度！", "老师把当前进度列在下面。",
+                        &format!("仍在绘图，已用 {minutes} 分钟。"))
+                })
+            }).await;
+            if let Some(text) = reply && allowed() {
+                let _ = o.send(bot, json!({"type":"text","data":{"text":text}})).await;
+            }
+        }
+    }
+
     impl Queue {
         async fn paint(&self, cfg: &AppConfig, bot: &RuntimeBot, item: &Entry) {
             let o = &item.order;
@@ -5746,9 +5857,15 @@ pub(super) mod drawing {
             let src = crate::runtime::usage::Source {
                 dir: cfg.state_dir.clone(), bot: o.me, gid: o.room, uid: o.uid,
             };
-            let image = tokio::time::timeout(Duration::from_secs(360),
-                generate(&o.prompt, &src, reference.as_ref(), &cast)).await;
-            let Ok(Some(data)) = image else { o.line(bot, FAILED).await; return; };
+            let timing = DrawTiming::read(&features::at(o.me, o.room, o.uid));
+            let data = match timing.run(
+                generate(&o.prompt, &src, reference.as_ref(), &cast),
+                |minutes| item.timed_notice(cfg, bot, minutes, false),
+            ).await {
+                Ok(Some(data)) => data,
+                Ok(None) => { o.line(bot, FAILED).await; return; }
+                Err(_) => { item.timed_notice(cfg, bot, timing.timeout, true).await; return; }
+            };
             if !o.permitted(cfg) { return; }
             if !o.line(bot, DONE).await || !o.permitted(cfg) { return; }
             // Commit the uncertain-send barrier before handing the image to QQ.

@@ -149,6 +149,8 @@
 .settingSlot{justify-content:flex-end;gap:8px}
 .settingSlot input{width:84px;height:36px;padding:0 0 0 10px;border:1px solid #d3deee;font-variant-numeric:tabular-nums;background:#fff;border-radius:8px;text-align:center}
 .settingSlot #pref-contextBudget{width:96px}
+.settingSlot input[type=time]{width:118px;padding:0 7px;text-align:center}
+.settingSlot input[type=time]+.settingUnit:empty{display:none}
 .settingSlot input:invalid{border-color:#c4434a;outline-color:#ffc2c6}
 .settingUnit{min-width:15px;color:var(--muted);font-size:13px}
 .fieldOrigin{border:none;line-height:1.6;padding:4px 8px;background:#f2f5fa;font-weight:500;height:auto;color:var(--muted);font-size:12px;border-radius:6px}

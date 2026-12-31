@@ -446,10 +446,58 @@ class FeatureTests(unittest.TestCase):
                     self.save(page=page,values={key:False})
                     continue
                 for n in (item["min"],item["default"],item.get("max", (1 << 53) - 1)):
-                    self.save(page=page,values={key:n})
+                    vals = {key: n}
+                    # Check each bound in a valid schedule, including overnight sleep.
+                    if page == "ambient":
+                        if item.get("clock"):
+                            wake = (n+1) % (24*60) if key == "sleepAt" else n
+                            vals = dict(wakeStart=wake, wakeEnd=wake, sleepAt=n if key == "sleepAt" else (n+1) % (24*60))
+                        elif key in ("glanceMin", "glanceMax"):
+                            vals = dict(glanceMin=n, glanceMax=n)
+                        elif key in ("glanceFew", "glanceMany"):
+                            vals = dict(glanceFew=n, glanceMany=n)
+                    self.save(page=page,values=vals)
                 for n in (item["min"]-1,item.get("max", (1 << 53) - 1)+1,True,1.0,None,"1"):
                     with self.subTest(key=key,n=n),self.assertRaises(controls.Invalid):
                         self.save(page=page,values={key:n})
+
+    def test_social_requires_each_group_to_opt_in(self):
+        for page, key in (("ambient", "ambient"), ("groupEvents", "liftReply"),
+                          ("groupEvents", "eventWatch"), ("groupEvents", "eventReply"), ("slang", "slang")):
+            self.assertIs(controls.PAGES[page][key]["default"], False)
+            for scope, target in (("friends","3"), ("global","")):
+                with self.assertRaises(controls.Invalid):
+                    self.save(page=page, scope=scope, id=target, values={key: True})
+            self.save(page=page, scope="groups", id="4", values={key: True})
+            self.assertTrue(controls.read(self.path, self.data)["groups"]["4"][key])
+            self.assertNotIn("4", self.save(page=page, scope="groups", id="4")["groups"])
+
+    def test_social_revocation_changes_generation_even_after_reenable(self):
+        def alter(target, enabled):
+            self.save(page="ambient", scope="groups", id=target, values={"ambient": enabled})
+            return controls.read(self.path, self.data)["epochs"]["social"]["groups"][target]
+        start = alter("4", True)
+        off = alter("4", False)
+        back = alter("4", True)
+        self.assertLess(start, off)
+        self.assertLess(off, back)
+        self.assertNotIn("4", controls.read(self.path, self.data)["epochs"]["groups"])
+
+    def test_social_rhythm_effective_boundaries(self):
+        fields = controls.PAGES["ambient"]
+        self.assertEqual([fields[k]["default"] for k in
+                          ("wakeStart","wakeEnd","sleepAt","glanceMin","glanceMax","glanceFew","glanceMany")],
+                         [8*60,10*60,23*60,20,60,10,20])
+        self.save(page="ambient", scope="groups", id="4",
+                  values=dict(ambient=True, sleepAt=1, glanceMany=1<<17, glanceMin=55))
+        for change in (dict(wakeEnd=1), dict(glanceFew=21), dict(wakeStart=11*60),
+                       dict(sleepAt=9*60), dict(glanceMax=50), dict(wakeEnd=24*60)):
+            old = self.path.read_bytes()
+            with self.assertRaises(controls.Invalid):
+                self.save(page="ambient", values=change)
+            self.assertEqual(self.path.read_bytes(), old)
+        self.save(page="ambient", scope="groups", id="4", values={})
+        self.save(page="ambient", values=dict(glanceMax=50))
 
     def test_sticker_request_controls(self):
         page = "stickersTab"

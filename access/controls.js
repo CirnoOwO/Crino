@@ -3,7 +3,7 @@
 // UI text lives here. Ranges, defaults and scope restrictions come from the API.
 const ControlDesk = (() => {
   const sections = [
-    ["聊天互动", ["chat", "voiceTab", "history", "portraits", "diary", "search", "repeat"]],
+    ["聊天互动", ["chat", "voiceTab", "history", "portraits", "diary", "search", "repeat", "ambient", "groupEvents", "slang"]],
     ["媒体与绘图", ["drawing", "stickersTab", "vision", "media"]],
     ["签到与生活", ["skland", "netease", "power"]],
     ["用量与额度", ["usage"]],
@@ -16,6 +16,9 @@ const ControlDesk = (() => {
     history: ["群聊上下文", "people", "设定普通群里每次聊天可参考的近期消息。"],
     portraits: ["人物画像", "person", "群内画像按群和成员区分，好友私聊单独保存。", "画像管理"],
     search: ["联网检索", "globe", "管理公开网页、趣味测验和按需查询的订阅。"],
+    ambient: ["主动接话", "theme-light", "设置起床和休息时间，决定多久留意一次群聊。"],
+    groupEvents: ["禁言与群事件", "shield", "管理解禁发言、欢迎新人和其他群事件回应。"],
+    slang: ["热梗查询", "search", "明确问梗时查阅公开释义，由河童工坊单独回复。"],
     repeat: ["群聊复读", "again", "设置跟读条件和冷却时间，同一轮只跟读一次。"],
     drawing: ["绘图与改图", "artwork", "管理新订单和排队规则。每人同时最多一单。"],
     stickersTab: ["表情包", "smile", "管理图库和标签，设置主动索图、聊天配图与手动收录。", "表情图库"],
@@ -99,6 +102,26 @@ const ControlDesk = (() => {
       ["博客直读","开启联网检索和博客直读后，把本站公开文章或瞬间链接与问题一起发，也可直接引用含链接的消息提问。","@琪露诺 这篇日记里有什么趣事？"],
       ["最近的日记","配置好日记作者和标签后，不贴链接也能问最近公开了什么。只读访客可见的正文，不查私藏、草稿和评论。","@琪露诺 你最近写了什么？"],
       ["其他入口","音视频直链在「音频与视频」设置，维护模式的检索单独处理。"]
+    ],
+    "ambient": [
+      "有新话题才看，想接话才说",
+      "默认关闭。在「按群聊」中选一个普通群开启，作息按北京时间计算。设置群和私聊不参与。",
+      ["起床和休息","每天在两个起床时间之间随机醒来。睡觉前没接上的话题不会留到第二天。","08:00 ～ 10:00 起床，23:00 休息"],
+      ["看一眼群聊","只参考本次醒来、当前人格生效后提取的匿名标签。模型看不到发言人和原话，也可以保持安静。群里正在求助、争执或谈隐私时不凑热闹。"],
+      ["查看用量","在「模型用量」查看主动接话的系统用量，不扣发言人的个人额度。"]
+    ],
+    "groupEvents": [
+      "禁言时保持安静，解禁和群事件各自设置",
+      "普通群禁言保护始终生效。解禁后不会补发禁言期间的消息。解禁发言和群事件反应都要在「按群聊」中单独开启。",
+      ["只记不说","只开群事件感知，可随时问本群最近发生过哪些事。仅暂存事件类别和时间，不记录参与者。","@琪露诺 查询群事件","@琪露诺 刚才有人戳你吗？"],
+      ["按需回应","先开群事件反应，再挑选感兴趣的事件。连续出现多个事件时按本群冷却控制频率。","新人入群","戳一戳"],
+      ["解禁发言","仅响应机器人自身或相关的全群禁言解除。即使群事件反应关闭，解禁发言也可独立开启。"]
+    ],
+    "slang": [
+      "只在明确问梗时查询，不学梗说话",
+      "在「按群聊」开启后，普通群内 @ 机器人或直接回复机器人提问。只发送过滤过的单个梗词，不附会话内容。",
+      ["问梗","由河童工坊代发释义，词条不进入人设、群友画像或长期记忆。","@琪露诺 破防是什么梗？","@琪露诺 查梗 真香"],
+      ["保护隐私","不要附带人名、号码、网址或聊天截图。遇到可疑词或不明确的查询，会请你换个词。"]
     ],
     "repeat": [
       "两位成员连续发送相同文字后自动跟读",
@@ -543,8 +566,8 @@ const ControlDesk = (() => {
     const actions=node("div","controlsActions");
     actions.append(status,undo,apply);
     const redraw=()=>{
-      const invalid=block.querySelector("input[type=number]:invalid");
-      status.textContent=expired?"对象已经失效，仅可恢复继承":invalid?(invalid.max?"请填写 "+invalid.min+" 至 "+invalid.max+" 之间的整数":
+      const invalid=block.querySelector("input[type=number]:invalid,input[type=time]:invalid");
+      status.textContent=expired?"对象已经失效，仅可恢复继承":invalid?.type==="time"?"请填写有效的时刻":invalid?(invalid.max?"请填写 "+invalid.min+" 至 "+invalid.max+" 之间的整数":
         "请填写不小于 "+invalid.min+" 的有效整数"):dirty()?"有未保存的修改":
         global?"已使用当前默认设置":Object.keys(previous).length?"已单独设置 "+Object.keys(previous).length+" 项":"全部继承全局默认";
       status.classList.toggle("invalid",!!invalid);
@@ -556,6 +579,7 @@ const ControlDesk = (() => {
     for(const [key,item] of Object.entries(schema)){
       if(!global && item.scope!==scope && item.scope!=="both") continue;
       const isBool=typeof item.default==="boolean";
+      const display=n=>item.clock?[Math.floor(n/60),n%60].map(v=>String(v).padStart(2,"0")).join(":"):n;
       const inheritedValue=inherited[key]??item.default;
       const title=node("div","settingName");
       title.append(node("strong","",item.title));
@@ -565,6 +589,14 @@ const ControlDesk = (() => {
       if(item.hint) info.append(node("p","",item.hint));
       const right=node("div","settingValue");
       const setting=node("div","settingRow");
+      if(global && item.groupOnly){
+        const jump=button("按群开启",()=>guard(()=>resizeScope("groups","")),"fieldOrigin");
+        jump.setAttribute("aria-label",item.title+"，按群开启");
+        right.append(node("span","settingMeta","默认关"),jump);
+        setting.append(info,right);
+        block.append(setting);
+        continue;
+      }
       if(key==="collect" && active==="stickersTab"){
         // Pinning an explicit choice must work even when it matches the global value.
         setting.classList.add("collectionRow");
@@ -607,16 +639,18 @@ const ControlDesk = (() => {
         control.disabled=expired;
         const slot=node("div","settingSlot");
         if(!isBool){
-          control.type="number";
-          control.inputMode="numeric";
-          control.step=1;
+          control.type=item.clock?"time":"number";
           control.required=true;
-          control.min=item.min;
-          if(item.max!=null) control.max=item.max;
-          control.value=value;
+          if(!item.clock){
+            control.inputMode="numeric";
+            control.step=1;
+            control.min=item.min;
+            if(item.max!=null) control.max=item.max;
+          }
+          control.value=display(value);
           control.setAttribute("aria-label",item.title);
           control.oninput=()=>{
-            const val=control.valueAsNumber;
+            const val=control.valueAsNumber/(item.clock?60000:1);
             control.setCustomValidity(Number.isSafeInteger(val)?"":"请填写可精确保存的整数");
             if(global && val===inheritedValue) delete overrides[key];
             else overrides[key]=val;
@@ -630,7 +664,7 @@ const ControlDesk = (() => {
           const own=Object.hasOwn(overrides,key);
           meta.replaceChildren();
           if(!global){
-            const current=isBool?(inheritedValue?"开":"关"):inheritedValue+item.unit;
+            const current=isBool?(inheritedValue?"开":"关"):display(inheritedValue)+item.unit;
             const b=button(own?"单设 · 恢复继承":"继承 "+current,()=>{
               if(own) delete overrides[key];
               else overrides[key]=inheritedValue;
@@ -642,7 +676,7 @@ const ControlDesk = (() => {
             b.setAttribute("aria-label",item.title+"，"+b.textContent);
             meta.append(b);
           }else if(!isBool){
-            meta.textContent=item.max==null?"默认 "+item.default:item.min+" – "+item.max;
+            meta.textContent=item.clock||item.max==null?"默认 "+display(item.default):item.min+" – "+item.max;
             meta.id="meta-"+key;
             control.setAttribute("aria-describedby",meta.id);
           }

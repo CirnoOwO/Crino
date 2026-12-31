@@ -1453,6 +1453,29 @@ pub(crate) mod usage {
         model: String,
         value: Option<Usage>,
     }
+    #[derive(Clone, Copy)]
+    pub(crate) enum SystemTask { Ambient, Slang }
+    impl SystemTask {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Ambient => "ambient", Self::Slang => "slang",
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn finish_system(
+        child: tokio::process::Child,
+        state: &Path,
+        kind: SystemTask,
+    ) -> Option<Option<String>> {
+        let (ok, text, value) = cli_output(child).await?;
+        if count_system(state, INTENT_STORE, kind.label(), value).is_err() {
+            eprintln!("[usage] anonymous counters unavailable");
+        }
+        ok.then_some(text)
+    }
+
     fn count_intent(state: &Path, value: Option<Usage>) -> std::io::Result<()> {
         count_system(state, INTENT_STORE, "intent", value)
     }
@@ -1661,7 +1684,8 @@ pub(crate) mod usage {
                     if r.at <= begin || r.at > now {
                         continue;
                     }
-                    if r.kind != kind || r.model != INTENT_MODEL || r.at % 60 != 0
+                    let social = kind == "intent" && matches!(r.kind.as_str(), "ambient" | "slang");
+                if (!social && r.kind != kind) || r.model != INTENT_MODEL || r.at % 60 != 0
                         || r.value.as_ref().is_some_and(|u| u.input == 0 || u.cached > u.input)
                     {
                         self.invalid += 1;
@@ -1671,7 +1695,7 @@ pub(crate) mod usage {
                     self.last = Some(self.last.map_or(r.at, |v| v.max(r.at)));
                     let count = |rollup: &mut Rollup| rollup.count(r.value.as_ref(), false);
                     count(&mut self.total);
-                    count(self.kinds.entry(kind.into()).or_default());
+                    count(self.kinds.entry(r.kind).or_default());
                     count(self.models.entry(format!("{INTENT_MODEL} · low")).or_default());
                     count(self.groups.entry("system".into()).or_default());
                     count(self.timeline.entry((r.at - begin - 1) / step).or_default());
@@ -1956,6 +1980,28 @@ pub(crate) mod usage {
             assert_eq!(get("system")["total"]["calls"], 2);
             assert_eq!(get("all")["kinds"]["intent"]["calls"], 3);
             assert_eq!(get("all")["members"]["4"]["calls"], 1);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn background_reading_is_anonymous_and_separate_from_classification() {
+            let dir = std::env::temp_dir().join(format!("glance-count-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            for task in [SystemTask::Ambient.label(), SystemTask::Slang.label(), "intent"] {
+                count_system(&dir, INTENT_STORE, task, Some(Usage { input: 7, cached: 2, output: 1 })).unwrap();
+            }
+            let report_for = |filter: &str| {
+                report(&dir, &dir.join("route"), 1, 2, &json!({"groups":["3"]}),
+                       &json!({"filter":filter,"period":"1h"})).unwrap()["report"].clone()
+            };
+            let totals = report_for("system");
+            for kind in ["ambient", "slang", "intent"] {
+                assert_eq!(totals["kinds"][kind]["input"], 7);
+            }
+            assert_eq!(totals["members"], json!({}));
+            assert_eq!(totals["total"]["calls"], 3);
+            assert_eq!(report_for("3")["total"]["calls"], 0);
+            assert!(!dir.join(STORE).exists());
             fs::remove_dir_all(dir).unwrap();
         }
 

@@ -24,6 +24,14 @@ def number(title, unit, default, low, high=None, hint="", scope="both"):
     return result
 
 
+def group_opt_in(title, hint):
+    return dict(flag(title, hint, "groups", default=False), groupOnly=True)
+
+
+def clock(title, minute, hint=""):
+    return dict(number(title, "", minute, 0, 24 * 60 - 1, hint, "groups"), clock=True)
+
+
 # Scope limits are enforced on the server even when a client hides a field.
 PAGES = {
     "chat": {
@@ -75,6 +83,33 @@ PAGES = {
         "readAloud": flag("手动转语音入口", "关闭后管理员也不能手动转语音。开启时仍遵守原有群权限。"),
         "spokenReply": flag("自动语音入口", "仅允许已开启自动语音的群。概率、冷却和群成员权限在「人格与权限」的语音设置中调整。", "groups"),
         "switchRole": flag("允许群内切换人格", "仅机器人管理员可操作，管理台始终可切换。", "groups"),
+    },
+    "ambient": {
+        "ambient": group_opt_in("主动接话", "醒着时偶尔留意本群。开启后允许把本群未 @ 的发言在本机汇总，只把整体话题、气氛和是否换题交给独立模型。看不懂就不插话。需开启自然聊天和群聊上下文。"),
+        "wakeStart": clock("最早起床", 8 * 60, "按北京时间每天随机起床。把两个起床时间设成一样，就会准时醒来。"),
+        "wakeEnd": clock("最晚起床", 10 * 60),
+        "sleepAt": clock("休息时间", 23 * 60, "休息后停止主动接话，不影响直接提问。可设在次日凌晨。"),
+        "glanceMin": number("最短查看间隔", "分钟", 20, 1, hint="每次重新随机安排。有新发言才判断，不补看休息期间的消息。", scope="groups"),
+        "glanceMax": number("最长查看间隔", "分钟", 60, 1, scope="groups"),
+        "glanceFew": number("最少参考", "条", 10, 2, hint="从醒来开始算，条数不够就等。同一话题至少有两条线索才考虑接话。", scope="groups"),
+        "glanceMany": number("最多参考", "条", 20, 2, hint="随机取最近若干条。主动判断单列为系统用量。", scope="groups"),
+        "glanceFresh": number("话题保鲜时间", "分钟", 5, 1, hint="超过这段时间没人接话就不再插话。", scope="groups"),
+    },
+    "groupEvents": {
+        "liftReply": group_opt_in("解禁发言", "机器人被禁言时始终停发。明确解禁或禁言到期后，可以按当前人格说一句。"),
+        "liftDelay": number("解禁后等待", "秒", 5, 0, hint="等待时再次被禁言会取消本次发言。", scope="groups"),
+        "eventWatch": group_opt_in("群事件感知", "需要时 @ 我问「查询群事件」。只在内存里记本群每类事件最近一次的时间，不记人名。可单独开启，不主动发言。"),
+        "eventWindow": number("事件保留时间", "分钟", 10, 1, hint="到期、切换人格或重启后不再回忆。", scope="groups"),
+        "eventReply": group_opt_in("群事件反应", "主动回应下面选中的事件。与群事件感知共用事件类型，可各自开关。"),
+        "eventJoin": flag("新人入群", "向刚入群的新成员打个招呼。", "groups"),
+        "eventPoke": flag("戳一戳", "只在机器人被戳时回应。", "groups"),
+        "eventHonor": flag("群荣誉与头衔", "祝贺获得群荣誉或专属头衔的成员。", "groups"),
+        "eventAdmin": flag("群管理变动", "感知管理员任免，不点名。", "groups", default=False),
+        "eventCooldown": number("群事件冷却", "秒", 120, 0, hint="同一群内的事件共用冷却，解禁发言单独控制。", scope="groups"),
+    },
+    "slang": {
+        "slang": group_opt_in("热梗查询", "需开启自然聊天和联网检索。只在明确问梗时，把过滤后的单个词发给公开梗库。"),
+        "slangCooldown": number("查询冷却", "秒", 30, 0, hint="同一群共用。查不到或梗库暂不可用时，直接说明情况。", scope="groups"),
     },
     "repeat": {
         "repeat": flag("自动复读", "连续两位不同成员发送同一句安全纯文字后跟读一次。", "groups"),
@@ -255,6 +290,8 @@ def check(items, schema, scope, *, stored=False):
             continue
         if not field or scope != "global" and field["scope"] not in ("both", scope):
             raise Invalid("此设置不适用于所选范围")
+        if field.get("groupOnly") and scope != "groups" and value is not False:
+            raise Invalid("请在按群聊中单独开启此功能")
         if type(value) is not type(field["default"]):
             raise Invalid("请填写有效的开关或整数")
         # The browser and JSON must round-trip the exact integer.
@@ -428,6 +465,20 @@ def _save_feed(path, data, body):
     return book
 
 
+def validate_rhythm(book, scope, target):
+    # A global edit must not invalidate an existing partial group override.
+    common = {k: item["default"] for k, item in PAGES["ambient"].items()}
+    common.update(book["defaults"])
+    groups = book["groups"]
+    overrides = [groups.get(target, {})] if scope == "groups" else [{}, *groups.values()]
+    for row in overrides:
+        vals = {**common, **row}
+        if vals["wakeStart"] > vals["wakeEnd"] or vals["wakeStart"] <= vals["sleepAt"] <= vals["wakeEnd"]:
+            raise Invalid("最早起床不能晚于最晚起床，休息时间须在起床时段之外。请同时核对各群单独设置。")
+        if vals["glanceMin"] > vals["glanceMax"] or vals["glanceFew"] > vals["glanceMany"]:
+            raise Invalid("查看间隔或参考条数的下限超过了上限，请同时核对各群单独设置。")
+
+
 def _update(path, data, body):
     book, pages = preferences(path, data)
     body = dict(body)
@@ -466,6 +517,15 @@ def _update(path, data, body):
         book[scope][target] = after
     else:
         book[scope].pop(target, None)
+    if page == "ambient":
+        validate_rhythm(book, scope, target)
+    if scope != "friends" and (page in {"ambient", "groupEvents", "slang"}
+                               or any(old.get(k) != after.get(k) for k in ("chat", "history", "search"))):
+        generations = book["epochs"].setdefault("social", {})
+        if scope == "global":
+            generations["global"] = book["revision"]
+        else:
+            generations.setdefault("groups", {})[target] = book["revision"]
     if any(old.get(k) != after.get(k) for k in ISOLATE):
         if scope == "global":
             book["epochs"]["global"] = book["revision"]

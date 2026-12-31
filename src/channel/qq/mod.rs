@@ -4151,6 +4151,43 @@ mod features {
             self.values[self.scope][&self.target].get(key)
                 .or_else(||self.values["defaults"].get(key))
         }
+        #[cfg(target_family = "unix")]
+        pub(super) fn permit_group(&self, admin: i64, key: &str) -> Option<u64> {
+            // Only a direct per-room opt-in counts. Old global defaults cannot grant it.
+            (!self.blocked && self.scope == "groups" && admin > 0
+                && self.values["owner"] == admin.to_string()
+                && self.values["groups"][&self.target][key] == true).then_some(())?;
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            // Editing an unrelated room must not cancel this one's activity.
+            let mut generation = DefaultHasher::new();
+            self.epoch().hash(&mut generation);
+            // Even if a switch is turned off and back on between two checks,
+            // pending work from the old permission cannot become current again.
+            let stamp = &self.values["epochs"]["social"];
+            let counter = |v: &Value| if v.is_null() { Some(0) } else { v.as_u64() };
+            counter(&stamp["global"])?.hash(&mut generation);
+            let recorded = stamp["groups"][&self.target].as_u64()?;
+            if recorded == 0 || recorded > self.values["revision"].as_u64()? { return None; }
+            recorded.hash(&mut generation);
+            let options: &[&str] = match key {
+                "ambient" => &["wakeStart", "wakeEnd", "sleepAt", "glanceMin", "glanceMax",
+                               "glanceFew", "glanceMany", "glanceFresh"],
+                "liftReply" => &["liftDelay"],
+                "eventWatch" => &["eventJoin", "eventPoke", "eventHonor", "eventAdmin", "eventWindow"],
+                "eventReply" => &["eventJoin", "eventPoke", "eventHonor", "eventAdmin", "eventCooldown"],
+                "slang" => &["slangCooldown"],
+                _ => &[],
+            };
+            for name in options {
+                self.item(name).map(Value::to_string).hash(&mut generation);
+            }
+            Some(generation.finish())
+        }
+
+        #[cfg(target_family = "unix")]
+        pub(super) fn enabled_explicitly(&self, key: &str) -> bool {
+            !self.blocked && self.item(key).and_then(Value::as_bool) == Some(true)
+        }
         pub(super) fn on(&self, key: &str) -> bool {
             !self.blocked && self.item(key).is_none_or(|v|v.as_bool()==Some(true))
         }
@@ -4308,6 +4345,26 @@ mod features {
     }
     #[test]
     fn overrides_are_scoped() {
+        // Group participation requires both the explicit local switch and its revision.
+        #[cfg(target_family = "unix")]
+        {
+            let mut rules=Rules {target:"3".into(),scope:"groups", ..Rules::default()};
+            let mut settings=serde_json::json!({"revision":2,"owner":"2","groups":{"3":{"ambient":true}}});
+            rules.values=Arc::new(settings.clone());
+            assert!(rules.permit_group(2,"ambient").is_none());
+            settings["epochs"]=serde_json::json!({"social":{"groups":{"3":1}}});
+            rules.values=Arc::new(settings.clone());
+            let stamp=rules.permit_group(2,"ambient").unwrap();
+            assert!(rules.permit_group(1,"ambient").is_none());
+            assert!(rules.permit_group(2,"eventReply").is_none());
+            settings["epochs"]["social"]["groups"]["3"]=serde_json::json!(2);
+            rules.values=Arc::new(settings.clone());
+            assert_ne!(rules.permit_group(2,"ambient"),Some(stamp));
+            settings["epochs"]["social"]["groups"]["3"]=serde_json::json!(4);
+            rules.values=Arc::new(settings);
+            assert!(rules.permit_group(2,"ambient").is_none());
+        }
+
         let mut r = Rules {
             values: Arc::new(serde_json::json!({"defaults":{"chat":false,"window":4000,"batch":45,"queue":0},
                 "groups":{"8":{"chance":0,"chat":true,"repeatGap":800,"repeatCooldown":5000}},"friends":{"8":{"chance":101}},
@@ -5429,6 +5486,9 @@ mod prefix {
     }
 }
 
+#[cfg(target_family = "unix")]
+use extensions::social;
+
 // Read a bounded slice at chat time. Unaddressed messages must never enter the
 // command dispatcher, the maintenance channel or the profile writer.
 #[cfg(unix)]
@@ -5440,7 +5500,7 @@ mod room_history {
     const PER_LINE: usize = 140;
     const UNAVAILABLE: &str = "[未能读取本群近期对话。如需上文，请对方引用相关消息，不要猜测。]\n";
 
-    fn clean(row: &Value) -> Option<String> {
+    pub(super) fn clean(row: &Value) -> Option<String> {
         let mut text = String::new();
         for part in row.get("message")?.as_array()? {
             match part.get("type")?.as_str()? {
@@ -5452,7 +5512,8 @@ mod room_history {
         }
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let lower = text.to_lowercase();
-        if text.is_empty() || text.starts_with("切换人格") || crate::core::persona::assigns_role(&text)
+        if text.is_empty() || text.starts_with("切换人格") || social::local_question(&text)
+            || crate::core::persona::assigns_role(&text)
             || memory::note_command(&text) || text.starts_with(['/', '／', '#', '@', '＠'])
             || extensions::route(&text).is_some()
             || text.contains(['@','＠','\u{200b}','\u{202e}'])
@@ -5949,19 +6010,26 @@ mod agy_plugin {
                     let bot = plugin::get_runtime_bot();
                     let bot_for_msg = Arc::clone(&bot);
                     plugin::on_msg(move |event: Arc<MsgEvent>| {
+                        let received = std::time::Instant::now();
                         let bot = Arc::clone(&bot_for_msg);
                         async move {
                             let Some(ctx) = CTX.get().cloned() else {
                                 return;
                             };
-                            handle_message(ctx, bot, event).await;
+                            handle_message(ctx, bot, event, received).await;
                         }
                     });
-                    plugin::on_notice(move |event: Arc<NoticeEvent>| async move {
-                        let Some(ctx) = CTX.get().cloned() else {
-                            return;
-                        };
-                        handle_notice(ctx, event);
+                    #[cfg(target_family = "unix")]
+                    let bot_for_notice = Arc::clone(&bot);
+                    plugin::on_notice(move |event: Arc<NoticeEvent>| {
+                        #[cfg(target_family = "unix")]
+                        let bot = Arc::clone(&bot_for_notice);
+                        async move {
+                            let Some(ctx) = CTX.get().cloned() else { return };
+                            #[cfg(target_family = "unix")]
+                            social::notice(&ctx, &bot, &event.original_json);
+                            handle_notice(ctx, event);
+                        }
                     });
                     let bot_for_req = Arc::clone(&bot);
                     plugin::on_request(move |event: Arc<RequestEvent>| {
@@ -5989,6 +6057,7 @@ mod agy_plugin {
                             if extensions::enabled() && ctx.cfg.owner_qq.len() == 1 {
                                 let owner = *ctx.cfg.owner_qq.iter().next().unwrap();
                                 tokio::spawn(extensions::reports(Arc::clone(&bot), owner));
+                                tokio::spawn(social::run(Arc::clone(&ctx), Arc::clone(&bot)));
                             }
                             return;
                         }
@@ -8091,6 +8160,8 @@ fn message_to_onebot_segments(msg: &Message) -> Vec<Value> {
 }
 
 fn dispatch_event_reply(event: &MsgEvent, msg: Message) {
+    #[cfg(target_family = "unix")]
+    if social::input(event) { return; }
     if let Some(temp_gid) = temp_session_group_id(event) {
         let segments = message_to_onebot_segments(&msg);
         let send_msg = kovi::bot::SendApi::new(
@@ -8157,6 +8228,8 @@ fn local_as(event: &MsgEvent, cirno: &str, keine: &str) {
 }
 
 fn local_notice(event: &MsgEvent, text: &str) {
+    #[cfg(target_family = "unix")]
+    if social::input(event) { return; }
     // Use the original OneBot event for routing, including after a timeout.
     if CTX.get().is_some_and(|ctx| ctx.recalls.was_recalled(recall_key_from_msg(event))) {
         return;
@@ -8387,6 +8460,8 @@ async fn try_send_group_forward_reply(
     text_chars: usize,
 ) -> bool {
     let (self_id, nickname) = resolve_bot_forward_identity(bot, fallback_self_id).await;
+    #[cfg(target_family = "unix")]
+    if social::muted(fallback_self_id, Some(group_id)) { return false; }
     let payload = build_group_forward_payload(group_id, self_id, &nickname, messages);
     let node_count = payload
         .get("messages")
@@ -8602,6 +8677,8 @@ async fn send_reply_bubbles(
             // The persona may have changed during the bubble delay, an API
             // round trip, or a failed attempt to fold a long reply.
             if is_cancelled(cancel_rx) || !current_turn() { return; }
+            #[cfg(target_family = "unix")]
+            if social::input(event) { return; }
             if (receipt.is_some() || track_parts) && !is_temp_session {
                 let msg=match (is_group && !sent_any,quote_target) {
                     (true,Some(id))=>prepend_reply_segment(msg,id),
@@ -10194,13 +10271,15 @@ fn handle_notice(ctx: Arc<AppCtx>, event: Arc<NoticeEvent>) {
         if let RecallScope::Group(gid) = key.scope {
             prefix::recall(Some(gid), None, key.message_id);
             ctx.repeater.recall(gid,key.message_id);
+            #[cfg(target_family = "unix")]
+            social::recall(gid, key.message_id);
             ctx.group_context.remove_message(gid, key.message_id);
         }
         if let RecallScope::Private(uid) = key.scope {
             prefix::recall(None, Some(uid), key.message_id);
         }
         if ctx.recalls.mark_recalled(key) {
-            eprintln!("[recall] interrupt signal dispatched for {key:?}");
+            eprintln!("[recall] interrupt signal dispatched");
         }
         #[cfg(unix)]
         extensions::drawing::recall(key);
@@ -10744,7 +10823,7 @@ mod memory {
     pub(super) struct Choice {
         role: Voice,
         dm: bool,
-        epoch: u64,
+        pub(super) epoch: u64,
         last: Option<i32>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         switches: Vec<SwitchPoint>,
@@ -10966,7 +11045,7 @@ mod memory {
             book.choice(room.is_some(), room.unwrap_or(uid)).role == Voice::Keine)
     }
 
-    fn choice_for(cfg: &AppConfig, me: i64, uid: i64, room: Option<i64>) -> Result<Choice> {
+    pub(super) fn choice_for(cfg: &AppConfig, me: i64, uid: i64, room: Option<i64>) -> Result<Choice> {
         let admin = *cfg.owner_qq.iter().next().ok_or(VOICE_ERROR)?;
         let root = cfg.state_dir.join("qq-memory").join(me.to_string());
         let book = Voices::load(&root, admin)?;
@@ -12215,6 +12294,7 @@ mod memory {
 
     #[cfg(unix)]
     async fn card_notice(bot: &RuntimeBot, uid: i64, group: Option<i64>, before: tokio::time::Instant) -> bool {
+        if social::muted(0, group) { return false; }
         use serde_json::json;
         let target = super::notices::Target::new(0, uid, group);
         let tone = target.tone();
@@ -12238,6 +12318,7 @@ mod memory {
                     {"type":"at","data":{"qq":uid}},note]}))
             }
         };
+        if social::muted(0, group) { return false; }
         matches!(tokio::time::timeout(Duration::from_secs(3), bot.send_api_return(action, params)).await,
             Ok(Ok(r)) if r.retcode == 0 && json_i64(r.data.get("message_id")).is_some_and(|mid| mid != 0))
     }
@@ -13749,6 +13830,7 @@ mod repeater {
             room.gap = Some(Duration::from_secs(prefs.count("repeatGap", 300, 1) as u64));
             room.cooldown = Some(Duration::from_secs(prefs.count("repeatCooldown", 10, 1) as u64));
             if let Some(body) = room.observe(event.message_id, event.user_id, text, now) {
+                if social::input(event) { return; }
                 event.reply(Message::from(body));
             }
         }
@@ -13882,13 +13964,17 @@ async fn quota_reply(ctx: &AppCtx, event: &MsgEvent, text: &str, cancel: &watch:
     if allowed() { local_notice(event, &line); }
 }
 
-async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEvent>) {
+async fn handle_message(
+    ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEvent>, _received: std::time::Instant,
+) {
     if event.user_id == event.self_id {
         return;
     }
     let is_group = event.is_group();
     let owner = ctx.cfg.is_owner(event.user_id);
     let guest_chat = ctx.cfg.owner_private_only && !owner;
+    #[cfg(target_family = "unix")]
+    if social::input(&event) { return; }
     let prefs = features::get(&event);
     // A non-owner friend may query or redeem only their own quota. No general DM access.
     if guest_chat && !is_group && !ctx.cfg.is_ignored_user(event.user_id)
@@ -13960,6 +14046,8 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     let mut direct_reply = None;
     if ctx.cfg.owner_private_only && is_group {
         let replies = event.message.iter().filter(|s| s.kind == "reply").count();
+        #[cfg(target_family = "unix")]
+        if replies > 0 || incoming.is_at_bot { social::addressed(&event); }
         if guest_chat && (replies > 1 || (replies == 1 && incoming.reply_msg_id.is_none())) {
             return;
         }
@@ -13992,10 +14080,14 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             if prefs.on("typed") && let Some(rest) = extensions::text_mention(&policy, setup, &incoming.text) {
                 incoming.text = rest.to_owned();
                 incoming.is_at_bot = true;
+                social::addressed(&event);
             }
             if !incoming.is_at_bot && replies == 0 && !setup && policy["group"].as_i64().is_some_and(|g|g>0)
                 && policy["public_mentions"] == true && memory::enabled(&ctx.cfg) {
-                memory::observe(&ctx, &event, &incoming.text, false).await;
+                social::observe(&ctx, &event, _received);
+                if !social::local_question(&incoming.text) {
+                    memory::observe(&ctx, &event, &incoming.text, false).await;
+                }
             }
         } else if guest_chat || !incoming.is_at_bot {
             return;
@@ -14016,8 +14108,10 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
 
     let recall_key = recall_key_from_msg(&event);
     let (mut cancel_rx, recall_guard) = ctx.recalls.register(recall_key);
+    #[cfg(target_family = "unix")]
+    if is_group { cancel_rx = social::guard(&event, cancel_rx); }
     if is_cancelled(&cancel_rx) {
-        eprintln!("[recall] message already recalled before handling: {recall_key:?}");
+        eprintln!("[recall] message already recalled before handling");
         return;
     }
 
@@ -14094,6 +14188,12 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
     let profiles_enabled = memory::enabled(&ctx.cfg);
     if profiles_enabled && !memory::Scope::new(&ctx.cfg, &event).authentic(&event) {
+        return;
+    }
+
+    #[cfg(target_family = "unix")]
+    if profiles_enabled && is_group && addressed
+        && social::query(&ctx.cfg, &event, &incoming.text, &mut cancel_rx).await {
         return;
     }
 
@@ -14508,7 +14608,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 let parent = tokio::select! {
                     biased;
                     _ = wait_cancelled(&mut cancel_rx) => {
-                        eprintln!("[recall] silently interrupted during nested quote fetch: {recall_key:?}");
+                        eprintln!("[recall] silently interrupted during nested quote fetch");
                         return;
                     }
                     q = fetch_quoted_message(&bot, parent_id, quote_scope, peer) => q,
@@ -14526,7 +14626,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 tokio::select! {
                     biased;
                     _ = wait_cancelled(&mut cancel_rx) => {
-                        eprintln!("[recall] silently interrupted during quoted forward fetch: {recall_key:?}");
+                        eprintln!("[recall] silently interrupted during quoted forward fetch");
                         return;
                     }
                     _ = expand_quoted_forwards(&bot, q) => {}
@@ -14991,7 +15091,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                     }
                 }
                 Err(AgentError::Cancelled) => {
-                    eprintln!("[recall] silently interrupted model list: {recall_key:?}");
+                    eprintln!("[recall] silently interrupted model list");
                 }
                 Err(AgentError::Failed(e)) => {
                     if !is_cancelled(&cancel_rx) {
@@ -15371,7 +15471,7 @@ async fn drain_burst_worker(
             .filter(|it| !is_cancelled(&it.cancel_rx))
             .collect();
         if active_batch.is_empty() {
-            eprintln!("[recall] all messages in coalesced batch were recalled for {burst_key:?}");
+            eprintln!("[recall] all messages in coalesced batch were recalled");
             continue;
         }
 
@@ -15586,7 +15686,7 @@ async fn enqueue_and_run_queued(
         .collect();
     if live_rxs.is_empty() {
         eprintln!(
-            "[recall] all messages in queued batch were recalled for {chat_key}"
+            "[recall] all messages in queued batch were recalled"
         );
         drop(batch.recall_guards);
         return;
@@ -15910,7 +16010,7 @@ async fn dispatch_coalesced_batch(
 
     match outcome {
         RaceOutcome::Recalled => {
-            eprintln!("[recall] silently interrupted during busy routing for {chat_key}");
+            eprintln!("[recall] silently interrupted during busy routing");
             drop(recall_guards);
         }
         RaceOutcome::LockAcquiredEarly(fg_guard) => {
@@ -16212,7 +16312,7 @@ async fn run_ask(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let Some(fg_guard) = acquire_foreground_lock(&ctx, chat_key, &mut cancel_rx).await else {
-        eprintln!("[recall] silently interrupted queued request for {chat_key} ({recall_key:?})");
+        eprintln!("[recall] silently interrupted queued request");
         return;
     };
 
@@ -16296,11 +16396,11 @@ async fn run_ask_core(
     incoming_media: &[IncomingMedia],
     merged_count: usize,
     mode: ExecutionMode,
-    recall_key: RecallKey,
+    _recall_key: RecallKey,
     recall_cancel_rx: watch::Receiver<bool>,
 ) {
     if is_cancelled(&recall_cancel_rx) {
-        eprintln!("[recall] silently interrupted before run for {chat_key} ({recall_key:?})");
+        eprintln!("[recall] silently interrupted before run");
         return;
     }
 
@@ -17315,7 +17415,7 @@ async fn run_ask_core(
     match ask_res {
         Ok(reply) => {
             if is_cancelled(&cancel_rx) {
-                eprintln!("[cancel] suppressed reply after runtime finished for {chat_key} ({recall_key:?})");
+                eprintln!("[cancel] suppressed reply after runtime finished");
                 return;
             }
             if profile_scope.is_some() && !is_side_branch && !bg_rx.as_ref().is_some_and(|r| *r.borrow()) {
@@ -17358,7 +17458,7 @@ async fn run_ask_core(
                 }
             }
             if is_cancelled(&cancel_rx) {
-                eprintln!("[cancel] suppressed reply before send for {chat_key} ({recall_key:?})");
+                eprintln!("[cancel] suppressed reply before send");
                 return;
             }
             if is_noreply_response(&reply.response) {
@@ -17529,7 +17629,7 @@ async fn run_ask_core(
             }
         }
         Err(AgentError::Cancelled) => {
-            eprintln!("[cancel] silently interrupted running turn for {chat_key} ({recall_key:?})");
+            eprintln!("[cancel] silently interrupted running turn");
             if event.is_group() && !full_access {
                 if let Some(gid) = event.group_id {
                     ctx.loop_guard.record_bot_noreply(gid, event.user_id);
@@ -17543,7 +17643,7 @@ async fn run_ask_core(
                 }
             }
             if is_cancelled(&cancel_rx) {
-                eprintln!("[cancel] suppressed error reply after cancel for {chat_key} ({recall_key:?})");
+                eprintln!("[cancel] suppressed error reply after cancel");
                 return;
             }
             if let Some(message) = crate::runtime::qq_quota_notice(&err) {
@@ -17751,6 +17851,8 @@ async fn send_proactive_bubbles(
         }
         for msg in msgs {
             if let Some(gid) = group_id {
+                #[cfg(target_family = "unix")]
+                if social::muted(0, Some(gid)) { return; }
                 bot.send_group_msg(gid, msg);
             } else if let Some(uid) = target_qq {
                 bot.send_private_msg(uid, msg);

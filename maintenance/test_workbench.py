@@ -185,7 +185,7 @@ class Desk(unittest.TestCase):
         self.assertEqual(self.view()["mode"],"idle")
 
     def test_notices_across_qq_and_web(self):
-        plan = "复用签到开关，验证两个人格的 ⚙ 报告。"
+        plan = "复用签到开关，验证成功报告与签到结果一致。"
         revised = plan + "同时验证失败通知。"
         with patch.object(c, "ask", side_effect=[
                 dict(intent="propose", plan=plan), dict(intent="revise", plan=revised),
@@ -198,7 +198,9 @@ class Desk(unittest.TestCase):
         self.assertEqual(self.view()["mode"], "pending")
         self.assertEqual(ask.call_count, 4)
         for call in ask.call_args_list:
-            self.assertIn(panel.NOTICES, call.args[0])
+            self.assertEqual(call.args[0].count(panel.NOTICES), 1)
+            self.assertEqual(call.args[0].count("⚙ 由河童工坊代为发送🔧"), 1)
+            self.assertIn("其他系统提示", call.args[0])
             self.assertEqual(call.args[0].count(c.PRIVACY_RULE), 1)
         c.deploy.assert_not_called()
 

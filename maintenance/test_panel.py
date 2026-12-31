@@ -55,6 +55,23 @@ class MaintenancePanel(unittest.TestCase):
         for helper in ("send_as", "Tone::target", "plugin_payload"):
             self.assertIn(helper, full)
 
+    def test_both_delivery_paths_reach_planning_editing_and_resume(self):
+        for stage, prompt in (("plan", dialogue.PROMPT), ("edit", panel.instruction(BASE)),
+                              ("resume", panel.RULE)):
+            with self.subTest(stage=stage):
+                self.assertEqual(prompt.count("⚙ 由河童工坊代为发送🔧"), 1)
+                for term in ("新增功能性插件", "独立工具", "本地中性正文", "不调用提示生成模型",
+                             "其他系统提示", "维护", "模型生成系统提示", "逐条", "超时",
+                             "当前人格", "固定场景模板", "实际数据由程序填回"):
+                    self.assertIn(term, prompt)
+
+    def test_full_edit_has_local_and_persona_senders(self):
+        prompt = panel.instruction(BASE)
+        for entry in ("workshop_reply", "plugin_payload", "send_as", "notices::Target"):
+            self.assertIn(entry, prompt)
+        self.assertIn("禁止把聊天、方案、账单、报错原文", prompt)
+        self.assertIn("不得再套人格提示", prompt)
+
     def test_invalid_controls(self):
         cases = [
             (BASE, None), (BASE, dict(mode="internal", keys=[])), (BASE, dict(mode="reuse", keys=[])),

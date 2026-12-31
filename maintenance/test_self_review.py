@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import controller as c
 import daemon
 import listener
+import panel
 import publisher as p
 import self_review as sr
 import suggestions
@@ -78,6 +79,8 @@ class Autonomy(tc.School):
             self.assertTrue(options["privacy_review"])
             self.assertIn(TASK,prompt)
             self.assertIn('正在排队',prompt)
+            self.assertEqual(prompt.count(panel.NOTICES), 1)
+            self.assertIn("correct 与 tested", prompt)
             return YES
         self.ask.side_effect=review
         state=self.explicit(group=55)

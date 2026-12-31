@@ -189,6 +189,34 @@ class Access(unittest.TestCase):
                 web.profiles(self.data,body)
             self.assertEqual(stale.exception.status,409)
 
+    def test_profile_title_is_read_only(self):
+        req=dict(group="4",owner="2",bot="1",op="list")
+        import json
+        row=dict(id="3",card="雪花",groupTitle="初雪",fields={},locked={})
+        with patch("web.exchange",return_value=dict(rows=[row])) as exchange:
+            self.assertEqual(web.profiles(self.data,req),dict(rows=[row]))
+            exchange.assert_called_once()
+            self.assertEqual(json.loads(exchange.call_args.args[0]),dict(req,profileTitles=True))
+            exchange.reset_mock()
+            edit=dict(req,op="save",id="3",rev="v",locked={})
+            for body in (dict(edit,groupTitle="新月"),dict(edit,locked={"群称号":"新月"}),
+                         dict(req,profileTitles=True),dict(req,group="6")):
+                with self.assertRaises(web.Problem):
+                    web.profiles(self.data,body)
+            exchange.assert_not_called()
+
+    def test_profile_list_rechecks_session_after_roster_lookup(self):
+        from unittest.mock import Mock
+        handler=Mock(path="/api/profiles")
+        req=dict(group="4",owner="2",bot="1",op="list")
+        guard=Mock(side_effect=[(True,None),(False,None)])
+        with patch("web.contacts",return_value=self.data), patch("web.exchange",return_value={"rows":[]}) as rpc:
+            with self.assertRaises(web.Problem) as failure:
+                web.Handler.authenticated(handler,req,"halo",{},guard,True,None)
+            self.assertEqual(failure.exception.status,401)
+            rpc.assert_called_once()
+            handler.reply.assert_not_called()
+
     def test_speech_edit(self):
         settings=dict(manual=True,automatic=False,probability=0,cooldown=1440)
         edit=dict(op="setSpeech",scope="groups",id="4",bot="1",owner="2",settings=settings,revision=0)

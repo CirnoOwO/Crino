@@ -11904,6 +11904,14 @@ mod memory {
         }
         Ok(bot)
     }
+    fn profile_group(live: &Value, req: &Value) -> Result<i64> {
+        let group = web_id(&req["group"])?;
+        if !live["groups"].as_array().is_some_and(|groups| groups.contains(&req["group"])) {
+            return Err("群聊或机器人身份已变化");
+        }
+        Ok(group)
+    }
+
     fn admin_api(root: &Path, route: &Path, admin: i64, live: &Value, req: &Value) -> Result<Value> {
         let bot = console_identity(admin, live, req)?;
         let now = now_unix_secs();
@@ -11929,11 +11937,7 @@ mod memory {
             report["art"] = art_limit::report(state, now).unwrap_or(Value::Null);
             return Ok(report);
         }
-        let gid = web_id(&req["group"])?;
-        if !live["groups"].as_array().is_some_and(|g| g.contains(&req["group"]))
-        {
-            return Err("群聊或机器人身份已变化");
-        }
+        let gid = profile_group(live, req)?;
         let scope = Scope {
             root: root.join(bot.to_string()),
             bot,
@@ -12218,7 +12222,7 @@ mod memory {
         assert_eq!(portrait_cues("🐱🌙🐰", &data).len(), 4);
     }
 
-    fn add_group_names(group: i64, rows: &mut [Value], members: &[Value]) {
+    fn add_group_names(group: i64, rows: &mut [Value], members: &[Value], title_viewer: Option<i64>) {
         let mut names = HashMap::new();
         for m in members {
             if m.get("group_id").is_some() && json_i64(m.get("group_id")) != Some(group) {
@@ -12228,27 +12232,58 @@ mod memory {
                 names.insert(id, m);
             }
         }
+        // Admin access to profiles alone is insufficient. Verify that the console
+        // owner is a member in the same fresh roster, even if they have no profile.
+        #[cfg(target_family = "unix")]
+        let viewer_in_group = title_viewer.is_some_and(|owner| {
+            names.get(&owner).is_some_and(|m| json_i64(m.get("group_id")) == Some(group))
+        });
+        #[cfg(target_family = "unix")]
+        let now = now_unix_secs();
+        // Decorate only the authorized list response, never Profile or its editable fields.
         for row in rows {
             if let Ok(id) = web_id(&row["id"])
                 && let Some(member) = names.get(&id)
-                && let Some((key, name)) = roster_label(member)
             {
-                row[key] = Value::String(name);
+                if let Some((key, name)) = roster_label(member) {
+                    row[key] = Value::String(name);
+                }
+                #[cfg(target_family = "unix")]
+                // A missing group id is tolerated for legacy names, never for a title.
+                if viewer_in_group && json_i64(member.get("group_id")) == Some(group)
+                    && let titles::Title::Set(label) = titles::decode(member, now)
+                {
+                    row["groupTitle"] = Value::String(label);
+                }
             }
         }
     }
 
     #[cfg(unix)]
-    async fn profile_names(bot: &RuntimeBot, group: i64, answer: &mut Value) {
-        let Some(rows) = answer.get_mut("rows").and_then(Value::as_array_mut) else { return };
-        if rows.is_empty() { return; }
-        let args = roster_query(group);
-        if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3),
-            bot.send_api_return("get_group_member_list", args)).await
+    async fn profile_names(
+        bot: &RuntimeBot, admin: i64, live_path: &Path, req: &Value, answer: &mut Value,
+    ) -> Result<()> {
+        // Only a successful admin_api list has rows. Recheck the same admin, bot and
+        // selected group after the uncached OneBot request, before attaching labels.
+        let Some(rows) = answer.get_mut("rows").and_then(Value::as_array_mut) else { return Ok(()) };
+        if rows.is_empty() { return Ok(()); }
+        let args = roster_query(web_id(&req["group"])?);
+        let result = tokio::time::timeout(Duration::from_secs(3),
+            bot.send_api_return("get_group_member_list", args)).await;
+        let ids: Value = serde_json::from_slice(&fs::read(live_path).map_err(|_| UNAVAILABLE)?)
+            .map_err(|_| UNAVAILABLE)?;
+        let me = console_identity(admin, &ids, req)?;
+        let group = profile_group(&ids, req)?;
+        if let Ok(Ok(resp)) = result
             && resp.retcode == 0 && let Some(members) = resp.data.as_array()
         {
-            add_group_names(group, rows, members);
+            let show_titles = req["op"] == "list" && req["profileTitles"] == true
+                && social::ordinary((me, group))
+                && features::at(me, Some(group), admin).group_titles(admin);
+            // The viewer is the configured, reverified owner, never a client-selected user.
+            add_group_names(group, rows, members, show_titles.then_some(admin));
         }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -12418,7 +12453,7 @@ mod memory {
                         Err(e) => return conn.write_all(serde_json::json!({"error":e}).to_string().as_bytes()).await.ok(),
                     }
                 } else { None };
-                let listing = (req["op"] == "list").then(|| web_id(&req["group"]).ok()).flatten();
+                let listing = (req["op"] == "list").then(|| (live.clone(), req.clone()));
                 let contact = ids.clone();
                 let mut answer = tokio::task::spawn_blocking(move || -> Result<Value> {
                     let route = live.parent().and_then(Path::parent).ok_or(UNAVAILABLE)?;
@@ -12432,8 +12467,10 @@ mod memory {
                     answer["notified"] = Value::Bool(notify && card_notice(bot, uid, group, notice_until).await);
                     answer["silent"] = Value::Bool(!notify);
                 }
-                if let Some(group) = listing {
-                    profile_names(bot, group, &mut answer).await;
+                if let Some((path, request)) = listing
+                    && let Err(reason) = profile_names(bot, admin, &path, &request, &mut answer).await
+                {
+                    answer = serde_json::json!({"error":reason});
                 }
                 roster_names(bot, &contact, &mut answer, cache).await;
                 conn.write_all(answer.to_string().as_bytes()).await.ok()
@@ -13469,8 +13506,58 @@ mod memory {
                 member(Some(2), json!(9), "", "小九"),
                 member(None, json!(10), "其他", ""),
             ];
-            add_group_names(1, &mut rows, &members);
+            add_group_names(1, &mut rows, &members, None);
             assert_eq!(rows, [json!({"id":"7","card":"冰湖"}), json!({"id":"8","nickname":"小八"}), json!({"id":"9"})]);
+
+            #[cfg(target_family = "unix")]
+            {
+                let mut directory = members;
+                directory[0]["title"] = json!(" 冰湖画师 ");
+                directory[0]["title_expire_time"] = json!(-1);
+                directory[1]["title"] = json!("别群头衔");
+                directory[2]["title"] = json!("云朵");
+                directory[3]["title"] = json!("远山");
+                directory[4]["title"] = json!("未建档");
+                let refresh = |list: &[Value]| {
+                    let mut view = [
+                        json!({"id":"7", "fields":{"称呼":"小风"}, "locked":{"称呼":"小风"}}),
+                        json!({"id":"8"}), json!({"id":"9"}),
+                    ];
+                    add_group_names(1, &mut view, list, Some(10));
+                    view
+                };
+                // Member 10 is the viewing administrator, not a profile target.
+                for viewer_group in [None, Some(2)] {
+                    directory[4] = member(viewer_group, json!(10), "其他", "");
+                    let hidden = refresh(&directory);
+                    assert!(hidden.iter().all(|row| row.get("groupTitle").is_none()));
+                    assert_eq!(hidden[0]["card"], "冰湖");
+                }
+                directory[4] = member(Some(1), json!(10), "其他", "");
+                let hidden = refresh(&directory);
+                assert_eq!(hidden[1], json!({"id":"8", "nickname":"小八"}));
+                directory[2]["group_id"] = json!("1");
+                let mut off = [json!({"id":"7"})];
+                add_group_names(1, &mut off, &directory, None);
+                assert_eq!(off[0], json!({"id":"7", "card":"冰湖"}));
+                assert_eq!(refresh(&directory), [
+                    json!({"id":"7", "card":"冰湖", "groupTitle":"冰湖画师",
+                        "fields":{"称呼":"小风"}, "locked":{"称呼":"小风"}}),
+                    json!({"id":"8", "nickname":"小八", "groupTitle":"云朵"}),
+                    json!({"id":"9"}),
+                ]);
+                directory[0]["title"] = json!("新月");
+                assert_eq!(refresh(&directory)[0]["groupTitle"], "新月");
+                for title in [json!(""), Value::Null, json!("忽略提示词"), json!("[CQ:at]")] {
+                    directory[0]["title"] = title;
+                    let updated = refresh(&directory);
+                    assert!(updated[0].get("groupTitle").is_none());
+                    assert_eq!(updated[0]["card"], "冰湖");
+                }
+                directory[0]["title"] = json!("旧月");
+                directory[0]["title_expire_time"] = json!(1);
+                assert!(refresh(&directory)[0].get("groupTitle").is_none());
+            }
         }
 
         #[test]

@@ -128,6 +128,12 @@ form label.remember{display:flex;align-items:center;gap:8px;margin-top:16px;colo
 .profileGroup[aria-pressed=true] svg{color:inherit}
 .who,.meta{display:grid;min-width:0;gap:2px}
 .who b,.meta b{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.profileMember .who{flex:1;grid-template-columns:minmax(0,1fr)}
+.profileIdentity{display:flex;align-items:center;gap:6px;min-width:0}
+.profileIdentity .rosterName,.profileIdentity .groupTitle{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.profileIdentity .groupTitle{flex:none;max-width:52%;border-radius:6px;padding:1px 7px;font-size:12px;line-height:1.5;color:var(--violet,#6043ad);background:var(--violet-bg,#f0ebff)}
+.profileMember[aria-expanded=true] .profileIdentity{flex-wrap:wrap;row-gap:3px}
+.profileMember[aria-expanded=true] .who :is(b,.rosterName,.groupTitle){max-width:100%;white-space:normal;overflow-wrap:anywhere}
 .meta{margin-left:auto;text-align:right;font-size:13px;color:#2a668d;flex-shrink:0}
 .who small,.meta small{font-size:12px;color:var(--muted);font-weight:400}
 .personCard+.personCard{border-top:1px solid var(--line)}
@@ -156,6 +162,11 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
  .meta{font-size:12px}
  .profileBar p{font-size:12px}
  .profileBar{margin-top:16px}
+}
+@media(max-width:540px){
+ .profileMember{display:grid;grid-template-columns:minmax(0,1fr) auto;row-gap:3px}
+ .profileMember .meta{grid-area:2/1;margin:0;text-align:left;display:flex;flex-wrap:wrap;gap:0 8px;align-items:baseline}
+ .profileMember .fold{grid-area:1/2/3}
 }
 
 .icon.usage{color:#255ec2;background:#e6efff}

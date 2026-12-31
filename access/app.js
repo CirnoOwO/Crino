@@ -47,7 +47,7 @@ function apiBody(op,extra={}){
 async function fetchProfiles(group){
   const current=directory;
   const data=await request("profiles",apiBody("list",{group}));
-  if(!policy || current!==directory) return;
+  if(!policy || current!==directory || $("portrait").hidden) return;
   if(group!==room) selected=query="";
   room=group;
   rows=data.rows.sort((a,b)=>b.last-a.last);
@@ -58,7 +58,7 @@ function profilePanel(){
   panel.replaceChildren();
   const bar=node("div","profileBar");
   const intro=node("div");
-  intro.append(node("h2","","群成员画像"),node("p","","仅显示本群已建档成员。默认使用群名片，聊天中确认的称呼优先，手动锁定后不再自动替换。"));
+  intro.append(node("h2","","群成员画像"),node("p","","仅显示本群已建档成员。优先显示锁定或聊天确认的称呼。仅当管理员也在本群且已开启「群称号识别」时显示称号。"));
   const refresh=node("button","","刷新画像");
   refresh.prepend(icon("refreshIcon"));
   refresh.disabled=!room;
@@ -109,19 +109,33 @@ function profilePanel(){
     return;
   }
   heading(right,label(g)+" · "+g.id,rows.length+" 人");
-  search(right,"搜索称呼、群名片、QQ 号或画像关键词",query,v=>{query=v; drawMembers();});
+  search(right,"搜索称呼、名片、群称号、QQ 或画像",query,v=>{query=v; drawMembers();});
   const entries=node("div","profileRows");
   right.append(entries);
   function drawMembers(){
     entries.replaceChildren();
     for(const r of rows){
       const name=memberName(r);
-      if(![name,r.card,r.nickname,r.id,...Object.values(r.fields)].join(" ").toLowerCase().includes(query.trim().toLowerCase())) continue;
+      if(![name,r.card,r.nickname,r.groupTitle,r.id,...Object.values(r.fields)].join(" ").toLowerCase().includes(query.trim().toLowerCase())) continue;
       const card=node("article","personCard"), btn=node("button","profileMember");
       btn.setAttribute("aria-expanded",String(r.id===selected));
       const title=node("span","who");
-      title.append(node("b","",name),node("small","","QQ "+r.id));
-      title.title=name;
+      const identity=node("span","profileIdentity");
+      const nick=r.card || r.nickname;
+      if(r.groupTitle && nick && nick!==name){
+        title.append(node("b","",name));
+        identity.append(node("small","rosterName",(r.card?"群名片 · ":"QQ 昵称 · ")+nick));
+      }else{
+        identity.append(node("b","",name));
+      }
+      if(r.groupTitle){
+        const badge=node("span","groupTitle",r.groupTitle);
+        badge.title="群称号 · "+r.groupTitle;
+        badge.setAttribute("aria-label",badge.title);
+        identity.append(badge);
+      }
+      title.append(identity,node("small","","QQ "+r.id));
+      title.title=nick && nick!==name ? name+" · "+nick : name;
       const meta=node("span","meta");
       meta.append(node("b","",r.status+" · "+r.count+" 条待处理"),node("small","",r.updated?"总结于 "+stamp(r.updated):"尚未生成模型摘要"));
       btn.append(node("span","avatar t2",Array.from(name)[0]),title,meta,node("span","fold",r.id===selected?"−":"+"));
@@ -146,7 +160,7 @@ function profilePanel(){
         const source=r.fields[k]?"聊天称呼":r.card?"群名片":r.nickname?"QQ 昵称":"";
         if(source) dd.append(node("small","pin",source));
       }
-      if(alias && r.card && r.card!==name) dd.append(node("div","muted","群名片 · "+r.card));
+      if(alias && !r.groupTitle && r.card && r.card!==name) dd.append(node("div","muted","群名片 · "+r.card));
       table.append(dt,dd);
     }
     const update=node("button","","立即总结"),edit=node("button","primary","更正画像"),del=node("button","danger","删除画像");
@@ -1804,6 +1818,7 @@ function render() {
   $("voicePanel").hidden=!voices;
   if(!voices) clearVoices();
   $("portrait").hidden=!profiles;
+  if(!profiles) clearProfiles();
   $("stickers").hidden=!gallery;
   $("refresh").lastChild.textContent=notebook?"刷新日记":gallery?"刷新表情":"刷新名单";
   if(!gallery) stickerEpoch++;

@@ -546,8 +546,13 @@ def profiles(data,body):
                 k not in ("称呼","兴趣","偏好","常聊话题","互动风格")
                 or not isinstance(v,str) or not 1<=len(v.strip())<=24 for k,v in edits.items()):
             raise Problem(400,"请检查更正字段，限制为 24 字")
-    packet=json.dumps(body,ensure_ascii=False).encode()+b"\n"
-    if set(body)!=needed or len(packet)>3072:
+    # Only the authenticated console list requests titles. Do not accept this flag
+    # from clients or add it to edits, profile summaries or archive requests.
+    if set(body)!=needed:
+        raise Problem(400,"画像请求格式不正确")
+    request=dict(body,profileTitles=True) if op=="list" else body
+    packet=json.dumps(request,ensure_ascii=False).encode()+b"\n"
+    if len(packet)>3072:
         raise Problem(400,"画像请求格式不正确")
     response=exchange(packet)
     if op=="list":
@@ -1146,14 +1151,17 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path=="/api/periodic":
             result=periodic(data,body)
         elif self.path=="/api/profiles":
+            def ensure_current():
+                with LOCK:
+                    if recheck()!=(remember,until):
+                        raise Problem(401,"请重新登录")
             if body.get("op")=="archive":
-                def ensure_current():
-                    with LOCK:
-                        if recheck()!=(remember,until):
-                            raise Problem(401,"请重新登录")
                 result=archive_action(data,body,ip,key,config,ensure_current)
             else:
                 result=profiles(data,body)
+                if body.get("op")=="list":
+                    # Revalidate the LAN session or Halo peer after the roster lookup.
+                    ensure_current()
         elif self.path=="/api/voices":
             result=voices(data,body)
         elif self.path=="/api/quota":

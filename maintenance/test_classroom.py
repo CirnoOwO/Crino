@@ -16,7 +16,7 @@ from test_github_actions import Fixture
 from test_maintenance import group_message
 
 
-IDEA = "建议给绘图队列增加预计等待时间"
+IDEA = "提建议 建议给绘图队列增加预计等待时间"
 TOPIC = ("绘图队列", "显示预计等待时间")
 SET = "你这个群也加个100字以上转发吧"
 AGREE = dict(faithful=True, public=True, new=True)
@@ -72,15 +72,22 @@ class School(Fixture):
 
 
 class Settings(School):
+    def checked_change(self, request):
+        before = self.groups()
+        notice = self.set_group(request)
+        self.assertEqual(self.groups(), before)
+        code = re.search(r"确认本群调整 [a-f0-9]{6}", notice)[0]
+        return self.set_group(code)
+
     def test_madoka_and_one_override(self):
         self.features(overrides={"4":dict(chat=False), "3":dict(typed=False)})
-        self.assertIn("100", self.set_group(SET))
+        self.assertIn("100", self.checked_change(SET))
         self.assertEqual(self.groups(), {"3":dict(foldChars=100,typed=False),"4":dict(chat=False)})
         self.assertIn("没有重复", self.set_group(SET))
         self.assertEqual(c.read(self.book)["revision"], 2)
-        self.set_group("这个群超过一百字就合并转发")
+        self.checked_change("这个群超过一百字就合并转发")
         self.assertEqual(self.groups()["3"]["foldChars"],101)
-        self.set_group("本群长回复合并转发恢复继承")
+        self.checked_change("本群长回复合并转发恢复继承")
         self.assertEqual(self.groups()["3"],dict(typed=False))
         self.assertEqual(self.writes, [])
         self.ask.assert_not_called()
@@ -126,7 +133,8 @@ class Settings(School):
                     self.settings.apply(value)
                 self.assertEqual(self.groups(),{})
                 self.assertFalse(self.settings.pending)
-        self.assertEqual(self.settings.apply(ticket(SET,33)), "")
+        self.assertIsNone(ticket(SET,33))
+        self.assertEqual(self.settings.apply(dict(ticket(SET,11),actor=33)), "")
         self.assertFalse(self.groups())
 
     def test_bound_one_time_confirmation(self):
@@ -168,11 +176,37 @@ class Settings(School):
         self.assertIn("100", text)
         self.desk.offer(event)
         self.assertIsNone(self.desk.take((3,7,11,22)))
+        self.assertEqual(c.read(self.book)["revision"],1)
+        code = re.search(r"确认本群调整 [a-f0-9]{6}", text)[0]
+        self.desk.offer(ticket(code, 11, mid=8))
+        self.assertIn("100", self.desk.take((3,8,11,22)))
         self.assertEqual(c.read(self.book)["revision"],2)
         self.desk.offer(ticket(IDEA))
         with patch("classroom.time.monotonic",return_value=time.monotonic()+20):
             self.desk.prune()
         self.assertTrue(all(row[2] is None for row in self.desk.events.values()))
+
+    def test_repeat_requires_fresh_confirmation(self):
+        code = re.search(r"确认本群调整 [a-f0-9]{6}", self.set_group("本群复读冷却改成 30 秒"))[0]
+        with patch("classroom.time.monotonic",return_value=time.monotonic()+301):
+            self.assertIn("过期", self.set_group(code))
+        self.assertFalse(self.groups())
+        self.checked_change("本群复读冷却改成 30 秒")
+        self.assertEqual(self.groups(), {"3":{"repeatCooldown":30}})
+
+    def test_slow_model_cannot_consume_expired_proof_or_repeat_reply(self):
+        for prune in (False, True):
+            mid = 13 if prune else 12
+            key = (3, mid, 11, 22)
+            self.desk.offer(ticket(SET, 11, mid=mid))
+            with patch("classroom.time.monotonic", return_value=time.monotonic()+20):
+                if prune:
+                    self.desk.prune()
+                self.assertEqual(self.desk.take(key), "")
+                self.desk.prune()
+                self.assertIsNone(self.desk.take(key))
+            self.assertFalse(self.desk.settings.pending)
+            self.assertFalse(self.groups())
 
     def test_plain_and_reply_permissions(self):
         self.assertIsNone(ticket(IDEA,33,55))
@@ -195,6 +229,16 @@ class Settings(School):
 
 
 class Ideas(School):
+    def test_model_or_quoted_intent_alone_cannot_submit(self):
+        for text in ("建议给绘图队列增加预计等待时间", "提建议", "提建议一下",
+                     "他说提建议 希望增加绘图排队预估", "提建议\n增加绘图队列等待时间"):
+            self.assertIsNone(ticket(text))
+            event = dict(ticket(), text=text)
+            self.assertFalse(classroom.proof(event, 55))
+            self.assertFalse(s.propose(event))
+        self.assertFalse(self.writes)
+        self.ask.assert_not_called()
+
     def test_two_reviews_one_public_issue(self):
         result = s.propose(ticket())
         self.assertEqual(result,dict(number=9,title=s.render(*TOPIC)[0]))
@@ -303,7 +347,7 @@ class Ideas(School):
         self.assertIsInstance(s.propose(ticket()),dict)
         self.assertIn("用完",s.send("fault","chat",s.policy()))
         self.assertFalse(s.seats(s.ledger()[1],1))
-        self.assertEqual(s.propose(ticket("希望你帮我画张图")), "")
+        self.assertEqual(s.propose(ticket("提建议 希望你帮我画张图")), "")
         self.assertEqual(self.ask.call_count,2)
         with patch.object(s,"day",return_value="later"):
             self.assertTrue(s.seats(s.ledger()[1],1))

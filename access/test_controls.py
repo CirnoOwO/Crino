@@ -251,8 +251,25 @@ class FeatureTests(unittest.TestCase):
         self.assertNotIn("3",self.save(**local,values={})["friends"])
         self.assertFalse(controls.read(self.path,self.data)["defaults"]["sklandAuto"])
 
+    def test_intent_content_requires_separate_consent(self):
+        field = controls.PAGES["chat"]["intentTextConsent"]
+        self.assertIs(field["default"],False)
+        self.assertEqual(field["scope"],"global")
+        self.assertIn("本轮脱敏文字",field["hint"])
+        old=self.save(values={"pluginIntent":True})
+        self.assertNotIn("intentTextConsent",old["defaults"])
+        for scope in ("friends","groups"):
+            with self.assertRaises(controls.Invalid):
+                self.save(scope=scope,id="4",values={"intentTextConsent":True})
+        book=self.save(values={"intentTextConsent":True,"pluginIntent":False})
+        self.assertEqual(book["defaults"],{"intentTextConsent":True,"pluginIntent":False})
+        book=self.save(values={"pluginIntent":True})
+        self.assertNotIn("intentTextConsent",book["defaults"])
+
     def test_plugin_intent_scope(self):
         field = controls.PAGES["chat"]["pluginIntent"]
+        self.assertIn("本轮脱敏文字",str(field))
+        self.assertIn("明确指令",str(field))
         self.assertIs(field["default"], True)
         self.assertEqual(field["scope"], "both")
         self.save(values={"pluginIntent":False})

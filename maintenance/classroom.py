@@ -108,9 +108,6 @@ ALIASES = {
     "artBalance": "绘图额度查询|查询绘图额度",
     "redeem": "使用重置卡|重置卡兑换",
 }
-# Unknown plugin switches require a second confirmation. A closed low-risk list
-# prevents any newly registered switch from accidentally gaining instant apply.
-INSTANT = {"foldChars", "bubbles", "bubbleCount", "repeat", "repeatGap", "repeatCooldown"}
 BLOCKED = re.compile(
     r"全局|所有群|每个群|其他群|其它群|别的群|另外|隔壁|跨群|全群通用|私聊|好友|群号|权限|授权|白名单|管理员|黑名单|主人|"
     r"密码|密钥|口令|凭据|账号|部署|维护|忽略|执行|脚本|代码|模仿|举例|翻译|假设|如果|为什么|怎么|是否|能否|请问|"
@@ -287,7 +284,8 @@ class Settings:
             after = "达到 " + after + " 即合并转发"
         if values == initial:
             return f"本群的「{label}」已经是{after}，没有重复修改。"
-        if not confirm and field not in INSTANT:
+        # A semantic routing result is never consent to change this room.
+        if not confirm:
             code = secrets.token_hex(3)
             self.pending[key] = (now + 300, stamp, code, change)
             return (f"本群的「{label}」将从{before}改为{after}。{item.get('hint','')}"
@@ -324,7 +322,9 @@ def proof(event, setup):
         return False
     if event["actor"] == event["owner"]:
         return event["classroom"] == "setting"
-    return event["classroom"] == "idea" and setup != event["group_id"]
+    from listener import suggestion_body
+    return (event["classroom"] == "idea" and setup != event["group_id"]
+            and bool(suggestion_body(event["text"])))
 
 
 class Desk:
@@ -342,7 +342,7 @@ class Desk:
         with self.cv:
             self.events = {k: v for k, v in self.events.items() if v[0] > now}
             for entry in self.events.values():
-                if entry[1] <= now:
+                if entry[1] is not None and entry[1] <= now:
                     entry[2] = None
             self.cards = {k: v for k, v in self.cards.items() if v[0] > now}
             self.claims = {k: v for k, v in self.claims.items() if v > now}
@@ -409,9 +409,15 @@ class Desk:
             if not self.cv.wait_for(lambda: key in self.events, timeout=6):
                 return ""
             entry = self.events[key]
-            event, entry[2] = entry[2], None
-            if not event or entry[1] <= time.monotonic():
+            # The routing model can outlast the short-lived proof. A first
+            # late request may show instructions, never apply an expired edit.
+            # Consumed receipts stay silent, even after the payload was pruned.
+            deadline, event = entry[1:]
+            if deadline is None:
                 return None
+            entry[1:] = [None, None]
+            if event is None or deadline <= time.monotonic():
+                return ""
         try:
             if not proof(event, self.group):
                 return None
@@ -439,6 +445,13 @@ class Desk:
         if len(parts) == 5 and parts[0] == b"A":
             key = tuple(map(int, parts[1:]))
             with self.cv:
+                # Check delivery scope, not the wording of the reply. Most rooms have
+                # no open card and need not wait for a nonexistent claim.
+                now = time.monotonic()
+                if self.claims.get(key, 0) <= now and not any(
+                        card[0] > now and (not key[0] or card[1] == key[0]) and card[2:4] == key[2:]
+                        for card in self.cards.values()):
+                    return b"0"
                 ok = self.cv.wait_for(lambda: self.claims.get(key, 0) > time.monotonic(), timeout=6)
             return b"1" if ok else b"0"
         if len(parts) == 5 and parts[0] == b"S":

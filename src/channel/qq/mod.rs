@@ -4095,6 +4095,13 @@ mod features {
         pub(super) fn count(&self, key: &str, fallback: usize, min: usize) -> usize {
             self.num(key, fallback, min, usize::MAX)
         }
+        // An old routing flag is not consent to send free text. Check only the
+        // administrator's global opt-in and still respect all local opt-outs.
+        pub(super) fn intent_text(&self, owners: &std::collections::HashSet<i64>) -> bool {
+            owners.len() == 1 && owners.iter().any(|admin| *admin > 0 && self.values["owner"] == admin.to_string())
+                && self.values["defaults"]["intentTextConsent"].as_bool() == Some(true)
+                && self.on("chat") && self.on("pluginIntent")
+        }
         pub(super) fn web_quiz(&self) -> bool {
             self.on("chat") && self.on("search")
                 && self.item("webQuiz").and_then(Value::as_bool) == Some(true)
@@ -4120,7 +4127,32 @@ mod features {
     }
 
     #[test]
-    fn quiz_is_opt_in_and_scoped() {
+    fn quiz_and_intent_consent_are_opt_in_and_scoped() {
+        // The administrator grants text processing globally. Individual scopes can only narrow it.
+        let mut rules = Rules { target: "4".into(), scope: "groups", ..Rules::default() };
+        assert!(!rules.intent_text(&[2].into()));
+        rules.values = Arc::new(serde_json::json!({
+            "owner":"2", "defaults":{"pluginIntent":true},
+            "groups":{"4":{"intentTextConsent":true,"pluginIntent":true}}
+        }));
+        assert!(!rules.intent_text(&[2].into()));
+        rules.values = Arc::new(serde_json::json!({
+            "owner":"2", "defaults":{"intentTextConsent":true},
+            "groups":{"3":{"pluginIntent":false}},
+            "friends":{"3":{"chat":false}}
+        }));
+        assert!(rules.intent_text(&[2].into()));
+        assert!(!rules.intent_text(&[1].into()));
+        assert!(!rules.intent_text(&[1,2].into()));
+        rules.target = "3".into();
+        assert!(!rules.intent_text(&[2].into()));
+        rules.scope = "friends";
+        assert!(!rules.intent_text(&[2].into()));
+        rules.target = "4".into();
+        assert!(rules.intent_text(&[2].into()));
+        rules.blocked = true;
+        assert!(!rules.intent_text(&[2].into()));
+
         // Existing read-only grants must never authorize an external submission.
         let mut r = Rules { target:"2".into(), scope:"groups", ..Rules::default() };
         r.values = Arc::new(serde_json::json!({
@@ -4708,6 +4740,8 @@ struct RecallKey {
 struct RecallTrackerInner {
     next_token: u64,
     active: HashMap<RecallKey, (u64, watch::Sender<bool>)>,
+    #[cfg(target_family = "unix")]
+    readers: HashMap<RecallKey, (std::sync::Weak<MsgEvent>, extensions::intents::Reader)>,
     recently_recalled: HashMap<RecallKey, Instant>,
 }
 
@@ -4733,6 +4767,8 @@ impl RecallTracker {
             inner: StdMutex::new(RecallTrackerInner {
                 next_token: 1,
                 active: HashMap::new(),
+                #[cfg(target_family = "unix")]
+                readers: HashMap::new(),
                 recently_recalled: HashMap::new(),
             }),
         }
@@ -4755,6 +4791,8 @@ impl RecallTracker {
         let token = inner.next_token;
         inner.next_token = inner.next_token.wrapping_add(1).max(1);
         let (tx, rx) = watch::channel(false);
+        #[cfg(target_family = "unix")]
+        inner.readers.remove(&key);
         inner.active.insert(key, (token, tx));
         (
             rx,
@@ -4770,6 +4808,8 @@ impl RecallTracker {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         Self::prune_expired(&mut inner, now);
+        #[cfg(target_family = "unix")]
+        inner.readers.remove(&key);
         inner.recently_recalled.insert(key, now);
         if let Some((_, tx)) = inner.active.get(&key) {
             let _ = tx.send(true);
@@ -4787,6 +4827,34 @@ impl RecallTracker {
             .is_some_and(|(cur_token, _)| *cur_token == token)
         {
             inner.active.remove(&key);
+            #[cfg(target_family = "unix")]
+            inner.readers.remove(&key);
+        }
+    }
+
+    // Keep only an enum for the lifetime of this exact, cancellable turn.
+    // A duplicate QQ id, a new burst or a recalled message cannot reuse it.
+    #[cfg(target_family = "unix")]
+    fn reader(&self, event: &Arc<MsgEvent>) -> extensions::intents::Reader {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match inner.readers.get(&recall_key_from_msg(event)) {
+            Some((origin, reader)) if origin.ptr_eq(&Arc::downgrade(event)) => *reader,
+            Some(_) => extensions::intents::Reader::Neither,
+            None => extensions::intents::Reader::Original,
+        }
+    }
+}
+
+#[cfg(target_family = "unix")]
+impl ActiveRequestGuard {
+    fn set_reader(&self, event: &Arc<MsgEvent>, reader: extensions::intents::Reader) {
+        let mut inner = self.tracker.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .active
+            .get(&self.key)
+            .is_some_and(|(token, tx)| *token == self.token && !*tx.borrow())
+        {
+            inner.readers.insert(self.key, (Arc::downgrade(event), reader));
         }
     }
 }
@@ -13603,20 +13671,26 @@ fn quota_command(text: &str) -> bool {
         "还有多少额度" | "我还有多少额度" | "我有几张重置卡")
 }
 
-fn quota_reply(ctx: &AppCtx, event: &MsgEvent, text: &str) {
-    if !features::get(event).on(if text.trim() == "使用重置卡" { "redeem" } else { "balance" }) { return; }
+fn read_quota_text(ctx: &AppCtx, event: &MsgEvent, tone: Tone) -> String {
     if ctx.cfg.is_owner(event.user_id) {
-        send_as(event, "你是咱的好伙伴，管理员免限额，重置卡 0 张，不用担心啦！⑨",
-            "老师查过了，管理员免限额，重置卡 0 张，无需使用。");
+        return tone.pick("你是咱的好伙伴，管理员免限额，重置卡 0 张，不用担心啦！⑨",
+            "老师查过了，管理员免限额，重置卡 0 张，无需使用。").to_owned();
+    }
+    match crate::runtime::qq_quota::balance_for(&ctx.cfg.state_dir, event.user_id, crate::runtime::usage::now(), tone == Tone::Keine) {
+        Err(e) if e.starts_with("无法保存") => tone.alert(e),
+        msg => msg.unwrap_or_else(str::to_owned),
+    }
+}
+
+fn quota_reply(ctx: &AppCtx, event: &MsgEvent, text: &str) {
+    let redeem = text.trim() == "使用重置卡";
+    if !features::get(event).on(if redeem { "redeem" } else { "balance" }) { return; }
+    let tone = Tone::event(event);
+    if !redeem || ctx.cfg.is_owner(event.user_id) {
+        send_notice(event, &read_quota_text(ctx, event, tone));
         return;
     }
-    let op = if text.trim() == "使用重置卡" {
-        crate::runtime::qq_quota::redeem_for
-    } else {
-        crate::runtime::qq_quota::balance_for
-    };
-    let tone = Tone::event(event);
-    let result = op(&ctx.cfg.state_dir, event.user_id, crate::runtime::usage::now(), tone == Tone::Keine);
+    let result = crate::runtime::qq_quota::redeem_for(&ctx.cfg.state_dir, event.user_id, crate::runtime::usage::now(), tone == Tone::Keine);
     match result {
         Err(e) if e.starts_with("无法保存") => send_notice(event, &tone.alert(e)),
         msg => send_notice(event, &msg.unwrap_or_else(str::to_owned)),
@@ -13863,7 +13937,9 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
     #[cfg(unix)]
     if ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1 && is_group && addressed
-        && (owner || prefs.proposals())
+        && ((owner && (!prefs.intent_text(&ctx.cfg.owner_qq)
+            || extensions::setting_control(&incoming.text)))
+            || (!owner && prefs.proposals() && extensions::suggestion_command(&incoming.text)))
         && !is_cancelled(&cancel_rx) && tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancel_rx) => true,
@@ -13872,17 +13948,24 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     {
         return;
     }
-    #[cfg(unix)]
-    let route = if owner && ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1 {
-        match extensions::message_route(&event, &incoming.text).await {
-            extensions::MessageRoute::Maintenance => return,
-            hint => hint,
-        }
-    } else {
-        extensions::MessageRoute::Unknown
-    };
     if is_cancelled(&cancel_rx) {
         return;
+    }
+    #[cfg(target_family = "unix")]
+    if ctx.cfg.owner_private_only && is_group && addressed {
+        // Neither a confirmation code nor a failed opt-in belongs in chat.
+        if extensions::setting_control(&incoming.text) {
+            if owner {
+                send_as(&event, "咱没核实到本群调整，先检查原来的提示吧！", "未核实本群调整，请检查原提示。");
+            }
+            return;
+        }
+        if !owner && extensions::suggestion_command(&incoming.text) {
+            if prefs.on("chat") {
+                send_as(&event, "咱没拿到建议回执，先请管理员核对本群开关和提交结果吧！", "未取得建议回执，请管理员核对本群开关和提交结果。");
+            }
+            return;
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -13944,20 +14027,43 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
     let quote_scope = if ctx.cfg.owner_private_only && is_group { event.group_id } else { None };
     let peer = (ctx.cfg.owner_private_only && !is_group).then_some((event.user_id, event.self_id));
-    let mut quoted = if direct_reply.is_some() {
-        direct_reply
-    } else if let Some(reply_id) = incoming.reply_msg_id {
-        tokio::select! {
-            biased;
-            _ = wait_cancelled(&mut cancel_rx) => {
-                eprintln!("[recall] silently interrupted during quote fetch: {recall_key:?}");
-                return;
-            }
-            q = fetch_quoted_message(&bot, reply_id, quote_scope, peer) => q,
+    // The listener owns its approvals. Resolve a quote on demand, once per
+    // message, including a failed lookup and an authenticated implicit reply.
+    let quote = tokio::sync::OnceCell::new_with(direct_reply.map(Some));
+    let resolve_quote = || quote.get_or_init(|| async {
+        fetch_quoted_message(&bot, incoming.reply_msg_id?, quote_scope, peer).await
+    });
+    #[cfg(target_family = "unix")]
+    let mut scheduled = None;
+    #[cfg(target_family = "unix")]
+    let route = if owner && ctx.cfg.owner_private_only && ctx.cfg.owner_qq.len() == 1 {
+        let can_route = (!is_group || addressed) && prefs.intent_text(&ctx.cfg.owner_qq)
+            && matches!(parse_incoming(is_group, addressed, false, &incoming.text), Some(Command::Ask(_)));
+        match extensions::message_route(
+            &event, &incoming.text, can_route, &mut scheduled, async || {
+                let quoted = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => return extensions::intents::Decision::Unavailable,
+                    result = resolve_quote() => result,
+                };
+                extensions::intents::predict(
+                    &ctx.cfg, &event, &incoming.text, quoted.as_ref(), &mut cancel_rx,
+                ).await
+            },
+        ).await {
+            extensions::MessageRoute::Maintenance => return,
+            hint => hint,
         }
     } else {
-        None
+        extensions::MessageRoute::Unknown
     };
+    if is_cancelled(&cancel_rx) { return; }
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => return,
+        _ = resolve_quote() => {}
+    }
+    let mut quoted = quote.into_inner().flatten();
     if guest_chat && incoming.reply_msg_id.is_some() && quoted.is_none() { return; }
     let is_reply_to_bot = quoted
         .as_ref()
@@ -14014,13 +14120,34 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         let text = incoming.text.trim();
         let mut choice = extensions::intents::Decision::Original;
         if ctx.cfg.owner_private_only && prefs.on("chat") && matches!(parsed_cmd.as_ref(), Some(Command::Ask(_))) {
-            // The authenticated maintenance listener may already have classified an
-            // owner request as drawing. Reuse only that positive decision. Edits
-            // and portraits still pass through their own media and subject checks.
-            if route != extensions::MessageRoute::Draw {
-                choice = extensions::intents::predict(&ctx.cfg, &event, text, quoted.as_ref(), &mut cancel_rx).await;
-            }
+            // Only formal commands bypass plugin scheduling. The maintenance
+            // listener cannot authorize a drawing or a private query here.
+            choice = match scheduled {
+                Some(answer) => answer,
+                // A legacy listener already classified this authenticated owner turn.
+                // Keep all original subject, media and quota checks in drawing::handle.
+                None if route == extensions::MessageRoute::Draw => extensions::intents::Decision::Original,
+                None => extensions::intents::predict(
+                    &ctx.cfg, &event, text, quoted.as_ref(), &mut cancel_rx,
+                ).await,
+            };
             if is_cancelled(&cancel_rx) { return; }
+            if let Some(guard)=&recall_guard {
+                guard.set_reader(&event,choice.reader());
+            }
+            // Only after the classifier selects the group settings plugin.
+            // The listener must have authenticated the very same event and
+            // remains solely responsible for parsing and confirming its value.
+            if owner && is_group && ctx.cfg.owner_qq.len() == 1 && choice.group_setting()
+                && !extensions::setting_control(text)
+                && tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => true,
+                    handled = extensions::classroom(&event, text, owner) => handled,
+                }
+            {
+                return;
+            }
             // Before natural-language lookup these prefixes went only to a
             // plugin. Retain that boundary even on an unavailable classifier.
             if extensions::route(text).is_some() {
@@ -16093,9 +16220,16 @@ async fn run_ask_core(
     let native_images = cfg!(unix) && std::env::var_os("CIRNO_PLUGIN_SOCKET").is_some()
         && !qqcli_bin_path().is_file();
     #[cfg(unix)]
-    let listening = extensions::listening::listening_request(prompt);
+    let reader = ctx.recalls.reader(&event);
     #[cfg(unix)]
-    let has_av = native_images && (extensions::listening::has_input(&event.original_json,listening)
+    let listening = match reader {
+        extensions::intents::Reader::Original => extensions::listening::listening_request(prompt),
+        extensions::intents::Reader::AudioVideo => true,
+        _ => false,
+    };
+    #[cfg(target_family = "unix")]
+    let has_av = native_images && matches!(reader, extensions::intents::Reader::Original|extensions::intents::Reader::AudioVideo)
+        && (extensions::listening::has_input(&event.original_json,listening)
         || incoming_media.iter().any(|item| item.has_playback)
         || quoted_chain.iter().any(|q| q.raw_data.as_ref()
             .is_some_and(|d| extensions::listening::has_input(d,listening))));
@@ -16795,7 +16929,7 @@ async fn run_ask_core(
         let result = tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancel_rx) => return,
-            result = extensions::blog::lookup(prompt, quoted_chain) => result,
+            result = extensions::blog::lookup(prompt, quoted_chain, reader) => result,
         };
         match result {
             Ok(Some((evidence, site_only))) => {

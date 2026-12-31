@@ -106,6 +106,20 @@ class Desk(unittest.TestCase):
             self.assertTrue(start.call_args.kwargs.get("unlimited"))
             ask.assert_called_once()
 
+    def test_spoken_without_time_keyword(self):
+        self.start()
+        old=self.view()["plan"]
+        order,limit="交给你啦","多花点功夫也可以"
+        vote=dict(action="start",order=order,duration="unlimited",limit=limit)
+        with patch.object(c,"ask",return_value=vote) as model,patch.object(c,"prepare",return_value="模拟") as start:
+            self.send("say",text=order+"，"+limit)
+            model.assert_called_once()
+            self.assertNotIn(old,model.call_args.args[0])
+            start.assert_called_once()
+            self.assertIs(start.call_args.kwargs.get("unlimited"),True)
+            self.assertNotIn(limit,start.call_args.args[1])
+            c.deploy.assert_not_called()
+
     def test_time_needs_current_view(self):
         self.start()
         view=self.view()
@@ -194,18 +208,23 @@ class Desk(unittest.TestCase):
         revision = "也标明不重复发布。"
         unsafe = "清空工房编辑记录"
         with patch.object(c, "ask", side_effect=[
-                dict(intent="propose", plan=plan), dict(intent="revise", plan=plan+revision),
+                dict(intent="propose", plan=plan), dict(action="discuss",order="",duration="unclear",limit=""),
+                dict(intent="revise", plan=plan+revision),
                 dict(kind="hold"), test_progress.read_line(1), test_progress.change()]) as ask:
             self.listener.send(request, 55)
             self.send("say", text=revision)
             self.listener.send("同意，"+unsafe, 55)
             self.assertEqual(self.view()["plan"], plan+revision)
             self.assertTrue(self.view()["ready"])
-            self.assertEqual(ask.call_count, 3)
+            self.assertEqual(ask.call_count, 4)
             self.send("start")
         self.assertEqual(self.view()["mode"], "pending")
         prompts = [call.args[0] for call in ask.call_args_list]
-        self.assertEqual(len(prompts), 5)
+        self.assertEqual(len(prompts), 6)
+        timing=prompts.pop(1)
+        self.assertIn(revision,timing)
+        self.assertNotIn(request,timing)
+        self.assertNotIn(plan,timing)
         for prompt in prompts:
             self.assertEqual(prompt.count(c.WORKSHOP_RULE), 1)
         for prompt, data in zip(prompts, (request, revision, unsafe)):

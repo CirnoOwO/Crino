@@ -60,22 +60,42 @@ def execute(event, reply, decide=None, discussion=None):
                     return True
                 return False
             draft = state.get("draft")
+            # Only the independent listener knows which messages are controls.
+            # A plugin vote can release ordinary text or abstain. The trusted
+            # controller still has to classify proposals and verify all actions.
+            screened = False
+            if hasattr(decide, "screen"):
+                vote = decide.screen()
+                if vote in (b"P", b"H"):
+                    decide(False)
+                    if discussion is not None and vote != b"H":
+                        discussion.clear()
+                    return
+                screened = vote == b"N"
+                if screened:
+                    safe = dialogue.screened_request(event)
+                    if not safe:
+                        if decide(True):
+                            reply("请去掉敏感内容，用一句话描述要改的功能。未生成方案。")
+                        return
+                    event = safe
             order = dialogue.plan_order(event, draft)
             if order == "hold":
                 if reserve(True):
                     reply(dialogue.TIME_HOLD if event.get("reply_id") or event.get("web") else
                           "请直接引用当前方案确认开工。未开始修改。")
                 return
-            request = dict(event,text=order) if order else event
+            discussing = order == "discuss"
+            request = dict(event,text=order) if order and not discussing else event
             # Check the exact same approval as before. A time choice alone
             # must never become a start or an authorization to deploy.
             approval, _ = dialogue.approval_terms(request["text"].strip())
             control = dict(request, text=approval)
-            reading = dialogue.read_plan_reply(control, draft)
-            with self_review.authorized(control, draft, reading=reading):
-                result = dialogue.route(state,request,reply,reserve,reading=reading,discussion=discussion)
+            with self_review.authorized(control, draft):
+                result = dialogue.route(state,request,reply,reserve,discussing=discussing,
+                                        discussion=discussion, screened=screened)
             if discussion is not None:
-                if routed_draw:
+                if routed_draw or screened:
                     discussion.clear()
                 else:
                     discussion.observe(event, result, state)
@@ -120,7 +140,7 @@ def busy_reply(event, decide, send=None):
             return
         action = "取消维护" if dialogue.quoted_cancel(event) else dialogue.renewal_action(event["text"])
         return busy_control(action,event.get("group_id"),quote=quote) or "当前没有等待续期的维护任务。"
-    if clock_notice and dialogue.time_hint(event["text"]):
+    if clock_notice and dialogue.control_phrase(event["text"]):
         if decide and not decide(True):
             return
         if not send:
@@ -134,7 +154,7 @@ def busy_reply(event, decide, send=None):
         if decide(True):
             return "正在处理维护任务，请等待结果。其他操作未执行。"
         return
-    if decide and dialogue.plugin_turn(event):
+    if decide and (hasattr(decide, 'screen') or dialogue.plugin_turn(event)):
         # Share only the release/claim decision. No maintenance context,
         # user text or draft is copied into the chat channel.
         return dialogue.unclaimed(event, decide)
@@ -314,8 +334,8 @@ def dispatch(conn, pool, running, decisions, hub=None):
         def confirm_card(event, ticket, words, requirement, item, answer):
             """Runs on the serialized worker. Do not block incoming cancellations or hold JOB_LOCK."""
             try:
-                verdict = dialogue.time_verdict(words, "待办卡")
-                if verdict is None:
+                verdict = dialogue.time_verdict(words, "待办卡", event.get("group_id"))
+                if verdict not in ("normal","unlimited"):
                     return answer(dialogue.TIME_HOLD)
                 import suggestions
                 state = read(STATE)
@@ -338,7 +358,7 @@ def dispatch(conn, pool, running, decisions, hub=None):
                 event = dict(event)
                 if "duration" in event and (event["duration"]!="unlimited" or "phrase" in event):
                     return
-                if "phrase" in event and (not isinstance(event["phrase"],str) or not dialogue.card_phrase(event["phrase"])):
+                if "phrase" in event and (not isinstance(event["phrase"],str) or not dialogue.control_phrase(event["phrase"])):
                     return
                 duration, words = event.pop("duration",None), event.pop("phrase",None)
                 original = dict(event)
@@ -438,7 +458,7 @@ def dispatch(conn, pool, running, decisions, hub=None):
                     continue
             if not qq_maintenance():
                 discussion.clear()
-                claimed = disabled_request(event)
+                claimed = not hasattr(decide, 'screen') and disabled_request(event)
                 if (not decide or decide(claimed)) and claimed:
                     send("QQ 维护入口已关闭，请在管理台的维护工作台操作。")
                 continue

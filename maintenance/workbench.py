@@ -189,11 +189,12 @@ class Hub:
                     if not view.get("renewal"):
                         return dict(error="当前不在续期时段")
                     result = c.busy_control(renew, group)
-                elif op=="say" and view.get("renewal") and dialogue.time_hint(text):
+                elif op=="say" and view.get("renewal") and dialogue.control_phrase(text):
                     def heard(result):
                         record("assistant",result)
                         self.reply(group,result)
-                    result = dialogue.check_renewal(text, group, heard, quote=None)
+                    result = dialogue.check_renewal(text, group, heard, quote=None,
+                                                    supplement=lambda: supplement(text, group, "web"))
                     if not result:
                         self.revision = secrets.token_urlsafe(18)
                         return dict(accepted=True)
@@ -218,7 +219,7 @@ class Hub:
                 revise = True
             elif op=="cancel" and mode in ("draft","paused","pending"):
                 text = "/维护 取消"
-            elif op=="say" and mode=="paused" and view.get("renewal") and dialogue.time_hint(text):
+            elif op=="say" and mode=="paused" and view.get("renewal") and dialogue.control_phrase(text):
                 natural = True
             elif op=="resume" and mode=="paused":
                 text = renew if view.get("renewal") else "/维护 继续"
@@ -231,7 +232,7 @@ class Hub:
             event = {"id":"web-"+secrets.token_hex(12), "text":text,
                      "web":True, "natural":natural, "revise":revise, "allow_review":view["selfReview"]}
             if natural and duration and (mode=="idle" or dialogue.approved(text)
-                    or dialogue.time_hint(text) or dialogue.consent_note(text) is not None):
+                    or dialogue.control_phrase(text) or dialogue.consent_note(text) is not None):
                 event["duration"] = duration
             if group:
                 event["group_id"] = group

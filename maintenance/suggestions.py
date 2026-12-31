@@ -11,7 +11,7 @@ import classroom
 import controller as c
 import github_account as gh
 import github_actions as actions
-from listener import CLASS_HINTS
+from listener import suggestion_body
 
 
 # The model selects facts from a public vocabulary, never issue prose, a
@@ -88,17 +88,13 @@ def terms(text, vocab):
 
 
 def candidate(text):
-    text = unicodedata.normalize("NFKC", text).strip().lower()
-    if not any(k in text for k in CLASS_HINTS["idea"]):
-        return
-    if not re.search(r"功能|支持|新增|增加|加一|加入|加个|做个|添加|需求|建议|改进|优化|提.{0,2}issue|开发", text):
+    text = unicodedata.normalize("NFKC", suggestion_body(text)).strip().lower()
+    if not text:
         return
     actions.safe(text)
     gh.require(not PRIVATE.search(text), "privacy")
     domains, effects = terms(text, TOPICS), terms(text, WISHES)
     if not domains or not effects:
-        if re.search(r"加个|加一|建议.{0,10}(?:加|支持|做)|新增|功能需求|开发", text):
-            raise gh.Unavailable("model")
         return
     fields = {"explicit": dict(type="boolean"), "topic": dict(type="string", enum=["", *domains]),
               "feature": dict(type="string", enum=["", *effects])}

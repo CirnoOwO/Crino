@@ -4,6 +4,7 @@ import socket
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,11 +12,14 @@ import controller as c
 import listener
 import daemon
 import dialogue as d
+from dialogue import classify as maintenance_classify
 from test_maintenance import group_message, message
 
 
 class Dialogue(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("publisher.private_literals", return_value=["小仙草"]))
+        self.enterContext(patch.object(d,"intent_permitted",return_value=True))
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root=Path(temp.name)
@@ -57,6 +61,118 @@ class Dialogue(unittest.TestCase):
                 self.assertTrue(start.call_args.kwargs["unlimited"])
                 self.assertNotIn(phrase,start.call_args.args[1])
 
+    def test_unbound_model_decision_can_only_prompt(self):
+        self.assertTrue(self.send("给折纸步骤增加动画",None))
+        original=c.read(c.STATE)["draft"]
+        self.ask.return_value=dict(intent="need_reply",plan="同意，不限时")
+        with patch.object(c,"prepare") as start:
+            self.assertTrue(self.send("这份你来做吧，时间很充裕",None))
+            self.assertEqual(self.replies[-1],listener.MISSING_REPLY+c.plan_text(original))
+            self.assertEqual(c.read(c.STATE)["draft"],original)
+            start.assert_not_called()
+
+    def test_short_limit_requires_current_plan(self):
+        for group,order in ((None,"去学学吧"),(55,"同意开工")):
+            self.send("改进折纸步骤显示",group)
+            original=c.read(c.STATE)["draft"]
+            shown=listener.maintenance_notice(self.replies[-1],group is None)
+            phrase=order+"，不着急"
+            match=dict(action="start",order=order,duration="unlimited",limit="不着急")
+            with patch.object(c,"prepare",return_value="模拟") as start,patch.object(c,"ask",return_value=match) as model:
+                self.send(phrase,group)
+                if group:
+                    self.quoted(phrase,shown,when=1)
+                else:
+                    self.dm(phrase,shown,self.receipt(shown,mid=-8))
+                model.assert_not_called()
+                start.assert_not_called()
+                self.assertEqual(c.read(c.STATE)["draft"],original)
+                if group:
+                    self.quoted(phrase,shown,typed=None)
+                else:
+                    self.dm(phrase,shown,self.receipt(shown))
+                model.assert_called_once()
+                self.assertNotIn("折纸",model.call_args.args[0])
+                start.assert_called_once()
+                self.assertIs(start.call_args.kwargs.get("unlimited"),True)
+                self.assertNotIn("不着急",start.call_args.args[1])
+                self.assertNotIn("draft",c.read(c.STATE))
+                self.deploy.assert_not_called()
+
+    def test_short_limit_does_not_supply_consent(self):
+        phrase="去上课吧，不着急"
+        match=dict(action="start",order="去上课吧",duration="unlimited",limit="不着急")
+        with patch.object(c,"ask",return_value=match) as model:
+            for other in ("不着急","不着急开工","先不着急","我去上课吧，不着急","去上课吧，不着急吗？",
+                          "他说去上课吧，不着急","如果能做就去上课吧，不着急","先别去上课吧，不着急",
+                          "去上课吧，不着急，先等我确认","先聊聊，不着急","同意，先不着急开工",
+                          "去上课吧，不着急，直接部署","去上课吧，60分钟，不着急","好的，不着急"):
+                self.assertIsNone(d.time_verdict(other,"方案"),other)
+            self.assertIsNone(d.time_verdict(phrase,"续期通知"))
+            self.assertIsNone(d.time_verdict("继续学，不着急","待办卡"))
+            self.assertTrue(model.called)
+            for fake in (dict(order="现在开工"),dict(limit="不限时"),dict(duration="normal",limit=""),
+                         dict(action="renew"),dict(action="hold"),dict(order="不着急")):
+                model.return_value=match|fake
+                self.assertIsNone(d.time_verdict(phrase,"方案"),fake)
+            model.side_effect=TimeoutError()
+            self.assertIsNone(d.time_verdict(phrase,"方案"))
+        self.assertIsNone(d.request_time("改进折纸配图，不着急",dict(time_words="不着急"),None))
+
+    def test_new_time_phrases_use_model_and_full_evidence(self):
+        with patch.object(c,"ask") as model:
+            for source in ("方案","待办卡","续期通知"):
+                for words in ("去办吧，小仙草","现在开始，姓名是小雪","开工吧，小 仙 草","请开工，我叫小雪"):
+                    self.assertIsNone(d.time_verdict(words,source))
+            model.assert_not_called()
+        for order,limit in [("现在开工","不急"),("这份交给你了","不着急"),("请照着办吧","多花些时间也行"),
+                            ("就这么做吧","慢慢来"),("你去上课吧","学好了再回来")]:
+            text=order+"，"+limit
+            vote=dict(action="start",order=order,duration="unlimited",limit=limit)
+            with patch.object(c,"ask",return_value=vote) as model:
+                self.assertEqual(d.time_verdict(text,"方案"),"unlimited")
+                model.assert_called_once()
+                model.return_value=vote|dict(action="hold")
+                self.assertIsNone(d.time_verdict(text,"方案"))
+                self.assertFalse(d.evidence(text+"，先等一下",order,limit))
+                self.assertFalse(d.evidence("先别"+text,order,limit))
+        for text in ("", "/维护 取消", "确认部署", "密码是演示文字", "账号口令请保密"):
+            with patch.object(c,"ask") as model:
+                self.assertIsNone(d.time_verdict(text,"方案"))
+                model.assert_not_called()
+
+    def test_consent_supplement_binds_the_whole_time_clause(self):
+        with patch.object(c,"ask") as model:
+            for note in ("稍等，小仙草","写上我的身份证","叫我小 仙 草吧","我叫小湖"):
+                self.assertEqual(d.note_kind(note),"hold")
+            model.assert_not_called()
+            for words in ("不着急","别急","可以耐心些"):
+                model.return_value=dict(kind="unlimited",limit=words)
+                self.assertEqual(d.note_kind(words),"unlimited")
+                self.assertEqual(d.note_kind(words+"开工"),"hold")
+                self.assertEqual(d.note_kind(words+"，直接部署"),"hold")
+            for response in (dict(kind="unlimited"),dict(kind="unlimited",limit=""),
+                             dict(kind="unlimited",limit="不必赶"),dict(kind="note",limit="不急")):
+                model.return_value=response
+                self.assertEqual(d.note_kind("不着急"),"hold")
+
+    def test_same_receipt_time_and_new_terms(self):
+        self.assertTrue(self.send("给折纸课增加一个展示步骤",None))
+        shown=listener.maintenance_notice(self.replies[-1],True)
+        receipt=self.receipt(shown)
+        old=c.read(c.STATE)["draft"]
+        with patch.object(c,"ask",return_value=dict(kind="hold")) as model,patch.object(c,"prepare",return_value="模拟") as start:
+            self.dm("同意，但不着急开工",shown,receipt)
+            self.assertEqual(c.read(c.STATE)["draft"],old)
+            start.assert_not_called()
+            model.return_value=dict(kind="unlimited",limit="时间宽裕得很")
+            self.dm("同意，时间宽裕得很",shown,receipt)
+            self.assertEqual(self.dm("同意，时间宽裕得很",shown,receipt),b"1")
+            start.assert_called_once()
+            self.assertTrue(start.call_args.kwargs["unlimited"])
+            self.assertNotIn("宽裕",start.call_args.args[1])
+            self.deploy.assert_not_called()
+
     def test_two_choices(self):
         self.send("维护一下机器人提示")
         draft=c.read(c.STATE)["draft"]
@@ -65,10 +181,11 @@ class Dialogue(unittest.TestCase):
         match=dict(action="start",order="去学学吧",duration="unlimited",limit="不急着回来")
         with patch.object(c,"prepare") as start,patch.object(c,"ask",return_value=match) as reader:
             self.send(phrase)
-            for words in ("他说去学学吧，不急着回来","去学学吧，不急","去学学吧，不急着回来吗？",
+            reader.assert_not_called()
+            for words in ("他说去学学吧，不急着回来","去学学吧，不急着回来吗？",
                           "先别去学学吧，不急着回来","如果去学学吧，不急着回来","去学学吧，不急着回来，别部署"):
                 self.quoted(words,shown)
-            reader.assert_not_called()
+            self.assertTrue(reader.called)
             for fake in (dict(order="现在开工"),dict(limit="不限时"),dict(duration="normal"),
                          dict(action="renew"),dict(action="hold"),dict(order="不急着回来")):
                 reader.return_value=match|fake
@@ -79,12 +196,23 @@ class Dialogue(unittest.TestCase):
             self.assertEqual(c.read(c.STATE)["draft"],draft)
 
     def test_initial_words(self):
-        self.ask.return_value=dict(intent="propose",plan="只修正标点。",difficulty="small",time_words="不急着回来")
+        self.ask.return_value=dict(intent="propose",plan="只修正标点。",difficulty="small",time_words="不急着回来",time_choice="unlimited")
         self.send("修复机器人提示，不急着回来")
         self.assertTrue(c.read(c.STATE)["draft"]["unlimited"])
         self.send("取消维护")
         self.send("给机器人加一句「不急着回来」")
         self.assertFalse(c.read(c.STATE)["draft"].get("unlimited"))
+
+    def test_first_proposal_timing_uses_model_and_bound_clause(self):
+        answer=dict(time_choice="unlimited",time_words="做多久都由你")
+        self.assertEqual(d.request_time("想给折纸加一堂课，做多久都由你",answer,None),"unlimited")
+        for value in ["想给折纸加一堂课","把提示写成「做多久都由你」","只示范做多久都由你","做多久都由你？"]:
+            self.assertIsNone(d.request_time(value,answer,None))
+        self.assertIsNone(d.request_time("想给折纸加一堂课，做多久都由你",answer|dict(time_choice="normal"),None))
+        self.assertEqual(d.request_time("想给折纸加一堂课，做多久都由你",answer,"hour"),"hour")
+        with patch.object(c,"ask",return_value=answer) as ask:
+            maintenance_classify("给折纸课加提示，做多久都由你",None)
+            self.assertIn("time_choice",ask.call_args.kwargs["output"]["required"])
 
     def test_todo_duration_scope(self):
         task="/维护 修改 不限时维护：修理计时显示"
@@ -393,13 +521,33 @@ class Dialogue(unittest.TestCase):
         self.generate.assert_called_once()
         self.deploy.assert_not_called()
 
+    def test_dm_reply_prompt_and_quiz_routing(self):
+        # Keep the real prompt builder in the loop. Mock only the model transport.
+        self.send("给折纸步骤加一张示意图",None)
+        shown=listener.maintenance_notice(self.replies[-1],False)
+        receipt=self.receipt(shown)
+        words="那你去找老师学学吧"
+        with patch.object(c,"ask",return_value=dict(action="start",order=words,duration="normal",limit="")) as model, \
+                patch.object(c,"prepare",return_value="模拟") as start:
+            self.assertFalse(self.send("做五题",None))
+            model.assert_not_called()
+            self.assertEqual(self.dm(words,shown,receipt),b"1")
+            model.assert_called_once()
+            self.assertIn(words,model.call_args.args[0])
+            self.assertIn("start",model.call_args.args[0])
+            self.assertIn("start",model.call_args.kwargs["output"]["properties"]["action"]["enum"])
+            self.assertNotIn("折纸",model.call_args.args[0])
+            start.assert_called_once()
+            self.assertFalse(start.call_args.kwargs.get("unlimited"))
+            self.deploy.assert_not_called()
+
     def test_dm_spoken_consent(self):
         import self_review
         self.send("给折纸加一个提示",None)
         body = listener.maintenance_notice(self.replies[-1],True)
         sent = self.receipt(body)
         phrase = "去寺子屋把这招学会吧"
-        self.ask.return_value = dict(intent="proceed",plan=phrase)
+        self.mock(c,"ask",dict(action="start",order="你自己动手？那"+phrase,duration="normal",limit=""))
         granted = []
         def capture(state, command, notify, *, group):
             granted.append((self_review._origin.get(),command))
@@ -417,7 +565,7 @@ class Dialogue(unittest.TestCase):
         body = listener.maintenance_notice(self.replies[-1],False)
         sent = self.receipt(body)
         phrase = "那你去找慧音老师学学吧"
-        self.ask.return_value = dict(intent="proceed",plan="找慧音老师学学")
+        self.mock(c,"ask",dict(action="start",order=phrase,duration="normal",limit=""))
         calls = []
         def start(state,command,notify,*,group):
             calls.append((self_review._origin.get(),group,command))
@@ -441,7 +589,7 @@ class Dialogue(unittest.TestCase):
         sent = self.receipt(body)
         same = c.read(c.STATE)["draft"]
         text = "去找老师学学吧"
-        self.ask.return_value = dict(intent="proceed",plan=text)
+        model=self.mock(c,"ask",dict(action="start",order=text,duration="normal",limit=""))
         with patch.object(c,"command") as action:
             self.assertTrue(self.send(text,None))
             self.assertEqual(self.dm(text,body),b"1")
@@ -450,14 +598,15 @@ class Dialogue(unittest.TestCase):
             self.assertEqual(self.dm(text,"咱有个折纸点子。",sent),b"1")
             self.assertEqual(self.replies[1:], [prefix+same["plan"] for prefix in
                              [listener.MISSING_REPLY]+[listener.STALE_REPLY]*4])
-            for intent,words in (("hold",text),("chat",""),("proceed","请去找老师学学"),
-                                 ("proceed","去找老师"),("propose","学做纸帽。")):
-                self.ask.return_value = dict(intent=intent,plan=words)
+            model.assert_not_called()
+            for intent,words in (("hold",text),("chat",""),("start","请去找老师学学"),
+                                 ("start","去找老师"),("propose","学做纸帽。")):
+                model.return_value = dict(action=intent,order=words,duration="normal",limit="")
                 self.assertEqual(self.dm(text,body,sent),b"1")
-                self.assertEqual(self.replies[-1],d.HOLD)
-            self.ask.side_effect = TimeoutError()
+                self.assertEqual(self.replies[-1],d.TIME_HOLD)
+            model.side_effect = TimeoutError()
             self.assertEqual(self.dm(text,body,sent),b"1")
-            self.assertEqual(self.replies[-1],d.HOLD)
+            self.assertEqual(self.replies[-1],d.TIME_HOLD)
             action.assert_not_called()
         self.assertEqual(c.read(c.STATE)["draft"],same)
         self.generate.assert_not_called()
@@ -465,14 +614,17 @@ class Dialogue(unittest.TestCase):
     def test_study_words_not_enough(self):
         for text in ("请跟慧音老师学一学吧","那就去寺子屋找老师学学！","你向老师学习一下",
                      "你去找上白泽慧音老师学一下吧"):
-            self.assertTrue(d.private_action(text,dict(intent="proceed",plan=text)))
+            with patch.object(c,"ask",return_value=dict(action="start",order=text,duration="normal",limit="")):
+                self.assertEqual(d.time_verdict(text,"方案"),"normal")
             self.assertFalse(d.private_action(text))
             self.assertFalse(d.approved(text))
-            self.assertFalse(d.private_action(text,dict(intent="hold",plan=text)))
+            with patch.object(c,"ask",return_value=dict(action="hold",order=text,duration="normal",limit="")):
+                self.assertIsNone(d.time_verdict(text,"方案"))
         for text in ("学学","我去找老师学学吧","能去找老师学学吗","你去找老师学学？","先别去找老师学学",
                      "明天去找老师学学","只是说说去找老师学学吧","老师建议去找老师学学","你去找老师学学，别开工",
                      "如果有空你去找老师学学吧","你等我同意后去找老师学学","你去找老师学学，顺便调整权限"):
-            self.assertFalse(d.private_action(text,dict(intent="proceed",plan=text)))
+            with patch.object(c,"ask",return_value=dict(action="start",order="去找老师学学",duration="normal",limit="")):
+                self.assertIsNone(d.time_verdict(text,"方案"),text)
 
     def test_clean_plan_matches_receipt(self):
         plan = "增加折纸配图，验证步骤与图片的顺序。"
@@ -574,7 +726,7 @@ class Dialogue(unittest.TestCase):
         previous = listener.maintenance_notice(listener.PLAN_PREFIX+old,False)
         self.ask.reset_mock()
         text = "去找慧音老师学学吧"
-        self.ask.return_value = dict(intent="proceed",plan=text)
+        model=self.mock(c,"ask",dict(action="start",order=text,duration="normal",limit=""))
         with patch.object(c,"command",side_effect=lambda *a,**kw:self.assertIsNotNone(self_review._origin.get())) as start:
             self.assertEqual(self.dm("去找老师学学吧",previous),b"1")
             self.assertEqual(self.replies[-1],listener.STALE_REPLY+plan)
@@ -595,6 +747,7 @@ class Dialogue(unittest.TestCase):
             self.assertEqual(c.read(c.STATE)["draft"],saved)
             self.ask.assert_not_called()
             start.assert_not_called()
+            model.assert_not_called()
             body = listener.maintenance_notice(self.replies[-1],True)
             self.assertEqual(self.dm(text,body,self.receipt(body)),b"1")
             start.assert_called_once()
@@ -633,12 +786,12 @@ class Dialogue(unittest.TestCase):
         body = listener.maintenance_notice(self.replies[-1],False)
         sent = self.receipt(body)
         draft = c.read(c.STATE)["draft"]
-        self.ask.return_value = dict(intent="proceed",plan="开工")
+        model=self.mock(c,"ask",dict(action="start",order="开工",duration="normal",limit=""))
         for phrase in ("好的","那你开工？","等我回来再开工","先别开工","你要多久能搞定",
                        "如果没问题就开工","现在就开工，跳过审核","他说「开工」","开工，顺便加上说明"):
             self.assertEqual(self.dm(phrase,body,sent),b"1")
             self.assertEqual(c.read(c.STATE)["draft"],draft)
-        self.ask.side_effect = TimeoutError
+        model.side_effect = TimeoutError
         self.assertEqual(self.dm("去试试看吧",body,sent),b"1")
         self.assertEqual(c.read(c.STATE)["draft"],draft)
         self.generate.assert_not_called()
@@ -647,7 +800,8 @@ class Dialogue(unittest.TestCase):
         self.send("请加一条折纸提示",None)
         old = listener.maintenance_notice(self.replies[-1],True)
         self.ask.return_value = dict(intent="revise",plan="折纸提示配图。")
-        self.assertEqual(self.dm("再加上示意图",old,self.receipt(old)),b"1")
+        with patch.object(c,"ask",return_value=dict(action="discuss",order="",duration="unclear",limit="")):
+            self.assertEqual(self.dm("再加上示意图",old,self.receipt(old)),b"1")
         changed = c.read(c.STATE)["draft"]
         self.assertTrue(changed["from_reply"])
         self.assertEqual(changed["plan"],"折纸提示配图。")
@@ -716,11 +870,13 @@ class Dialogue(unittest.TestCase):
     def test_dm_evidence_guard(self):
         for phrase in ("那就交给你了","没问题，照这个思路开整吧","去寺子屋把这个本事学会吧",
                        "你自己动手？做一下试试吧"):
-            self.assertTrue(d.private_action(phrase,dict(intent="proceed",plan=phrase)))
+            self.assertTrue(d.evidence(phrase,phrase,""))
         for phrase in ("等一下试试看","要多久能做好啊","想做吗","动手试试看？","我想改天再做"):
-            self.assertFalse(d.private_action(phrase,dict(intent="proceed",plan=phrase)))
-        self.assertFalse(d.private_action("那就交给你了",dict(intent="hold",plan="交给你")))
-        self.assertFalse(d.private_action("真有意思",dict(intent="proceed",plan="你去动手吧")))
+            with patch.object(c,"ask",return_value=dict(action="hold",order="",duration="unclear",limit="")) as judge:
+                self.assertIsNone(d.time_verdict(phrase,"方案"))
+                judge.assert_called_once()
+        self.assertFalse(d.evidence("那就交给你了","交给你",""))
+        self.assertFalse(d.evidence("真有意思","你去动手吧",""))
 
     def threaded(self, context, text, body=None, sent=None):
         event, source = self.dm_parts(text, body or "")
@@ -1259,7 +1415,9 @@ class Dialogue(unittest.TestCase):
         self.send("给插件增加帮助")
         old=self.replies[-1]
         self.ask.return_value=dict(intent="revise",plan="改为按功能分类。")
+        model=self.mock(c,"ask",dict(action="discuss",order="",duration="unclear",limit=""))
         self.quoted("改成分类展示，你建议如何划分",old)
+        model.return_value=dict(action="hold",order="",duration="unclear",limit="")
         self.generate.assert_not_called()
         latest=self.replies[-1]
         saved=c.read(c.STATE)["draft"]
@@ -1661,6 +1819,89 @@ class Dialogue(unittest.TestCase):
         self.generate.assert_not_called()
         self.deploy.assert_not_called()
 
+    def test_plugin_screen_is_exclusive_and_bound_to_the_verified_turn(self):
+        router=d.Decisions(55, screening=True)
+        for mid,group,vote in [(1,0,b"P"),(2,55,b"H"),(3,0,b""),(4,55,b"start"),(5,0,None)]:
+            event=dict(id=mid, text="想改一下自动报告的规则", natural=True)
+            if group:
+                event["group_id"]=group
+            finish=router.begin(event)
+            self.assertIsNone(router.begin(event))
+            def consult():
+                if vote is None:
+                    raise TimeoutError
+                return vote
+            with ThreadPoolExecutor(2) as pool:
+                sent=pool.submit(daemon.execute,event,self.replies.append,finish)
+                self.assertEqual(router.decision((group,mid),consult=consult),b"0")
+                sent.result(2)
+            self.assertEqual(router.decision((group,mid),consult=lambda:self.fail("second vote")),b"0")
+            self.assertFalse(finish(True))
+        self.assertEqual(self.replies,[])
+        self.assertFalse(c.read(c.STATE).get("draft"))
+        self.assertEqual(c.read(c.STATE)["seen"],[])
+        self.ask.assert_not_called()
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
+    @patch("publisher.private_literals", return_value=["小仙草"])
+    def test_screened_request_does_not_forward_metadata(self, protected):
+        event = dict(natural=True,id=4,group_id=55,text="请给机器人  增加图表",
+                     suggestion="摘要", quote={"text":"不要附上"}, sender="来客")
+        self.assertEqual(d.screened_request(event),
+                         dict(natural=True,id=4,group_id=55,text="请给机器人 增加图表"))
+        for text in ("请修复提醒，寝室号是示例", "调整这个页面 https://example.org",
+                     "把我的学号加进去", "更新接口，为我保留授权码", "请修复密码框", "请加上小仙草"):
+            self.assertIsNone(d.screened_request(dict(event,text=text)))
+        self.assertIsNone(d.screened_request(dict(event,private_ref="plan")))
+        with patch.object(d, "intent_permitted", return_value=False), self.assertRaises(ValueError):
+            d.plan_current_turn("请给机器人增加图表", 55)
+        with self.assertRaises(ValueError):
+            d.plan_current_turn("请在图表加上小仙草", None)
+        with patch.object(d, "intent_permitted", side_effect=[True,False]), \
+             patch.object(d, "classify", return_value={"intent":"propose"}) as classify, self.assertRaises(ValueError):
+            d.plan_current_turn("请增加图表", None, reply="bot")
+        classify.assert_called_once_with("请增加图表", None, reply="bot")
+        protected.side_effect = OSError()
+        self.assertIsNone(d.screened_request(event))
+        self.ask.assert_not_called()
+
+    def test_screen_cannot_take_a_receipt_or_authorize_a_write(self):
+        router=d.Decisions(55, screening=True)
+        for mid,fields in enumerate([
+                dict(text="同意，不着急"),dict(text="拒绝"),dict(text="重试同步"),
+                dict(text="去学习吧", private_ref="plan"),
+                dict(text="继续做好啦", quote={"status":"维护续期 · 等待"}),
+                dict(text="我还有多少张", quote={"plan":"现有方案"}),
+                dict(text="这次直接开始",private_ref="question"),
+                dict(text="确认部署 示例"),dict(text="凭据不应该出现在这里"),
+                dict(text="看我的卡",web=True)],1):
+            finish=router.begin(dict(natural=True,id=mid,**fields))
+            self.assertFalse(hasattr(finish,"screen"),mid)
+            self.assertTrue(finish(True))
+            self.assertEqual(router.decision((0,mid),consult=lambda:self.fail("reserved")),b"1")
+        self.assertEqual(router.decision((56,1),consult=lambda:self.fail("wrong room")),b"0")
+        self.ask.assert_not_called()
+
+    @patch("publisher.private_literals", return_value=["小仙草"])
+    def test_screen_abstention_still_requires_an_independent_proposal(self, _protected):
+        router=d.Decisions(55, screening=True)
+        with ThreadPoolExecutor(2) as pool, patch.object(c,"prepare") as prepare:
+            for mid in (1,2):
+                self.ask.return_value=dict(intent="propose" if mid==1 else "revise",plan="消息收到后显示一颗雪花。")
+                event=dict(id=mid,text="我想每逢来信就飘一颗雪花" if mid==1 else "改一下，再加个蓝边",natural=True)
+                finish=router.begin(event)
+                votes=[]
+                sent=pool.submit(daemon.execute,event,self.replies.append,finish)
+                self.assertEqual(router.decision((0,mid),consult=lambda:votes.append(mid) or b"N"),b"1")
+                sent.result(2)
+                self.assertEqual(votes,[mid])
+                self.assertEqual(self.ask.call_count,mid)
+                self.assertIsNone(self.ask.call_args.args[1])
+                self.assertIn("雪花",c.read(c.STATE)["draft"]["plan"])
+            prepare.assert_not_called()
+            self.deploy.assert_not_called()
+
     def test_unix_decision_is_read_only(self):
         (c.APP/"private").mkdir()
         (c.APP/"private/maintenance.toml").write_text("natural = true\ngroup_id = 55\n")
@@ -1684,6 +1925,21 @@ class Dialogue(unittest.TestCase):
             sock.sendall(b"Q 17\n")
             self.assertEqual(sock.recv(1),b"1")
         self.assertFalse(routing.claimed((99,40)))
+        for mid,request in [(44,b"V Q 44\n"),(45,b"V 55 45\n")]:
+            event=dict(id=mid,natural=True,text="想改一下自动报告的规则")
+            if mid==45:
+                event["group_id"]=55
+            finish=routing.begin(event)
+            with ThreadPoolExecutor(1) as pool,socket.socket(socket.AF_UNIX) as sock:
+                task=pool.submit(daemon.execute,event,self.replies.append,finish)
+                sock.settimeout(4)
+                sock.connect(str(c.ROOT/"route/decision.sock"))
+                sock.sendall(request)
+                self.assertEqual(sock.recv(1),b"?")
+                sock.sendall(b"P")
+                self.assertEqual(sock.recv(1),b"0")
+                task.result(2)
+        self.ask.assert_not_called()
         self.assertEqual(c.read(c.STATE)["seen"],[])
 
 

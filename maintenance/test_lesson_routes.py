@@ -36,13 +36,30 @@ def receipt(room=3):
 
 
 class Confirm(tc.School):
+    def test_speech_requires_current_global_and_scoped_permission(self):
+        with patch.object(c,"ask") as model:
+            self.assertFalse(dialogue.intent_permitted(None))
+            self.features(overrides={"3":{"intentTextConsent":True}})
+            self.assertFalse(dialogue.intent_permitted(3))
+            self.assertIsNone(dialogue.time_verdict("请开工吧","待办卡",3))
+            self.assertEqual(dialogue.note_kind("不着急",3),"hold")
+            self.assertIsNone(dialogue.screened_request(dict(id=1,group_id=3,text="改进天气提醒",natural=True)))
+            self.features(intentTextConsent=True, overrides={"3":{"pluginIntent":False}})
+            self.assertFalse(dialogue.intent_permitted(3))
+            self.assertTrue(dialogue.intent_permitted(4))
+            self.assertFalse(dialogue.intent_permitted(9))
+            self.assertTrue(dialogue.intent_permitted(None))
+            with patch.object(classroom,"context",side_effect=OSError):
+                self.assertFalse(dialogue.intent_permitted(None))
+            model.assert_not_called()
+
     def test_card_origin_scope_and_expiry(self):
         cards=listener.Cards(None,11,22)
         now=time.time()
         text="⚙ 寺子屋待办"
         self.assertIsNone(cards.answer(quoted(),now,listener.PUBLIC_NAMES))
         cards.sent[(3,6)]=(time.monotonic()+3600,9,text)
-        for event in [quoted(4),quoted(owner=33),quoted(text="同意，改成别的"),quoted(text="@其他 同意"),
+        for event in [quoted(4),quoted(owner=33),quoted(text="/维护 状态"),quoted(text="@其他 同意"),
                       quoted(reply=7),quoted(room=None),dict(quoted(),anonymous={}),dict(quoted(),self_id=23)]:
             self.assertIsNone(cards.answer(event,now,listener.PUBLIC_NAMES))
         req=cards.answer(quoted(text="@cirno 同意"),now,listener.PUBLIC_NAMES)
@@ -109,6 +126,27 @@ class Confirm(tc.School):
         self.assertNotIn(tc.IDEA,self.ask.call_args.args[0])
         self.assertNotIn(s.select(9),self.ask.call_args.args[0])
 
+    def test_card_without_action_keywords(self):
+        words="这份交给你啦，多花点时间也没关系"
+        answer=dict(action="start",order="这份交给你啦",duration="unlimited",limit="多花点时间也没关系")
+        self.ask.side_effect=[tc.decision(),tc.AGREE,answer]
+        asyncio.run(asyncio.wait_for(self.exercise(True,"reply",words),9))
+        self.assertEqual(self.ask.call_count,3)
+        self.assertNotIn(s.select(9),self.ask.call_args.args[0])
+
+    def test_card_change_does_not_directly_approve(self):
+        cards=listener.Cards(None,11,22)
+        cards.sent[(3,6)]=(time.monotonic()+3600,9,"⚙ 待办")
+        words="同意，改成别的"
+        req=cards.answer(quoted(text=words),time.time(),listener.PUBLIC_NAMES)
+        self.assertEqual(req["phrase"],words)
+        self.assertNotIn("duration",req)
+        self.assertIn((3,6),cards.sent)
+        with patch.object(c,"ask",return_value=dict(action="discuss",duration="unclear",limit="",order="")):
+            self.assertIsNone(dialogue.time_verdict(words,"待办卡"))
+        with patch.object(self.desk.cv,"wait_for",side_effect=AssertionError("unrelated room")):
+            self.assertEqual(self.desk.answer(b"A 3 8 11 22".split()),b"0")
+
     def test_recheck_card(self):
         self.desk.issued(9,3,11,22,auto=True)
         ticket = self.desk.approve(receipt(),deferred=True)
@@ -129,6 +167,7 @@ class Confirm(tc.School):
         self.assertTrue(self.desk.approve(dict(receipt(),id=7)))
 
     async def exercise(self, present, mode, words="同意"):
+        self.features(intentTextConsent=True)
         incoming, outgoing = asyncio.Queue(), asyncio.Queue()
         observed=[]
         class Fake:

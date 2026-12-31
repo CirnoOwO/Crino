@@ -65,25 +65,11 @@ GEAR = "⚙ "
 OPEN_RENEW = ("续期不限时", "不限时续期", "续期无限期", "无限期续期", "续期，不限时", "续期，无限期",
               "续期，不限时维护", "续期 不限时", "同意续期不限时", "/维护 续期不限时")
 RENEW = ("续期", "维护续期", "续期维护", "同意续期", "续期60分钟", "续期 60 分钟", "/维护 续期") + OPEN_RENEW
-# Routing only. The worker separately verifies the live receipt, scope,
-# intent and the exact words the administrator just wrote.
-OPEN_WORDS = re.compile(
-    r"不限时(?:间)?|无限期|不(?:用|必)?(?:设|限)(?:置)?(?:时限|时间限制|截止时间|期限|时间上限)|"
-    r"(?:不(?:用|必)?(?:着急|急|赶)|慢慢)(?:着|赶着)?(?:回(?:来|去)|交作业|赶回来)|"
-    r"(?:学会了?|学完了?|做完了?|弄好了?|搞定了?|搞好了?|完成了?)再(?:回来|回去|交作业)|"
-    r"(?:多久都行|时间不限|没有截止时间|不限制时间|不计时)")
-TIME_HINTS = ("学","开工","上课","动手","开整","搞","开始","继续","接着","续期","同意",
-              "办","做","弄","实现","执行","按你","就按","就照","改吧","去吧","安排")
-
-
-def time_hint(text):
-    return bool(1 < len(text) <= 80 and any(w in text for w in TIME_HINTS)
-                and (OPEN_WORDS.search(text) or re.search(r"不急|不用赶|慢慢|时限|限时|期限|急着回来",text)))
-
-
-def card_phrase(text):
-    return (1 < len(text) <= 80 and bool(re.fullmatch(r"[\u3400-\u9fff，,！!。 、~～]+",text))
-            and (time_hint(text) or bool(re.search(r"去学|学学|学一学|去寺子屋|上课|开工|动手|开整|开始做|就按",text))))
+def control_phrase(text):
+    """Shape only. Only receipts determine which short messages are eligible."""
+    return (isinstance(text,str) and 1 < len(text) <= 80 and text.isprintable()
+            and not text.startswith(("/", "确认部署","补充：","补充:"))
+            and all("\u3400"<=ch<="\u9fff" or ch in " ，,。！!、；;～~：:？?「」『』“”‘’" for ch in text))
 
 
 CARD_START = re.compile(r"(?:同意|同意开工|开始维护)(?:[，, ]*(不限时|无限期))?[！!。]*")
@@ -373,12 +359,17 @@ CLASS_HINTS = {
     "set": ["打开", "开启", "启用", "关", "停用", "禁用", "关闭", "开一下", "开了", "开起来",
             "开个", "开下", "开吧", "设", "改", "调", "加个", "加上", "加一", "增加", "恢复", "继承",
             "重置", "取消", "不要", "别再", "转发", "折叠", "最多", "冷却", "确认本群", "确认调整"],
-    "idea": ["建议", "希望", "提个需求", "功能需求", "加个", "加一", "新增", "增加", "能不能加", "想要",
-             "能否支持", "可以支持", "支持一下", "能不能支持", "能否增加", "能不能做", "能不能让",
-             "帮忙支持", "做个", "能否做", "提个功能", "提个issue", "提issue", "提个 issue", "提 issue"],
     "work": ["维护", "改代码", "改源码", "开发", "修复", "排查", "新插件", "写个插件", "漏洞"],
-    "scope": ["本群", "群里", "这个群", "这群", "该群", "当前群", "此群", "这边", "确认调整"],
+    "scope": ["本群", "群里", "这个群", "这群", "该群", "当前群", "此群", "这边", "确认调整", "取消调整"],
 }
+
+
+def suggestion_body(text):
+    """Only the caller can opt in to the public review path."""
+    if not isinstance(text, str) or any(c in text for c in ("\n", "\r", "\0")):
+        return ""
+    command, space, body = text.strip().partition(" ")
+    return body.strip() if command == "提建议" and space else ""
 
 
 def class_request(event, owner, bot, now, group, names=PUBLIC_NAMES):
@@ -400,7 +391,7 @@ def class_request(event, owner, bot, now, group, names=PUBLIC_NAMES):
         return
     has = lambda k: any(x in text for x in CLASS_HINTS[k])
     setting = actor == owner and has("set") and (gid != group or (has("scope") and not has("work")))
-    if not setting and not (actor != owner and has("idea")):
+    if not setting and not (actor != owner and suggestion_body(text)):
         return
     ticket = dict(classroom="setting" if setting else "idea", group_id=gid, id=temp["id"],
                   actor=actor, bot=bot, owner=owner, when=event["time"], text=temp["text"])
@@ -480,7 +471,7 @@ def private_reply(req, data, bot, sent):
     if body.lstrip().startswith("⚙"):
         result["private_ref"] = "notice"
         raw = canonical_notice(body)
-        if time_notice(raw) and (quoted_resume(req) or quoted_cancel(req) or time_hint(req["text"])):
+        if time_notice(raw) and (quoted_resume(req) or quoted_cancel(req) or control_phrase(req["text"])):
             result["quote"] = dict(time=data["time"], status=raw)
             return result
         if quoted_resume(req) or quoted_cancel(req):
@@ -524,7 +515,7 @@ def checked_quote(data, req, bot):
     if not isinstance(parts,list) or not all(s.get("type")=="text" for s in parts):
         return None
     text = canonical_notice("".join(s["data"]["text"] for s in parts))
-    if time_notice(text) and (quoted_resume(req) or quoted_cancel(req) or time_hint(req["text"])):
+    if time_notice(text) and (quoted_resume(req) or quoted_cancel(req) or control_phrase(req["text"])):
         return dict(time=data["time"], status=text)
     if quoted_resume(req):
         if len(text) <= 700 and "，已暂停（已运行 " in text:
@@ -752,7 +743,7 @@ class Cards:
             self.sent.pop(slot)
             if match[1]:
                 extra["duration"] = "unlimited"
-        elif card_phrase(words):
+        elif control_phrase(words):
             # Keep the reference available if the classifier asks for clarification.
             extra["phrase"] = words
         else:

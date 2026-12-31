@@ -27,6 +27,8 @@ def change(new="updated"):
 
 class Progress(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("publisher.private_literals", return_value=["小仙草"]))
+        self.enterContext(patch.object(d,"intent_permitted",return_value=True))
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root=Path(temp.name)
@@ -231,6 +233,24 @@ class Progress(unittest.TestCase):
             self.assertTrue(job.unlimited)
             self.assertFalse(ask.call_args.kwargs["notice_dir"].exists())
             self.assertIn("已续期",self.out[-1])
+
+    def test_spoken_renewal_without_keywords(self):
+        work=c.Work()
+        result=threading.Event()
+        order,limit="把手上的活接下去吧","不着急"
+        vote=dict(action="renew",order=order,duration="unlimited",limit=limit)
+        with patch.object(c,"ACTIVE_JOB",work),patch.object(c,"ask",return_value=vote) as model:
+            work.start_clock(self.out.append,None)
+            self.addCleanup(work.finish_clock)
+            work.timer.cancel()
+            work.deadline=time.monotonic()+200
+            work.warn(work.deadline)
+            event=self.quoted_notice(work.notice,None,text=order+"，"+limit)
+            with c.JOB_LOCK:
+                self.assertIsNone(daemon.busy_reply(event,lambda x:x,lambda _:result.set()))
+            self.assertTrue(result.wait(3))
+            self.assertTrue(work.unlimited)
+            self.assertFalse(model.call_args.kwargs["notice_dir"].exists())
 
     def test_renew_race(self):
         for manual in ("取消维护","/维护 续期"):

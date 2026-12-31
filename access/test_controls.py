@@ -461,6 +461,31 @@ class FeatureTests(unittest.TestCase):
                     with self.subTest(key=key,n=n),self.assertRaises(controls.Invalid):
                         self.save(page=page,values={key:n})
 
+    def test_group_title_inherits_without_enabling_reactions(self):
+        field = controls.PAGES["groupEvents"]["groupTitle"]
+        self.assertTrue(field["default"])
+        self.assertEqual(field["scope"], "groups")
+        with self.assertRaises(controls.Invalid):
+            self.save(page="groupEvents", scope="friends", id="3", values={"groupTitle": True})
+        def change(**values):
+            self.save(page="groupEvents", scope="groups", id="4", values=values)
+            return controls.read(self.path, self.data)
+        scoped = change(groupTitle=False)
+        self.assertEqual(scoped["groups"]["4"], {"groupTitle": False})
+        self.assertNotIn("4", change()["groups"])
+        self.save(page="groupEvents", values={"groupTitle": False})
+        self.assertFalse(controls.read(self.path, self.data)["defaults"]["groupTitle"])
+        watch = change(eventWatch=True, eventReply=False)
+        override = change(eventWatch=True, eventReply=False, groupTitle=True)
+        back = change(eventWatch=True, eventReply=False)
+        self.assertEqual(back["groups"]["4"], watch["groups"]["4"])
+        self.assertTrue(override["groups"]["4"]["groupTitle"])
+        self.assertEqual(back["epochs"]["social"], watch["epochs"]["social"])
+        self.assertNotIn("global", back["epochs"])
+        self.assertNotIn("4", back["epochs"]["groups"])
+        self.assertEqual(back["epochs"]["titles"]["global"], watch["epochs"]["titles"]["global"])
+        self.assertGreater(back["epochs"]["titles"]["groups"]["4"], override["epochs"]["titles"]["groups"]["4"])
+
     def test_social_requires_each_group_to_opt_in(self):
         for page, key in (("ambient", "ambient"), ("groupEvents", "liftReply"),
                           ("groupEvents", "eventWatch"), ("groupEvents", "eventReply"), ("slang", "slang")):

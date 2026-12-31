@@ -96,6 +96,7 @@ PAGES = {
         "glanceFresh": number("话题保鲜时间", "分钟", 5, 1, hint="超过这段时间没人接话就不再插话。", scope="groups"),
     },
     "groupEvents": {
+        "groupTitle": flag("群称号识别", "普通群聊天可参考发言人、明确 @ 或直接引用成员的本群专属头衔。默认开启，可按群关闭。称号原文在本地回填，模型只看对象、状态和概括主题。不写入画像或长期档案，不额外祝贺。", "groups"),
         "liftReply": group_opt_in("解禁发言", "机器人被禁言时始终停发。明确解禁或禁言到期后，可以按当前人格说一句。"),
         "liftDelay": number("解禁后等待", "秒", 5, 0, hint="等待时再次被禁言会取消本次发言。", scope="groups"),
         "eventWatch": group_opt_in("群事件感知", "需要时 @ 我问「查询群事件」。只在内存里记本群每类事件最近一次的时间，不记人名。可单独开启，不主动发言。"),
@@ -519,7 +520,17 @@ def _update(path, data, body):
         book[scope].pop(target, None)
     if page == "ambient":
         validate_rhythm(book, scope, target)
-    if scope != "friends" and (page in {"ambient", "groupEvents", "slang"}
+    # Retire only group chat threads that could contain the previous titles.
+    # Changing this setting must not invalidate social reminders or private chats.
+    if old.get("groupTitle") != after.get("groupTitle"):
+        titles = book["epochs"].setdefault("titles", {})
+        if scope == "global":
+            titles["global"] = book["revision"]
+        else:
+            titles.setdefault("groups", {})[target] = book["revision"]
+    if scope != "friends" and (page in {"ambient", "slang"}
+                               or (page == "groupEvents" and any(
+                                   old.get(k) != after.get(k) for k in schema if k != "groupTitle"))
                                or any(old.get(k) != after.get(k) for k in ("chat", "history", "search"))):
         generations = book["epochs"].setdefault("social", {})
         if scope == "global":

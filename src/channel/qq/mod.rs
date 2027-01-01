@@ -11129,17 +11129,28 @@ mod memory {
     }
     pub(super) fn switch(cfg: &AppConfig, event: &MsgEvent, text: &str) -> Result<&'static str> {
         let scope = Scope::new(cfg, event);
-        let Some(gid) = event.group_id else { return Ok("") };
+        if !enabled(cfg) || !scope.owner || !scope.authentic(event) { return Ok(""); }
+        // The recipient is determined only by the authenticated event. A direct
+        // switch always addresses the administrator's own friend conversation.
+        let group = event.is_group();
+        let target = match (group, event.group_id) {
+            (true, Some(gid)) => gid,
+            (false, None) if event.sub_type == "friend" => event.user_id,
+            _ => return Ok(""),
+        };
         let replies = event.message.iter().filter(|s| s.kind == "reply").count();
-        if !enabled(cfg) || !scope.owner || !scope.authentic(event) || !event.is_group()
-            || replies > 1 || !event.message.iter().all(|s| s.kind == "text"
+        if replies > 1 || !event.message.iter().all(|s| s.kind == "text"
               || (s.kind == "at" && json_i64(s.data.get("qq")) == Some(scope.bot))
               || (s.kind == "reply" && json_i64(s.data.get("id")).is_some()))
         { return Ok(""); }
         let _lock = LOCK.lock().map_err(|_| VOICE_ERROR)?;
         let mut book = Voices::load(&scope.root, event.user_id)?;
-        let role = desired(text, book.choice(true, gid).role).ok_or("请发送「切换人格」「切换人格 琪露诺」或「切换人格 慧音」。")?;
-        book.change(&scope.root, true, gid, role, false, Some(event.message_id), Some(event))
+        if !features::get(event).on(if group { "switchRole" } else { "switchOwnerDm" }) {
+            return Ok("");
+        }
+        let current = book.choice(group, target);
+        let role = desired(text, current.role).ok_or("请发送「切换人格」「切换人格 琪露诺」或「切换人格 慧音」。")?;
+        book.change(&scope.root, group, target, role, current.dm, Some(event.message_id), Some(event))
     }
 
     #[test]
@@ -11303,6 +11314,28 @@ mod memory {
         speech("groups","3",&disabled,6).unwrap();
         assert_eq!(list()["groups"]["3"]["speech"],disabled);
         assert!(Voices::load(&r,4).is_err());
+
+        // A private command and the console see the same choice. No friend
+        // permissions are granted and no group's choice changes along with it.
+        let mut book = Voices::load(&r, 1).unwrap();
+        let previous = list();
+        assert_eq!(previous["groups"]["3"]["role"], "keine");
+        let first = desired(" 慧音", book.choice(false, 1).role).unwrap();
+        let arrival = book.set(&r, false, 1, first, false, Some(6)).unwrap();
+        assert!(arrival.starts_with("顶号") && arrival.contains("慧音"));
+        assert_eq!(list()["friends"]["1"]["role"], "keine");
+        let mut saved = Voices::load(&r, 1).unwrap();
+        assert!(saved.choice(false, 1).teacher());
+        assert!(!saved.choice(false, 1).dm);
+        assert!(!saved.choice(true, 1).teacher());
+        assert!(saved.choice(false, 3).teacher() && saved.choice(false, 3).dm);
+        let back = desired("", saved.choice(false, 1).role).unwrap();
+        assert_eq!(saved.set(&r, false, 1, back, false, Some(6)).unwrap(), "");
+        assert!(saved.choice(false, 1).teacher());
+        assert!(saved.set(&r, false, 1, back, false, Some(7)).unwrap().contains("顶号"));
+        assert_eq!(list()["friends"]["1"]["role"], "cirno");
+        assert_eq!(list()["groups"], previous["groups"]);
+        assert_eq!(list()["friends"]["3"], previous["friends"]["3"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -14287,7 +14320,7 @@ async fn handle_message(
     // Keep them out of normal chat even if quote lookup fails or the listener is offline.
     let command_text = incoming.text.trim_start();
     if ctx.cfg.owner_private_only && let Some(target) = command_text.strip_prefix("切换人格") {
-        if is_group && addressed && owner && prefs.on("switchRole") {
+        if owner && (!is_group || addressed) {
             let reply = memory::switch(&ctx.cfg, &event, target).unwrap_or_else(|e| e);
             if !reply.is_empty() { send_reply(&event, reply).await; }
         }

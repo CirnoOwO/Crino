@@ -948,8 +948,9 @@ pub(super) mod social {
             other => other,
         }
     }
-    fn signals(all: &[Clue]) -> Option<Scene> {
-        let (earlier, tail) = all.split_at(all.len().saturating_sub(5));
+    fn signals(all: &[Clue], fresh: usize) -> Option<Scene> {
+        // Older clues can tell us the topic changed, never corroborate a new remark.
+        let (earlier, tail) = all.split_at(all.len().saturating_sub(fresh.min(5)));
         let last = tail.last()?;
         if last.topics.is_empty() && last.tone == "陈述"
             || tail.iter().any(|c| c.topics.contains(&"安静"))
@@ -1091,23 +1092,30 @@ pub(super) mod social {
                 .back()
                 .is_some_and(|x| now.saturating_sub(x.at) <= self.rhythm.fresh)
         }
-        fn take(&mut self, key: Key, now: u64) -> Option<Vec<Clue>> {
-            if now < self.due {
-                return None;
-            }
-            self.due = self.rhythm.next(key, now);
-            if !self.dirty || (self.lines.len() as u64) < self.rhythm.few || !self.recent(now) {
-                return None;
-            }
+        fn sample(&self, key: Key, now: u64) -> Vec<Clue> {
             let n = draw((key, now, "lines"), self.rhythm.few, self.rhythm.many) as usize;
+            self.lines.iter().skip(self.lines.len().saturating_sub(n))
+                .map(|x| x.clue.clone()).collect()
+        }
+        fn take(&mut self, key: Key, now: u64) -> Option<Scene> {
+            if now < self.due || !self.dirty {
+                return None;
+            }
+            // An empty check must not burn a whole interval. Check these
+            // clues only once, then wait for genuinely new input.
             self.dirty = false;
-            Some(
-                self.lines
-                    .iter()
-                    .skip(self.lines.len().saturating_sub(n))
-                    .map(|x| x.clue.clone())
-                    .collect(),
-            )
+            if (self.lines.len() as u64) < self.rhythm.few {
+                return None;
+            }
+            let fresh = self.lines.iter().rev().take(5)
+                .take_while(|x| now.saturating_sub(x.at) <= self.rhythm.fresh).count();
+            if fresh < 2 {
+                return None;
+            }
+            let scene = signals(&self.sample(key, now), fresh)?;
+            // A model decision consumes the interval even if it stays silent.
+            self.due = self.rhythm.next(key, now);
+            Some(scene)
         }
     }
 
@@ -1922,11 +1930,9 @@ pub(super) mod social {
         key: Key,
         stamp: Stamp,
         revision: u64,
-        items: Vec<Clue>,
+        scene: Scene,
     ) {
         let _attempt = Attempt(key);
-        let Some(scene) = signals(&items) else { return };
-        drop(items);
         if !still_here(&ctx.cfg, key, stamp, revision) {
             return;
         }
@@ -2512,11 +2518,13 @@ pub(super) mod social {
             lines(&mut w, 9, now);
             w.due = now;
             assert!(w.take(KEY, now).is_none());
-            let due = w.due;
+            assert_eq!(w.due, now);
+            assert!(!w.dirty);
+            let due = now + 1;
             lines(&mut w, 32, due);
             assert_eq!(w.lines.len(), 20);
-            assert!(w.take(KEY, due - 1).is_none());
-            let kept = w.take(KEY, due).unwrap();
+            let kept = w.sample(KEY, due);
+            assert_eq!(w.take(KEY, due).unwrap().topic, "下雪");
             assert!((10..=20).contains(&kept.len()));
             assert_eq!(kept.last().unwrap(), &Clue::read("雪花翅膀"));
             assert!(w.take(KEY, w.due).is_none());
@@ -2535,6 +2543,41 @@ pub(super) mod social {
                 now
             ));
             assert!(!w.current(KEY, stamp(2), clock(5, 12)));
+        }
+        #[test]
+        fn empty_glances_wait_for_fresh_corroboration_and_never_poll_the_same_turn() {
+            let mut p = Rhythm::read(&features::Rules::default()).unwrap();
+            p.short = 120 * MINUTE;
+            p.long = 240 * MINUTE;
+            let now = clock(4, 10);
+            let mut w = Window::start(stamp(2), p, 4, KEY, now);
+            lines(&mut w, 10, now);
+            let due = w.due;
+            assert!((now + p.short..=now + p.long).contains(&due));
+            assert!(w.take(KEY, due - 1).is_none() && w.dirty);
+            assert!(w.take(KEY, due).is_none() && !w.dirty);
+            assert_eq!(w.due, due);
+            let add = |w: &mut Window, id, at, body| {
+                w.push(KEY, Line {
+                    id, at, seq: None, received: std::time::Instant::now(),
+                    clue: Clue::read(body),
+                }, at);
+                w.take(KEY, at)
+            };
+            // Neither old snow talk nor one fresh clue can start a model call.
+            assert!(add(&mut w, 11, due + 1, "又下雪啦").is_none());
+            assert!(add(&mut w, 12, due + 2, "看不懂的东西").is_none());
+            assert!(add(&mut w, 13, due + 3, "来碗冰淇淋").is_none());
+            assert_eq!(w.due, due);
+            assert!(!w.dirty && w.take(KEY, due + 4).is_none());
+            let at = due + 5;
+            assert_eq!(add(&mut w, 14, at, "我也想吃雪糕").unwrap().topic, "冰品");
+            let next = w.due;
+            assert!((at + p.short..=at + p.long).contains(&next));
+            assert!(add(&mut w, 15, at + 1, "冰淇淋真好吃").is_none());
+            assert_eq!(w.due, next);
+            assert!(w.take(KEY, next).is_none());
+            assert_eq!(w.due, next);
         }
         #[test]
         fn same_second_topic_change_survives_out_of_order_handlers() {
@@ -2567,7 +2610,7 @@ pub(super) mod social {
                 }
                 assert_eq!(w.lines.back().unwrap().id, -17);
                 w.due = now;
-                let s = signals(&w.take(KEY, now).unwrap()).unwrap();
+                let s = w.take(KEY, now).unwrap();
                 assert_eq!((s.topic, s.change), ("吃饭和口味", "刚换话题"));
             }
         }
@@ -2581,7 +2624,8 @@ pub(super) mod social {
             let now = clock(1, 14);
             let mut w = Window::start(stamp(0), p, 1, KEY, now);
             lines(&mut w, 40, now);
-            assert_eq!(w.take(KEY, now + 60).unwrap().len(), 30);
+            assert_eq!(w.sample(KEY, now + 60).len(), 30);
+            assert!(w.take(KEY, now + 60).is_some());
             w.rhythm.many = 1 << 40;
             for i in 41..500 {
                 w.push(
@@ -2600,6 +2644,7 @@ pub(super) mod social {
         }
         #[test]
         fn attention_only_emits_local_categories_and_abstains_on_unknown_topics() {
+            let signals = |all: &[Clue]| super::signals(all, all.len());
             let a=passive(&json!({"message":[{"type":"text","data":{"text":"小青和小蓝约好想吃雪糕"}}],"sender":{"card":"春风"}})).unwrap();
             let b = Clue::read("哈哈冰淇淋");
             let old = [a, b];
@@ -3597,7 +3642,8 @@ pub(super) mod intents {
             SkyAccount => "森空岛绑定和解绑请在私聊发「/9 skd help」，别发密码或验证码。",
             Account => "账号操作请先在私聊发「/9 help」核对用法，不要发送登录凭据。",
             Settings => "设置由管理员在管理台对应功能页调整，指令用法可以私聊发「/9 help」查看。",
-            Persona => "请机器人管理员在本群 @ 机器人发送「切换人格」，也可在管理台选择人格。",
+            Persona if admin_dm => "私聊请直接发「切换人格」「切换人格 慧音」或「切换人格 琪露诺」，只切换你和机器人的私聊。",
+            Persona => "群聊由机器人管理员在本群 @ 机器人发送「切换人格」。好友私聊的人格由管理员在管理台指定。",
             Restart if admin_dm => "请先核对管理台的「管理入口」，等空闲时发送「@琪露诺 重启」。",
             Redeem => "要消耗一张卡，请本人发送「使用重置卡」。",
             Cancel => "请本人发送「取消绘图」来取消自己的任务。",
@@ -3984,6 +4030,8 @@ pub(super) mod intents {
                     assert!(!may_deliver(request, sample, false), "{kind:?} {sample}");
                 }
             }
+            assert!(hint(Persona, true).unwrap().contains("切换人格 慧音"));
+            assert!(hint(Persona, false).unwrap().contains("管理台指定"));
             assert!(hint(MusicSign, false).unwrap().contains("只限"));
             assert!(hint(MusicSign, true).unwrap().contains("网易签到"));
             assert!(hint(Issue, false).unwrap().contains("help"));
@@ -11163,7 +11211,7 @@ pub(super) mod emoji {
         if cues.iter().any(|w| text.contains(w)) { 12 } else { 0 }
     }
 
-    fn choose<'a>(items: &'a [Value], incoming: &str, reply: &str, seed: u64, group: bool) -> Option<&'a str> {
+    fn choose<'a>(items: &'a [Value], incoming: &str, reply: &str, seed: u64) -> Option<&'a str> {
         let incoming = incoming.to_lowercase();
         let reply = reply.to_lowercase();
         let mut best = 0;
@@ -11175,7 +11223,6 @@ pub(super) mod emoji {
             let custom = item.get("automatic").and_then(Value::as_bool) == Some(false);
             let rank = |text: &str| {
                 let base = score(&label, text);
-                if !group && !custom { return base; }
                 let mut best = if custom && base < 100 { 0 } else { base };
                 for tag in tags.into_iter().flatten().take(12).filter_map(Value::as_str) {
                     best = best.max(tag_score(&tag.to_lowercase(), text));
@@ -11305,8 +11352,8 @@ pub(super) mod emoji {
         filter_inline(msg, allow)
     }
 
-    // Match visible group text while leaving the actual reply untouched.
-    fn group_text(reply: &str) -> Option<String> {
+    // Both chat types use the displayed text, never the split or address markers.
+    fn visible_text(reply: &str) -> Option<String> {
         let mut visible = String::new();
         for part in parse_at_parts(reply) {
             match part {
@@ -11335,13 +11382,8 @@ pub(super) mod emoji {
         ) -> Option<Message> {
             if is_cancelled(self.cancel)
                 || !self.rate.lock().ok()?.can_send(key, self.seed, Instant::now(), self.tuning) { return None; }
-            let visible;
-            let reply = if key.0 {
-                visible = group_text(self.reply)?;
-                visible.as_str()
-            } else {
-                self.reply
-            };
+            let reply = visible_text(self.reply)?;
+            let reply = reply.as_str();
             if reply.trim().is_empty() || reply.chars().count() > 150
                 || reply.contains(['`', '[']) || reply.contains("://") { return None; }
             let incoming = self.message.iter().filter(|s| s.kind == "text")
@@ -11349,34 +11391,33 @@ pub(super) mod emoji {
             if incoming.chars().count() > 180 || incoming.trim_start().starts_with('/')
                 || ["不要发表情", "别发表情", "严肃", "去世", "自杀", "急救", "报警", "密码", "验证码", "添加表情", "存表情包", "发布表情"]
                     .iter().any(|w| incoming.contains(*w) || reply.contains(*w)) { return None; }
+            let scope = if key.0 { "group" } else { "private" };
             let list = lookup(json!({"op":"list"}), 1).await;
             let Some(items) = list.as_ref().and_then(|v| v.get("items")).and_then(Value::as_array) else {
-                if key.0 { eprintln!("[emoji] group catalog unavailable or malformed"); }
+                eprintln!("[emoji] {scope} catalog unavailable or malformed");
                 return None;
             };
             if is_cancelled(self.cancel) { return None; }
-            let Some(path) = choose(items, &incoming, reply, self.seed >> 2, key.0) else {
-                if key.0 {
-                    if items.iter().any(|item| entry(item).is_some()) {
-                        eprintln!("[emoji] group no matching tag");
-                    } else {
-                        eprintln!("[emoji] group catalog has no usable entries");
-                    }
+            let Some(path) = choose(items, &incoming, reply, self.seed >> 2) else {
+                if items.iter().any(|item| entry(item).is_some()) {
+                    eprintln!("[emoji] {scope} no matching tag");
+                } else {
+                    eprintln!("[emoji] {scope} catalog has no usable entries");
                 }
                 return None;
             };
             let result = lookup(json!({"op":"get","path":path}), 2).await;
             let Some(msg) = result.as_ref().and_then(sticker_message) else {
-                if key.0 { eprintln!("[emoji] group image unavailable or invalid"); }
+                eprintln!("[emoji] {scope} image unavailable or invalid");
                 return None;
             };
             if is_cancelled(self.cancel) { return None; }
             Some(msg)
         }
 
-        async fn send_group<F, S>(
+        async fn send_to<F, S>(
             &self,
-            gid: i64,
+            key: Chat,
             lookup: impl Fn(Value, u64) -> F,
             send: impl FnOnce(&'static str, Value) -> S,
         ) -> bool
@@ -11384,10 +11425,15 @@ pub(super) mod emoji {
             F: Future<Output = Option<Value>>,
             S: Future<Output = Option<i64>>,
         {
-            if gid <= 0 { return false; }
-            let key = (true, gid);
+            let (group, id) = key;
+            if id <= 0 { return false; }
             let Some(msg) = self.prepare(key, lookup).await else { return false; };
-            let params = json!({"group_id":gid,"message":message_to_onebot_segments(&msg)});
+            let segments = message_to_onebot_segments(&msg);
+            let (scope, api, params) = if group {
+                ("group", "send_group_msg", json!({"group_id":id,"message":segments}))
+            } else {
+                ("private", "send_private_msg", json!({"user_id":id,"message":segments}))
+            };
             drop(msg);
             if is_cancelled(self.cancel)
                 || !self.rate.lock().is_ok_and(|mut rate| rate.try_take(key, self.seed, Instant::now(), self.tuning)) {
@@ -11395,21 +11441,21 @@ pub(super) mod emoji {
             }
             // Recheck under the lock before sending. Other turns may have finished lookup first.
             let result = tokio::time::timeout(
-                Duration::from_secs(10), send("send_group_msg", params),
+                Duration::from_secs(10), send(api, params),
             ).await;
             match result {
                 Ok(Some(0)) => {
-                    eprintln!("[emoji] group image acknowledged");
+                    eprintln!("[emoji] {scope} image acknowledged");
                     return true;
                 }
                 Ok(Some(code)) => {
                     // Only confirmed rejection frees this turn's slot. An unknown
                     // delivery may already be visible in QQ.
                     if let Ok(mut rate) = self.rate.lock() { rate.release(key, self.seed); }
-                    eprintln!("[emoji] group image rejected, retcode={code}");
+                    eprintln!("[emoji] {scope} image rejected, retcode={code}");
                 }
-                Ok(None) => eprintln!("[emoji] group image transport error"),
-                Err(_) => eprintln!("[emoji] group image acknowledgment timed out"),
+                Ok(None) => eprintln!("[emoji] {scope} image transport error"),
+                Err(_) => eprintln!("[emoji] {scope} image acknowledgment timed out"),
             }
             false
         }
@@ -11443,18 +11489,11 @@ pub(super) mod emoji {
             cancel,
             rate: RATE.get_or_init(Default::default),
         };
-        if key.0 {
-            turn.send_group(key.1, catalog, |api, params| async move {
-                if !current_turn() || social::input(event) { return None; }
-                bot.send_api_return(api, params).await.ok().map(|resp| resp.retcode as i64)
-            }).await;
-        } else if let Some(msg) = turn.prepare(key, catalog).await
-            && !is_cancelled(cancel)
-            && current_turn()
-            && turn.rate.lock().is_ok_and(|mut rate| rate.try_take(key, seed, Instant::now(), turn.tuning))
-        {
-            dispatch_event_reply(event, msg);
-        }
+        turn.send_to(key, catalog, |api, params| async move {
+            if !current_turn() || social::input(event) || is_cancelled(cancel)
+                || !features::get(event).on("emoji") { return None; }
+            bot.send_api_return(api, params).await.ok().map(|resp| resp.retcode as i64)
+        }).await;
     }
 
     // Explicit requests never run the automatic sticker sampler or the collector.
@@ -12576,23 +12615,22 @@ pub(super) mod emoji {
                 {"title":"测试开心","tags":[],"automatic":false,"path":"mock/custom"}
             ]);
             let items = items.as_array().unwrap();
-            assert_eq!(choose(items, "", "困了就早点睡吧", 0, true), Some("mock/night"));
-            assert_eq!(choose(items, "", "困了就早点睡吧", 0, false), None);
-            assert_eq!(choose(items, "谢谢", "", 0, true), Some("mock/flower"));
-            assert_eq!(choose(items, "", "马上起飞啦", 0, true), Some("mock/bunny"));
-            assert_eq!(choose(items, "", "哈哈，太好玩了", 0, true), Some("mock/watch"));
-            assert_eq!(choose(items, "", "好耶", 0, true), None);
-            assert_eq!(choose(items, "", "测试开心", 0, true), Some("mock/custom"));
-            assert_eq!(choose(items, "", "天气不错", 0, true), None);
+            assert_eq!(choose(items, "", "困了就早点睡吧", 0), Some("mock/night"));
+            assert_eq!(choose(items, "谢谢", "", 0), Some("mock/flower"));
+            assert_eq!(choose(items, "", "马上起飞啦", 0), Some("mock/bunny"));
+            assert_eq!(choose(items, "", "哈哈，太好玩了", 0), Some("mock/watch"));
+            assert_eq!(choose(items, "", "好耶", 0), None);
+            assert_eq!(choose(items, "", "测试开心", 0), Some("mock/custom"));
+            assert_eq!(choose(items, "", "天气不错", 0), None);
         }
         #[test]
         fn dynamic_labels_and_frequency() {
             let items = json!([{"title":"测试开心","path":"a/b"},{"title":"测试晚安","path":"c/d"},
                 {"title":"测试开心","path":"../bad"}]);
             let items = items.as_array().unwrap();
-            assert_eq!(choose(items, "", "好耶", 0, true), Some("a/b"));
-            assert_eq!(choose(items, "睡觉啦", "", 0, true), Some("c/d"));
-            assert_eq!(choose(items, "天气如何", "晴天", 0, true), None);
+            assert_eq!(choose(items, "", "好耶", 0), Some("a/b"));
+            assert_eq!(choose(items, "睡觉啦", "", 0), Some("c/d"));
+            assert_eq!(choose(items, "天气如何", "晴天", 0), None);
             assert_eq!((0..800).filter(|n| sampled(*n)).count(), 200);
         }
 
@@ -12685,7 +12723,7 @@ pub(super) mod emoji {
             let send = |seed| {
                 let turn = Reaction { message: &message, reply: "好耶", seed, cancel: &rx, tuning: NORMAL, rate: &rate };
                 async move {
-                    turn.send_group(3, mock_catalog, |_, _| async {
+                    turn.send_to((true, 3), mock_catalog, |_, _| async {
                         tokio::task::yield_now().await;
                         Some(0)
                     }).await
@@ -12902,7 +12940,7 @@ pub(super) mod emoji {
                 let (response, _) = tokio::join!(exchange_line(client, &request), mock);
                 let response = response.unwrap();
                 assert_eq!(confirmed(&response), Some(true));
-                assert_eq!(choose(std::slice::from_ref(&response["item"]), "测试标签", "", 0, true), Some("mock/image"));
+                assert_eq!(choose(std::slice::from_ref(&response["item"]), "测试标签", "", 0), Some("mock/image"));
             }
         }
 
@@ -12935,6 +12973,39 @@ pub(super) mod emoji {
         }
 
         #[tokio::test]
+        async fn dm_split_reply_uses_automatic_tags_and_private_receipts() {
+            let (_tx, rx) = watch::channel(false);
+            let rate = StdMutex::new(Frequency::default());
+            let message = Message::from("今天怎么样");
+            let turn = Reaction {
+                message: &message, reply: "嘿！[[split]]那当然啦！",
+                seed: 4, cancel: &rx, tuning: NORMAL, rate: &rate,
+            };
+            let lookup = |req: Value, _: u64| async move {
+                if req == json!({"op":"list"}) {
+                    Some(json!({"items":[{"title":"测试云朵","path":"mock/cloud","tags":["得意"],"automatic":true}]}))
+                } else {
+                    assert_eq!(req, json!({"op":"get","path":"mock/cloud"}));
+                    Some(json!({"image":STANDARD.encode(b"GIF89a-test")}))
+                }
+            };
+            assert!(!turn.send_to((false, 3), lookup, |_, _| async { Some(1) }).await);
+            assert!(turn.send_to((false, 3), lookup, |api, args| async move {
+                assert_eq!(api, "send_private_msg");
+                assert_eq!(args["user_id"], 3);
+                assert!(args.get("group_id").is_none());
+                assert_eq!(args["message"][0]["type"], "image");
+                Some(0)
+            }).await);
+            assert!(!turn.send_to((false, 3), lookup, |_, _| async { panic!("already sent") }).await);
+            assert!(turn.send_to((true, 3), lookup, |_, _| async { Some(0) }).await);
+            for reply in ["好耶[[split]][image:example]", "[sticker:test]", "严肃[[split]]那当然啦", "那当然啦[unknown]"] {
+                let blocked = Reaction { reply, seed: 8, ..turn };
+                assert!(blocked.prepare((false, 3), |_, _| async { panic!("unexpected private lookup") }).await.is_none());
+            }
+        }
+
+        #[tokio::test]
         async fn group_send() {
             let (_tx, rx) = watch::channel(false);
             let rate = StdMutex::new(Frequency::default());
@@ -12945,7 +13016,7 @@ pub(super) mod emoji {
                 message: &message, reply: "[at:1] 好耶[[split]]一起庆祝！",
                 seed: 4, cancel: &rx, tuning: NORMAL, rate: &rate,
             };
-            assert!(turn.send_group(3, mock_catalog, |api, data| async move {
+            assert!(turn.send_to((true, 3), mock_catalog, |api, data| async move {
                 assert_eq!(api, "send_group_msg");
                 assert_eq!(data, json!({"group_id":3,"message":[{
                     "type":"image","data":{
@@ -12955,16 +13026,16 @@ pub(super) mod emoji {
                 }]}));
                 Some(0)
             }).await);
-            assert!(!turn.send_group(3, |_, _| async { panic!("duplicate lookup") },
+            assert!(!turn.send_to((true, 3), |_, _| async { panic!("duplicate lookup") },
                 |_, _| async { panic!("duplicate send") }).await);
-            assert!(turn.send_group(4, mock_catalog, |_, data| async move {
+            assert!(turn.send_to((true, 4), mock_catalog, |_, data| async move {
                 assert_eq!(data["group_id"], 4);
                 Some(0)
             }).await);
             let second = Reaction { seed: 8, ..turn };
-            assert!(second.send_group(3, mock_catalog, |_, _| async { Some(0) }).await);
+            assert!(second.send_to((true, 3), mock_catalog, |_, _| async { Some(0) }).await);
             let third = Reaction { seed: 12, ..turn };
-            assert!(!third.send_group(3, |_, _| async { panic!("window full") },
+            assert!(!third.send_to((true, 3), |_, _| async { panic!("window full") },
                 |_, _| async { panic!("third send") }).await);
         }
 
@@ -12978,11 +13049,11 @@ pub(super) mod emoji {
             let turn = Reaction {
                 message: &message, reply: "一起庆祝！", seed: 4, cancel: &rx, tuning: NORMAL, rate: &rate,
             };
-            assert!(turn.send_group(3, mock_catalog, |_, _| async { Some(0) }).await);
+            assert!(turn.send_to((true, 3), mock_catalog, |_, _| async { Some(0) }).await);
             let rejected = Reaction { seed: 8, ..turn };
-            assert!(!rejected.send_group(3, mock_catalog, |_, _| async { Some(1) }).await);
+            assert!(!rejected.send_to((true, 3), mock_catalog, |_, _| async { Some(1) }).await);
             let later = Reaction { seed: 12, ..turn };
-            assert!(!later.send_group(3, mock_catalog, |_, _| async { None }).await);
+            assert!(!later.send_to((true, 3), mock_catalog, |_, _| async { None }).await);
             let rate = rate.lock().unwrap();
             let kept: Vec<_> = rate.recent[&(true, 3)].iter().map(|x| x.0).collect();
             assert_eq!(kept, vec![4, 12]);
@@ -13003,16 +13074,16 @@ pub(super) mod emoji {
             for reply in ["[at:1]", "好耶[sticker:test]", "好耶[image:/test.png]", "好耶[poke]",
                 "好耶[未知标记]", "不要发表情", "验证码", "`好耶`", "[[noreply]]"] {
                 let guarded = Reaction { reply, ..turn };
-                assert!(!guarded.send_group(3, |_, _| async { panic!("unexpected lookup") }, no_send).await);
+                assert!(!guarded.send_to((true, 3), |_, _| async { panic!("unexpected lookup") }, no_send).await);
             }
             let neutral = Reaction { reply: "天气晴朗", ..turn };
-            assert!(!neutral.send_group(3, mock_catalog, no_send).await);
-            assert!(!turn.send_group(3, |_, _| async { None }, no_send).await);
-            assert!(!turn.send_group(3, |req, seconds| async move {
+            assert!(!neutral.send_to((true, 3), mock_catalog, no_send).await);
+            assert!(!turn.send_to((true, 3), |_, _| async { None }, no_send).await);
+            assert!(!turn.send_to((true, 3), |req, seconds| async move {
                 if req["op"] == "list" { mock_catalog(req, seconds).await }
                 else { Some(json!({"ok":true,"image":"invalid"})) }
             }, no_send).await);
-            assert!(!turn.send_group(3, |req, seconds| {
+            assert!(!turn.send_to((true, 3), |req, seconds| {
                 if req["op"] == "get" { tx.send(true).unwrap(); }
                 mock_catalog(req, seconds)
             }, no_send).await);
@@ -13023,7 +13094,7 @@ pub(super) mod emoji {
         async fn catalog_read_and_failure_frames() {
             let list = json!({"ok":true,"items":[{"title":"测试标签","path":"mock/new"}]});
             let got = roundtrip(json!({"op":"list"}), format!("{list}\n").as_bytes()).await.unwrap();
-            let path = choose(got["items"].as_array().unwrap(), "测试标签", "", 0, true).unwrap();
+            let path = choose(got["items"].as_array().unwrap(), "测试标签", "", 0).unwrap();
             assert_eq!(path, "mock/new");
             let encoded = STANDARD.encode(b"GIF89a-test");
             let image = json!({"ok":true,"image":encoded});

@@ -539,6 +539,21 @@ class FeatureTests(unittest.TestCase):
         self.assertTrue(reset["defaults"]["stickerRequests"])
         self.assertFalse(reset["defaults"]["emoji"])
 
+    def test_admin_dm_switch_does_not_change_group_or_friend_permissions(self):
+        page = "voiceTab"
+        self.assertTrue(controls.PAGES[page]["switchOwnerDm"]["default"])
+        self.assertEqual(controls.PAGES[page]["switchOwnerDm"]["scope"], "global")
+        self.save(page=page, scope="groups", id="4", values={"switchRole":False})
+        book = self.save(page=page, values={"switchOwnerDm":False})
+        self.assertFalse(book["defaults"]["switchOwnerDm"])
+        self.assertFalse(book["groups"]["4"]["switchRole"])
+        for scope in ("friends", "groups"):
+            with self.assertRaises(controls.Invalid):
+                self.save(page=page, scope=scope, id="4", values={"switchOwnerDm":True})
+        book = self.save(page=page, values={"switchOwnerDm":True})
+        self.assertTrue(book["defaults"]["switchOwnerDm"])
+        self.assertFalse(book["groups"]["4"]["switchRole"])
+
     def test_drawing_timers_inherit_and_allow_silent_progress(self):
         fields = controls.PAGES["drawing"]
         for key, default, low in (("drawTimeout",10,1),("drawProgress",2,0)):
@@ -658,7 +673,7 @@ class PluginGuideTests(unittest.TestCase):
             self.assertIn(example, guide)
         expected = {
             "chat": ["/9 help", "/9 jobs", "/9 model"],
-            "voiceTab": ["@琪露诺 切换人格 慧音"],
+            "voiceTab": ["@琪露诺 切换人格 慧音", "切换人格 琪露诺"],
             "drawing": ["绘图进度", "取消绘图"],
             "portraits": ["查看画像", "画像帮助"],
             "usage": ["查询额度", "查询绘图额度", "使用重置卡"],

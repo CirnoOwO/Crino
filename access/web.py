@@ -63,10 +63,10 @@ def workbench(body,ip,key,config):
 def submit(body,ip,config,recheck,key=None):
     fields={"review":set(),"start":set(),"cancel":set(),"resume":set(),"say":{"text"},
             "revise":{"text"},"deploy":{"password","candidate","review"},
-            "sourceList":{"password"},"sourcePreview":{"ticket","module","page"},
+            "debugList":{"password"},"sourceList":{"password"},"sourcePreview":{"ticket","module","page"},
             "sourceStart":{"ticket","permit"},"sourceClose":{"ticket"}}
     op=body.get("op")
-    for private_op in ("sourceList","sourcePreview","sourceStart","sourceClose"):
+    for private_op in ("sourceList","debugList","sourcePreview","sourceStart","sourceClose"):
         fields[private_op].add("windowId")
     if "duration" in body:
         if op not in ("say","start","resume","sourceStart") or body["duration"] not in ("hour","unlimited"):
@@ -77,12 +77,12 @@ def submit(body,ip,config,recheck,key=None):
             any(not isinstance(v,str) or len(v)>1200 for v in body.values())):
         raise Problem(400,"维护操作参数有误")
     packet=body.copy()
-    private=op.startswith("source")
+    private=op.startswith("source") or op=="debugList"
     if private:
         window=packet.pop("windowId")
         if not re.fullmatch(r"[a-f0-9]{48}",window):
             raise Problem(400,"请重新打开本次预览")
-    if op in ("deploy","sourceList"):
+    if op in ("deploy","sourceList","debugList"):
         confirmation=packet.pop("password")
         with LOCK:
             verify_password(ip,config["user"],confirmation,config,403)

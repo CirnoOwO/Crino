@@ -443,7 +443,11 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 #planCard{margin:12px 20px 0;padding:11px 16px;border-radius:10px;background:#f2f7ff}
 #planTitle{font-size:13px;color:#2459b6}
 .planHead,.sourceNav{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-#grantOpen,.sourceNav button{height:30px;padding:0 11px;font-size:13px}
+.planTools{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+#debugOpen{color:var(--blue)}
+#sourceReview.isDebug .sourceNav{display:none}
+#sourceReview.isDebug #sourceBody{margin-top:12px;min-height:0;max-height:none;font:inherit;line-height:1.7}
+#debugOpen,#grantOpen,.sourceNav button{height:30px;padding:0 11px;font-size:13px}
 #grantOpen{color:var(--blue)}
 #sourceReview{width:min(720px,95%);max-height:94dvh;padding:0;overscroll-behavior:contain}
 #sourceForm{width:100%;box-shadow:none;border:none;padding:22px}

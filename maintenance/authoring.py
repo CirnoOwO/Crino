@@ -85,7 +85,9 @@ def wiring(old, current):
         name = ADDON.fullmatch(path)[2]
         test = name.startswith("test_")
         if test and path.replace("/test_plugin_","/plugin_",1) not in current:
-            raise c.RetryDiff("独立插件测试须有对应的业务模块。")
+            import reproduction
+            if not reproduction.registered(path,current):
+                raise c.RetryDiff("独立插件测试须有对应的业务模块。")
         if path.endswith(".rs"):
             if rust is None:
                 rust=rust_code(current.get(RUST,""))

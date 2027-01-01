@@ -254,10 +254,10 @@
         </div>
         <div id="timeline" tabindex="0" role="log" aria-label="维护活动" aria-live="off"></div>
         <div id="planCard" hidden>
-          <div class="planHead"><strong id="planTitle"></strong><button type="button" id="grantOpen" hidden>指定参考</button></div>
+          <div class="planHead"><strong id="planTitle"></strong><div class="planTools"><button type="button" id="debugOpen" hidden>隔离调试</button><button type="button" id="grantOpen" hidden>指定参考</button></div></div>
           <div id="planText"></div>
-          <p id="autoReference" class="sourceNotice" hidden>同意开工后，阅读相关模块时自动核对本地固定建议，无需再授权。也可指定一组公开接口。用到建议的修改需确认部署。</p>
-          <p id="schoolWarning" hidden>普通开工后，通过隔离测试和独立复核可自动部署。使用参考、涉及风险或复核未通过时仍需手动确认。</p>
+          <p id="autoReference" class="sourceNotice" hidden>同意开工后按需参考本地建议和近半小时的脱敏故障摘要，可自动复现并修补。也可以指定参考或要求先复现。使用参考或调试后需确认部署。</p>
+          <p id="schoolWarning" hidden>普通开工后，通过隔离测试和独立复核可自动部署。使用参考、调试、涉及风险或复核未通过时仍需手动确认。</p>
         </div>
         <form id="composer">
           <div id="deskError" role="alert" hidden></div>
@@ -362,13 +362,13 @@
     <h2 id="sourceHeading">本次只读参考</h2>
     <p id="sourceScope"></p>
     <div id="sourcePlan"></div>
-    <p class="sourceNotice">这里可改为指定一组公开接口。模型只收到下方的固定建议。补充需求、暂停或结束后失效，部署仍需确认。</p>
+    <p class="sourceNotice" id="sourceNotice">这里可改为指定一组公开接口。模型只收到下方的固定建议。补充需求、暂停或结束后失效，部署仍需确认。</p>
     <div id="sourceAuth">
       <label for="sourcePassword">验证管理台密码</label>
       <input id="sourcePassword" type="password" maxlength="256" autocomplete="off" required>
     </div>
     <div id="sourcePick" hidden>
-      <label for="sourceModule">业务模块</label>
+      <label for="sourceModule" id="sourceKind">业务模块</label>
       <select id="sourceModule"></select>
       <div class="sourceNav">
         <button id="sourcePrev" type="button">上一段</button>
@@ -377,7 +377,7 @@
       </div>
       <pre id="sourceBody" tabindex="0" aria-label="公开接口索引"></pre>
       <p id="sourceAdvice" class="sourceNotice" role="status" hidden></p>
-      <label class="sourceAck"><input id="sourceAccept" type="checkbox">我已核对建议，允许本次任务使用</label>
+      <label class="sourceAck"><input id="sourceAccept" type="checkbox"><span id="sourceConsent">我已核对建议，允许本次任务使用</span></label>
     </div>
     <div id="sourceError" role="alert"></div>
     <div class="actions">

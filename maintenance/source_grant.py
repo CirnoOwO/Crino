@@ -90,6 +90,7 @@ class Grant:
     index: int
     seal: str
     deadline: float
+    debug: bool = False
 
 
 def stamp(state):
@@ -104,7 +105,8 @@ def seal(path,index,body,visible,denied):
 
 class Review:
     """Owner-only unguessable handles. No plaintext, model credentials or excerpts retained."""
-    def __init__(self,state,revision,principal):
+    def __init__(self,state,revision,principal,*,debug=False):
+        self.debug=debug
         c.require(bool(principal),STALE)
         self.principal=principal
         self.plan=stamp(state)
@@ -118,7 +120,11 @@ class Review:
                   and self.token==packet.get("ticket") and self.principal==packet.get("principal"),STALE)
 
     def list(self,state):
-        paths=options(*basis(state))
+        if self.debug:
+            from reproduction import counters
+            paths=counters.options()
+        else:
+            paths=options(*basis(state))
         c.require(paths,DENIED)
         left=int(self.expires-time.monotonic())
         c.require(left>0,STALE)
@@ -129,6 +135,14 @@ class Review:
         path=packet.get("module","")
         page=packet.get("page","")
         c.require(isinstance(path,str) and isinstance(page,str) and re.fullmatch("[1-9][0-9]{0,5}",page),STALE)
+        if self.debug:
+            from reproduction import counters
+            c.require(page=="1",STALE)
+            note=counters.preview(path)
+            self.check(state,self.revision,packet)
+            self.grant=Grant(self.plan,self.revision,path,0,debug_seal(note),self.expires,True)
+            self.approval=secrets.token_urlsafe(24)
+            return dict(preview=note,page=1,pages=1,module=path,permit=self.approval)
         i=int(page)-1
         views=basis(state)
         body,count=preview(path,i,*views)
@@ -144,6 +158,23 @@ class Review:
         return grant
 
 
+def debug_seal(note):
+    return c.digest(["debug",note,sorted(fix.policy())])
+
+
+def verify_debug(grant):
+    from reproduction import counters,specified
+    # The owner-only preview is never a model input, not even after approval.
+    c.require(grant.debug and grant.index==0
+              and grant.seal==debug_seal(counters.preview(grant.path)),STALE)
+    check=specified(grant.path)
+    try:
+        p.screen_unreviewed(check,fix.policy())
+    except p.Blocked:
+        raise c.Failure(STALE) from None
+    return check
+
+
 def launch(grant, execute, event, send, decide):
     if grant is None:
         return execute(event,send,decide)
@@ -151,20 +182,21 @@ def launch(grant, execute, event, send, decide):
         state=c.read(c.STATE)
         c.require(event.get("web") is True and event["text"]=="同意" and grant.plan==stamp(state)
                   and grant.deadline>time.monotonic() and event.get("group_id")==state["draft"].get("group"),STALE)
-        # Recheck the release fingerprint without passing any live source to the picker.
-        ticket=state["publication"]
-        c.require(c.digest(c.snapshot(c.RELEASES/state["active"]))==ticket["hash"],STALE)
         # Revalidate before consuming the proposal. A changed file, policy,
         # projection or receipt must leave the original proposal intact.
-        views=basis(state)
-        c.require(grant.seal==seal(grant.path,grant.index,preview(grant.path,grant.index,*views)[0],*views)
-                  and time.monotonic()<grant.deadline and stamp(c.read(c.STATE))==grant.plan,STALE)
+        if grant.debug:
+            verify_debug(grant)
+        else:
+            ticket=state["publication"]
+            c.require(c.digest(c.snapshot(c.RELEASES/state["active"]))==ticket["hash"],STALE)
+            views=basis(state)
+            c.require(grant.seal==seal(grant.path,grant.index,preview(grant.path,grant.index,*views)[0],*views),STALE)
+        c.require(time.monotonic()<grant.deadline and stamp(c.read(c.STATE))==grant.plan,STALE)
     except (p.Blocked,c.Failure,OSError,KeyError,ValueError,TypeError):
         send(STALE)
         return
     # Never forward a capability as part of an event or a serialized QQ message.
     draft=state["draft"]
-    del views
     task=draft["task"]+"\n方案："+draft["plan"]
     ctx=_LIVE.set((grant,task,draft.get("group"),state["active"],draft["plan"]))
     try:
@@ -220,7 +252,9 @@ def automatic(state, task, work):
         p.screen_unreviewed(task,denied)
     except p.Blocked:
         return
+    from reproduction import counters
     work.reference_policy=c.digest(sorted(denied))
+    work.regressions=counters.candidates()
 
 
 def supplement(work, denied, sources):
@@ -228,7 +262,14 @@ def supplement(work, denied, sources):
     if not work.reference_policy or work.additions:
         return ""
     c.require(work.reference_policy==c.digest(sorted(denied)),STALE)
+    from reproduction import relevant
     for path,first,last in work.last_read:
+        for sentence in relevant(work.regressions,path):
+            try:
+                p.screen_unreviewed(sentence,denied)
+            except p.Blocked:
+                continue
+            work.reminders.add(sentence)
         if (path not in sources or path not in work.bounds or not business(path,denied)
                 or any(a<=first+1 and last<=b for a,b in work.bounds[path])):
             continue
@@ -263,6 +304,13 @@ def consume(state, task, work, resume):
         p.screen_unreviewed(plan,denied)
     except p.Blocked:
         raise c.Failure(STALE) from None
+    if grant.debug:
+        check=verify_debug(grant)
+        work.check("核对本次调试授权")
+        if work.additions:
+            return ""
+        work.debug=True
+        return check
     views=(work.editor,denied)
     body,_=preview(grant.path,grant.index,*views)
     c.require(grant.seal==seal(grant.path,grant.index,body,*views) and time.monotonic()<grant.deadline,STALE)

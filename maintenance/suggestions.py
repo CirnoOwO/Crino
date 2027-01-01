@@ -319,8 +319,10 @@ class Faults:
     def observe(self, name):
         if name not in FAULTS:
             return
+        import reproduction
         with self.lock:
             now = time.monotonic()
+            reproduction.counters.observe(name,now=now)
             if not permitted(None):
                 self.first.pop(name, None)
                 self.due.discard(name)

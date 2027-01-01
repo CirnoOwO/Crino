@@ -971,13 +971,24 @@ function sourceExpired(s){
   closeSource();
   deskError("预览已失效，请重新核对方案。");
 }
-$("grantOpen").onclick=()=>{
+const normalSourceNotice=$("sourceNotice").textContent;
+$("grantOpen").onclick=()=>openInspection(false);
+$("debugOpen").onclick=()=>openInspection(true);
+function openInspection(debug){
   if(!desk?.canReference || sending || sourceSession) return;
   if($("prompt").value.trim()) return deskError("还有未发送的补充，请先发送或清空。");
   deskError();
   const duration=$("taskDuration").value;
   const windowId=Array.from(crypto.getRandomValues(new Uint8Array(24)),b=>b.toString(16).padStart(2,"0")).join("");
-  sourceSession={revision:desk.revision,room:desk.room,duration,serial:0,windowId};
+  sourceSession={revision:desk.revision,room:desk.room,duration,serial:0,windowId,debug};
+  $("sourceReview").classList.toggle("isDebug",debug);
+  $("sourceHeading").textContent=debug?"隔离调试":"本次只读参考";
+  $("sourceKind").textContent=debug?"故障参考":"业务模块";
+  $("sourceNotice").textContent=debug?
+    "先用虚构用例复现，再修补并重测。可选近半小时的错误摘要。频次只在这里显示，模型仅收到对应的回归测试编号。也可以只用方案。调试会额外运行测试并消耗模型用量，部署仍需确认。":normalSourceNotice;
+  $("sourceConsent").textContent=debug?"已核对调试范围，仅本次使用":"我已核对建议，允许本次任务使用";
+  $("sourceStart").textContent=debug?"确认并开始调试":"按所选建议开工";
+  $("sourceBody").setAttribute("aria-label",debug?"调试参考预览":"公开接口索引");
   $("sourcePlan").textContent=desk.plan;
   $("sourceScope").textContent=(desk.room==="group"?"设置群":"管理员私聊")+" · "+
     (duration==="unlimited"?"不限时，会持续消耗模型额度":"60 分钟")+" · 验证后 3 分钟内有效";
@@ -997,7 +1008,7 @@ $("sourceForm").onsubmit=async e=>{
   $("sourceVerify").disabled=true;
   $("sourceError").textContent="";
   try{
-    const result=sourcePacket(s,"sourceList",{password:$("sourcePassword").value});
+    const result=sourcePacket(s,s.debug?"debugList":"sourceList",{password:$("sourcePassword").value});
     $("sourcePassword").value="";
     const {ticket,paths,seconds}=await result;
     s.ticket=ticket;
@@ -1005,7 +1016,7 @@ $("sourceForm").onsubmit=async e=>{
     s.timer=setTimeout(()=>sourceExpired(s),seconds*1000);
     $("sourcePassword").required=$("sourcePick").hidden=$("sourceStart").hidden=false;
     $("sourceAuth").hidden=$("sourceVerify").hidden=true;
-    const empty=node("option","","请选择一个模块");
+    const empty=node("option","",s.debug?"请选择调试范围":"请选择一个模块");
     empty.value="";
     $("sourceModule").replaceChildren(empty,...paths.map(path=>node("option","",path)));
     $("sourceModule").focus();
@@ -1213,6 +1224,8 @@ function showDesk(data){
   $("grantOpen").hidden=!(draftMode && desk.canReference);
   $("grantOpen").disabled=frozen;
   $("autoReference").hidden=$("grantOpen").hidden;
+  $("debugOpen").hidden=$("grantOpen").hidden;
+  $("debugOpen").disabled=frozen;
   $("planTitle").textContent=renewal?(mode==="paused"?"等待续期":"维护时间即将用完"):draftMode?(desk.ready?"当前方案":"需要补充") : pending?"候选 "+desk.candidate:"";
   $("planText").textContent=draftMode?desk.plan:pending?"测试或核验已通过，请先核对差异。":"";
   if(desk?.expires) $("planTitle").textContent+=" · "+shortDate(desk.expires)+(draftMode?" 前确认":" 到期");

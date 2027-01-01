@@ -11,7 +11,7 @@ WINDOW=secrets.token_hex(24)
 
 
 def action(op,**fields):
-    if op.startswith("source"):
+    if op.startswith("source") or op=="debugList":
         fields.setdefault("windowId",WINDOW)
     return dict(op=op,room="private",revision="virtual",**fields)
 
@@ -77,6 +77,21 @@ class SourceRequest(unittest.TestCase):
             with self.assertRaises(web.Problem):
                 submit(value)
         self.send.assert_not_called()
+
+    def test_debug_requires_confirmation_on_both_transports(self):
+        request=action("debugList",password=secrets.token_urlsafe(14))
+        self.submit(request)
+        portal.dispatch(web,self.config,"workbench",request,self.guard)
+        self.assertEqual(self.verify.call_count,2)
+        a,b=[item.args[0] for item in self.send.call_args_list]
+        self.assertNotEqual(a["principal"],b["principal"])
+        for item in (a,b):
+            self.assertEqual(set(item),{"principal","revision","room","op"})
+        for item in (action("debugList"),action("debugList",password="",summary="any"),
+                     action("debugList",password="",windowId="")):
+            with self.assertRaises(web.Problem):
+                self.submit(item)
+        self.assertEqual(self.send.call_count,2)
 
     def test_failed_password_stops_before_bridge(self):
         self.verify.side_effect=web.Problem(403,"未通过")

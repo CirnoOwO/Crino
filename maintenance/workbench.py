@@ -135,7 +135,7 @@ class Hub:
     def preview(self,packet):
         # Snapshot comparison may be slow. Do not prevent a QQ cancellation,
         # progress polling or a plan change while checking the projection.
-        initial=packet["op"]=="sourceList"
+        initial=packet["op"] in ("sourceList","debugList")
         with c.JOB_LOCK:
             state=c.read(c.STATE)
             view=self.view(state)
@@ -145,7 +145,8 @@ class Hub:
                 return dict(error=source_grant.STALE)
             try:
                 if initial:
-                    self.reference=source_grant.Review(state,self.revision,packet["principal"])
+                    self.reference=source_grant.Review(state,self.revision,packet["principal"],
+                                                       debug=packet["op"]=="debugList")
                 probe=self.reference
                 c.require(probe,source_grant.STALE)
                 if not initial:
@@ -174,7 +175,7 @@ class Hub:
                 self.reading=None
 
     def handle(self, packet):
-        if packet.get("op") in ("sourceList","sourcePreview"):
+        if packet.get("op") in ("sourceList","debugList","sourcePreview"):
             return self.preview(packet)
         with c.JOB_LOCK:
             state = c.read(c.STATE)

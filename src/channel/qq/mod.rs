@@ -14195,6 +14195,12 @@ async fn handle_message(
     #[cfg(target_family = "unix")]
     if social::input(&event) { return; }
     let prefs = features::get(&event);
+    // Direct commands, including friend-only quota reads and diary actions,
+    // consume the next private turn even when they finish before chat routing.
+    #[cfg(target_family = "unix")]
+    let private_turn = if ctx.cfg.owner_private_only && !is_group && !ctx.cfg.is_ignored_user(event.user_id) {
+        extensions::intents::Turn::begin(&ctx.cfg, &event)
+    } else { None };
     // A non-owner friend may query or redeem only their own quota. No general DM access.
     if guest_chat && !is_group && !ctx.cfg.is_ignored_user(event.user_id)
         && event.sub_type == "friend" && event.group_id.is_none() && event.user_id > 0
@@ -14352,6 +14358,12 @@ async fn handle_message(
         direct_reply = Some(reply);
     }
     let addressed = incoming.is_at_bot || direct_reply.is_some();
+    // Claim only an authenticated, addressed turn. Overheard group chatter
+    // must never consume another speaker's one-shot clarification.
+    #[cfg(target_family = "unix")]
+    let intent_turn = if ctx.cfg.owner_private_only && is_group && addressed {
+        extensions::intents::Turn::begin(&ctx.cfg, &event)
+    } else { private_turn };
 
     #[cfg(unix)]
     if ctx.cfg.owner_private_only && extensions::speech::command(&event) {
@@ -14571,7 +14583,7 @@ async fn handle_message(
                     result = resolve_quote() => result,
                 };
                 extensions::intents::predict(
-                    &ctx.cfg, &event, &incoming.text, quoted.as_ref(), &mut cancel_rx,
+                    &ctx.cfg, &event, &incoming.text, quoted.as_ref(), intent_turn.as_ref(), &mut cancel_rx,
                 ).await
             },
         ).await {
@@ -14652,12 +14664,16 @@ async fn handle_message(
                 // Keep all original subject, media and quota checks in drawing::handle.
                 None if route == extensions::MessageRoute::Draw => extensions::intents::Decision::Original,
                 None => extensions::intents::predict(
-                    &ctx.cfg, &event, text, quoted.as_ref(), &mut cancel_rx,
+                    &ctx.cfg, &event, text, quoted.as_ref(), intent_turn.as_ref(), &mut cancel_rx,
                 ).await,
             };
             if is_cancelled(&cancel_rx) { return; }
             if let Some(guard)=&recall_guard {
                 guard.set_reader(&event,choice.reader());
+            }
+            if let extensions::intents::Decision::Clarification(focus) = choice {
+                extensions::intents::clarify(&ctx.cfg, &bot, &event, intent_turn.as_ref(), focus, &cancel_rx).await;
+                return;
             }
             // Only after the classifier selects the group settings plugin.
             // The listener must have authenticated the very same event and
@@ -17495,6 +17511,10 @@ async fn run_ask_core(
     let blog_only = false;
     let bubble_cap = if bubble_rules.on("bubbles") { bubble_rules.count("bubbleCount", 3, 1) } else { 1 };
     if ctx.cfg.owner_private_only {
+        #[cfg(target_family = "unix")]
+        if reader == extensions::intents::Reader::Style {
+            model_prompt.push_str("[这是聊天表达偏好。保持当前人格，直接用对方喜欢的方式接话，不虚构偏好或声称已经更改设置、程序、权限。]\n");
+        }
         model_prompt.push_str("[当前是文字聊天，本轮没有启动绘图或改图。不能声称画好或发出了图片。若用户要求实际出图却进入聊天，请直接说明本轮未开始绘图，不得虚构结果。]\n");
         model_prompt.push_str(&format!("[QQ 回复排版：日常闲聊一句能说完就发一条。自然的接话、转折、补充或包袱可以用 [[split]] 分开，全轮最多 {bubble_cap} 条。不要凑条数，不拆同一句话。讲题、推导、列表、公式和代码整体发一条，内部正常分段。]\n"));
     } else if ctx.cfg.prefers_short_bubbles(event.user_id) {

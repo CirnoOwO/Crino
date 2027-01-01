@@ -31,6 +31,7 @@ pub(super) enum NoticeScene {
     NoProfile,
     NoFeeds,
     Instructions,
+    Clarify,
     FinishedBackground,
     Incomplete,
 }
@@ -61,6 +62,7 @@ impl NoticeScene {
             NoProfile => "这里还没有人物画像，含没有和画像",
             NoFeeds => "这里还没有能看的订阅，含没有和订阅",
             Instructions => "还没动手，请先看用法，含没动手和用法",
+            Clarify => "还没听明白对方的意思，含没，只作陈述，不要提问或给出选项",
             FinishedBackground => "刚刚在后台处理的任务已完成，含后台和完成",
             Contact => "有一条新通知，请对方看一眼",
         }
@@ -145,6 +147,8 @@ impl NoticeScene {
             Self::NoProfile => line.contains("没有") && line.contains("画像"),
             Self::NoFeeds => line.contains("没有") && line.contains("订阅"),
             Self::Instructions => line.contains("没动手") && line.contains("用法"),
+            Self::Clarify => line.contains('没') && (line.contains("懂") || line.contains("明白") || line.contains("清"))
+                && !line.contains(['？', '吗']) && !line.contains("已经"),
             Self::FinishedBackground => {
                 line.contains("后台") && line.contains("完成") && !line.contains(['没', '未', '不'])
             }
@@ -434,6 +438,23 @@ fn assemble(phrase: Option<String>, protected: &str, fallback: &str) -> String {
         Some(line) if protected.is_empty() => marked(&line),
         Some(line) => format!("{MARK}{line}\n{protected}"),
         None => marked(fallback),
+    }
+}
+
+#[test]
+fn clarification_has_one_protected_question_and_no_claim_of_action() {
+    for (tone, phrase) in [(Tone::Cirno, "咱还没听明白呢。"), (Tone::Keine, "老师还没弄清你的意思。")] {
+        assert!(NoticeScene::Clarify.accepts(tone, phrase));
+        assert!(!NoticeScene::Clarify.accepts(tone, &format!("{phrase}可以吗？")));
+        assert!(!NoticeScene::Clarify.accepts(tone, &format!("{phrase}已经完成。")));
+        let question = "希望看哪种内容？";
+        for intro in [None, Some(phrase.to_string())] {
+            let line = assemble(intro, question, &format!("{phrase}{question}"));
+            assert!(line.starts_with(MARK));
+            assert_eq!(line.matches(MARK).count(), 1);
+            assert_eq!(line.matches('？').count(), 1);
+            assert!(line.ends_with(question));
+        }
     }
 }
 

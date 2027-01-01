@@ -2005,6 +2005,56 @@ class Dialogue(unittest.TestCase):
         self.generate.assert_not_called()
         self.deploy.assert_not_called()
 
+    def test_clarification_and_style_leave_a_ready_plan_alone(self):
+        router = d.Decisions(55, screening=True)
+        with ThreadPoolExecutor(2) as pool, patch.object(c, "prepare") as prepare:
+            for group in (None, 55):
+                c.save(c.STATE, dict(active="base", seen=[], status="空闲"))
+                self.ask.return_value = dict(intent="propose", plan="加上七天趋势图。")
+                self.send("给电费插件增加七天趋势图", group)
+                baseline = c.read(c.STATE)
+                self.assertTrue(baseline["draft"]["ready"])
+                self.ask.reset_mock()
+                self.replies.clear()
+                for words, vote in (("你能调一下这个吗", b"P"), ("希望说得短一些", b"H"),
+                                    ("好", b"P"), ("嗯", b"P"), ("可以", b"P")):
+                    self.index += 1
+                    event = dict(id=self.index, text=words, natural=True)
+                    if group:
+                        event["group_id"] = group
+                    finish = router.begin(event)
+                    self.assertTrue(hasattr(finish, "screen"))
+                    sent = pool.submit(daemon.execute, event, self.replies.append, finish)
+                    self.assertEqual(router.decision((group or 0, self.index), consult=lambda: vote), b"0")
+                    sent.result(2)
+                    self.assertEqual(c.read(c.STATE), baseline)
+                for acknowledgment in ("嗯", "好", "好的！", "行", "可以", "没问题"):
+                    self.assertFalse(self.send(acknowledgment, group))
+                    self.assertEqual(c.read(c.STATE), baseline)
+                self.assertEqual(self.replies, [])
+                self.ask.assert_not_called()
+            prepare.assert_not_called()
+            self.generate.assert_not_called()
+            self.deploy.assert_not_called()
+
+    def test_secondary_chat_verdict_returns_the_owner_turn_to_chat(self):
+        router = d.Decisions(55, screening=True)
+        self.ask.return_value = dict(intent="chat", plan="")
+        with ThreadPoolExecutor(2) as pool:
+            for mid, group in enumerate((None, 55), 1):
+                event = dict(id=mid, text="把说话的语气稍微调柔和点吧", natural=True)
+                if group:
+                    event["group_id"] = group
+                finish = router.begin(event)
+                sent = pool.submit(daemon.execute, event, self.replies.append, finish)
+                self.assertEqual(router.decision((group or 0, mid), consult=lambda: b"N"), b"C")
+                sent.result(2)
+        self.assertEqual(self.ask.call_count, 2)
+        self.assertFalse(c.read(c.STATE).get("draft"))
+        self.assertEqual(self.replies, [])
+        self.generate.assert_not_called()
+        self.deploy.assert_not_called()
+
     def test_plugin_screen_is_exclusive_and_bound_to_the_verified_turn(self):
         router=d.Decisions(55, screening=True)
         for mid,group,vote in [(1,0,b"P"),(2,55,b"H"),(3,0,b""),(4,55,b"start"),(5,0,None)]:

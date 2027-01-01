@@ -38,12 +38,13 @@ FEED=Path("/private") / "maintenance.json"
 
 
 BRIDGE=FEED.with_name("workbench.sock")
+REFERENCE_KEY=secrets.token_bytes(32)
 
 
 def bridge(packet):
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
-            sock.settimeout(5)
+            sock.settimeout(30 if packet.get("op") in ("sourceList","sourcePreview") else 5)
             sock.connect(str(BRIDGE))
             sock.sendall(json.dumps(packet,ensure_ascii=False).encode()+b"\n")
             with sock.makefile("rb") as stream:
@@ -56,15 +57,19 @@ def bridge(packet):
 
 
 def workbench(body,ip,key,config):
-    return submit(body,ip,config,lambda:valid_session(key,ip,config))
+    return submit(body,ip,config,lambda:valid_session(key,ip,config),key)
 
 
-def submit(body,ip,config,recheck):
+def submit(body,ip,config,recheck,key=None):
     fields={"review":set(),"start":set(),"cancel":set(),"resume":set(),"say":{"text"},
-            "revise":{"text"},"deploy":{"password","candidate","review"}}
+            "revise":{"text"},"deploy":{"password","candidate","review"},
+            "sourceList":{"password"},"sourcePreview":{"ticket","module","page"},
+            "sourceStart":{"ticket","permit"},"sourceClose":{"ticket"}}
     op=body.get("op")
+    for private_op in ("sourceList","sourcePreview","sourceStart","sourceClose"):
+        fields[private_op].add("windowId")
     if "duration" in body:
-        if op not in ("say","start","resume") or body["duration"] not in ("hour","unlimited"):
+        if op not in ("say","start","resume","sourceStart") or body["duration"] not in ("hour","unlimited"):
             raise Problem(400,"时限参数有误")
         fields[op].add("duration")
     if (not isinstance(op,str) or op not in fields or
@@ -72,12 +77,27 @@ def submit(body,ip,config,recheck):
             any(not isinstance(v,str) or len(v)>1200 for v in body.values())):
         raise Problem(400,"维护操作参数有误")
     packet=body.copy()
-    if op=="deploy":
+    private=op.startswith("source")
+    if private:
+        window=packet.pop("windowId")
+        if not re.fullmatch(r"[a-f0-9]{48}",window):
+            raise Problem(400,"请重新打开本次预览")
+    if op in ("deploy","sourceList"):
         confirmation=packet.pop("password")
         with LOCK:
             verify_password(ip,config["user"],confirmation,config,403)
             recheck()
+    if private:
+        if not key and ip!="halo":
+            raise Problem(401,"请重新登录")
+        session=recheck()
+        # The owner-only Halo bridge has no LAN cookie. Bind both transports
+        # to this dialog instance as well as the short-lived one-use permit.
+        principal=("lan:"+key if key else "halo")+":"+window
+        packet["principal"]=hmac.new(REFERENCE_KEY,principal.encode(),hashlib.sha256).hexdigest()
     result=bridge(packet)
+    if private and recheck()!=session:
+        raise Problem(401,"登录状态已变化，请重新核对")
     if result.get("error"):
         raise Problem(409,result["error"])
     return result
@@ -1120,7 +1140,7 @@ class Handler(BaseHTTPRequestHandler):
                 data["desk"]=None
             return self.reply(200,data)
         if self.path=="/api/workbench":
-            return self.reply(200,submit(body,ip,config,recheck))
+            return self.reply(200,submit(body,ip,config,recheck,key))
         data=contacts(self.path in ("/api/save","/api/features") or body.get("op") in ("setPeriodic","setAccount") or body.get("refresh") is True)
         if self.path=="/api/features" and body.get("op") in controls.FEED_OPS:
             try:

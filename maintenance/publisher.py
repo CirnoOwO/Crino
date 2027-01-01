@@ -18,7 +18,7 @@ import privacy_review
 REMOTE = None  # tests supply an isolated local destination
 REF = "refs/heads/main"
 ROOT = c.ROOT / "publish"
-CODE = re.compile(r"(?:src/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.rs|extensions/(?:plugins|skland|bridge|server)\.py|plugins/(?:cq|sk|nc)/[A-Za-z0-9_-]+\.(?:py|html))")
+CODE = re.compile(r"(?:src/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.rs|extensions/(?:plugins|skland|bridge|server|(?:test_)?plugin_[a-z][a-z0-9_]{0,47})\.py|plugins/(?:cq|sk|nc)/[A-Za-z0-9_-]+\.(?:py|html))")
 # These two coarse filters are for unreviewed user input and operational logs.
 HARD_PRIVATE = re.compile(
     r"(?i)(?:真实姓名|身份证号?|家庭地址|收货地址|联系电话|微信号|学号|手机号|QQ号|群号码?|"
@@ -203,36 +203,38 @@ def scan_changes(path, prev, content, denied):
 
 def preflight(old, new):
     """Check new source before testing. Publication independently checks the final release."""
+    c.authoring.check_tree(old,new)
     denied = private_literals() if (c.APP/"private/kovi.conf.toml").is_file() else ()
     initial = None
     for path, content in new.items():
-        if content == old[path]:
+        if content == old.get(path):
             continue
-        require(CODE.fullmatch(path) and c.EDITABLE.fullmatch(path))
+        require(CODE.fullmatch(path) and c.writable_path(path,denied))
         if path.startswith("plugins/"):
             if initial is None:
                 cursor = ROOT/"cursor.json"
                 initial = release("initial", c.read(cursor)["initial"]) if cursor.is_file() else old
             checked_patch(path, initial[path], content, denied, preview=True)
         else:
-            scan_changes(path,old[path],content,denied)
+            scan_changes(path,old.get(path,""),content,denied)
 
 
 def plan(initial, old, new, denied):
     """Map the last published release to the successful release, never a directory upload."""
-    require(initial.keys() == old.keys() == new.keys())
+    c.authoring.check_tree(initial,old)
+    c.authoring.check_tree(old,new)
     files = {}
     for name in sorted(new):
-        if new[name] == old[name]:
+        if new[name] == old.get(name):
             continue
-        require(CODE.fullmatch(name) and c.EDITABLE.fullmatch(name))
+        require(CODE.fullmatch(name) and c.writable_path(name,denied))
         if name.startswith("plugins/"):
             # Never add a full server-only third-party file or unchanged context.
             prev = plugin_patch(name, initial[name], old[name])
             path, content = checked_patch(name, initial[name], new[name], denied)
         else:
-            path, prev, content = name, old[name], new[name]
-            scan_changes(path, prev, content, denied)
+            path, prev, content = name, old.get(name), new[name]
+            scan_changes(path, prev or "", content, denied)
         files[path] = (prev, content)
     # The sole publication verdict is bound to the final Git commit by push().
     return files

@@ -934,6 +934,137 @@ function clearReview(){
   $("patchView").replaceChildren();
   if($("release").open) $("release").close();
 }
+// A private reference is a single reviewed page for a single proposal. Never
+// put its text or verification handles into the timeline or browser storage.
+let sourceSession=null;
+function sourcePacket(s,op,fields={}){
+  return request("workbench",{op,revision:s.revision,room:s.room,windowId:s.windowId,...fields});
+}
+function discardSource(s){
+  if(s?.ticket && policy) sourcePacket(s,"sourceClose",{ticket:s.ticket}).catch(()=>{});
+}
+function resetPage(){
+  $("sourceAdvice").textContent="";
+  $("sourceAdvice").hidden=true;
+  $("sourceBody").textContent=$("sourceNumber").textContent=$("sourceError").textContent="";
+  $("sourceAccept").checked=false;
+  $("sourcePrev").disabled=$("sourceNext").disabled=$("sourceAccept").disabled=$("sourceStart").disabled=true;
+}
+function closeSource(revoke=true){
+  const s=sourceSession;
+  sourceSession=null;
+  clearTimeout(s?.timer);
+  if(revoke) discardSource(s);
+  $("sourceForm").reset();
+  $("sourcePassword").value=$("sourceScope").textContent=$("sourcePlan").textContent="";
+  $("sourceModule").replaceChildren();
+  $("sourceModule").disabled=false;
+  resetPage();
+  if($("sourceReview").open) $("sourceReview").close();
+}
+function sourceCurrent(s){
+  return s && s===sourceSession && desk?.canReference && desk.revision===s.revision &&
+    desk.room===s.room && !sending && policy && !$("maintenance").hidden;
+}
+function sourceExpired(s){
+  if(s!==sourceSession) return;
+  closeSource();
+  deskError("预览已失效，请重新核对方案。");
+}
+$("grantOpen").onclick=()=>{
+  if(!desk?.canReference || sending || sourceSession) return;
+  if($("prompt").value.trim()) return deskError("还有未发送的补充，请先发送或清空。");
+  deskError();
+  const duration=$("taskDuration").value;
+  const windowId=Array.from(crypto.getRandomValues(new Uint8Array(24)),b=>b.toString(16).padStart(2,"0")).join("");
+  sourceSession={revision:desk.revision,room:desk.room,duration,serial:0,windowId};
+  $("sourcePlan").textContent=desk.plan;
+  $("sourceScope").textContent=(desk.room==="group"?"设置群":"管理员私聊")+" · "+
+    (duration==="unlimited"?"不限时，会持续消耗模型额度":"60 分钟")+" · 验证后 3 分钟内有效";
+  $("sourceAuth").hidden=$("sourceVerify").hidden=$("sourceVerify").disabled=false;
+  $("sourcePassword").required=$("sourcePick").hidden=$("sourceStart").hidden=true;
+  resetPage();
+  $("sourceReview").showModal();
+  $("sourcePassword").focus();
+};
+$("sourceBack").onclick=()=>closeSource();
+$("sourceReview").oncancel=e=>{e.preventDefault();closeSource();};
+window.addEventListener("pagehide",()=>closeSource());
+$("sourceForm").onsubmit=async e=>{
+  e.preventDefault();
+  const s=sourceSession;
+  if(!sourceCurrent(s) || s.ticket || $("sourceVerify").disabled) return;
+  $("sourceVerify").disabled=true;
+  $("sourceError").textContent="";
+  try{
+    const result=sourcePacket(s,"sourceList",{password:$("sourcePassword").value});
+    $("sourcePassword").value="";
+    const {ticket,paths,seconds}=await result;
+    s.ticket=ticket;
+    if(!sourceCurrent(s)) return discardSource(s);
+    s.timer=setTimeout(()=>sourceExpired(s),seconds*1000);
+    $("sourcePassword").required=$("sourcePick").hidden=$("sourceStart").hidden=false;
+    $("sourceAuth").hidden=$("sourceVerify").hidden=true;
+    const empty=node("option","","请选择一个模块");
+    empty.value="";
+    $("sourceModule").replaceChildren(empty,...paths.map(path=>node("option","",path)));
+    $("sourceModule").focus();
+  }catch(err){
+    if(sourceCurrent(s)){
+      $("sourceVerify").disabled=false;
+      $("sourceError").textContent=err.message;
+    }
+  }
+};
+async function showSourcePage(page){
+  const s=sourceSession, module=$("sourceModule").value;
+  if(!sourceCurrent(s) || !s.ticket) return;
+  const serial=++s.serial;
+  s.permit=null;
+  resetPage();
+  if(!module) return;
+  $("sourceNumber").textContent="正在核对…";
+  $("sourceModule").disabled=true;
+  try{
+    const result=await sourcePacket(s,"sourcePreview",{ticket:s.ticket,module,page:String(page)});
+    if(!sourceCurrent(s) || serial!==s.serial) return;
+    if(result.module!==module || result.page!==page || !result.permit || !result.preview) return sourceExpired(s);
+    if(!s.debug){
+      if(typeof result.advice!=="string" || !result.advice.trim()) return sourceExpired(s);
+      $("sourceAdvice").textContent="模型将收到 · "+result.advice;
+      $("sourceAdvice").hidden=false;
+    }
+    s.permit=result.permit;
+    s.page=page;
+    $("sourceNumber").textContent="第 "+page+" / "+result.pages+" 段";
+    $("sourceBody").textContent=result.preview;
+    $("sourceBody").scrollTop=0;
+    $("sourcePrev").disabled=page<=1;
+    $("sourceNext").disabled=page>=result.pages;
+    $("sourceAccept").disabled=false;
+  }catch(err){
+    if(sourceCurrent(s) && serial===s.serial){
+      $("sourceNumber").textContent="";
+      $("sourceError").textContent=err.message;
+    }
+  }finally{
+    if(sourceCurrent(s) && serial===s.serial) $("sourceModule").disabled=false;
+  }
+}
+$("sourceModule").onchange=()=>showSourcePage(1);
+$("sourcePrev").onclick=()=>showSourcePage(sourceSession.page-1);
+$("sourceNext").onclick=()=>showSourcePage(sourceSession.page+1);
+$("sourceAccept").onchange=()=>{
+  $("sourceStart").disabled=!sourceSession?.permit || !$("sourceAccept").checked;
+};
+$("sourceStart").onclick=()=>{
+  const s=sourceSession;
+  if(!sourceCurrent(s) || !s.permit || !$("sourceAccept").checked || $("sourceStart").disabled) return;
+  const fields={ticket:s.ticket,permit:s.permit,windowId:s.windowId};
+  if(desk.canChooseTime && (s.duration==="unlimited" || desk.unlimited)) fields.duration=s.duration;
+  closeSource(false);
+  act("sourceStart",fields);
+};
 const reviewHistory=node("details","noteAudit");
 const reviewHeading=node("summary");
 const reviewStatus=node("span");
@@ -1054,6 +1185,8 @@ function updateTaskTime(){
 $("taskDuration").onchange=updateTaskTime;
 function showDesk(data){
   const next=data?.desk;
+  if(sourceSession && (sourceSession.revision!==next?.revision || !next?.canReference ||
+      !next?.online || !data?.connected || next.room!==sourceSession.room)) sourceExpired(sourceSession);
   showNoteReviews(next);
   if(review && review.revision!==next?.revision){
     clearReview();
@@ -1077,6 +1210,9 @@ function showDesk(data){
   if(desk && mode!=="idle" && mode!=="busy") $("room").value=desk.room;
   $("room").disabled=frozen || mode!=="idle";
   $("planCard").hidden=!(draftMode||pending||renewal);
+  $("grantOpen").hidden=!(draftMode && desk.canReference);
+  $("grantOpen").disabled=frozen;
+  $("autoReference").hidden=$("grantOpen").hidden;
   $("planTitle").textContent=renewal?(mode==="paused"?"等待续期":"维护时间即将用完"):draftMode?(desk.ready?"当前方案":"需要补充") : pending?"候选 "+desk.candidate:"";
   $("planText").textContent=draftMode?desk.plan:pending?"测试或核验已通过，请先核对差异。":"";
   if(desk?.expires) $("planTitle").textContent+=" · "+shortDate(desk.expires)+(draftMode?" 前确认":" 到期");
@@ -1099,6 +1235,7 @@ function showDesk(data){
     $("room").value==="group"?"方案、进度和确认码对群成员可见":"同步到 QQ 私聊";
 }
 function clearDesk(){
+  closeSource();
   clearReview();
   sending=false;
   writing=null;
@@ -1654,6 +1791,7 @@ function openArea(maint){
     pollStream();
   }else{
     stopStream();
+    closeSource();
     clearReview();
     if(policy && active==="usage" && !$("meter").hidden) loadMeter(true);
     if(policy && active==="voiceTab" && !$("voicePanel").hidden) loadVoices(true);

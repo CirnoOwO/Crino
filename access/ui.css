@@ -442,6 +442,37 @@ button.danger{color:#b23a44;background:white;margin-left:auto;border-color:#ebc8
 .feedRow.assistant .kind{background:#eaf2ff;color:var(--blue)}
 #planCard{margin:12px 20px 0;padding:11px 16px;border-radius:10px;background:#f2f7ff}
 #planTitle{font-size:13px;color:#2459b6}
+.planHead,.sourceNav{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+#grantOpen,.sourceNav button{height:30px;padding:0 11px;font-size:13px}
+#grantOpen{color:var(--blue)}
+#sourceReview{width:min(720px,95%);max-height:94dvh;padding:0;overscroll-behavior:contain}
+#sourceForm{width:100%;box-shadow:none;border:none;padding:22px}
+#sourceForm :is(#sourcePassword,#sourceModule){display:block;margin:6px 0 0;width:100%;min-width:0}
+#sourceModule{border:1px solid var(--line);background:var(--surface,#fff);color:inherit;font:inherit;font-size:13px;border-radius:8px;height:38px;padding:0 9px;text-overflow:ellipsis}
+#sourceModule:focus-visible{outline:3px solid #8bb5ff;outline-offset:2px}
+#sourceScope,.sourceNotice,#sourceNumber{color:var(--muted);font-size:13px;line-height:1.65}
+#sourceScope{margin:7px 0}
+#sourcePlan{border-left:3px solid var(--blue);padding:5px 11px;max-height:12dvh;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}
+.sourceNotice{margin:12px 0 16px}
+.sourceNav{margin:13px 0 8px}
+#sourceBody{margin:0;min-height:80px;max-height:30dvh;overflow:auto;padding:13px;border:1px solid var(--line);border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4;background:var(--well,#f6f9fe);color:inherit;font:13px/1.6 ui-monospace,monospace}
+#sourcePick .sourceAck{display:flex;align-items:center;gap:7px;font-weight:500;margin:14px 0}
+#sourceAccept{width:16px;height:16px;margin:0;flex:none}
+#sourceForm .actions{margin-top:16px;flex-wrap:wrap}
+#sourceError:not(:empty){color:var(--danger,#b03442);font-size:13px;margin:9px 0}
+@media(max-width:560px){
+  #sourceForm{padding:14px}
+  #sourceForm h2{font-size:18px}
+  #sourcePlan{max-height:10dvh}
+  #sourceForm .actions{gap:8px;margin-top:12px}
+  #sourceForm .actions button{padding:0 8px;font-size:13px}
+  #sourceForm .actions .primary{flex:1.6}
+  #sourceForm label{font-size:13px}
+  #sourceBody{max-height:clamp(104px,calc(92dvh - 464px),24dvh)}
+  .sourceNotice{margin:8px 0 12px}
+  .sourceNav{gap:6px;margin:9px 0 6px}
+  #sourcePick .sourceAck{margin:10px 0}
+}
 #planText{margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:145px;overflow:auto}
 #composer{padding:12px 14px;margin:14px 20px 0;width:auto;box-shadow:0 3px 14px #183a700c;border-color:#d4deec}
 #composer:focus-within{border-color:#70a2ec}

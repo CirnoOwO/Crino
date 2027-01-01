@@ -11,6 +11,7 @@ import time
 import controller as c
 import dialogue
 import feed
+import source_grant
 
 CONFIRM = "/维护 确认"
 
@@ -59,6 +60,8 @@ class Hub:
         self.execute, self.restore = execute, restore
         self.group = group
         self.send = self.last = self.reviewed = None
+        self.reference = None
+        self.reading = None
         self.revision = secrets.token_urlsafe(18)
 
     def attach(self, send):
@@ -92,6 +95,7 @@ class Hub:
             item.update(plan=draft["plan"] if safe else "方案已隐藏，请在 QQ 核对",
                         ready=draft["ready"], expires=draft["expires"], unlimited=draft.get("unlimited") is True,
                         canChooseTime=draft.get("kind") != "persona" and draft["ready"])
+            item["canReference"] = bool(safe and source_grant.permitted(draft))
             if safe and draft.get("difficulty") in c.DIFFICULTY and draft["ready"]:
                 item["difficulty"] = c.DIFFICULTY[draft["difficulty"]]
                 item["suggestUnlimited"] = draft["difficulty"] in ("cross","external","migration")
@@ -115,6 +119,7 @@ class Hub:
                      item.get("renewal"), item.get("unlimited"), (state.get("paused") or {}).get("since"))
         if signature != self.last:
             self.last, self.reviewed = signature, None
+            self.reference = None
             self.revision = secrets.token_urlsafe(18)
         return dict(mode=mode, revision=self.revision, online=bool(self.send), selfReview=auto,
                     room="group" if group else "private", allowGroup=bool(self.group), **item)
@@ -127,7 +132,50 @@ class Hub:
         else:
             feed.emit("add", "error", "QQ 连接已断开，请重连后查看维护状态")
 
+    def preview(self,packet):
+        # Snapshot comparison may be slow. Do not prevent a QQ cancellation,
+        # progress polling or a plan change while checking the projection.
+        initial=packet["op"]=="sourceList"
+        with c.JOB_LOCK:
+            state=c.read(c.STATE)
+            view=self.view(state)
+            if (self.reading or not self.send or view["mode"]!="draft" or not view.get("canReference")
+                    or not packet.get("principal") or packet.get("room")!=view["room"]
+                    or packet.get("revision")!=self.revision):
+                return dict(error=source_grant.STALE)
+            try:
+                if initial:
+                    self.reference=source_grant.Review(state,self.revision,packet["principal"])
+                probe=self.reference
+                c.require(probe,source_grant.STALE)
+                if not initial:
+                    probe.check(state,self.revision,packet)
+                    probe.grant=probe.approval=None
+                self.reading=probe
+            except c.Failure:
+                return dict(error=source_grant.STALE)
+        try:
+            response=probe.list(state) if initial else probe.view(state,packet)
+            with c.JOB_LOCK:
+                latest=c.read(c.STATE)
+                view=self.view(latest)
+                c.require(self.reference is probe and self.send and view.get("canReference"),source_grant.STALE)
+                probe.check(latest,self.revision,dict(packet,ticket=probe.token))
+                return response
+        except Exception as exc:
+            with c.JOB_LOCK:
+                probe.grant=probe.approval=None
+                if initial and self.reference is probe:
+                    self.reference=None
+            return dict(error=(source_grant.DENIED if isinstance(exc,c.Failure)
+                               and str(exc)==source_grant.DENIED else source_grant.STALE))
+        finally:
+            with c.JOB_LOCK:
+                self.reading=None
+
     def handle(self, packet):
+        if packet.get("op") in ("sourceList","sourcePreview"):
+            return self.preview(packet)
         with c.JOB_LOCK:
             state = c.read(c.STATE)
             view = self.view(state)
@@ -163,6 +211,23 @@ class Hub:
             group = self.group if room=="group" else None
             duration = packet.get("duration")
             text = packet.get("text", "")
+            grant = None
+            if op in ("sourceStart","sourceClose"):
+                if mode!="draft" or not view.get("canReference") or not packet.get("principal"):
+                    return dict(error=source_grant.STALE)
+                try:
+                    c.require(self.reference,source_grant.STALE)
+                    self.reference.check(state,self.revision,packet)
+                    if op=="sourceClose":
+                        self.reference=None
+                        return dict(closed=True)
+                    c.require(self.reading is None,source_grant.STALE)
+                    check,self.reference=self.reference,None
+                    grant=check.take(packet)
+                    op="start"
+                except Exception as exc:
+                    return dict(error=(source_grant.DENIED if isinstance(exc,c.Failure)
+                                       and str(exc)==source_grant.DENIED else source_grant.STALE))
             if op in ("say", "revise"):
                 if not isinstance(text, str) or not 0<len(text.strip())<=1200:
                     return dict(error="请输入不超过 1200 字的需求")
@@ -230,15 +295,16 @@ class Hub:
             else:
                 return dict(error="操作与当前进度不匹配")
             event = {"id":"web-"+secrets.token_hex(12), "text":text,
-                     "web":True, "natural":natural, "revise":revise, "allow_review":view["selfReview"]}
+                     "web":True, "natural":natural, "revise":revise, "allow_review":view["selfReview"] and grant is None}
             if natural and duration and (mode=="idle" or dialogue.approved(text)
                     or dialogue.control_phrase(text) or dialogue.consent_note(text) is not None):
                 event["duration"] = duration
             if group:
                 event["group_id"] = group
-            self.revision, self.reviewed = secrets.token_urlsafe(18), None
+            self.revision, self.reviewed, self.reference = secrets.token_urlsafe(18), None, None
             send = lambda msg: self.reply(group, msg)
-            self.running[0] = self.pool.submit(self.execute, event, send, (lambda v:v is True) if natural else None)
+            self.running[0] = self.pool.submit(source_grant.launch, grant, self.execute, event, send,
+                                               (lambda v:v is True) if natural else None)
             self.running[0].add_done_callback(lambda _: self.restore(send) if c.JOURNAL.exists() else None)
             return dict(accepted=True)
 
@@ -264,7 +330,8 @@ def start(hub):
             except Exception:
                 return
 
-    server = socketserver.UnixStreamServer(str(path),Handler)
+    server = socketserver.ThreadingUnixStreamServer(str(path),Handler)
+    server.daemon_threads=True
     path.chmod(0o600)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     return server

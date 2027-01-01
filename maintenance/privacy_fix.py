@@ -137,9 +137,9 @@ def diff_block(diff, offset, paths):
     path = old = new = None
     lines = diff.split("\n")
     for i, line in enumerate(lines[:row]):
-        if (line.startswith("--- ") and line[4:] in paths and
-                i+1<len(lines) and lines[i+1]=="+++ "+line[4:]):
-            path, old, new = line[4:], None, None
+        if (line.startswith("--- ") and i+1<len(lines) and lines[i+1].startswith("+++ ")
+                and lines[i+1][4:] in paths and line[4:] in ("/dev/null",lines[i+1][4:])):
+            path, old, new = lines[i+1][4:], None, None
         elif match := re.fullmatch(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@",line):
             old,new = map(int,match.groups())
         elif path and new is not None and line.startswith((" ","-","+")):
@@ -152,7 +152,7 @@ def diff_block(diff, offset, paths):
     return p.blocked_at(None, row, rule="diff", origin="差异")
 
 
-def rust_spans(source):
+def rust_spans(source, *, strict=False):
     """Find comment boundaries without treating strings or nested blocks as code."""
     pos=0
     token=re.compile(r"""//|/\*|(?:br|cr|r)(#*)"|"|'(?:\\.|[^'\\\n])'""")
@@ -169,6 +169,8 @@ def rust_spans(source):
             while depth:
                 part=block.search(source,pos)
                 if not part:
+                    if strict:
+                        raise ValueError("incomplete comment")
                     return
                 depth+=1 if part[0]=="/*" else -1
                 pos=part.end()
@@ -177,6 +179,8 @@ def rust_spans(source):
             delim='"'+match[1]
             end=source.find(delim,pos)
             if end<0:
+                if strict:
+                    raise ValueError("incomplete raw string")
                 return
             pos=end+len(delim)
             yield "literal",start,pos
@@ -184,6 +188,8 @@ def rust_spans(source):
             while True:
                 item=quoted.search(source,pos)
                 if item is None:
+                    if strict:
+                        raise ValueError("incomplete literal")
                     return
                 pos=item.end()
                 if item[0]=='"':
@@ -335,7 +341,7 @@ class Repair:
         self.reserved.update(re.findall(r"(?<![0-9])\d{1,2}(?![0-9])",source))
         if rust:
             ids=rust_ids(rows,starts,strings,rust_test_rows(source,spans))
-        elif path.startswith("plugins/"):
+        elif path.startswith(("plugins/","extensions/test_plugin_")):
             ids=python_ids(source,starts,rows)
         else:
             ids=()

@@ -95,7 +95,8 @@ def align(visible, deployed, incoming):
 
 
 def project(public, live, incoming):
-    p.require(public.keys()==live.keys()==incoming.keys(),CONFLICT)
+    p.require(public.keys()==live.keys(),CONFLICT)
+    c.authoring.check_tree(live,incoming)
     files=dict(incoming)
     hidden=set()
     for name in sorted(live):
@@ -113,8 +114,8 @@ def project(public, live, incoming):
     for source in public.values():
         hidden.difference_update(s.strip() for s in source.splitlines())
     for name in incoming:
-        if incoming[name]!=live[name]:
-            before=Counter(s.strip() for s in live[name].splitlines())
+        if incoming[name]!=live.get(name):
+            before=Counter(s.strip() for s in live.get(name,"").splitlines())
             after=Counter(s.strip() for s in incoming[name].splitlines())
             p.require(hidden.isdisjoint(after-before),CONFLICT)
     return files

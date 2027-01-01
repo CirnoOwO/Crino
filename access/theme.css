@@ -101,6 +101,9 @@
 [data-theme=dark] #composer{border-color:var(--edge)}
 [data-theme=dark] #composer:focus-within{border-color:var(--blue)}
 [data-theme=dark] #prompt,[data-theme=dark] #prompt:disabled{background:transparent;color:var(--text)}
+[data-theme=dark] #sourceError:not(:empty){color:#ffacb4}
+[data-theme=dark] #sourceModule{background:var(--well,#101c2d);color:inherit;border-color:var(--edge)}
+[data-theme=dark] #sourceModule{background:var(--well);color:var(--text);border-color:var(--edge)}
 [data-theme=dark] .feedRow:is(.answer,.assistant,.status) .kind{background:var(--wash);color:var(--blue)}
 [data-theme=dark] :is(.feedRow.test .kind,.feedRow.edit .kind,#patchView .plus){background:var(--good-bg);color:var(--good)}
 [data-theme=dark] :is(.feedRow.error .kind,#patchView .minus){background:var(--bad-bg);color:var(--bad)}

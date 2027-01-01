@@ -413,9 +413,13 @@ def changes(repo, receipt, note, ticket, denied):
             if not pair:
                 continue
         else:
-            if name not in before or name not in after or before[name] == after[name]:
+            if name not in after or before.get(name) == after[name]:
                 continue
-            pair = (before[name],after[name])
+            if name not in before and not c.authoring.eligible(name):
+                continue
+            if c.authoring.eligible(name) and Path(name).stem.startswith("test_plugin_"):
+                continue
+            pair = (before.get(name,""),after[name])
         if name.endswith(".rs") and ("tests" in Path(name).parts or Path(name).stem in {"tests", "test"}):
             continue
         source = dict(area=area(name),language=name.rsplit(".",1)[-1])

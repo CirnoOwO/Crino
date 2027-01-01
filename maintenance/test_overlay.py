@@ -137,6 +137,39 @@ class Publish(unittest.TestCase):
         self.next(self.live_id,f.version,self.live[self.key].replace("local_only","different"))
         self.no_publication()
 
+    def test_two_generations_with_new_plugin_and_test(self):
+        f=self.fx
+        module="extensions/plugin_lake.py"
+        test="extensions/test_plugin_lake.py"
+        def save(previous,version,label):
+            files=dict(self.live)
+            files["extensions/plugins.py"]="import plugin_lake\n"+files["extensions/plugins.py"]
+            files[module]="def "+label+"():\n    return True\n"
+            files[test]=("import unittest\nimport plugin_lake\nclass Lake(unittest.TestCase):\n"
+                         "    def test_hidden_example(self): self.assertTrue(plugin_lake."+label+"())\n")
+            self.stage(version,files)
+            f.state.update(active=version,publication=dict(version=version,base=previous,done=False,
+                          hash=c.digest(files),message="等待同步",**t.w.begin(previous)))
+            c.save(c.STATE,f.state)
+            return files
+        files=save(self.live_id,f.version,"count_snowdrops")
+        self.assertIn("已写入",c.publish_active())
+        head=f.repo.fetch()
+        self.assertEqual(f.git("show",head+":"+module),files[module])
+        self.assertEqual(f.git("show",head+":"+test),files[test])
+        self.assertEqual(f.git("show",head+":"+self.key),f.old[self.key])
+        self.assertEqual(len(f.files()),1)
+        self.assertIn("count_snowdrops",str(f.prompts))
+        later=save(f.version,"b"*12,"count_snowballs")
+        self.assertIn("已写入",c.publish_active())
+        self.assertEqual(f.git("show",f.repo.fetch()+":"+module),later[module])
+        self.assertEqual(len(f.files()),2)
+        self.assertIn("count_snowballs",str(f.prompts))
+        for item in ["local_only","test_hidden_example","private chat"]:
+            self.assertNotIn(item,str(f.prompts))
+        self.assertIn("已写入",c.publish_active())
+        self.assertEqual(len(f.files()),2)
+
     def no_publication(self):
         self.assertIn("同步未确认",c.publish_active())
         self.assertFalse(self.fx.files())

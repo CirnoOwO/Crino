@@ -32,19 +32,46 @@ def editor_view(active, files):
         raise c.Failure("无法核实维护源码与公开基准，未提交给写码模型") from exc
 
 
+class MergeConflict(p.Blocked):
+    """Only public positions and a fixed reason may reach a maintenance client."""
+    def __init__(self, path, line, reason):
+        super().__init__("源码合并冲突")
+        self.path, self.line, self.reason = path, line, reason
+
+
 def restore_private(files, visible, revised, denied):
     """The reviewed patch must map both ways, or no candidate can be tested."""
     if files is visible or files==visible:
         return revised
     import overlay
+    restored = None
     try:
         restored = overlay.project(files,visible,revised)
-        p.require(overlay.project(visible,files,restored)==revised)
+        replay = overlay.project(visible,files,restored)
+        p.require(replay==revised)
         for path in files:
             if files[path]!=visible[path] and files[path]!=restored[path]:
                 p.require(c.source_view(files[path],denied=denied)[1] ==
                           c.source_view(restored[path],denied=denied)[1])
         return restored
+    except overlay.Conflict as exc:
+        path = exc.file
+        if path in visible and c.writer_path(path,denied) and revised[path]!=visible[path]:
+            original = visible[path].splitlines(True)
+            if restored is None:
+                # An insertion immediately after EOF points at the last visible line.
+                line = min(exc.position+1,len(original))
+                raise MergeConflict(path,line or None,exc.reason) from None
+            # Never report a line number or even a line count from deployed source.
+            starts = [i for op,i,_,_,_ in overlay.edits(original,revised[path].splitlines(True))
+                      if op!="equal"]
+            for op,i,j,k,_ in overlay.edits(original,files[path].splitlines(True)):
+                n = i + exc.position - k
+                if op=="equal" and i<=n<j and n in starts:
+                    raise MergeConflict(path,n+1,exc.reason) from None
+            if starts:
+                raise MergeConflict(path,min(starts[0]+1,len(original)) or None,"replay") from None
+        raise p.blocked_at(None,rule="protected") from None
     except p.Blocked:
         raise p.blocked_at(None,rule="protected") from None
 

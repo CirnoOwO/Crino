@@ -312,6 +312,80 @@ class DiffRetries(unittest.TestCase):
         self.assertEqual(ask.call_count,2)
 
 
+class MergeFeedback(unittest.TestCase):
+    view = "top\none\npublic\nthree\nend\n"
+    live = "top\none\n"+ALIAS+"\nextra\nthree\nend\n"
+
+    def test_first_read_incremental_and_correction(self):
+        work=c.Work()
+        work.editor={RS:self.view}
+        steps=[dict(reads=[dict(file=RS,first=1,last=5)],edits=[]),
+               changes(single(RS,"three","discarded"),summary="discarded"),
+               changes(single(RS,"end","finish"))]
+        with patch.object(c,"research",return_value=""),patch.object(c,"ask",side_effect=steps) as ask, \
+                patch.object(fix,"policy",return_value=[]),patch.object(p,"preflight") as preflight:
+            out,diff,summary=c.generate({RS:self.live},"调整用语",work=work)
+        preflight.assert_called_once()
+        self.assertEqual(out[RS],self.live.replace("end","finish"))
+        prompts=[call.args[0] for call in ask.call_args_list]
+        self.assertIn("部分行只读",prompts[0])
+        self.assertIn("本段可改 L1、L5",prompts[1])
+        self.assertIn("源码合并冲突（src/main.rs 第 4 行）",prompts[2])
+        self.assertIn("附近可改 L1、L5",prompts[2])
+        self.assertIn("合并冲突",summary)
+        work.last_read=[[RS,1,4]]
+        self.assertIn("本段只读",work.window({RS:self.view.splitlines(True)},incremental=True))
+        for x in ("discarded",ALIAS,"未通过隐私预检"):
+            self.assertNotIn(x,str(prompts)+diff+summary)
+
+    def test_resume_uses_only_fixed_categories_and_visible_positions(self):
+        w=c.Work()
+        w.collect({RS:self.view.splitlines(True)},[dict(file=RS,first=1,last=5)])
+        w.privacy_reject(c.merge_mark({RS},RS,2,"boundary"))
+        w.privacy_reject(c.privacy_mark({RS},rule="credential"))
+        saved=w.checkpoint("ok","v",{})["work"]
+        self.assertNotIn("bounds",saved)
+        saved["privacy_hits"][0]["extra"]=ALIAS
+        resumed=c.Work(saved=saved)
+        self.assertNotIn(ALIAS,str(resumed.data))
+        with self.assertRaises(c.PrivacyStalled):
+            resumed.privacy_reject(c.merge_mark({RS},RS,2,"anchor"))
+        self.assertEqual(len(resumed.data["privacy_hits"]),3)
+
+    def test_reverse_position_never_crosses_boundary(self):
+        import overlay
+        err=overlay.Conflict(77,"anchor")
+        err.file=RS
+        with patch.object(overlay,"project",side_effect=[{RS:self.live},err]), \
+                self.assertRaises(fix.MergeConflict) as caught:
+            fix.restore_private({RS:self.live},{RS:self.view},{RS:self.view.replace("end","last")},())
+        exc=caught.exception
+        self.assertEqual((exc.path,exc.line,exc.reason),(RS,5,"replay"))
+        self.assertNotIn("77",str(vars(exc)))
+        with patch.object(overlay,"project",side_effect=p.Blocked(ALIAS)), \
+                self.assertRaises(p.Blocked) as denial:
+            fix.restore_private({RS:self.live},{RS:self.view},{RS:self.view.replace("end","last")},())
+        self.assertEqual(denial.exception.rule,"protected")
+        self.assertNotIn(ALIAS,str(denial.exception))
+
+    def test_three_overlaps_stop_without_test_or_deploy(self):
+        fx=test_progress.Progress()
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        original=c.snapshot(c.RELEASES/"base")
+        view={RS:original[RS].replace("line 2\n","public\n")}
+        with patch.object(fix,"editor_view",return_value=view), \
+                patch.object(c,"ask",side_effect=[test_progress.read_line(1)]+[test_progress.change()]*3):
+            fx.start()
+        status=c.read(c.STATE)["status"]
+        self.assertIn("合并冲突",status)
+        self.assertIn("src/main.rs 第 1 行",status)
+        self.assertIn("已停止生成",status)
+        self.assertNotIn("未通过隐私",status)
+        c.verify.assert_not_called()
+        c.deploy.assert_not_called()
+
+
 class Candidate(unittest.TestCase):
     def test_final_diff_is_tested_before_approval(self):
         fx=test_progress.Progress()

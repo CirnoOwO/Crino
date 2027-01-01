@@ -486,6 +486,30 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(back["epochs"]["titles"]["global"], watch["epochs"]["titles"]["global"])
         self.assertGreater(back["epochs"]["titles"]["groups"]["4"], override["epochs"]["titles"]["groups"]["4"])
 
+    def test_essence_inherits_without_restarting_reminders_or_dialogues(self):
+        field = controls.PAGES["groupEvents"]["groupEssence"]
+        self.assertTrue(field["default"])
+        with self.assertRaises(controls.Invalid):
+            self.save(page="groupEvents", scope="friends", id="3", values={"groupEssence": True})
+        def group(**values):
+            self.save(page="groupEvents", scope="groups", id="4", values=dict(eventWatch=True, **values))
+            return controls.read(self.path, self.data)
+        before = group()
+        disabled = group(groupEssence=False)
+        self.assertFalse(disabled["groups"]["4"]["groupEssence"])
+        self.save(page="groupEvents", values={"groupEssence": False})
+        enabled = group(groupEssence=True)
+        self.assertTrue(enabled["groups"]["4"]["groupEssence"])
+        back = group()
+        self.assertNotIn("groupEssence", back["groups"]["4"])
+        self.assertFalse(back["defaults"]["groupEssence"])
+        self.assertTrue(back["groups"]["4"]["eventWatch"])
+        self.assertGreater(back["epochs"]["essence"]["groups"]["4"],
+                           enabled["epochs"]["essence"]["groups"]["4"])
+        self.assertEqual(before["epochs"]["social"], back["epochs"]["social"])
+        self.assertNotIn("titles", back["epochs"])
+        self.assertNotIn("4", back["epochs"]["groups"])
+
     def test_social_requires_each_group_to_opt_in(self):
         for page, key in (("ambient", "ambient"), ("groupEvents", "liftReply"),
                           ("groupEvents", "eventWatch"), ("groupEvents", "eventReply"), ("slang", "slang")):

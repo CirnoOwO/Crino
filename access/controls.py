@@ -97,6 +97,7 @@ PAGES = {
         "glanceFresh": number("话题保鲜时间", "分钟", 5, 1, hint="超过这段时间没人接话就不再插话。", scope="groups"),
     },
     "groupEvents": {
+        "groupEssence": flag("群精华查询", "在普通群按页查看、搜索本群精华。只向原群发送过滤后的文字摘录，不显示作者或操作人，不交给模型或存入档案。与群事件提醒分开控制。", "groups"),
         "groupTitle": flag("群称号识别", "普通群聊天可参考发言人、明确 @ 或直接引用成员的本群专属头衔。默认开启，可按群关闭。称号原文在本地回填，模型只看对象、状态和概括主题。不写入画像或长期档案，不额外祝贺。", "groups"),
         "liftReply": group_opt_in("解禁发言", "机器人被禁言时始终停发。明确解禁或禁言到期后，可以按当前人格说一句。"),
         "liftDelay": number("解禁后等待", "秒", 5, 0, hint="等待时再次被禁言会取消本次发言。", scope="groups"),
@@ -531,9 +532,16 @@ def _update(path, data, body):
             titles["global"] = book["revision"]
         else:
             titles.setdefault("groups", {})[target] = book["revision"]
+    if old.get("groupEssence") != after.get("groupEssence"):
+        queries = book["epochs"].setdefault("essence", {})
+        if scope == "global":
+            queries["global"] = book["revision"]
+        else:
+            queries.setdefault("groups", {})[target] = book["revision"]
     if scope != "friends" and (page in {"ambient", "slang"}
                                or (page == "groupEvents" and any(
-                                   old.get(k) != after.get(k) for k in schema if k != "groupTitle"))
+                                   old.get(k) != after.get(k) for k in schema
+                                   if k not in ("groupTitle", "groupEssence")))
                                or any(old.get(k) != after.get(k) for k in ("chat", "history", "search"))):
         generations = book["epochs"].setdefault("social", {})
         if scope == "global":

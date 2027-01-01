@@ -67,6 +67,26 @@ class PrivacyStalled(Stalled):
 
 
 PRIVACY_LIMIT = 3
+MERGE_RULES = {
+    "boundary": "修改跨过只读区或缺少两侧定位行",
+    "anchor": "附近上下文重复，不能唯一定位",
+    "shared": "新增行与两版原稿都有的语句重合，无法安全合并，请复用已有逻辑",
+    "replay": "反向合并无法定位，所示为该文件首处改动",
+}
+
+
+def merge_mark(sources, path, line, rule):
+    if not isinstance(rule,str) or rule not in MERGE_RULES:
+        return privacy_mark(sources,rule="protected")
+    mark = privacy_mark(sources,path,line,origin="原稿")
+    if not mark["path"]:
+        return privacy_mark(sources,rule="protected")
+    mark["rule"] = rule
+    return mark
+
+
+def spans_text(ranges):
+    return "、".join(f"L{a}–{b}" if a!=b else f"L{a}" for a,b in ranges)
 
 
 def privacy_mark(sources, path=None, line=None, rule=None, origin="候选"):
@@ -83,8 +103,18 @@ def privacy_mark(sources, path=None, line=None, rule=None, origin="候选"):
     return dict(path=path, line=line, rule=rule, origin=origin)
 
 
-def privacy_hint(mark, count):
+def privacy_hint(mark, count, bounds=None):
     import publisher
+    if mark["rule"] in MERGE_RULES:
+        path, n = mark["path"], mark["line"]
+        where = f"{path} 第 {n} 行" if n else path
+        tip = "重新读取可改范围，改用独有的定位上下文。"
+        if bounds is not None and path in bounds:
+            line = n or 1
+            spans = sorted(bounds[path], key=lambda r:max(r[0]-line,line-r[1],0))[:3]
+            tip = (f"附近可改 {spans_text(sorted(spans))}，请另选唯一位置并保留两侧定位行。"
+                   if spans else "该文件没有可改区间，请改用其他已授权入口。")
+        return f"源码合并冲突（{where}）· {MERGE_RULES[mark['rule']]}（{count}/{PRIVACY_LIMIT}）。{tip}"
     label, tip = publisher.DIAGNOSTICS[mark["rule"]]
     if mark["rule"] == "protected":
         tip = "避开保护行。" + tip
@@ -135,12 +165,15 @@ class Work:
         self.stage = "核对需求和资料"
         self.data = saved or dict(rounds=0, ranges=[], recent=[], feedback="", failed="", failures=0)
         self.editor = None  # Memory only. Source must never enter a job checkpoint.
+        self.bounds = {}
         self.seen = {(p,i) for p,a,b in self.data["ranges"] for i in range(a,b)}
         marks = self.data.pop("privacy_hits", [])
         require(isinstance(marks, list) and len(marks) < PRIVACY_LIMIT, "隐私重试记录无效")
         if marks:
             known = {p for p, _ in self.seen}
             self.data["privacy_hits"] = [
+                merge_mark(known, m.get("path"), m.get("line"), m.get("rule"))
+                if isinstance(m,dict) and isinstance(m.get("rule"),str) and m["rule"] in MERGE_RULES else
                 privacy_mark(known, m.get("path"), m.get("line"), m.get("rule"), m.get("origin"))
                 if isinstance(m, dict) else privacy_mark(known) for m in marks
             ]
@@ -269,7 +302,8 @@ class Work:
 
     def checkpoint(self, task, baseline, files):
         # No output, code, rejection text, external material or deployment approval.
-        keep = ("rounds", "ranges", "recent", "failures", "failed", "errors", "furthest", "privacy_repair")
+        keep = ("rounds", "ranges", "recent", "failures", "failed", "errors", "furthest",
+                "privacy_repair", "merge_repair")
         known = {key:self.data[key] for key in keep if key in self.data}
         if self.data.get("privacy_hits"):
             known["privacy_hits"] = [dict(m) for m in self.data["privacy_hits"]]
@@ -338,9 +372,9 @@ class Work:
     def privacy_reject(self, mark):
         hits = self.data.setdefault("privacy_hits", [])
         hits.append(mark)
-        self.data["privacy_repair"] = True
+        self.data["merge_repair" if mark["rule"] in MERGE_RULES else "privacy_repair"] = True
         self.retry = ""
-        note = privacy_hint(mark, len(hits))
+        note = privacy_hint(mark, len(hits), self.bounds)
         if self is ACTIVE_JOB:
             feed.emit("add", "status", note)
         if len(hits) >= PRIVACY_LIMIT:
@@ -351,13 +385,22 @@ class Work:
         hits = self.data.get("privacy_hits")
         if not hits:
             return ""
+        if hits[-1]["rule"] in MERGE_RULES:
+            return ("\n" + privacy_hint(hits[-1], len(hits), self.bounds) +
+                    "整批未应用。以原稿行号重新选区，保留只读行，不猜测差异或复制保护内容，重交完整修改。")
         return ("\n" + privacy_hint(hits[-1], len(hits)) +
                 "未应用任何改动。请从原始源码重新核对取值来源，删除敏感示例，"
                 "业务逻辑只复用已核验的事件、已有配置或变量，重交完整修改。"
                 "不要还原或转述被拦截的内容，不得用替代值改变收件人或权限。")
 
     def window(self, sources, *, incremental=False):
-        return "".join(f"\n--- {p} from {a+1} ---\n"+"".join(sources[p][a:b])
+        def guide(path, start, end):
+            if path not in self.bounds:
+                return ""
+            spans = [(max(a,start+1),min(b,end)) for a,b in self.bounds[path] if a<=end and b>start]
+            return ("本段可改 "+spans_text(spans[:16])+"，其余只读。请保留独有定位上下文。\n"
+                    if spans else "本段只读，请另选可改范围。\n")
+        return "".join(f"\n{guide(p,a,b)}--- {p} from {a+1} ---\n"+"".join(sources[p][a:b])
                        for p,a,b in (self.last_read if incremental else self.data["recent"]) if p in sources)
 
     def collect(self, sources, reads):
@@ -1011,6 +1054,7 @@ def writer_path(path, denied):
 
 
 def generate_pass(files, task, work, thread):
+    import overlay
     import privacy_fix
     import publisher
     require(not CREDENTIAL.search(task), "请勿在维护请求中填写密钥")
@@ -1022,12 +1066,16 @@ def generate_pass(files, task, work, thread):
     index = []
     sources = {}
     editor = work.editor if work.editor is not None else files
+    work.bounds = {}
     for path, content in editor.items():
         if not writer_path(path,denied):
             continue
         sources[path] = source_view(content,denied=denied)[0].splitlines(True)
         lines = sources[path]
-        index.append(f"{path} ({len(lines)} lines)")
+        if content!=files[path] or any(row.startswith(HIDDEN) for row in lines):
+            work.bounds[path] = overlay.editable(content,files[path],lines)
+        flag = " · 部分行只读，按读取片段前的可改行号选区" if path in work.bounds else ""
+        index.append(f"{path} ({len(lines)} lines){flag}")
         if len(lines) > 350:
             index.extend(f"{i} {m[1]}" for i,line in enumerate(lines,1)
                          if (m := re.search(r'^\s*(?:pub(?:\(\w+\))? )?(?:async )?(?:fn|def|class|struct|enum) (\w+)',line)))
@@ -1100,6 +1148,9 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
             except panel.Invalid as exc:
                 work.progress(False, "管理台检查未通过。" + str(exc) + "。请修正并重新提交完整修改。")
                 continue
+            except privacy_fix.MergeConflict as exc:
+                work.privacy_reject(merge_mark(sources, exc.path, exc.line, exc.reason))
+                continue
             except ProtectedEdit:
                 work.privacy_reject(privacy_mark(sources, rule="protected"))
                 continue
@@ -1119,6 +1170,8 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
             if not any(mark["rule"] in AUTHOR_FIELDS for mark in work.data.get("privacy_hits",())):
                 work.data.pop("privacy_hits",None)
             info="隐私预检后已重新生成代码，请核对最终差异。\n" if work.data.get("privacy_repair") else ""
+            if work.data.get("merge_repair"):
+                info+="源码合并冲突后已重新选区，请核对最终差异。\n"
             if repair.count:
                 info+=f"已在测试前脱敏 {repair.count} 处，请核对最终差异。\n"
             summary = summary_prefix + response["summary"]
@@ -1704,7 +1757,11 @@ def prepare(state, task, notify, *, group=None, resume=None, unlimited=False):
                 raise Failure("维护已取消") from None
             if isinstance(exc, Stalled):
                 if isinstance(exc, PrivacyStalled):
-                    state["status"] = (f"本次维护未完成，连续 {PRIVACY_LIMIT} 份候选未通过隐私检查，已停止生成。"
+                    conflicts = sum(m["rule"] in MERGE_RULES for m in work.data.get("privacy_hits",()))
+                    why = ("发生源码合并冲突" if conflicts==PRIVACY_LIMIT else
+                           f"未能通过检查（合并冲突 {conflicts} 次，隐私检查 {PRIVACY_LIMIT-conflicts} 次）"
+                           if conflicts else "未通过隐私检查")
+                    state["status"] = (f"本次维护未完成，连续 {PRIVACY_LIMIT} 份候选{why}，已停止生成。"
                                        f"{exc}未部署，线上版本不变。")
                 else:
                     state["status"] = f"本次维护未完成，已自动调整方案后仍受阻（第 {work.data['rounds']} 轮）。{exc}。未部署，线上版本不变。"

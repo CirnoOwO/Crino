@@ -7,6 +7,31 @@ import test_workshop as t
 
 
 class Projection(unittest.TestCase):
+    def test_editor_lines_need_both_anchors_and_no_mask(self):
+        view = "top\none\nshared\nthree\nend\n"
+        for deployed in ("top\none\nextra\nsecond\nthree\nend\n","top\none\nthree\nend\n"):
+            self.assertEqual(o.editable(view,deployed,view.splitlines(True)),[[1,1],[5,5]])
+            for word in ["one","shared","three"]:
+                with self.assertRaises(o.Conflict) as error:
+                    o.align(deployed,view,view.replace(word,"change"))
+                self.assertEqual(error.exception.reason,"boundary")
+        self.assertEqual(o.editable(view,view,["top",c.HIDDEN,"shared","three","end"]),[[1,1],[3,5]])
+        self.assertEqual(o.editable("a\n","a\nextra\n",["a\n"]),[])
+        self.assertEqual(o.editable("",view,[]),[])
+
+    def test_ambiguous_anchor_has_distinct_code_and_copies_still_block(self):
+        shared = "a\nb\nc\n"*12
+        v = "head\n"+shared
+        d = "local\n"+shared
+        lines = v.splitlines(True)
+        lines[18] = "edited\n"
+        with self.assertRaises(o.Conflict) as error:
+            o.align(d,v,"".join(lines))
+        self.assertEqual((error.exception.reason,error.exception.position),("anchor",18))
+        with self.assertRaises(p.Blocked) as error:
+            o.align("variant\nmiddle\nend\n","regular\nmiddle\nend\n","regular\nmiddle\nregular\n")
+        self.assertNotIsInstance(error.exception,o.Conflict)
+
     def test_separated_changes(self):
         pub="header\none\npublic note\nthree\nlast\n"
         live="header\none\nprivate note\nprivate guard\nthree\nlast\n"
@@ -28,6 +53,17 @@ class Projection(unittest.TestCase):
         live={**pub,"src/a.rs":"fn locally_bound() {}\n"+pub["src/a.rs"]}
         incoming={**live,"src/b.rs":"    fn locally_bound() {}\n"}
         self.assertRaises(p.Blocked,o.project,pub,live,incoming)
+
+    def test_repeated_common_syntax_is_still_rejected(self):
+        public = "begin\nreturn None;\ncommon\ninsert here\nlast\n"
+        live = "begin\nprivate guard\nreturn None;\nextra\nreturn None;\ncommon\ninsert here\nlast\n"
+        with self.assertRaises(o.Conflict) as err:
+            o.align(public,live,live.replace("insert here","return None;"))
+        self.assertEqual(err.exception.reason,"shared")
+        with self.assertRaises(p.Blocked) as hard:
+            o.align(public,live,live.replace("insert here","private guard"))
+        self.assertNotIsInstance(hard.exception,o.Conflict)
+        self.assertNotIn("private guard",str(hard.exception))
 
     def test_ambiguous_context(self):
         common="one\ntwo\nthree\n"*24

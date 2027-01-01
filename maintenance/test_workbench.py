@@ -198,10 +198,35 @@ class Desk(unittest.TestCase):
         self.assertEqual(self.view()["mode"], "pending")
         self.assertEqual(ask.call_count, 4)
         for call in ask.call_args_list:
+            self.assertEqual(call.args[0].count(panel.INTENTS), 1)
             self.assertEqual(call.args[0].count(panel.NOTICES), 1)
             self.assertEqual(call.args[0].count("⚙ 由河童工坊代为发送🔧"), 1)
             self.assertIn("其他系统提示", call.args[0])
             self.assertEqual(call.args[0].count(c.PRIVACY_RULE), 1)
+        c.deploy.assert_not_called()
+
+    def test_intent_rules_follow_web_plan_qq_start_and_test_repair(self):
+        request = "改进折纸插件的步骤查询"
+        plan = "复用原开关和意图入口，验证查询有歧义时只问一次。"
+        c.verify.side_effect = [c.Failure("步骤未通过：rust"), ("img", "id")]
+        steps = [dict(intent="propose", plan=plan), test_progress.read_line(1),
+                 test_progress.change(), test_progress.change("fixed")]
+        with patch.object(c, "ask", side_effect=steps) as ask, \
+                patch.object(c.EditThread, "incremental", side_effect=[False, True, False]):
+            self.send("say", room="group", text=request)
+            self.assertEqual(self.view()["plan"], plan)
+            self.listener.send("同意", 55)
+        self.assertEqual(self.view()["mode"], "pending")
+        proposal, first, more, repair = [call.args[0] for call in ask.call_args_list]
+        self.assertLess(proposal.index(panel.INTENTS), proposal.index(request))
+        self.assertNotIn(panel.INTENT_WIRING, proposal)
+        self.assertIn("继续本次需求", more)
+        self.assertIn("测试失败", repair)
+        for prompt in (first, more, repair):
+            self.assertEqual(prompt.count(panel.INTENTS), 1)
+            self.assertEqual(prompt.count(panel.INTENT_WIRING), 1)
+        self.assertNotIn(panel.INTENTS, json.dumps(self.view(), ensure_ascii=False))
+        self.assertEqual(c.verify.call_count, 2)
         c.deploy.assert_not_called()
 
     def test_workshop_across_qq_and_web(self):

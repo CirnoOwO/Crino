@@ -44,6 +44,28 @@ class MaintenancePanel(unittest.TestCase):
         self.assertFalse(c.EDITABLE.fullmatch("access/controls.py"))
         self.assertFalse(c.EDITABLE.fullmatch("maintenance/panel.py"))
 
+    def test_shared_intent_contract(self):
+        for prompt in (dialogue.PROMPT, panel.instruction(BASE), panel.RULE):
+            self.assertEqual(prompt.count(panel.INTENTS), 1)
+            for rule in ("接入统一意图识别和追问", "明确指令沿用原入口", "同一次模型判断",
+                         "表达偏好按当前人格聊天", "设置只提示用法", "只有明确要求开发或修复",
+                         "最多追问一次", "两分钟内私聊下一句", "本人再次 @ 或直接回复这条追问",
+                         "机器人、会话、发言人和人格", "换话题独立判断", "未执行，请完整描述",
+                         "选项或简短附和不授权", "不替代开工或部署确认", "不增设聊天入口"):
+                self.assertIn(rule, panel.INTENTS)
+        self.assertNotIn(panel.INTENT_WIRING, dialogue.PROMPT)
+        self.assertNotIn(panel.INTENTS, dialogue.TIME_PROMPT)
+
+    def test_editor_keeps_intent_safeguards_for_reuse_and_new_controls(self):
+        for files in (BASE, new_files()):
+            for prompt in (panel.instruction(files), panel.RULE):
+                self.assertEqual(prompt.count(panel.INTENT_WIRING), 1)
+        for rule in ("routes!", "Answer::consistent", "Focus", "Turn", "clarify",
+                     "intentTextConsent", "pluginIntent", "本轮脱敏文字", "固定选项", "匿名计量",
+                     "追问状态仅存进程内", "送达回执", "不继承旧请求", "只接受约定标签",
+                     "参数和收件人由程序核验", "不得猜测执行", "无重复触发"):
+            self.assertIn(rule, panel.INTENT_WIRING)
+
     def test_plugin_notice_guidance(self):
         for term in ("⚙ ", "当前人格", "琪露诺", "慧音", "最终接收群或私聊",
                      "操作提示", "错误", "主动通知", "查询结果", "定时报告",

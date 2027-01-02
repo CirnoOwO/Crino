@@ -47,7 +47,7 @@ def redacted(diff):
     lines = []
     for line in c.source_view(diff, denied=denied)[0].splitlines():
         try:
-            publisher.screen_unreviewed(line, denied)
+            publisher.screen_unreviewed(line, denied, code_preview=True)
             lines.append(line)
         except publisher.Blocked:
             lines.append("[隐私检查已隐藏此行]")

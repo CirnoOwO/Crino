@@ -121,6 +121,16 @@ class Settings(School):
                     seen.add(name)
         self.assertGreater(len(seen), 20)
 
+    def test_query_budget_titles_still_require_the_right_unit_and_scope(self):
+        pages = panel.controls().PAGES
+        for name in ("agencyWebLimit","agencyFeedLimit","agencyForwardLimit"):
+            field = pages["agency"][name]
+            text = "本群" + field["title"] + "改为3"
+            self.assertEqual(classroom.parse(text+field["unit"],pages), ("agency",name,3))
+            self.assertIsNone(classroom.parse(text+"秒",pages))
+            self.assertIsNone(classroom.parse("其他群"+text+field["unit"],pages))
+        self.assertEqual(classroom.parse("本群开启主动查本群订阅",pages),("agency","agencySources",True))
+
     def test_reject_unsafe_group_edits(self):
         for text in ["关闭本群管理入口","关闭其他群聊天","关闭全局聊天","所有群开启画像",
                      "修改管理员白名单","加个管理员","关闭维护","关闭群友建议自动提 Issue",

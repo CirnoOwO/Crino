@@ -147,7 +147,7 @@ def parse_value(rest, key, item):
     stripped = re.sub(r"^(?:设置|调整|修改|设|改|调|定|变|换)(?:成|为|到|一下)?|^(?:加个|加一个|加上|增加|开个|开启|打开)", "", rest)
     if key == "foldChars":
         stripped = re.sub(r"(?:达到|不少于|满|从|起|以上|及以上|自动|就|的回复|的消息|回复|消息)", "", stripped.replace("及以上", "以上"))
-    m = re.fullmatch(r"(超过|大于|百分之|最多)?([0-9]{1,16}|[一二两三四五六七八九十百零]{1,3})(字|条|秒|分钟|毫秒|段|轮|帧|张|%|token)?", stripped)
+    m = re.fullmatch(r"(超过|大于|百分之|最多)?([0-9]{1,16}|[一二两三四五六七八九十百零]{1,3})(字|条|秒|分钟|毫秒|段|轮|帧|张|次|个|份|%|token)?", stripped)
     if not m or (m[1] in ("超过", "大于") and key != "foldChars"):
         return
     if m[1] == "百分之" and item["unit"] != "%":
@@ -167,7 +167,9 @@ def parse(text, pages):
     raw = clean(text)
     if not CHANGE.search(raw) or BLOCKED.search(raw):
         return None
-    raw = re.sub(r"(?:这个群里?|当前群聊?|这群里?|群里面?|本群里?|此群|该群|这边)(?:的)?", "", raw)
+    def without_scope(value):
+        return re.sub(r"(?:这个群里?|当前群聊?|这群里?|群里面?|本群里?|此群|该群|这边)(?:的)?", "", value)
+    raw = without_scope(raw)
     raw = re.sub(r"^(?:(?:麻烦|请|你|帮我|给我|帮忙|给|把|将|也|以后|先|现在|再|暂时|直接|就|来|可以|一下))+", "", raw)
     raw = re.sub(r"(?:一下|吧|呀|啦|哦|了|哈|呢|啊|嘛)+$", "", raw)
     choices = []
@@ -175,7 +177,7 @@ def parse(text, pages):
         for key, item in fields.items():
             if page == "admin" or key == "switchRole" or item["scope"] not in ("groups", "both"):
                 continue
-            for word in set([clean(item["title"])] + ALIASES.get(key, "").split("|")):
+            for word in set([without_scope(clean(item["title"]))] + ALIASES.get(key, "").split("|")):
                 if not word or word not in raw:
                     continue
                 rest = raw.replace(word, "", 1)

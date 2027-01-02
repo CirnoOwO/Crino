@@ -436,6 +436,41 @@ class FeatureTests(unittest.TestCase):
                 self.save(**change)
         self.assertFalse(self.path.exists())
 
+    def test_generated_query_notices_keep_existing_opt_ins(self):
+        fields = controls.PAGES["agency"]
+        for key in ("agencyWeb", "agencyPublic"):
+            self.assertFalse(fields[key]["default"])
+            self.assertIn("内置话题", fields[key]["hint"])
+            self.assertIn("公开网页", fields[key]["hint"])
+            words = fields[key + "Terms"]
+            self.assertFalse(words["default"])
+            self.assertEqual(words["scope"], fields[key]["scope"])
+            for label in ("生成脱敏搜索词", "本地过滤", "独立复核", fields[key]["title"]):
+                self.assertIn(label, words["hint"])
+        self.assertTrue(fields["agencyPublicTerms"]["groupOnly"])
+        self.assertIn("不联网", fields["agencyWebLimit"]["hint"])
+        self.assertIn("首次判断", fields["agencyWebLimit"]["hint"])
+        usage = Path(controls.__file__).with_name("controls.js").read_text("utf-8")
+        self.assertIn("自行生成脱敏搜索词", usage)
+        self.assertIn("后续只能从中选用", usage)
+        self.assertIn("图片、转发或订阅内容", usage)
+        for key in ("agencyWebTerms", "agencyPublicTerms"):
+            self.assertIn(fields[key]["title"], usage)
+            self.assertIn('"'+key+'"', usage)
+
+    def test_generated_terms_require_separate_admin_settings(self):
+        old = self.save(page="agency", scope="groups", id="4", values=dict(agencyPublic=True))
+        self.assertNotIn("agencyPublicTerms", old["groups"]["4"])
+        book = self.save(page="agency", scope="groups", id="4",
+                         values=dict(agencyPublic=True, agencyPublicTerms=True))
+        self.assertTrue(book["groups"]["4"]["agencyPublicTerms"])
+        self.assertNotEqual(book["epochs"]["agency"], old["epochs"]["agency"])
+        self.save(page="agency", scope="groups", id="4", values=dict(agencyPublic=True))
+        book = self.save(page="agency", scope="friends", id="3", values=dict(agencyWebTerms=True))
+        self.assertNotIn("agencyPublicTerms", book["groups"]["4"])
+        self.assertNotIn("agencyWeb", book["friends"]["3"])
+        self.assertTrue(book["friends"]["3"]["agencyWebTerms"])
+
     def test_agency_permissions_and_budgets(self):
         fields = controls.PAGES["agency"]
         for key, item in fields.items():
@@ -448,7 +483,7 @@ class FeatureTests(unittest.TestCase):
                 if item["scope"] == "groups":
                     with self.assertRaises(controls.Invalid):
                         self.save(page="agency", scope="friends", id="3", values={key:item["default"]})
-        for key in ("agencyPhotos","agencyText","agencyPublic","agencySources"):
+        for key in ("agencyPhotos","agencyText","agencyPublic","agencyPublicTerms","agencySources"):
             with self.assertRaises(controls.Invalid):
                 self.save(page="agency", values={key:True})
         with self.assertRaises(controls.Invalid):

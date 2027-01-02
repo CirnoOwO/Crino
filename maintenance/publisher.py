@@ -119,9 +119,24 @@ def denied_text(text, denied):
     return False
 
 
-def screen_unreviewed(text, denied):
+# These complete statements are recognized only in the administrator's code
+# preview. Never carve exceptions out of chat, log lines or mixed statements.
+TECHNICAL_ROW = re.compile(
+    r"[ +\-]?[ \t]*(?:let[ \t]+)?(?:"
+    r"(?:timeout|interval|delay|window|cooldown)_(?:ms|secs|seconds|minutes)"
+    r"[ \t]*=[ \t]*[0-9]{1,9}|"
+    r"(?:group_id|user_id|owner_qq|qq|account)[ \t]*=[ \t]*"
+    r"(?:event|sender|config|settings|ctx)\.(?:group_id|user_id|qq|owner_qq|account)|"
+    r"""(?:docs?|help)_url[ \t]*=[ \t]*(["'])https://example\.(?:org|com|net)/(?:help|docs?)/?\1"""
+    r")[ \t]*;?[ \t]*"
+)
+
+
+def screen_unreviewed(text, denied, *, code_preview=False):
     """Conservative masking for unreviewed chat, notifications and progress logs only."""
     scan(text, denied)
+    if code_preview and TECHNICAL_ROW.fullmatch(text):
+        return
     value = unicodedata.normalize("NFKC",text)
     if (c.CREDENTIAL.search(value) or HARD_PRIVATE.search(value) or SENSITIVE.search(value)
             or any(unicodedata.category(ch) in {"Cf","Cs"} for ch in value)):

@@ -1216,7 +1216,7 @@ pub(super) mod social {
                     {
                         return None;
                     }
-                    let next = menu.accept(&reply.response)?;
+                    let mut next = menu.accept(&reply.response)?;
                     match next.action.as_str() {
                         "quiet" | "normal" => return None,
                         "say" | "quote" | "answer" | "like" | "sticker" => {
@@ -1224,12 +1224,42 @@ pub(super) mod social {
                         }
                         _ => {}
                     }
+                    attempts.plan_queries(&mut next, data)?;
                     let selected = attempts.select(&next)?;
                     // Count failures too. No text returned by a tool can become an
                     // action, destination, local path, search string or feed address.
                     let result = match selected {
                         Read::Public(i) => {
-                            let input = usage::DecisionInput::Public(*FACTS.get(i)?);
+                            let allowed = || {
+                                if !current()
+                                    || (used_feed && !self.sources.as_ref().is_some_and(quiz::Sources::current)) {
+                                    return false;
+                                }
+                                let prefs = match self.channel {
+                                    Channel::Direct(event, _) => features::get(event),
+                                    Channel::Group((me, gid), _) => features::at(me, Some(gid), 0),
+                                };
+                                self.budget.permits_query(&prefs, watching.is_some(), i)
+                            };
+                            if is_cancelled(cancel) || !allowed() {
+                                return None;
+                            }
+                            let checked = if self.budget.generate_terms {
+                                // Only an initial proposal, fixed before reading any tool.
+                                let term = attempts.query(i)?.to_owned();
+                                if evidence(&term).as_ref() != Some(&term) || titles::about_title(&term) {
+                                    return None;
+                                }
+                                usage::PublicQuery::review(
+                                    self.cfg, watching.is_some(), term, cancel
+                                ).await?
+                            } else {
+                                usage::PublicQuery::preset(FACTS.get(i)?)
+                            };
+                            if is_cancelled(cancel) || !allowed() {
+                                return None;
+                            }
+                            let input = usage::DecisionInput::Public(&checked);
                             let reply = usage::decide(self.cfg, watching.is_some(), input, cancel)
                                 .await
                                 .ok()?;
@@ -1569,6 +1599,37 @@ pub(super) mod social {
                 val["epochs"]["agency"]["global"] = json!(7);
                 assert!(rules(&val).permit_group(2, "ambient").is_none());
                 assert!(!rules(&val).agency_on());
+            }
+
+            #[test]
+            fn search_rechecks_scoped_switches_even_with_unchanged_revision() {
+                let mut v = settings();
+                let friend = |v: &Value| features::simulate(v.clone(), "friends", "3");
+                let old = Budget::read(&friend(&v), false, false);
+                assert!(!old.generate_terms && old.permits_query(&friend(&v), false, FACTS.len()-1));
+                v["friends"]["3"]["agencyWebTerms"] = json!(true);
+                let initial = Budget::read(&friend(&v), false, false);
+                assert!(initial.generate_terms);
+                assert!(initial.permits_query(&friend(&v), false, 0));
+                assert!(!initial.permits_query(&friend(&v), false, 1));
+                assert!(!initial.permits_query(&friend(&v), true, 0));
+                for key in ["agency", "agencyAssist", "agencyWeb", "agencyWebTerms", "search", "webBrowse", "chat"] {
+                    let mut denied = v.clone();
+                    denied["friends"]["3"][key] = json!(false);
+                    assert!(!initial.permits_query(&friend(&denied), false, 0));
+                }
+                v["groups"]["4"]["agencyPublic"] = json!(true);
+                v["defaults"]["agencyPublicTerms"] = json!(true);
+                assert!(!Budget::read(&rules(&v), true, false).generate_terms);
+                v["groups"]["4"]["agencyPublicTerms"] = json!(true);
+                let ambient = Budget::read(&rules(&v), true, false);
+                assert!(ambient.generate_terms);
+                assert!(ambient.permits_query(&rules(&v), true, 0));
+                assert!(!ambient.permits_query(&rules(&v), false, 0));
+                v["groups"]["4"].as_object_mut().unwrap().remove("agencyPublic");
+                v["defaults"]["agencyPublic"] = json!(true);
+                assert!(!Budget::read(&rules(&v), true, false).generate_terms);
+                assert!(!ambient.permits_query(&rules(&v), true, 0));
             }
 
             #[test]

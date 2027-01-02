@@ -13,7 +13,7 @@ import privacy_review as review
 
 
 check_release = review.check_release
-SAFE_REVIEW = dict.fromkeys(review.RELEASE_CHECKS,"safe")
+SAFE_REVIEW = dict.fromkeys(review.RELEASE_CHECKS,"safe") | review.CLEAR
 
 
 TEST_SOURCE = "#[test]\nfn rejects_ambiguous_commands_from_groups() {\n}\n"
@@ -286,6 +286,52 @@ class Privacy(unittest.TestCase):
             with self.subTest(case=sample[:2]):
                 self.assertRaises(p.Blocked,p.screen_unreviewed,sample,["private-name"])
         p.scan('print("查询历史记录")\n',[])
+
+    def test_tier_three_does_not_relax_unreviewed_messages(self):
+        number=str(60*1000)
+        examples=["+    let group_id = event.group_id;", "timeout_ms = "+number,
+                  'help_url = "https://example.org/help"']
+        for line in examples:
+            p.screen_unreviewed(line,[],code_preview=True)
+            self.assertRaises(p.Blocked,p.screen_unreviewed,line,[])
+            self.assertRaises(p.Blocked,p.screen_unreviewed,line,[line],code_preview=True)
+        for line in ('+group_id = '+number, examples[1]+"; qq = 33",examples[0]+" // "+number,
+                     examples[2][:-1]+"?q=sample"+chr(34),"timeout_ms = "+number+chr(0x200b)):
+            self.assertRaises(p.Blocked,p.screen_unreviewed,line,[],code_preview=True)
+
+    def test_review_returns_only_verified_coordinates_and_reason_codes(self):
+        raw="not-for-status"
+        rows=[("提交说明",0,"+","review"),("src/demo.rs",3," ",raw),("src/demo.rs",4,"+",raw)]
+        for category,codes in review.REASONS.items():
+            for reason,label in codes.items():
+                for verdict in ("uncertain","sensitive"):
+                    result=dict(SAFE_REVIEW,**{category:verdict},file_no=2,line=4,reason=reason)
+                    with patch.object(c,"ask",return_value=result):
+                        with self.assertRaises(review.ReviewFailure) as caught:
+                            check_release(rows)
+                    status=str(caught.exception)
+                    self.assertIn("src/demo.rs 第 4 行",status)
+                    self.assertIn(label,status)
+                    self.assertNotIn(raw,status)
+        for extra in (dict(file_no=3),dict(line=3),dict(line=99),dict(file_no=True),
+                      dict(line=raw),dict(reason=raw),dict(reason="credential_value"),dict(detail=raw)):
+            result=dict(SAFE_REVIEW,file_no=2,line=4,reason="filter",data_flow="uncertain")
+            result.update(extra)
+            with patch.object(c,"ask",return_value=result):
+                with self.assertRaises(review.ReviewFailure) as caught:
+                    check_release(rows)
+                self.assertNotIn(raw,str(caught.exception))
+                self.assertNotIn("src/demo",str(caught.exception))
+        with patch.object(c,"ask",return_value=dict(SAFE_REVIEW,file_no=2,line=4,reason="retention")):
+            self.assertRaises(review.ReviewFailure,check_release,rows)
+
+    def test_maintenance_and_release_use_the_same_three_levels(self):
+        for prompt in (c.PRIVACY_RULE,c.EDIT_GUARDS,c.AUTHOR_PROMPT,review.RELEASE_PROMPT):
+            self.assertEqual(prompt.count(c.PRIVACY_TIERS),1)
+            for term in ("一级","二级","三级","闭集题材","管理员人工确认","不回显原值"):
+                self.assertIn(term,prompt)
+        for term in ("data_flow","去标识小事","跨人私发","持久化原文","绕过独立复核","本地过滤"):
+            self.assertIn(term,review.RELEASE_PROMPT)
 
     def test_no_config_export(self):
         for name in ["private/maintenance.toml","state.json","plugins/cq/metadata.yaml",

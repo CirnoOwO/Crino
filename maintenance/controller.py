@@ -68,6 +68,7 @@ class PrivacyStalled(Stalled):
 
 
 PRIVACY_LIMIT = 3
+MERGE_LIMIT = 3
 MERGE_RULES = {
     "boundary": "修改跨过只读区或缺少两侧定位行",
     "anchor": "附近上下文重复，不能唯一定位",
@@ -104,6 +105,13 @@ def privacy_mark(sources, path=None, line=None, rule=None, origin="候选"):
     return dict(path=path, line=line, rule=rule, origin=origin)
 
 
+def rejection_count(marks):
+    # Preserve older checkpoints, but never charge an overlay conflict to privacy.
+    merge = marks[-1]["rule"] in MERGE_RULES
+    return (sum((m["rule"] in MERGE_RULES) == merge for m in marks),
+            MERGE_LIMIT if merge else PRIVACY_LIMIT)
+
+
 def privacy_hint(mark, count, bounds=None):
     import publisher
     if mark["rule"] in MERGE_RULES:
@@ -115,7 +123,7 @@ def privacy_hint(mark, count, bounds=None):
             spans = sorted(bounds[path], key=lambda r:max(r[0]-line,line-r[1],0))[:3]
             tip = (f"附近可改 {spans_text(sorted(spans))}，请另选唯一位置并保留两侧定位行。"
                    if spans else "该文件没有可改区间，请改用其他已授权入口。")
-        return f"源码合并冲突（{where}）· {MERGE_RULES[mark['rule']]}（{count}/{PRIVACY_LIMIT}）。{tip}"
+        return f"源码合并冲突（{where}）· {MERGE_RULES[mark['rule']]}（{count}/{MERGE_LIMIT}）。{tip}"
     label, tip = publisher.DIAGNOSTICS[mark["rule"]]
     if mark["rule"] == "protected":
         tip = "避开保护行。" + tip
@@ -176,7 +184,7 @@ class Work:
         self.merge_bounds = None
         self.seen = {(p,i) for p,a,b in self.data["ranges"] for i in range(a,b)}
         marks = self.data.pop("privacy_hits", [])
-        require(isinstance(marks, list) and len(marks) < PRIVACY_LIMIT, "隐私重试记录无效")
+        require(isinstance(marks, list) and len(marks) <= PRIVACY_LIMIT + MERGE_LIMIT - 2, "隐私重试记录无效")
         if marks:
             known = {p for p, _ in self.seen}
             self.data["privacy_hits"] = [
@@ -185,6 +193,9 @@ class Work:
                 privacy_mark(known, m.get("path"), m.get("line"), m.get("rule"), m.get("origin"))
                 if isinstance(m, dict) else privacy_mark(known) for m in marks
             ]
+            conflicts = sum(m["rule"] in MERGE_RULES for m in self.data["privacy_hits"])
+            require(conflicts < MERGE_LIMIT and len(marks)-conflicts < PRIVACY_LIMIT,
+                    "隐私重试记录无效")
         self.stale = 0
         self.retry = ""
         self.replans = 0
@@ -390,10 +401,11 @@ class Work:
         hits.append(mark)
         self.data["merge_repair" if mark["rule"] in MERGE_RULES else "privacy_repair"] = True
         self.retry = ""
-        note = privacy_hint(mark, len(hits), self.merge_bounds if self.merge_bounds is not None else self.bounds)
+        count, limit = rejection_count(hits)
+        note = privacy_hint(mark, count, self.merge_bounds if self.merge_bounds is not None else self.bounds)
         if self is ACTIVE_JOB:
             feed.emit("add", "status", note)
-        if len(hits) >= PRIVACY_LIMIT:
+        if count >= limit:
             raise PrivacyStalled(note)
         self.publish("repair")
 
@@ -401,10 +413,11 @@ class Work:
         hits = self.data.get("privacy_hits")
         if not hits:
             return ""
+        count, _ = rejection_count(hits)
         if hits[-1]["rule"] in MERGE_RULES:
-            return ("\n" + privacy_hint(hits[-1], len(hits), self.merge_bounds if self.merge_bounds is not None else self.bounds) +
+            return ("\n" + privacy_hint(hits[-1], count, self.merge_bounds if self.merge_bounds is not None else self.bounds) +
                     "整批未应用。以原稿行号重新选区，保留只读行，不猜测差异或复制保护内容，重交完整修改。")
-        return ("\n" + privacy_hint(hits[-1], len(hits)) +
+        return ("\n" + privacy_hint(hits[-1], count) +
                 "未应用任何改动。请从原始源码重新核对取值来源，删除敏感示例，"
                 "业务逻辑只复用已核验的事件、已有配置或变量，重交完整修改。"
                 "不要还原或转述被拦截的内容，不得用替代值改变收件人或权限。")
@@ -1050,7 +1063,17 @@ def research(task):
 
 # Plans and code share the same boundary. Repeat the short editing rules on
 # resume, when the model receives only the requested slices of source.
-PRIVACY_RULE = (
+PRIVACY_TIERS = (
+    "隐私分三级。一级必须拦截明文密码、令牌、密钥等凭据和能直接或组合识别真实的人、群、私有地点、"
+    "聊天或具体私人经历的内容，以及实际越权外发。二级先在本地脱敏再检查，新增注释、示例和测试数据"
+    "可用占位或虚构值，运行时只用已有授权变量，日志去掉原值。三级正常放行公开资料、技术常量、"
+    "字段名、明确虚构的用例和符合授权的功能实现。按实际数据去向判断，不凭关键词推断泄露。"
+    "管理员开关控制、本地过滤一级敏感内容、不存聊天原文与图片、公开前独立复核且由管理员人工确认的"
+    "去标识提炼或闭集题材提取属于三级。疑点只标文件、行号和原因类别，不回显原值。"
+)
+PRIVACY_RULE = PRIVACY_TIERS + (
+    "公开检索默认只选内置话题，自主拟词须按提问或主动接话另行授权，主动接话逐群开启。仅在首次禁网决策时按本轮脱敏问题或授权话题拟词，后续不追加。本地过滤去重并独立复核，"
+    "只让通用检索词联网，不带聊天原文、图片、转发、订阅或工具结果，无法确认就不查。"
     "用角色和用途描述身份，不索取或复述真实账号、群号、昵称、个人资料、聊天原文、凭据、确认码、内部地址或私有路径。"
     "保留原鉴权和接收范围，身份与收件人只取自已有配置、已校验的事件字段或授权变量。"
 )
@@ -1072,7 +1095,7 @@ EDIT_GUARDS = EDIT_PRIVACY + "\n" + WORKSHOP_RULE
 AUTHOR_FIELDS = ("no_personal_data", "no_secrets", "correct_audience", "public_scope")
 AUTHOR_SCHEMA = dict(type="object", additionalProperties=False, required=list(AUTHOR_FIELDS),
                      properties={key:dict(type="boolean") for key in AUTHOR_FIELDS})
-AUTHOR_PROMPT = """你刚完成的修改已通过隔离测试。现在像提交前检查实际差异一样，以作者身份重新审阅最终版本，不沿用刚才的判断。
+AUTHOR_PROMPT = PRIVACY_TIERS + "\n" + """你刚完成的修改已通过隔离测试。现在像提交前检查实际差异一样，以作者身份重新审阅最终版本，不沿用刚才的判断。
 逐段核对新增、替换、删除、上下文和摘要。注意组合后能认出人的细节、测试样例、注释、日志、异常、收件人与数据来源。
 no_personal_data 表示没有具体个人、群、真实称呼、原话或可识别资料。no_secrets 表示没有凭据、内部地址或隐蔽拼接。
 correct_audience 表示取值来源、接收范围、存储和输出没有扩大或错位。public_scope 表示只含本次可公开的工作，无私有实现或环境资料。
@@ -1273,8 +1296,9 @@ summary 用中文简述效果与风险，不要声称测试或部署已经完成
                     thread.close()
             # A locally accepted patch resets local failures. A writer veto
             # survives generation, test failures and renewal until rechecked.
-            if not any(mark["rule"] in AUTHOR_FIELDS for mark in work.data.get("privacy_hits",())):
-                work.data.pop("privacy_hits",None)
+            pending = [m for m in work.data.pop("privacy_hits", ()) if m["rule"] not in MERGE_RULES]
+            if any(mark["rule"] in AUTHOR_FIELDS for mark in pending):
+                work.data["privacy_hits"] = pending
             info="隐私预检后已重新生成代码，请核对最终差异。\n" if work.data.get("privacy_repair") else ""
             if work.data.get("merge_repair"):
                 info+="源码合并冲突后已重新选区，请核对最终差异。\n"
@@ -1921,11 +1945,15 @@ def prepare(state, task, notify, *, group=None, resume=None, unlimited=False):
                 raise Failure("维护已取消") from None
             if isinstance(exc, Stalled):
                 if isinstance(exc, PrivacyStalled):
-                    conflicts = sum(m["rule"] in MERGE_RULES for m in work.data.get("privacy_hits",()))
-                    why = ("发生源码合并冲突" if conflicts==PRIVACY_LIMIT else
-                           f"未能通过检查（合并冲突 {conflicts} 次，隐私检查 {PRIVACY_LIMIT-conflicts} 次）"
-                           if conflicts else "未通过隐私检查")
-                    state["status"] = (f"本次维护未完成，连续 {PRIVACY_LIMIT} 份候选{why}，已停止生成。"
+                    hits = work.data["privacy_hits"]
+                    conflicts = sum(m["rule"] in MERGE_RULES for m in hits)
+                    failed = len(hits) - conflicts
+                    if not conflicts or not failed:
+                        reason = "发生源码合并冲突" if conflicts else "未通过隐私检查"
+                        why = f"连续 {len(hits)} 份候选{reason}"
+                    else:
+                        why = f"合并冲突 {conflicts} 次，隐私检查未通过 {failed} 次"
+                    state["status"] = (f"本次维护未完成，{why}，已停止生成。"
                                        f"{exc}未部署，线上版本不变。")
                 else:
                     state["status"] = f"本次维护未完成，已自动调整方案后仍受阻（第 {work.data['rounds']} 轮）。{exc}。未部署，线上版本不变。"

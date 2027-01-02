@@ -110,7 +110,8 @@ const ControlDesk = (() => {
       "给她选择的余地，按会话决定范围",
       "新能力默认关闭。先选群聊或好友，开启自主决策，再选择允许的动作。原来的聊天权限、插件开关和操作确认仍然生效。",
       ["提问时补查","打开提问时自主补查，再勾选公开资料、订阅、图片或合并转发。她可以根据查到的内容继续查，也可以直接回答。","@琪露诺 帮我看看这两天有什么有趣的新番"],
-      ["主动接话","在「主动接话」为同一个普通群设置作息和间隔，再在这里开启主动时自主选择。没有可用的发送动作就保持安静。","主动接话 → 按群聊"],
+      ["公开检索","原开关只查内置话题。按需加开「提问时自主拟词」或在指定群加开「主动接话自主拟词」。她会在首次判断时自行生成脱敏搜索词，后续只能从中选用。经本地过滤和独立复核后才联网。搜索只带通用词，不附聊天原文、图片、转发或订阅内容。不能确定安全就放弃这次补查。","@琪露诺 帮我查查深海生物为什么会发光"],
+    ["主动接话","在「主动接话」为同一个普通群设置作息和间隔，再在这里开启主动时自主选择。没有可用的发送动作就保持安静。","主动接话 → 按群聊"],
       ["未点名的消息","只给话题标签。若单独授权，才会把过滤后的短句与匿名回复关系交给模型。看图另需授权。撤回、禁言、切换人格或关闭权限会使待发动作失效。"],
       ["随时暂停","全局暂停优先于单独设置，恢复后不补发。日记、群事件、维护等已有任务各自控制。"]
     ],
@@ -515,9 +516,9 @@ const ControlDesk = (() => {
   }
   // Each switch below still uses the common editor, validation and save flow.
   const agencyGroups=[
-    ["提问时补查",["agencyAssist","agencyWeb","agencyFeed","agencyMedia","agencyForward"]],
+    ["提问时补查",["agencyAssist","agencyWeb","agencyWebTerms","agencyFeed","agencyMedia","agencyForward"]],
     ["主动接话时机",["agencyActive","agencyVolume","agencyEvery","agencyCooldown","agencyStale"]],
-    ["主动参考的内容",["agencyText","agencyRows","agencyPhotos","agencyPublic","agencySources"]],
+    ["主动参考的内容",["agencyText","agencyRows","agencyPhotos","agencyPublic","agencyPublicTerms","agencySources"]],
     ["可以怎样回应",["agencyPlay","agencySay","agencyQuote","agencyWords","agencyReact","agencySticker"]],
     ["每轮调用预算",["agencySteps","agencyWebLimit","agencyFeedLimit","agencyMediaLimit","agencyForwardLimit","agencySeconds"]]
   ];
@@ -564,7 +565,9 @@ const ControlDesk = (() => {
             || current("agencyMedia") && current("vision") || current("agencyForward") && current("forward");
           tips.push(!current("agencyAssist")?"提问时不补查。":!current("intentTextConsent")||!current("pluginIntent")?
             "补查还需开启意图判断和插件意图识别。":tools?"提问时可按需补查。":"请选择补查工具，并打开对应插件。");
+          if(current("agencyWebTerms")&&!current("agencyWeb")) tips.push("提问时自主拟词还需开启「提问时查公开资料」。");
           if(scope!=="friends"){
+            if(current("agencyPublicTerms")&&!current("agencyPublic")) tips.push("主动接话自主拟词还需开启「主动查公开资料」。");
             const speaks=["agencySay","agencyQuote","agencyReact","agencySticker"].some(current);
             tips.push(!current("agencyActive")?"主动接话沿用原规则。":global?"主动回应只在已开启主动接话的群生效。":
               !current("ambient")||!current("history")?"还需为本群开启主动接话和群聊上下文。":!speaks?"未选发送动作，主动时保持安静。":

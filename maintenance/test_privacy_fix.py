@@ -127,6 +127,14 @@ class Repair(unittest.TestCase):
         self.assertEqual(str(result["group_id"]),result["qq"])
         self.assertLessEqual(len(result["qq"]),2)
 
+    def test_private_annotations_are_tier_two_without_guessing_business_values(self):
+        out,diff,n=clean(RS,"// 真实姓名："+ALIAS+"\nlet group_id = event.group_id;\n")
+        self.assertEqual(n,1)
+        self.assertNotIn(ALIAS,out+diff)
+        self.assertIn("event.group_id",out)
+        business = 'let target = json!({"user_id":'+ID+'});'
+        self.assertEqual(fix.Repair([]).clean(RS,"old","old",business),business)
+
     def test_only_eligible_fixtures(self):
         for path,code in (
                 (RS,fixture(ID,OTHER).replace("#[cfg(test)]","")),
@@ -348,9 +356,20 @@ class MergeFeedback(unittest.TestCase):
         saved["privacy_hits"][0]["extra"]=ALIAS
         resumed=c.Work(saved=saved)
         self.assertNotIn(ALIAS,str(resumed.data))
-        with self.assertRaises(c.PrivacyStalled):
-            resumed.privacy_reject(c.merge_mark({RS},RS,2,"anchor"))
-        self.assertEqual(len(resumed.data["privacy_hits"]),3)
+        self.assertIn("（1/3）",resumed.privacy_reminder())
+        resumed.privacy_reject(c.merge_mark({RS},RS,2,"anchor"))
+        self.assertIn("（2/3）",resumed.privacy_reminder())
+        resumed.privacy_reject(c.privacy_mark({RS},rule="credential"))
+        self.assertIn("（2/3）",resumed.privacy_reminder())
+        for merge in (True,False):
+            current = c.Work(saved=resumed.checkpoint("ok","v",{})["work"])
+            mark = c.merge_mark({RS},RS,2,"anchor") if merge else c.privacy_mark({RS},rule="credential")
+            with self.assertRaisesRegex(c.PrivacyStalled, "（3/3）") as exc:
+                current.privacy_reject(mark)
+            self.assertEqual("源码合并冲突" in str(exc.exception),merge)
+            self.assertEqual(len(current.data["privacy_hits"]),5)
+            self.assertRaises(c.Failure,c.Work,saved=current.checkpoint("ok","v",{})["work"])
+
 
     def test_reverse_position_never_crosses_boundary(self):
         import overlay

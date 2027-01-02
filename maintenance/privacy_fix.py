@@ -306,7 +306,9 @@ class Repair:
     def clean(self,path,before,old,new):
         """Substitute only complete, changed spans inside a proposed replacement."""
         header = review.PRIVATE_KEY.search(new) or re.search(r"\0",new)
-        if not header and not sensitive(new,self.denied):
+        # A labelled identity in an ordinary comment may not be registered.
+        # Keep unrelated numbers, code literals and clearly fictional tests intact.
+        if not header and not sensitive(new,self.denied) and not p.HARD_PRIVATE.search(p.normalized_text(new)):
             return new
         start=before.index(old)
         stop=start+len(new)
@@ -329,7 +331,8 @@ class Repair:
                 continue
             if kind=="literal":
                 continue
-            if not start<=a<b<=stop or not sensitive(source[a:b],self.denied):
+            if not start<=a<b<=stop or not (sensitive(source[a:b],self.denied)
+                                           or p.HARD_PRIVATE.search(p.normalized_text(source[a:b]))):
                 continue
             if kind=="block":
                 if not source.startswith(("/**","/*!"),a):

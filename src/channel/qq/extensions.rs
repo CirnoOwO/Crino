@@ -7981,7 +7981,10 @@ pub(super) mod drawing {
                 use crate::channel::qq::diary::{self, Moment};
                 let event = if o.picture.is_some() {Moment::Editing}
                     else if ids.len() > 1 {Moment::Together} else {Moment::Drawing};
-                diary::record(crate::channel::qq::features::at(o.me,o.room,o.uid).on("diaryMoments"),event);
+                // The subject mentions have already been replaced. Never use
+                // the separate cast, the reference picture or the finished image.
+                let prefs = crate::channel::qq::features::at(o.me, o.room, o.uid);
+                diary::drawing(prefs.on("diaryMoments"), prefs.diary_details(&cfg.owner_qq), o.room, o.uid, event, &o.prompt);
             }
             if let Some(p) = permit {
                 match p.charge_for(now_unix_secs(), o.tone()) {

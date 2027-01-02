@@ -266,6 +266,17 @@ class FeatureTests(unittest.TestCase):
         book=self.save(values={"pluginIntent":True})
         self.assertNotIn("intentTextConsent",book["defaults"])
 
+    def test_diary_details_scope_and_inheritance(self):
+        field = controls.PAGES["diary"]["diaryDetails"]
+        self.assertIs(field["default"], False)
+        self.assertEqual(field["scope"], "global")
+        for scope in ("groups", "friends"):
+            with self.assertRaises(controls.Invalid):
+                self.save(page="diary", scope=scope, id="4", values={"diaryDetails": True})
+        self.save(page="diary", values={"diaryDetails": True})
+        self.assertTrue(controls.read(self.path, self.data)["defaults"]["diaryDetails"])
+        self.assertEqual(self.save(page="diary", values={})["defaults"], {})
+
     def test_notice_switch_is_independent_and_inheritable(self):
         field = controls.PAGES["chat"]["modelNotices"]
         self.assertEqual(field["scope"], "both")

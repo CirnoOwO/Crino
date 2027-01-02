@@ -85,8 +85,39 @@ PAGES = {
         "switchRole": flag("允许群内切换人格", "仅机器人管理员可操作，管理台始终可切换。", "groups"),
         "switchOwnerDm": flag("允许管理员私聊切换人格", "管理员私聊发送「切换人格」，只改变自己的私聊。其他好友由管理台指定。", "global"),
     },
+    "agency": {
+        "agencyPause": flag("全局暂停自主行动", "即使单个会话已开启，也暂停主动接话和本页所有自主调用。普通问答、原插件指令和其他独立任务照常。", "global", default=False),
+        "agency": flag("自主决策", "允许使用本页单独开启的能力。关闭时仍沿用原本的问答和主动接话规则。", default=False),
+        "agencyAssist": flag("提问时自主补查", "只在自然聊天中按需查证。需开启本轮意图判断和插件意图识别，不改变原指令和确认要求。", default=False),
+        "agencyWeb": flag("提问时查公开资料", "只从内置公开话题选取搜索词，需开启联网检索和公开网页。不会提交聊天原文、账号、附件或订阅地址。", default=False),
+        "agencyFeed": flag("提问时查订阅", "只读当前群或当前好友获准的来源。仍须开启联网检索和按名称读取订阅。", default=False),
+        "agencyMedia": flag("提问时参考图片", "只看本轮已核验的图片，包括本会话引用和已展开转发中的图片。需开启识图。", default=False),
+        "agencyForward": flag("提问时查合并转发", "只按需读取本轮直接附带或同一会话明确引用的合并转发。只给模型脱敏短句，不带发言人信息。需开启合并转发。", default=False),
+        "agencySteps": number("每轮最多查几次", "次", 2, 1, hint="每次只读查询都计数，失败也计入。不会自动重试同一个来源。"),
+        "agencyWebLimit": number("其中公开资料", "次", 1, 1, hint="同一主题不重复查询。"),
+        "agencyFeedLimit": number("其中订阅来源", "个", 1, 1, hint="每个已授权来源只读一次。"),
+        "agencyMediaLimit": number("其中图片", "张", 1, 1, hint="每次只看一张。已查看的图片不重复选取。"),
+        "agencyForwardLimit": number("其中合并转发", "份", 1, 1, hint="只在被唤起时使用。主动接话不展开转发。"),
+        "agencySeconds": number("每轮等待时间", "秒", 45, 1, 120, hint="覆盖全部自主判断和工具查询。为防止占住聊天队列，最长 120 秒。超时跳过补查，主动接话保持安静。"),
+        "agencyActive": flag("主动时自主选择", "只在已单独开启「主动接话」的普通群生效。可以选择下列一种动作，也可以保持安静。", "groups", default=False),
+        "agencyVolume": flag("按消息量触发判断", "开启后按有效消息条数随机触发，替代时间间隔。保留原作息、话题保鲜和参考条数。", "groups", default=False),
+        "agencyEvery": number("平均每隔多少条判断", "条", 200, 1, hint="只在按消息量触发时使用。达到触发条件仍可以沉默。", scope="groups"),
+        "agencyCooldown": number("两次判断最短间隔", "分钟", 10, 0, hint="只限制自主接话。选择沉默也重新计时，填 0 不追加冷却。", scope="groups"),
+        "agencyStale": number("允许后续新消息", "条", 2, 0, hint="判断期间超过此条数就不发送。撤回、切换人格或被禁言会立即作废。", scope="groups"),
+        "agencyText": group_opt_in("允许读取近期脱敏文字", "按群单独授权。把未点名的近期短句、匿名发言顺序和回复关系交给模型。仅本轮临时使用，不写入档案或日记。关闭只看话题标签。"),
+        "agencyRows": number("近期短句最多参考", "条", 10, 1, hint="取主动接话窗口内仍新鲜的消息。", scope="groups"),
+        "agencyPhotos": group_opt_in("允许主动看图", "仅在本群获准参考近期文字且识图开启时，可以按需读取同一窗口的图片。不会主动展开转发或读取群文件。"),
+        "agencyPlay": flag("允许接梗", "可接轻松的玩笑，求助、隐私和争执仍会避开。", "groups", default=False),
+        "agencySay": flag("主动发文字", "允许不带引用发一句短话。主动引用可单独设置。", "groups", default=False),
+        "agencyQuote": flag("主动引用回复", "仅引用本群当前窗口里经过过滤、仍然有效的一条消息。", "groups", default=False),
+        "agencyWords": number("主动文字长度", "字", 48, 1, hint="适用于主动发文字和引用回复。", scope="groups"),
+        "agencyReact": flag("给消息贴表情", "仅给本群窗口内的消息贴一个普通 QQ 表情。慧音不贴。", "groups", default=False),
+        "agencySticker": flag("主动发表情包", "仅琪露诺可用。沿用自动配图开关、概率、张数与冷却，未匹配就不发。", "groups", default=False),
+        "agencyPublic": group_opt_in("主动查公开资料", "仅根据内置公开话题查询。不会把群友的文字或截图作为搜索词，需开启联网检索和公开网页。"),
+        "agencySources": group_opt_in("主动查本群订阅", "仅查询已对本群开放的来源，需开启联网检索和订阅读取。不会定时推送订阅。"),
+    },
     "ambient": {
-        "ambient": group_opt_in("主动接话", "醒着时偶尔留意本群。开启后允许把本群未 @ 的发言在本机汇总，只把整体话题、气氛和是否换题交给独立模型。看不懂就不插话。需开启自然聊天和群聊上下文。"),
+        "ambient": group_opt_in("主动接话", "醒着时偶尔留意本群。本机汇总未点名的发言，默认只给模型话题和气氛。额外的文字和图片须在「自主决策」单独授权。看不懂就不插话。需开启自然聊天和群聊上下文。"),
         "wakeStart": clock("最早起床", 8 * 60, "按北京时间每天随机起床。把两个起床时间设成一样，就会准时醒来。"),
         "wakeEnd": clock("最晚起床", 10 * 60),
         "sleepAt": clock("休息时间", 23 * 60, "休息后停止主动接话，不影响直接提问。可设在次日凌晨。"),
@@ -538,6 +569,16 @@ def _update(path, data, body):
             queries["global"] = book["revision"]
         else:
             queries.setdefault("groups", {})[target] = book["revision"]
+    if page == "agency" or any(old.get(k) != after.get(k) for k in (
+            "chat", "history", "pluginIntent", "intentTextConsent", "search", "webBrowse",
+            "namedFeeds", "forward", "vision", "emoji", "chance", "burst", "window")):
+        # Even a quick off/on must retire any pending decision. This counter
+        # never rolls an unrelated model conversation or changes the group ACL.
+        agency = book["epochs"].setdefault("agency", {})
+        if scope == "global":
+            agency["global"] = book["revision"]
+        else:
+            agency.setdefault(scope, {})[target] = book["revision"]
     if scope != "friends" and (page in {"ambient", "slang"}
                                or (page == "groupEvents" and any(
                                    old.get(k) != after.get(k) for k in schema

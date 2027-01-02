@@ -3,7 +3,7 @@
 // UI text lives here. Ranges, defaults and scope restrictions come from the API.
 const ControlDesk = (() => {
   const sections = [
-    ["聊天互动", ["chat", "voiceTab", "history", "portraits", "diary", "search", "repeat", "ambient", "groupEvents", "slang"]],
+    ["聊天互动", ["chat", "voiceTab", "history", "portraits", "diary", "search", "repeat", "agency", "ambient", "groupEvents", "slang"]],
     ["媒体与绘图", ["drawing", "stickersTab", "vision", "media"]],
     ["签到与生活", ["skland", "netease", "power"]],
     ["用量与额度", ["usage"]],
@@ -16,6 +16,7 @@ const ControlDesk = (() => {
     history: ["群聊上下文", "people", "设定普通群里每次聊天可参考的近期消息。"],
     portraits: ["人物画像", "person", "群内画像按群和成员区分，好友私聊单独保存。", "画像管理"],
     search: ["联网检索", "globe", "管理公开网页、趣味测验和按需查询的订阅。"],
+    agency: ["自主决策", "snow", "分别决定她能看什么、查什么，以及何时可以主动回应。"],
     ambient: ["主动接话", "theme-light", "设置起床和休息时间，决定多久留意一次群聊。"],
     groupEvents: ["禁言与群事件", "shield", "查询群精华和专属头衔，管理解禁发言、欢迎新人和群事件回应。"],
     slang: ["热梗查询", "search", "明确问梗时查阅公开释义，由河童工坊单独回复。"],
@@ -105,12 +106,20 @@ const ControlDesk = (() => {
       ["最近的日记","配置好日记作者和标签后，不贴链接也能问最近公开了什么。只读访客可见的正文，不查私藏、草稿和评论。","@琪露诺 你最近写了什么？"],
       ["其他入口","音视频直链在「音频与视频」设置，维护模式的检索单独处理。"]
     ],
+    "agency": [
+      "给她选择的余地，按会话决定范围",
+      "新能力默认关闭。先选群聊或好友，开启自主决策，再选择允许的动作。原来的聊天权限、插件开关和操作确认仍然生效。",
+      ["提问时补查","打开提问时自主补查，再勾选公开资料、订阅、图片或合并转发。她可以根据查到的内容继续查，也可以直接回答。","@琪露诺 帮我看看这两天有什么有趣的新番"],
+      ["主动接话","在「主动接话」为同一个普通群设置作息和间隔，再在这里开启主动时自主选择。没有可用的发送动作就保持安静。","主动接话 → 按群聊"],
+      ["未点名的消息","只给话题标签。若单独授权，才会把过滤后的短句与匿名回复关系交给模型。看图另需授权。撤回、禁言、切换人格或关闭权限会使待发动作失效。"],
+      ["随时暂停","全局暂停优先于单独设置，恢复后不补发。日记、群事件、维护等已有任务各自控制。"]
+    ],
     "ambient": [
       "有新话题才看，想接话才说",
       "默认关闭。在「按群聊」中选一个普通群开启，作息按北京时间计算。设置群和私聊不参与。",
       ["起床和休息","每天在两个起床时间之间随机醒来。睡觉前没接上的话题不会留到第二天。","08:00 ～ 10:00 起床，23:00 休息"],
       ["什么时候接话","到点后如果群里冷场、参考条数不够或话题不清楚，就等新发言。至少两条新鲜线索印证同一话题才交给模型判断。模型选择沉默也会重新计时。"],
-      ["看一眼群聊","只参考本次醒来、当前人格生效后提取的匿名标签。模型看不到发言人和原话，也可以保持安静。群里正在求助、争执或谈隐私时不凑热闹。"],
+      ["看一眼群聊","默认只参考本次醒来、当前人格生效后提取的匿名标签。按消息量触发、读取近期短句或图片、主动引用及工具调用都在「自主决策」另行设置。群里正在求助、争执或谈隐私时不凑热闹。"],
       ["查看用量","在「模型用量」查看主动接话的系统用量，不扣发言人的个人额度。"]
     ],
     "groupEvents": [
@@ -504,6 +513,74 @@ const ControlDesk = (() => {
     b.setAttribute("aria-label",title);
     return b;
   }
+  // Each switch below still uses the common editor, validation and save flow.
+  const agencyGroups=[
+    ["提问时补查",["agencyAssist","agencyWeb","agencyFeed","agencyMedia","agencyForward"]],
+    ["主动接话时机",["agencyActive","agencyVolume","agencyEvery","agencyCooldown","agencyStale"]],
+    ["主动参考的内容",["agencyText","agencyRows","agencyPhotos","agencyPublic","agencySources"]],
+    ["可以怎样回应",["agencyPlay","agencySay","agencyQuote","agencyWords","agencyReact","agencySticker"]],
+    ["每轮调用预算",["agencySteps","agencyWebLimit","agencyFeedLimit","agencyMediaLimit","agencyForwardLimit","agencySeconds"]]
+  ];
+  function agencyPanel(block,schema,global){
+    block.classList.add("agencyBlock");
+    const visible=k=>schema[k] && (global || [scope,"both"].includes(schema[k].scope));
+    const banner=node("div","agencyState");
+    banner.setAttribute("role","status");
+    block.append(banner);
+    const groups=new Map(), rows=new Map();
+    for(const [name,keys] of agencyGroups){
+      const fields=keys.filter(visible);
+      if(!fields.length) continue;
+      const part=node("details","agencyPart");
+      const summary=node("summary");
+      const meta=node("span");
+      summary.append(node("strong","",name),meta,icon("down"));
+      part.append(summary);
+      part.open=groups.size===0;
+      for(const field of fields) rows.set(field,part);
+      groups.set(part,{meta,fields});
+    }
+    const flat=Object.assign({},...Object.values(catalog));
+    function current(k){
+      if(schema[k] && visible(k)) return overrides[k]??(global?undefined:settings.defaults[k])??schema[k].default;
+      return (!global?settings[scope]?.[target]?.[k]:undefined)??settings.defaults[k]??flat[k]?.default;
+    }
+    return {
+      add(key,row){
+        const part=rows.get(key);
+        if(!part) return block.append(row);
+        if(!part.parentNode) block.append(part);
+        part.append(row);
+        row.addEventListener("invalid",()=>{part.open=true;},true);
+      },
+      draw(){
+        const paused=settings.defaults.agencyPause===true;
+        const tips=[];
+        if(global?current("agencyPause"):paused) tips.push("全局已暂停。所有群聊和好友都不执行本页动作。");
+        else if(!current("agency")) tips.push(global?"新能力默认关闭。可以只为选中的群聊或好友开启。":"此会话未开启自主决策，沿用原来的聊天与接话规则。");
+        else if(!current("chat")) tips.push("自然聊天已关闭。");
+        else {
+          const tools=current("search") && (current("agencyWeb")&&current("webBrowse") || current("agencyFeed")&&current("namedFeeds"))
+            || current("agencyMedia") && current("vision") || current("agencyForward") && current("forward");
+          tips.push(!current("agencyAssist")?"提问时不补查。":!current("intentTextConsent")||!current("pluginIntent")?
+            "补查还需开启意图判断和插件意图识别。":tools?"提问时可按需补查。":"请选择补查工具，并打开对应插件。");
+          if(scope!=="friends"){
+            const speaks=["agencySay","agencyQuote","agencyReact","agencySticker"].some(current);
+            tips.push(!current("agencyActive")?"主动接话沿用原规则。":global?"主动回应只在已开启主动接话的群生效。":
+              !current("ambient")||!current("history")?"还需为本群开启主动接话和群聊上下文。":!speaks?"未选发送动作，主动时保持安静。":
+              current("agencyVolume")?"按消息量判断是否接话。":"沿用本群主动接话时间间隔。");
+            if(current("agencyPhotos")&&(!current("agencyText")||!current("vision"))) tips.push("主动看图还需允许近期文字和聊天识图。");
+          }
+        }
+        banner.textContent=(dirty()?"保存后 · ":"")+tips.join(" ");
+        for(const {meta,fields} of groups.values()){
+          const keys=fields.filter(k=>typeof schema[k].default==="boolean");
+          meta.textContent=keys.length?"已选 "+keys.filter(current).length+" / "+keys.length:
+            "最多 "+current("agencySteps")+" 次 · "+current("agencySeconds")+" 秒";
+        }
+      }
+    };
+  }
   function panel(){
     const host=$("featurePanel");
     const schedules=$("periodicPanel");
@@ -560,8 +637,11 @@ const ControlDesk = (() => {
     restore.title=global?"仅重置本功能的全局默认值":"立即清除这个对象在本页的单独设置";
     head.append(title,restore);
     block.append(head);
+    const agency=active==="agency"?agencyPanel(block,schema,global):null;
     const apply=button("保存设置",()=>{
-      if(active==="admin" && overrides.selfReview===true && old.selfReview!==true)
+      if(agency && !global && ["agencyText","agencyPhotos"].some(k=>overrides[k]===true && old[k]!==true))
+        ask("允许本群主动参考内容？","未点名的近期脱敏短句和匿名回复关系可交给模型。若开启主动看图，还可能读取本群图片。内容仅供当次判断，关闭会使待发动作失效。","确认本群授权",()=>persist(overrides));
+      else if(active==="admin" && overrides.selfReview===true && old.selfReview!==true)
         ask("允许自审后自动部署？","你明确批准开工的后续任务，通过测试与独立复核后可直接上线。已存在的候选和外部 Issue 不会自动部署。","允许自审部署",()=>persist(overrides));
       else if(active==="admin" && overrides.maintenance===false && old.maintenance!==false)
         ask("关闭 QQ 维护入口？","关闭后，可在网页维护工作台继续操作。正在运行的任务不受影响。","确认关闭",()=>persist(overrides));
@@ -572,6 +652,7 @@ const ControlDesk = (() => {
     const actions=node("div","controlsActions");
     actions.append(status,undo,apply);
     const redraw=()=>{
+      agency?.draw();
       const invalid=block.querySelector("input[type=number]:invalid,input[type=time]:invalid");
       status.textContent=expired?"对象已经失效，仅可恢复继承":invalid?.type==="time"?"请填写有效的时刻":invalid?(invalid.max?"请填写 "+invalid.min+" 至 "+invalid.max+" 之间的整数":
         "请填写不小于 "+invalid.min+" 的有效整数"):dirty()?"有未保存的修改":
@@ -600,7 +681,7 @@ const ControlDesk = (() => {
         jump.setAttribute("aria-label",item.title+"，按群开启");
         right.append(node("span","settingMeta","默认关"),jump);
         setting.append(info,right);
-        block.append(setting);
+        if(agency) agency.add(key,setting); else block.append(setting);
         continue;
       }
       if(key==="collect" && active==="stickersTab"){
@@ -692,10 +773,27 @@ const ControlDesk = (() => {
       };
       drawValue();
       setting.append(info,right);
-      block.append(setting);
+      if(agency) agency.add(key,setting); else block.append(setting);
     }
     block.append(actions);
     redraw();
+    if(agency || active==="ambient"){
+      const links=node("div","agencyLinks");
+      const keys=agency?["ambient","history","search","vision","stickersTab","diary","groupEvents","admin"]:["agency"];
+      for(const next of keys){
+        const link=button(pages[next][0],()=>guard(()=>{
+          const keep=scope!=="global" && Object.values(catalog[next]||{}).some(f=>[scope,"both"].includes(f.scope));
+          if(!keep){scope="global";target="";}
+          active=next; detail=false; search="";
+          $("findFeature").value="";
+          render();
+          $("featureMain").querySelector("h1").focus({preventScroll:true});
+          window.scrollTo({top:0,behavior:"instant"});
+        }),"fieldOrigin");
+        links.append(link);
+      }
+      host.append(links);
+    }
     if(active==="drawing"){
       const link=button("管理每日绘图额度与成员明细",()=>guard(()=>{
         active="usage";detail=true;target="";scope="global";

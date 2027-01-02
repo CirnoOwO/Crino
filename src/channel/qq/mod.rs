@@ -9,6 +9,8 @@ pub(crate) use archive::inspect_offline;
 #[cfg(target_os = "linux")]
 pub(crate) use extensions::restart;
 mod forward;
+#[cfg(target_family = "unix")]
+mod plugin_agency;
 #[cfg(unix)]
 mod diary {
     //! Private notes never enter chat or the public journal. Publication requires a verified edition.
@@ -4171,6 +4173,10 @@ mod features {
             let recorded = stamp["groups"][&self.target].as_u64()?;
             if recorded == 0 || recorded > self.values["revision"].as_u64()? { return None; }
             recorded.hash(&mut generation);
+            if key == "ambient" {
+                if self.agency_paused() { return None; }
+                self.agency_epoch()?.hash(&mut generation);
+            }
             let options: &[&str] = match key {
                 "ambient" => &["wakeStart", "wakeEnd", "sleepAt", "glanceMin", "glanceMax",
                                "glanceFew", "glanceMany", "glanceFresh"],
@@ -4189,6 +4195,27 @@ mod features {
         #[cfg(target_family = "unix")]
         pub(super) fn enabled_explicitly(&self, key: &str) -> bool {
             !self.blocked && self.item(key).and_then(Value::as_bool) == Some(true)
+        }
+        #[cfg(target_family = "unix")]
+        pub(super) fn agency_paused(&self) -> bool {
+            self.blocked || self.values["defaults"].get("agencyPause").is_some_and(|v| v != false)
+        }
+        #[cfg(target_family = "unix")]
+        pub(super) fn agency_epoch(&self) -> Option<u64> {
+            let clock = &self.values["epochs"]["agency"];
+            let read = |v: &Value| if v.is_null() { Some(0) } else { v.as_u64() };
+            let rev = read(&clock["global"])?.max(read(&clock[self.scope][&self.target])?);
+            (rev <= self.values["revision"].as_u64()?).then_some(rev)
+        }
+        #[cfg(target_family = "unix")]
+        pub(super) fn agency_room(&self, key: &str) -> bool {
+            !self.blocked && self.scope=="groups" && self.values["groups"][&self.target][key]==true
+                && self.agency_epoch().is_some_and(|n|n>0)
+        }
+        #[cfg(target_family = "unix")]
+        pub(super) fn agency_on(&self) -> bool {
+            !self.agency_paused() && self.enabled_explicitly("agency") && self.on("chat")
+                && self.agency_epoch().is_some_and(|n|n>0)
         }
         pub(super) fn on(&self, key: &str) -> bool {
             !self.blocked && self.item(key).is_none_or(|v|v.as_bool()==Some(true))
@@ -4370,6 +4397,11 @@ mod features {
         assert!(rules.web_quiz());
         rules.blocked = true;
         assert!(!rules.web_quiz());
+    }
+
+    #[cfg(all(test, target_family = "unix"))]
+    pub(super) fn simulate(values: Value, scope: &'static str, target: &str) -> Rules {
+        Rules { values: Arc::new(values), scope, target:target.into(), blocked:false }
     }
 
     pub(super) fn at(me: i64, group: Option<i64>, user: i64) -> Rules {
@@ -10774,6 +10806,9 @@ mod memory {
         items.iter().any(|s| text.starts_with(s))
     }
     pub(super) fn safe(s: &str) -> bool {
+        s.chars().count() <= 96 && safe_content(s)
+    }
+    pub(super) fn safe_content(s: &str) -> bool {
         let folded = s.to_lowercase();
         let mut digits = 0;
         let mut ascii = 0;
@@ -10794,7 +10829,6 @@ mod memory {
             }
         }
         !s.trim().is_empty()
-            && s.chars().count() <= 96
             && !any(
                 &folded,
                 &[
@@ -14274,7 +14308,10 @@ async fn handle_message(
     if ctx.cfg.owner_private_only && is_group {
         let replies = event.message.iter().filter(|s| s.kind == "reply").count();
         #[cfg(target_family = "unix")]
-        if replies > 0 || incoming.is_at_bot { social::addressed(&event); }
+        if incoming.is_at_bot || (replies > 0 && (replies != 1 || !prefs.on("reply")
+            || !social::peer_candidate(&ctx, &event, incoming.reply_msg_id))) {
+            social::addressed(&event);
+        }
         if guest_chat && (replies > 1 || (replies == 1 && incoming.reply_msg_id.is_none())) {
             return;
         }
@@ -14353,6 +14390,15 @@ async fn handle_message(
             _ = wait_cancelled(&mut cancel_rx) => return,
             value = fetch_quoted_message(&bot, id, Some(gid), None) => value,
         };
+        #[cfg(target_family = "unix")]
+        if found.as_ref().is_some_and(|q|q.sender_id.is_some_and(|u| u>0 && u!=event.self_id))
+            && !is_cancelled(&cancel_rx) {
+            // A verified peer reply is never an address or a plugin request.
+            social::observe_reply(&ctx,&event,_received,id,found.as_ref().and_then(|q|q.sender_id));
+            return;
+        }
+        #[cfg(target_family = "unix")]
+        social::addressed(&event);
         let Some(reply) = found.filter(|q| q.sender_id == Some(event.self_id)) else { return };
         if is_cancelled(&cancel_rx) { return; }
         direct_reply = Some(reply);
@@ -14669,7 +14715,7 @@ async fn handle_message(
             };
             if is_cancelled(&cancel_rx) { return; }
             if let Some(guard)=&recall_guard {
-                guard.set_reader(&event,choice.reader());
+                guard.set_reader(&event,choice.reader_for(&prefs));
             }
             if let extensions::intents::Decision::Clarification(focus) = choice {
                 extensions::intents::clarify(&ctx.cfg, &bot, &event, intent_turn.as_ref(), focus, &cancel_rx).await;
@@ -17623,6 +17669,35 @@ async fn run_ask_core(
         if let Some(task) = &hb_handle { task.abort(); }
         return;
     }
+    // Only a successfully classified natural turn can enter this path.
+    // Explicit requests, conversations with multiple authors and every
+    // write operation stay in their existing handlers.
+    #[cfg(target_family = "unix")]
+    let assistance = if profile_scope.is_some() && !is_side_branch && !blog_only && !has_av
+        && merged_count == 1 && !bg_rx.as_ref().is_some_and(|r| *r.borrow())
+        && (reader == extensions::intents::Reader::Assist ||
+            (reader == extensions::intents::Reader::AudioVideo && (!attached_images.is_empty()
+                || data_has_forward_content(&event.original_json) || quoted_chain.first()
+                    .and_then(|q|q.raw_data.as_ref()).is_some_and(data_has_forward_content))))
+    {
+        social::agency::assist(&ctx.cfg, &bot, &event, teacher, prompt, quoted_chain.first(),
+            &attached_images, &mut cancel_rx, current_turn).await
+    } else { None };
+    #[cfg(target_family = "unix")]
+    let current_turn = || current_turn() && assistance.as_ref().is_none_or(|a| a.current(&ctx.cfg,&event));
+    #[cfg(target_family = "unix")]
+    let assisted = assistance.as_ref().and_then(|a| a.reply.clone());
+    #[cfg(target_family = "unix")]
+    let checked_tools = assistance.is_some();
+    #[cfg(not(target_family = "unix"))]
+    let checked_tools = false;
+    #[cfg(not(target_family = "unix"))]
+    let assisted: Option<crate::runtime::AgentReply> = None;
+    let isolated = assisted.is_some();
+    if !current_turn() || is_cancelled(&cancel_rx) {
+        if let Some(task) = &hb_handle { task.abort(); }
+        return;
+    }
     let next_input = turn.next_input.clone();
     let ask = crate::runtime::QQ_QUOTA_ACCOUNT
         .scope(
@@ -17651,11 +17726,16 @@ async fn run_ask_core(
         if plan.revoked()||force_new{None}else{portable.carry.clone()},ask);
     let alias = event.sender.nickname.as_deref().unwrap_or("").trim().chars()
         .filter(|c| !c.is_control()).take(64).collect::<String>();
-    let ask_res = crate::runtime::qq_quota::GUEST_NAME.scope(
-        (alias, event.group_id), crate::runtime::usage::ACTIVE.scope(turn,
-            crate::core::persona::QQ_TEACHER.scope(teacher,
-                crate::runtime::QQ_OFFLINE.scope(blog_only || !features::get(&event).on("search"), ask))),
-    ).await;
+    let ask_res = if let Some(reply) = assisted {
+        drop(ask);
+        Ok(reply)
+    } else {
+        crate::runtime::qq_quota::GUEST_NAME.scope(
+            (alias, event.group_id), crate::runtime::usage::ACTIVE.scope(turn,
+                crate::core::persona::QQ_TEACHER.scope(teacher,
+                    crate::runtime::QQ_OFFLINE.scope(blog_only || checked_tools || !features::get(&event).on("search"), ask))),
+        ).await
+    };
 
     if let Some(handle) = hb_handle {
         handle.abort();
@@ -17669,10 +17749,10 @@ async fn run_ask_core(
                 eprintln!("[cancel] suppressed reply after runtime finished");
                 return;
             }
-            if profile_scope.is_some() && !is_side_branch && !bg_rx.as_ref().is_some_and(|r| *r.borrow()) {
+            if !isolated && profile_scope.is_some() && !is_side_branch && !bg_rx.as_ref().is_some_and(|r| *r.borrow()) {
                 plan.commit(&reply.conversation_id);
             }
-            if let Some(up_to_seq) = group_context_commit {
+            if !isolated && let Some(up_to_seq) = group_context_commit {
                 ctx.group_context.mark_seen(chat_key, up_to_seq);
             }
             let is_backgrounded = bg_rx.as_ref().is_some_and(|r| *r.borrow());
@@ -17795,6 +17875,7 @@ async fn run_ask_core(
                     let natural=bubbles.join("\n");
                     #[cfg(unix)]
                     let record=!is_backgrounded && !is_side_branch && !loop_guidance.strip_quote_and_at_sender
+                        && !isolated
                         && incoming_media.is_empty() && attached_images.is_empty() && !has_av && !blog_only
                         && quoted_chain.iter().all(current_reply)
                         && group_titles.can_archive(prompt, &natural)
@@ -17816,7 +17897,7 @@ async fn run_ask_core(
                         last.push_str(&line);
                     }
                     #[cfg(unix)]
-                    let paired = !teacher && !is_backgrounded && !is_side_branch
+                    let paired = !isolated && !teacher && !is_backgrounded && !is_side_branch
                         && !titles::contains_slot(&natural)
                         && !loop_guidance.strip_quote_and_at_sender && bubbles.len() == 1
                         && incoming_media.is_empty()
@@ -17850,13 +17931,14 @@ async fn run_ask_core(
                         ).await;
                     }
                     if !current_turn() { return; }
+                    let acknowledged = acknowledged && !isolated;
                     #[cfg(unix)]
                     if record && acknowledged && !is_cancelled(&cancel_rx)
                         && let Some(refs)=archive::receipts(&event,merged_count) {
                         portable.delivered(refs,prompt,&natural).await;
                     }
                     #[cfg(unix)]
-                    if !paired && reply_image_policy.allow_stickers && !is_backgrounded && !is_side_branch
+                    if !isolated && !paired && reply_image_policy.allow_stickers && !is_backgrounded && !is_side_branch
                         && !loop_guidance.strip_quote_and_at_sender && !is_cancelled(&cancel_rx)
                         && current_turn()
                     {

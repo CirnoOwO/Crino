@@ -436,6 +436,46 @@ class FeatureTests(unittest.TestCase):
                 self.save(**change)
         self.assertFalse(self.path.exists())
 
+    def test_agency_permissions_and_budgets(self):
+        fields = controls.PAGES["agency"]
+        for key, item in fields.items():
+            with self.subTest(key=key):
+                if type(item["default"]) is bool:
+                    self.assertIs(item["default"], False)
+                elif key != "agencySeconds":
+                    self.assertNotIn("max", item)
+                    self.save(page="agency", values={key:1 << 16})
+                if item["scope"] == "groups":
+                    with self.assertRaises(controls.Invalid):
+                        self.save(page="agency", scope="friends", id="3", values={key:item["default"]})
+        for key in ("agencyPhotos","agencyText","agencyPublic","agencySources"):
+            with self.assertRaises(controls.Invalid):
+                self.save(page="agency", values={key:True})
+        with self.assertRaises(controls.Invalid):
+            self.save(page="agency", scope="groups", id="4", values={"agencyPause":False})
+        self.save(page="agency", values=dict(agency=True,agencySteps=7))
+        self.save(page="agency", scope="friends", id="3", values=dict(agency=False))
+        book=self.save(page="agency", scope="groups", id="4", values=dict(agencyText=True,agencySteps=6))
+        self.assertEqual(book["groups"]["4"]["agencySteps"],6)
+        self.assertFalse(book["friends"]["3"]["agency"])
+        self.assertNotIn("agencyText", book["defaults"])
+        self.save(page="agency",scope="groups",id="4")
+        book=controls.read(self.path,self.data)
+        self.assertEqual(book["defaults"]["agencySteps"],7)
+        self.assertNotIn("4",book["groups"])
+
+    def test_inflight_agency_decisions_expire_without_changing_old_settings(self):
+        old=self.save(page="ambient",scope="groups",id="4",values=dict(ambient=True,glanceMin=120,glanceMax=240))
+        for turn in (True, False, True):
+            book=self.save(page="agency",scope="groups",id="4",values=dict(agencyActive=turn))
+            self.assertEqual(book["epochs"]["agency"]["groups"]["4"],book["revision"])
+            self.assertEqual(book["epochs"]["social"],old["epochs"]["social"])
+            self.assertEqual(book["groups"]["4"]["glanceMax"],240)
+        book=self.save(page="agency",values=dict(agencyPause=True))
+        self.assertEqual(book["epochs"]["agency"]["global"],book["revision"])
+        self.assertTrue(book["groups"]["4"]["ambient"])
+        self.assertFalse(book["epochs"]["groups"])
+
     def test_catalog_ranges(self):
         seen = set()
         for page, entries in controls.PAGES.items():
@@ -690,6 +730,13 @@ class PluginGuideTests(unittest.TestCase):
                         self.assertEqual(text, text.strip())
                         self.assertTrue(text.isprintable() and text)
                         self.assertNotRegex(text, r"[<>]|https?://|[0-9]{5,}")
+
+    def test_agency_scope_help_and_editor(self):
+        self.assertIn("按群", str(self.guides["agency"]).replace("按群聊","按群"))
+        for key in controls.PAGES["agency"]:
+            self.assertIn(key, self.script)
+        self.assertIn("确认本群授权",self.script)
+        self.assertIn("全局已暂停",self.script)
 
     def test_action_examples(self):
         guide = str(self.guides["admin"])

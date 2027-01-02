@@ -212,6 +212,7 @@ tasks.sticker="表情取名";
 tasks.stickerPick="表情挑选";
 tasks.webQuiz="网页答题";
 tasks.webBrowse="网页浏览";
+tasks.agency="自主补查";
 tasks.archive="长期记忆整理";
 const shortDate=(time,mode="both")=>{
   const d=new Date(time*1000);
